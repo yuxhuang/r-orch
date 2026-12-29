@@ -1892,16 +1892,9 @@ impl NativeRuntime {
         value: Setting,
     ) -> std::result::Result<std::result::Result<switch_writer::Told, SetRefusal>, NativeReadError>
     {
-        if caller != &self.inner.caller {
-            return Err(NativeReadError::NotPermitted);
-        }
-        // A runtime that asks no switch offers no set.
-        let switch = self
-            .inner
-            .switch
-            .get()
-            .ok_or(NativeReadError::NotPermitted)?;
-        Ok(switch.set(value).await)
+        self.joined_request_handle()
+            .set_dispatch(caller, value)
+            .await
     }
 
     /// Ask the retained lifecycle to cancel a task. It continues to own reap
@@ -5806,10 +5799,20 @@ mod served_switch_tests {
             Err(crate::NativeReadError::NotPermitted)
         ));
         assert_eq!(row.load().await.expect("read after refusal"), Some(true));
-        let off = runtime
-            .set_dispatch(&caller, Setting::Off)
-            .await
-            .expect("owner");
+        let handle = runtime.joined_request_handle();
+        assert!(handle.dispatch_sample().dispatch_on);
+        let claim = runtime.inner.lifecycle.hold_claim_gate().await;
+        let off = handle.set_dispatch(&caller, Setting::Off);
+        assert!(
+            !handle.dispatch_sample().dispatch_on,
+            "admitted before poll"
+        );
+        assert_eq!(
+            row.load().await.expect("the claim still holds the gate"),
+            Some(true)
+        );
+        drop(claim);
+        let off = off.await.expect("owner");
         assert_eq!(told(off), (Cause::OwnEnd, Certainty::Done, false));
         assert_eq!(runtime.shutdown().await.failed, 0);
         drop(row);

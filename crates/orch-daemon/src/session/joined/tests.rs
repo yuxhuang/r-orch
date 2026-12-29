@@ -2,7 +2,7 @@ use super::*;
 use orch_proto::handshake::{Caller, CallerKind, SessionMode};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 /// Requests that are lost, or held until the test releases them.
@@ -665,4 +665,101 @@ async fn a_stop_that_discards_a_result_gives_the_room_back() {
 #[tokio::test]
 async fn a_dropped_connection_gives_the_room_back() {
     deliver(Delivery::Dropped).await;
+}
+
+/// One request held past the ordinary drain bound of a stopping connection,
+/// and what the client then reads.
+async fn held_past_the_drain_bound(request: &str) -> Option<String> {
+    let (client, stream) = tokio::io::duplex(64 * 1024);
+    let (read, write) = tokio::io::split(stream);
+    let (from_daemon, mut to_daemon) = tokio::io::split(client);
+    let (drain, draining) = watch::channel(false);
+    let (release, held) = oneshot::channel();
+    let (accepted, taken) = oneshot::channel();
+    let mut fake = Fake {
+        release: Some(held),
+        accepted: Some(accepted),
+        ..Fake::default()
+    };
+    let serving = channel().serve(
+        FrameReader::new(BufReader::new(read)),
+        write,
+        draining,
+        &mut fake,
+    );
+    let stopping = async {
+        to_daemon
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("the frame fits the pipe");
+        taken.await.expect("the request is accepted");
+        drain.send(true).expect("the connection watches the stop");
+        tokio::time::sleep(DRAIN_TIMEOUT * 3).await;
+        release
+            .send(())
+            .expect("the accepted request is still held");
+        BufReader::new(from_daemon)
+            .lines()
+            .next_line()
+            .await
+            .expect("the stream is readable")
+    };
+    tokio::time::timeout(WITHIN, async { tokio::join!(serving, stopping) })
+        .await
+        .expect("the connection ends")
+        .1
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_answer_of_a_session_stop_outlasts_the_ordinary_drain_bound() {
+    let stop = r#"{"id":1,"req":{"op":"daemon.stop","args":{}}}"#;
+    assert_eq!(
+        held_past_the_drain_bound(stop).await.as_deref(),
+        Some(r#"{"id":1}"#)
+    );
+    let change =
+        r#"{"id":1,"req":{"op":"context.set","args":{"key":"invented","value":"example"}}}"#;
+    assert_eq!(held_past_the_drain_bound(change).await, None);
+}
+
+#[tokio::test]
+async fn cancelling_a_joined_connection_closes_its_backpressured_writer_inline() {
+    let (client, stream) = tokio::io::duplex(1);
+    let (read, write) = tokio::io::split(stream);
+    let (from_daemon, mut to_daemon) = tokio::io::split(client);
+    let mut input = BufReader::new(from_daemon);
+    let (_drain, draining) = watch::channel(false);
+    let mut requests = Fake::default();
+    let mut serving = Box::pin(channel().serve(
+        FrameReader::new(BufReader::new(read)),
+        write,
+        draining,
+        &mut requests,
+    ));
+    tokio::time::timeout(WITHIN, async {
+        tokio::select! {
+            () = &mut serving => panic!("the Stop reply still needs to be written"),
+            () = async {
+                to_daemon
+                    .write_all(b"{\"id\":1,\"req\":{\"op\":\"daemon.stop\",\"args\":{}}}\n")
+                    .await
+                    .expect("send a Stop");
+                assert_eq!(input.fill_buf().await.expect("first reply byte"), b"{");
+            } => {}
+        }
+    })
+    .await
+    .expect("the writer reached backpressure");
+    drop(serving);
+
+    let mut partial = Vec::new();
+    let result = {
+        let mut read = std::pin::pin!(input.read_to_end(&mut partial));
+        std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await
+    };
+    assert!(
+        matches!(result, std::task::Poll::Ready(Ok(_))),
+        "the socket has closed without a task turn"
+    );
+    assert!(!partial.contains(&b'\n'), "the pending reply was cut");
 }

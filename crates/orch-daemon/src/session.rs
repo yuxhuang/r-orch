@@ -168,6 +168,19 @@ impl Drop for TrackerToken {
     }
 }
 
+/// Count only sessions whose serving future still owns a place.
+struct SessionToken<'a> {
+    server: &'a Server,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Drop for SessionToken<'_> {
+    fn drop(&mut self) {
+        self.server.live_sessions.fetch_sub(1, Ordering::SeqCst);
+        self.server.publish_counts();
+    }
+}
+
 /// Everything a connection needs. One per daemon.
 pub(crate) struct Server {
     pub(crate) config: ServerConfig,
@@ -314,6 +327,12 @@ impl Server {
                 });
             }
         }
+    }
+
+    /// Composed Stop may still owe a terminal frame to an admitted session.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn has_joined_connections(&self) -> bool {
+        matches!(self.handler, Handler::Joined(_)) && self.tracker.live.load(Ordering::SeqCst) > 0
     }
 
     fn enter(self: &Arc<Self>) -> TrackerToken {
@@ -463,6 +482,10 @@ impl Server {
             return;
         };
         self.live_sessions.fetch_add(1, Ordering::SeqCst);
+        let _session = SessionToken {
+            server: &self,
+            _slot: session_slot,
+        };
         self.publish_counts();
         if reply_frame(&mut write, &self.welcome(true, None))
             .await
@@ -491,9 +514,6 @@ impl Server {
                 }
             }
         }
-        self.live_sessions.fetch_sub(1, Ordering::SeqCst);
-        self.publish_counts();
-        drop(session_slot);
     }
 
     async fn serve_requests<R, W>(

@@ -5,6 +5,7 @@ use std::future::Future;
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Entity, EntityKind, Filter, PageRequest, Principal, ReadSnapshot};
 use orch_domain::{GlobalConfig, OrchestratorConfig, PromptMode, default_config};
+use orch_engine::joined_controls::Sample;
 use orch_engine::prompt_mode::{
     AgentDiagnostic, agent_effort_diagnostics, eco_template_diagnostics,
 };
@@ -21,6 +22,7 @@ use serde::de::DeserializeOwned;
 
 use super::super::session::{Authenticated, Served, enter};
 use super::super::{Subject, refusal};
+use super::daemon_status::dispatch_state;
 use super::status::{read_failure, unknown};
 use crate::ops::OpContext;
 use crate::ops::get_reply::{CycleGuard, config, project_name};
@@ -98,7 +100,7 @@ impl AdmittedBootstrap {
         read_retired: impl FnOnce(Caller, BootstrapWork) -> R,
         saved_dispatch: impl FnOnce(Caller) -> S,
         global: impl FnOnce() -> G,
-        owns_dispatch_and_running: impl FnOnce() -> bool,
+        live: impl FnOnce() -> Sample,
     ) -> Result<ReadReply, ErrorBody>
     where
         R: Future<Output = Result<Result<ProjectBootstrap, ErrorBody>, NativeReadError>>,
@@ -110,9 +112,15 @@ impl AdmittedBootstrap {
         let work: BootstrapWork = Box::new(move |snapshot| Box::pin(self.project(snapshot)));
         let project = read_retired(caller.clone(), work)
             .await
-            .map_err(read_failure)??;
-        let saved = saved_dispatch(caller).await.map_err(read_failure)?;
-        let tui = global().await.map_err(service_error)?.tui;
+            .map_err(|error| not_executed(read_failure(error)))?
+            .map_err(not_executed)?;
+        saved_dispatch(caller)
+            .await
+            .map_err(|error| not_executed(read_failure(error)))?;
+        let tui = global()
+            .await
+            .map_err(|error| not_executed(service_error(error)))?
+            .tui;
         let reply = LaunchContext3 {
             project_name: project.project_name,
             version: orch_proto::BINARY_VERSION.into(),
@@ -122,7 +130,7 @@ impl AdmittedBootstrap {
             notifications: tui.notifications,
             max_concurrent: project.max_concurrent,
             max_concurrent_default: project.max_concurrent_default,
-            dispatch_on: saved == Some(true) && owns_dispatch_and_running(),
+            dispatch_on: dispatch_state(live()).dispatch_on,
             prompt_mode: project.prompt_mode,
             startup_warnings: project.startup_warnings,
         };
@@ -267,5 +275,10 @@ fn encode<T: Serialize>(value: &T) -> Result<Box<serde_json::value::RawValue>, E
 }
 
 fn unreadable(message: &str) -> ErrorBody {
-    ErrorBody::new(ErrorCode::General, message, Execution::Unknown)
+    ErrorBody::new(ErrorCode::General, message, Execution::NotExecuted)
+}
+
+fn not_executed(mut error: ErrorBody) -> ErrorBody {
+    error.execution = Execution::NotExecuted;
+    error
 }

@@ -8,6 +8,7 @@
 use std::future::Future;
 
 use orch_core::store::{Caller, ReadSnapshot, StoreError};
+use orch_engine::joined_controls::Sample;
 use orch_engine::{NativeReadError, SnapshotWork};
 use orch_infra::sqlite::ActiveClaim;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -29,6 +30,15 @@ use crate::ops::read_reply::ReadReply;
 use crate::ops::state_projection::{DaemonProcess, state};
 
 const OP: &str = "daemon.status";
+
+/// Project both live fields from the same book sample, after any required
+/// saved read has established readability.
+pub(in crate::ops::authorization) fn dispatch_state(sample: Sample) -> DispatchState {
+    DispatchState {
+        dispatch_on: sample.dispatch_on,
+        batch_active: sample.batch_active,
+    }
+}
 
 /// The running tasks of one snapshot. `Ok(None)`: the view could not be read.
 /// `Err`: the caller may not have it.
@@ -80,7 +90,7 @@ impl AdmittedDaemonStatus {
     /// Answer from `memory`, the daemon's own record, whose dispatch and running
     /// tasks are replaced. `read` lends one snapshot and its claims, `saved`
     /// reads the daemon-wide switch after that snapshot is gone, and `live`
-    /// says whether the daemon still owns dispatch and is running. `health` is
+    /// samples the dispatch book only after those reads succeed. `health` is
     /// sampled last, so that it sees what a failed read latched.
     pub(in crate::ops::authorization) async fn run<R, S, H>(
         self,
@@ -88,7 +98,7 @@ impl AdmittedDaemonStatus {
         process: DaemonProcess,
         read: impl FnOnce(Caller, RunningWork) -> R,
         saved: impl FnOnce(Caller) -> S,
-        live: impl FnOnce() -> bool,
+        live: impl FnOnce() -> Sample,
         health: impl FnOnce(Caller) -> H,
     ) -> Result<ReadReply, ErrorBody>
     where
@@ -104,22 +114,17 @@ impl AdmittedDaemonStatus {
             Ok(running) => running?,
             Err(error) => unread(error)?,
         };
-        let switch = match running {
+        let running = match running {
             Some(running) => match saved(caller.clone()).await {
-                Ok(saved) => Some((running, saved)),
+                Ok(_) => Some(running),
                 Err(error) => unread(error)?,
             },
             None => None,
         };
-        let (dispatch, running_tasks) = match switch {
-            Some((running, saved)) => (
-                Dispatch3::Read(DispatchState {
-                    dispatch_on: saved == Some(true) && live(),
-                    batch_active: false,
-                }),
-                Some(running),
-            ),
-            None => (Dispatch3::Unread(Unreadable::Unreadable), None),
+        let dispatch = if running.is_some() {
+            Dispatch3::Read(dispatch_state(live()))
+        } else {
+            Dispatch3::Unread(Unreadable::Unreadable)
         };
         let health = disclosed_health(owner_cli, caller, health).await?;
         let reply = DaemonStatus3 {
@@ -132,7 +137,7 @@ impl AdmittedDaemonStatus {
             executable: memory.executable,
             started_at: memory.started_at,
             dispatch,
-            running_tasks,
+            running_tasks: running,
             sessions: memory.sessions,
             session_cap: memory.session_cap,
             busy_rejections: memory.busy_rejections,

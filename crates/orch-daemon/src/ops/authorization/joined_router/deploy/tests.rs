@@ -250,6 +250,10 @@ impl super::super::Runtime for StorageRuntime {
         std::future::ready(Err(NativeReadError::Stopping))
     }
 
+    fn dispatch_sample(&self) -> orch_engine::joined_controls::Sample {
+        panic!("org.deploy must not sample dispatch");
+    }
+
     fn saved_dispatch(
         &self,
         _caller: Caller,

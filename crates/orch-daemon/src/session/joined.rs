@@ -13,19 +13,20 @@ use std::time::Duration;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{RequestId, limits};
 use orch_proto::handshake::Session;
-use orch_proto::ndjson::FrameReader;
+use orch_proto::ndjson::{CodecError, FrameReader};
 use orch_proto::ops::results::SubscribeAck;
 use orch_proto::ops::{OpClass, Request};
 use orch_proto::v3::request::{RequestError, RequestFrame3};
 use orch_proto::v3::response::ErrFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use super::{
     DRAIN_TIMEOUT, Outbox, Peer, Queued, codec_category, lock, read_loop, until_set, write_loop,
 };
+use crate::composition::WIRE_BOUND;
 use crate::hub::EventOutput;
 use crate::ops::OpContext;
 use crate::ops::protocol3::ReadReply;
@@ -104,7 +105,10 @@ impl Channel {
     /// `drain` is set, admission is closed: further requests are refused as
     /// `shutting_down`, and the connection ends when nothing is left to answer
     /// or refuse. One deadline, set when the drain is seen, bounds all of that
-    /// and the writing of it: a peer that does not read cannot extend it.
+    /// and the writing of it: a peer that does not read cannot extend it. A
+    /// connection that asked for `daemon.stop` can wait for the outcome past
+    /// the ordinary drain. In composition, the intake applies the absolute
+    /// deadline from the shared stop latch to the entire socket.
     /// Requests still unanswered then are detached: accepted work belongs to
     /// the runtime.
     ///
@@ -113,7 +117,7 @@ impl Channel {
         self,
         reader: FrameReader<BufReader<R>>,
         write: W,
-        mut drain: watch::Receiver<bool>,
+        drain: watch::Receiver<bool>,
         requests: &mut impl Requests,
     ) where
         R: AsyncRead + Send + Unpin + 'static,
@@ -124,19 +128,42 @@ impl Channel {
             queued,
             events,
         } = self;
-        let mut event_closed = events.closed();
-        // Each I/O task is held by a set, which aborts it when this future is
-        // dropped: a cancelled connection must not keep its socket.
-        let mut writer = JoinSet::new();
-        writer.spawn(write_loop(write, queued, Arc::clone(&events)));
-        let (lines, mut incoming) = mpsc::channel(1);
-        let mut reading = JoinSet::new();
-        reading.spawn(read_loop(reader, lines));
+        // The connection owns both I/O futures. Cancelling the connection
+        // drops its socket immediately, even while a write is backpressured.
+        let (writer_ended, written) = oneshot::channel();
+        let output = Arc::clone(&events);
+        let writing = async {
+            write_loop(write, queued, output).await;
+            let _ = writer_ended.send(());
+            std::future::pending::<()>().await;
+        };
+        let (lines, incoming) = mpsc::channel(1);
+        let reading = async {
+            read_loop(reader, lines).await;
+            std::future::pending::<()>().await;
+        };
+        let serving = Self::serve_requests(outbox, events, incoming, drain, requests, written);
+        tokio::select! {
+            () = serving => {}
+            () = writing => {}
+            () = reading => {}
+        }
+    }
 
+    async fn serve_requests(
+        outbox: Outbox,
+        events: Arc<EventOutput>,
+        mut incoming: mpsc::Receiver<Result<Option<Vec<u8>>, CodecError>>,
+        mut drain: watch::Receiver<bool>,
+        requests: &mut impl Requests,
+        written: oneshot::Receiver<()>,
+    ) {
+        let mut event_closed = events.closed();
         let outstanding: Arc<Mutex<HashSet<RequestId>>> = Arc::default();
         let mut inflight = JoinSet::new();
         // Set once admission has closed: the drain bound of this connection.
         let mut closing: Option<Instant> = None;
+        let mut bound = DRAIN_TIMEOUT;
         // Held here rather than awaited where it is made, so that the drain and
         // its bound are still watched while the output has no room. No further
         // frame is read until it is queued.
@@ -145,7 +172,7 @@ impl Channel {
             let next = tokio::select! {
                 biased;
                 () = until_set(&mut drain), if closing.is_none() => {
-                    closing = Some(Instant::now() + DRAIN_TIMEOUT);
+                    closing = Some(Instant::now() + bound);
                     events.begin_drain();
                     requests.retire();
                     continue;
@@ -239,6 +266,10 @@ impl Channel {
                 refusal = Some(refuse(&outbox, id, err));
                 continue;
             }
+            if matches!(&frame, Frame::Catalogue(frame) if matches!(frame.req, Request::DaemonStop(_)))
+            {
+                bound = WIRE_BOUND;
+            }
             // Its own task, so that a request that is lost is still answered.
             let work = tokio::spawn(match frame {
                 Frame::Catalogue(frame) => requests.accept(frame),
@@ -260,10 +291,9 @@ impl Channel {
         }
         // It holds the output open.
         drop(refusal);
-        reading.shutdown().await;
         events.begin_drain();
         requests.retire();
-        finish(events, inflight, outbox, writer, closing, drain).await;
+        finish(&events, inflight, outbox, written, (closing, bound), drain).await;
     }
 }
 
@@ -302,14 +332,14 @@ async fn queued_refusal(refusal: &mut Option<Refusal>) -> bool {
     }
 }
 
-/// Resolve when the drain bound has passed: `closing`, or the bound from a
+/// Resolve when the drain bound has passed: `closing`, or `bound` from a
 /// drain that is only seen now.
-async fn drain_bound(closing: Option<Instant>, drain: &mut watch::Receiver<bool>) {
+async fn drain_bound(closing: Option<Instant>, bound: Duration, drain: &mut watch::Receiver<bool>) {
     let until = match closing {
         Some(until) => until,
         None => {
             until_set(drain).await;
-            Instant::now() + DRAIN_TIMEOUT
+            Instant::now() + bound
         }
     };
     tokio::time::sleep_until(until).await;
@@ -319,29 +349,28 @@ async fn drain_bound(closing: Option<Instant>, drain: &mut watch::Receiver<bool>
 /// that ends on its own gives each step its own bound; the drain bound, once it
 /// applies, cuts both.
 async fn finish(
-    events: Arc<EventOutput>,
+    events: &EventOutput,
     mut inflight: JoinSet<()>,
     outbox: Outbox,
-    mut writer: JoinSet<()>,
-    closing: Option<Instant>,
+    written: oneshot::Receiver<()>,
+    (closing, bound): (Option<Instant>, Duration),
     mut drain: watch::Receiver<bool>,
 ) {
     let delivery = async {
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
+        let _ = tokio::time::timeout(bound, async {
             while inflight.join_next().await.is_some() {}
         })
         .await;
         inflight.detach_all();
         drop(outbox);
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, writer.join_next()).await;
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT, written).await;
     };
     tokio::select! {
         biased;
         () = delivery => {}
-        () = drain_bound(closing, &mut drain) => {}
+        () = drain_bound(closing, bound, &mut drain) => {}
     }
     inflight.detach_all();
-    writer.shutdown().await;
     events.close();
 }
 

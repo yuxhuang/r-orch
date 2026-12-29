@@ -13,6 +13,7 @@ use orch_domain::{
     PromptConfig, PromptMode, ReasoningEffort, default_config, default_global_config,
 };
 use orch_engine::NativeRuntime;
+use orch_engine::joined_controls::Sample;
 use orch_engine::prompt_mode::startup_diagnostics;
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
 use orch_infra::storage::FileGlobalConfigStore;
@@ -32,6 +33,17 @@ use crate::ops::authorization::joined_session_tests::running_changes::registry::
 
 const OTHER: &str = "synthetic-other";
 const TOO_HIGH: u64 = u32::MAX as u64 + 1;
+
+fn sample(dispatch_on: bool) -> Sample {
+    Sample {
+        dispatch_on,
+        batch_active: false,
+    }
+}
+
+fn unreachable_sample() -> Sample {
+    panic!("a failed read cannot sample the book")
+}
 
 fn request() -> RequestFrame3 {
     frame("ui.bootstrap", json!({}))
@@ -180,7 +192,10 @@ async fn exercise_projection() {
                 assert_eq!(order.replace(5), 4);
                 async { FileGlobalConfigStore::at(host_file).read().await }
             },
-            || panic!("an absent switch cannot report on"),
+            || {
+                assert_eq!(order.replace(6), 5);
+                sample(false)
+            },
         )
         .await;
     let value = result(reply);
@@ -198,7 +213,7 @@ async fn exercise_projection() {
         (view.max_concurrent, view.max_concurrent_default),
         (Some(6), true)
     );
-    assert_eq!(order.get(), 5);
+    assert_eq!(order.get(), 6);
 
     // Existing fields retain their protocol 2 shapes at a finite cap.
     let mut v2 = value;
@@ -224,7 +239,7 @@ async fn exercise_cap_and_switch() {
     for (cap, stored, live, on) in [
         (json!(6), true, true, true),
         (Value::Null, true, false, false),
-        (json!(2), false, true, false),
+        (json!(2), false, true, true),
     ] {
         let fixture = fixture().await;
         let project = &fixture.served.key;
@@ -246,7 +261,7 @@ async fn exercise_cap_and_switch() {
             |caller, work| project_read(&fixture.data, caller, work),
             |caller| saved_read(&fixture.data, caller),
             || ready(Ok(default_global_config())),
-            || live,
+            || sample(live),
         );
         let value = result(read.await);
         assert_eq!(value["max_concurrent"], cap);
@@ -326,7 +341,7 @@ async fn exercise_callers() {
             |caller, work| project_read(&fixture.data, caller, work),
             |caller| saved_read(&fixture.data, caller),
             || ready(Ok(default_global_config())),
-            || false,
+            || sample(false),
         )
         .await;
     assert_eq!(result(reply)["max_concurrent"], 6);
@@ -352,7 +367,7 @@ async fn exercise_callers() {
             |caller, work| project_read(&fixture.data, caller, work),
             |_| ready(unreachable_saved()),
             || ready(unreachable_global()),
-            || false,
+            unreachable_sample,
         )
         .await
         .expect_err("the stored lease names another agent");
@@ -400,7 +415,7 @@ async fn exercise_callers() {
                         seen.set(seen.get() + 1);
                         ready(unreachable_global())
                     },
-                    || false,
+                    unreachable_sample,
                 )
                 .await
                 .expect_err("a refused caller cannot get a reply"),
@@ -457,7 +472,7 @@ async fn exercise_failures() {
             |caller, work| project_read(&fixture.data, caller, work),
             |_| ready(unreachable_saved()),
             || ready(unreachable_global()),
-            || false,
+            unreachable_sample,
         )
         .await
         .expect_err("the joined bootstrap refuses the same finite cap");
@@ -476,17 +491,17 @@ async fn exercise_failures() {
             },
             |_| ready(unreachable_saved()),
             || ready(unreachable_global()),
-            || false,
+            unreachable_sample,
         )
         .await
         .expect_err("the joined bootstrap cannot read the project either");
     assert_eq!(
         (joined.code, joined.execution),
-        (expected.code, expected.execution)
+        (expected.code, Execution::NotExecuted)
     );
     assert_eq!(
         (joined.code, joined.execution),
-        (ErrorCode::General, Execution::Unknown)
+        (ErrorCode::General, Execution::NotExecuted)
     );
     assert_eq!(joined.message.as_str(), "storage operation failed");
 
@@ -516,13 +531,13 @@ async fn exercise_failures() {
             |caller, work| project_read(&fixture.data, caller, work),
             |_| ready(unreachable_saved()),
             || ready(unreachable_global()),
-            || false,
+            unreachable_sample,
         )
         .await
         .expect_err("a damaged cap is refused");
     assert_eq!(
         (error.code, error.execution),
-        (legacy_damage.code, legacy_damage.execution)
+        (legacy_damage.code, Execution::NotExecuted)
     );
     assert_eq!(
         error.message.as_str(),
@@ -554,13 +569,13 @@ async fn exercise_damaged_switch() {
             |caller, work| project_read(&fixture.data, caller, work),
             |caller| saved_read(&fixture.data, caller),
             || ready(unreachable_global()),
-            || false,
+            unreachable_sample,
         )
         .await
         .expect_err("a damaged switch cannot be shown as off");
     assert_eq!(
         (error.code, error.execution),
-        (ErrorCode::General, Execution::Unknown)
+        (ErrorCode::General, Execution::NotExecuted)
     );
     assert_registry_history(&fixture.data, [(project, 0), (OTHER, 0)]);
 }
@@ -596,7 +611,7 @@ async fn exercise_stop() {
             |caller, work| runtime.read(caller, work),
             |_| ready(unreachable_saved()),
             || ready(unreachable_global()),
-            || false,
+            unreachable_sample,
         )
         .await
         .expect_err("the sealed runtime refuses before lending a view");
@@ -626,7 +641,7 @@ async fn exercise_streamed_reply() {
                 global.tui.activity_filter.clone_from(&filter);
                 ready(Ok(global))
             },
-            || false,
+            || sample(false),
         )
         .await
         .expect("a bootstrap over one frame streams");

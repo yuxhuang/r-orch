@@ -17,6 +17,7 @@ use orch_engine::container::{
     JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, OperationBoundary, Round,
     RoundResult,
 };
+use orch_engine::joined_controls::Sample;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
@@ -196,6 +197,10 @@ impl Runtime for HandleRuntime {
         caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
         self.handle.saved_dispatch(caller)
+    }
+
+    fn dispatch_sample(&self) -> Sample {
+        self.handle.dispatch_sample()
     }
 
     fn admit_health_read(&self, caller: &Caller) -> Result<(), NativeReadError> {

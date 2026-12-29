@@ -16,7 +16,10 @@ use std::time::Instant;
 
 use orch_core::store::wal::WalBacklog;
 
+use crate::joined_controls::{Answer, Sample, SetRefusal, Setting};
+
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
+use super::switch_writer::SwitchWriter;
 use super::{
     ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DatabaseRecords,
     DeletionExclusion, EventPrunePass, NativeReadError, OwnedSemaphorePermit, Page, PageRequest,
@@ -180,6 +183,45 @@ impl JoinedRequestHandle {
         caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
         detached(self.owner.lend(|runtime| runtime.saved_dispatch(&caller)))
+    }
+
+    /// Admit an owner switch request while the gate lends the runtime. The
+    /// reply keeps only the observation. The writer owns the save even if the
+    /// reply is dropped before its first poll.
+    pub fn set_dispatch(
+        &self,
+        caller: &Caller,
+        value: Setting,
+    ) -> impl Future<
+        Output = Result<
+            Result<(Answer, Option<orch_core::store::StoreError>), SetRefusal>,
+            NativeReadError,
+        >,
+    >
+    + Send
+    + 'static
+    + use<> {
+        let started = self.owner.admit(|owner| {
+            if caller != &owner.caller {
+                return Err(NativeReadError::NotPermitted);
+            }
+            let switch = owner.switch.get().ok_or(NativeReadError::NotPermitted)?;
+            Ok(switch.set(value))
+        });
+        async move { Ok(started??.await) }
+    }
+
+    /// Sample the same book that settles switch writes. A stop, departed
+    /// runtime or uninstalled switch has no live dispatch or batch.
+    pub fn dispatch_sample(&self) -> Sample {
+        self.owner
+            .admit(|owner| owner.switch.get().map(SwitchWriter::sample))
+            .ok()
+            .flatten()
+            .unwrap_or(Sample {
+                dispatch_on: false,
+                batch_active: false,
+            })
     }
 
     pub fn admit_health_read(&self, caller: &Caller) -> Result<(), NativeReadError> {

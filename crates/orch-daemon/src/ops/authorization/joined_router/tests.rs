@@ -254,6 +254,7 @@ pub(super) struct Refusing {
     failure: Option<fn() -> NativeReadError>,
     /// An invented database for successful snapshot reads and the saved switch.
     pub(super) storage: Option<Arc<SqliteStorage>>,
+    bootstrap_sample: Option<orch_engine::joined_controls::Sample>,
     staging: Arc<StagingChanges>,
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
@@ -423,6 +424,12 @@ impl Runtime for Refusing {
         self.refuse("saved_dispatch")
     }
 
+    fn dispatch_sample(&self) -> orch_engine::joined_controls::Sample {
+        self.note("dispatch_sample");
+        self.bootstrap_sample
+            .unwrap_or_else(|| never("dispatch_sample"))
+    }
+
     /// A failing fake admits the doctor, so that its failure comes later, from
     /// the health sample.
     fn admit_health_read(&self, _caller: &Caller) -> Result<(), NativeReadError> {
@@ -589,7 +596,10 @@ impl Host for Refusing {
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send {
         self.note("global_config");
-        std::future::ready(Err(orch_core::Error::other("no host preferences")))
+        std::future::ready(match self.bootstrap_sample {
+            Some(_) => Ok(orch_domain::default_global_config()),
+            None => Err(orch_core::Error::other("no host preferences")),
+        })
     }
 
     fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {
@@ -1047,7 +1057,7 @@ async fn joined_router_answers_not_executed_for_every_read_that_fails() {
 }
 
 #[tokio::test]
-async fn joined_router_answers_not_executed_for_a_bootstrap_whose_host_read_failed() {
+async fn joined_router_samples_bootstrap_only_after_host_preferences_are_read() {
     let root = tempfile::tempdir().expect("a new invented project");
     let project = root.path().to_str().expect("the fixture path is UTF-8");
     let holder = Holder {
@@ -1102,6 +1112,32 @@ async fn joined_router_answers_not_executed_for_a_bootstrap_whose_host_read_fail
     assert_eq!(
         refusing.calls(),
         ["read_retired", "saved_dispatch", "global_config"]
+    );
+    let readable = Refusing {
+        storage: Some(Arc::clone(&storage)),
+        bootstrap_sample: Some(orch_engine::joined_controls::Sample {
+            dispatch_on: false,
+            batch_active: false,
+        }),
+        ..Refusing::default()
+    };
+    let Reply::Read(reply) = run_in(project, &readable, "ui.bootstrap", "{}")
+        .await
+        .expect("readable bootstrap")
+    else {
+        panic!("bootstrap returns a read reply");
+    };
+    let line = reply.lines().next().expect("one bootstrap frame");
+    let frame: serde_json::Value = serde_json::from_slice(&line).expect("decode the frame");
+    assert_eq!(frame["ok"]["dispatch_on"], false);
+    assert_eq!(
+        readable.calls(),
+        [
+            "read_retired",
+            "saved_dispatch",
+            "global_config",
+            "dispatch_sample"
+        ]
     );
     storage.close().await.expect("the fixture database closes");
 }

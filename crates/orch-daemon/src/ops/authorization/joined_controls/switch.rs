@@ -2,11 +2,12 @@
 //! rule 1); the event that ended the watching only selects the code.
 
 use orch_core::store::StoreError;
-use orch_engine::joined_controls::{Answer, Cause, Certainty, Sample, SetRefusal, Setting};
+use orch_engine::joined_controls::{Answer, Cause, Certainty, SetRefusal, Setting};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::args::{DispatchSetArgs, DispatchSwitch};
 use orch_proto::ops::results::DispatchState;
 
+use super::super::joined_reads::daemon_status::dispatch_state;
 use crate::ops::protocol3::store_error;
 
 pub(crate) const STOPPING: &str = "daemon is stopping";
@@ -31,10 +32,7 @@ pub(crate) fn execution(certainty: Certainty) -> Execution {
 /// and the other events do not use it.
 pub(crate) fn reply(answer: &Answer, failure: ErrorBody) -> Result<DispatchState, ErrorBody> {
     if answer.certainty == Certainty::Done {
-        return Ok(DispatchState {
-            dispatch_on: answer.sample.dispatch_on,
-            batch_active: answer.sample.batch_active,
-        });
+        return Ok(dispatch_state(answer.sample));
     }
     let mut body = match answer.cause {
         Cause::Replaced => ErrorBody::new(ErrorCode::Conflict, REPLACED, Execution::Unknown),
@@ -80,27 +78,10 @@ pub(crate) fn settled(
     reply(&answer, failure)
 }
 
-/// What status and bootstrap show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shown {
-    On,
-    Off,
-    Unreadable,
-}
-
-/// The row is read first and never says `on`: only an open latch in the one
-/// sample taken after the read does. The sample is `Book::sample`, which
-/// applies a pending loss or seal before it looks.
-pub(crate) fn shown(row_readable: bool, sample: Sample) -> Shown {
-    match (row_readable, sample.dispatch_on) {
-        (false, _) => Shown::Unreadable,
-        (true, true) => Shown::On,
-        (true, false) => Shown::Off,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use orch_engine::joined_controls::Sample;
+
     use super::*;
 
     fn failure() -> ErrorBody {
@@ -207,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_is_not_executed_and_only_an_open_latch_shows_on() {
+    fn a_refusal_is_not_executed() {
         for (refusal, code) in [
             (SetRefusal::ShuttingDown, ErrorCode::ShuttingDown),
             (SetRefusal::OwnershipLost, ErrorCode::Conflict),
@@ -215,12 +196,5 @@ mod tests {
             let body = refused(refusal);
             assert_eq!((body.code, body.execution), (code, Execution::NotExecuted));
         }
-        let sample = |dispatch_on| Sample {
-            dispatch_on,
-            batch_active: false,
-        };
-        assert_eq!(shown(true, sample(true)), Shown::On);
-        assert_eq!(shown(true, sample(false)), Shown::Off);
-        assert_eq!(shown(false, sample(true)), Shown::Unreadable);
     }
 }
