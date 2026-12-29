@@ -51,7 +51,10 @@ use orch_proto::handshake::{
 };
 use orch_proto::ndjson::{self, FrameReader};
 use std::collections::BTreeMap;
+use std::io;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -141,6 +144,7 @@ pub(crate) struct Intake {
     admission: Arc<dyn StopAdmission>,
     state: Mutex<State>,
     closed: watch::Sender<bool>,
+    reply_cutoff: watch::Sender<Option<Instant>>,
     #[cfg(test)]
     before_claim: Mutex<Option<Pause>>,
 }
@@ -164,6 +168,7 @@ impl Intake {
                 ..State::default()
             }),
             closed: watch::channel(false).0,
+            reply_cutoff: watch::channel(None).0,
             #[cfg(test)]
             before_claim: Mutex::default(),
         })
@@ -222,9 +227,29 @@ impl Intake {
         let (place, evicted) = oneshot::channel();
         state.places.insert(id, place);
         while state.tasks.try_join_next().is_some() {}
-        let task = Arc::clone(self).first_frame(id, stream, peer, evicted);
         let custody = state.custody.clone();
-        state.tasks.spawn(under_custody((task, custody)));
+        let task = Arc::clone(self).first_frame(id, stream, peer, evicted, custody.clone());
+        let mut cutoff = self.reply_cutoff.subscribe();
+        let connection = async move {
+            tokio::select! {
+                biased;
+                () = reply_cutoff(&mut cutoff) => {}
+                () = task => {}
+            }
+        };
+        state.tasks.spawn(under_custody((connection, custody)));
+    }
+
+    /// The latch gives all writers one absolute deadline, shortened when the
+    /// outcome becomes available. Repeated publication cannot extend it.
+    pub(crate) fn limit_replies(&self, cutoff: Instant) {
+        self.reply_cutoff.send_if_modified(|current| {
+            if current.is_some_and(|previous| previous <= cutoff) {
+                return false;
+            }
+            *current = Some(cutoff);
+            true
+        });
     }
 
     /// A Stop is admitted, whatever its source: nobody gets a session.
@@ -270,11 +295,16 @@ impl Intake {
     /// tasks. Each task holds custody until its listener or stream is dropped.
     pub(crate) fn close_within(&self, bound: Duration) -> impl Future<Output = ()> + use<> {
         let mut tasks = self.cut();
+        let mut cutoff = self.reply_cutoff.subscribe();
         async move {
-            let ended = timeout(bound, async { while tasks.join_next().await.is_some() {} }).await;
-            if ended.is_err() {
-                tasks.shutdown().await;
+            let deadline = Instant::now() + bound;
+            tokio::select! {
+                biased;
+                () = reply_cutoff(&mut cutoff) => {}
+                () = sleep_until(deadline) => {}
+                () = async { while tasks.join_next().await.is_some() {} } => return,
             }
+            tasks.shutdown().await;
         }
     }
 
@@ -299,10 +329,16 @@ impl Intake {
         stream: S,
         peer: Peer,
         evicted: oneshot::Receiver<()>,
+        custody: Option<Custody>,
     ) where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let (read, mut write) = tokio::io::split(stream);
+        let (read, write) = tokio::io::split(stream);
+        let mut write = ReplyWriter {
+            write: Box::new(write),
+            cutoff: self.reply_cutoff.subscribe(),
+            _custody: custody,
+        };
         let mut reader = FrameReader::new(BufReader::new(read));
         let line = tokio::select! {
             biased;
@@ -500,10 +536,10 @@ impl Intake {
         let Ok(slot) = Arc::new(Semaphore::new(1)).try_acquire_owned() else {
             return;
         };
-        tokio::spawn(async move {
-            let _token = token;
-            server.run(stream, peer, slot).await;
-        });
+        // Keep handed-over connections in the intake's task set. Its close
+        // can then join the actual writer before composition releases custody.
+        server.run(stream, peer, slot).await;
+        drop(token);
     }
 
     fn welcome(&self, compatible: bool, stop_state: StopState) -> HandshakeReply {
@@ -569,7 +605,7 @@ async fn told(
 }
 
 /// The `stop_failed` text of an incomplete stop: every line by its name.
-fn incomplete(settled: &Settled) -> String {
+pub(crate) fn incomplete(settled: &Settled) -> String {
     let mut message = String::from("daemon cleanup was incomplete; recovery evidence is kept");
     for (label, lines) in [("failed", &settled.failed), ("missed", &settled.missed)] {
         if !lines.is_empty() {
@@ -600,6 +636,66 @@ fn busy(message: &str, cap: Option<u32>) -> HandshakeReply {
         cap,
         project_root: None,
     })
+}
+
+/// Observe a deadline even when an idle socket has no I/O to wake it.
+async fn reply_cutoff(cutoff: &mut watch::Receiver<Option<Instant>>) {
+    loop {
+        let deadline = *cutoff.borrow_and_update();
+        let elapsed = async {
+            match deadline {
+                Some(deadline) if Instant::now() < deadline => sleep_until(deadline).await,
+                Some(_) => {}
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            () = elapsed => return,
+            changed = cutoff.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Check the clock on each write poll, including one woken by a peer at the
+/// cutoff before the timer has been polled. The stream drops before custody.
+struct ReplyWriter {
+    write: Box<dyn AsyncWrite + Send + Unpin>,
+    cutoff: watch::Receiver<Option<Instant>>,
+    _custody: Option<Custody>,
+}
+
+impl ReplyWriter {
+    fn check(&self) -> io::Result<()> {
+        if self.cutoff.borrow().is_some_and(|by| Instant::now() >= by) {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        Ok(())
+    }
+}
+
+impl AsyncWrite for ReplyWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.check()?;
+        Pin::new(&mut self.write).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check()?;
+        Pin::new(&mut self.write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.write).poll_shutdown(cx)
+    }
 }
 
 /// Write one reply within its limit. `false`: give the connection up.

@@ -2,12 +2,19 @@
 //! and return, the READY permit and the stop cell. Each step takes `&mut`, so
 //! the caller holds the mutex, and takes its one observation after that. The
 //! book is a leaf below it. Nothing here runs a build, a drain or a timer.
+//!
+//! [`answer`] is apart from that state: it is the session caller's side of the
+//! same latch, and only waits for the outcome the composer publishes.
 
 use std::time::Instant;
 
 use orch_engine::joined_controls::{Book, DRAIN_BOUND, LineEnd, Seen};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::ops::results::StopOutcome;
+use tokio::time::timeout_at;
 
 use super::ledger::{Ledger, Line, Outcome};
+use crate::session::intake::{Attached, Settled, StopAdmission, incomplete};
 
 /// Callers that can watch one stop besides the one that started it.
 pub(crate) const OBSERVER_PLACES: usize = 16;
@@ -206,6 +213,42 @@ impl Control {
     }
 }
 
+/// `daemon.stop` of a session whose caller has passed authorization.
+///
+/// The admission is made on the first poll, so the stop then goes on whatever
+/// becomes of the caller. Nothing here holds the runtime, a request lease or a
+/// lock, so the stop does not wait for this caller.
+pub(crate) async fn answer(admission: &dyn StopAdmission) -> Result<StopOutcome, ErrorBody> {
+    // Whether the daemon stopped is not known to a caller that is not told.
+    let unknown = |code, message: &str| ErrorBody::new(code, message, Execution::Unknown);
+    let Some(Attached {
+        mut progress,
+        cutoff,
+    }) = admission.admit()
+    else {
+        return Err(unknown(
+            ErrorCode::Overloaded,
+            "daemon.stop was received, but no place is left to watch it",
+        ));
+    };
+    let settled = timeout_at(
+        cutoff,
+        progress.wait_for(|progress| progress.settled.is_some()),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .and_then(|progress| progress.settled.clone());
+    match settled {
+        None => Err(unknown(
+            ErrorCode::General,
+            "the daemon stop did not report its outcome",
+        )),
+        Some(settled) if settled == Settled::default() => Ok(StopOutcome { clean: true }),
+        Some(settled) => Err(unknown(ErrorCode::General, &incomplete(&settled))),
+    }
+}
+
 /// Ticket settlement and build completion are both required for these R5
 /// lines. A debt with a live replacement still has no final result.
 fn report_startup_switch(book: &mut Book, ledger: &Ledger, seen: Seen, t0: Instant) {
@@ -224,12 +267,15 @@ fn report_startup_switch(book: &mut Book, ledger: &Ledger, seen: Seen, t0: Insta
 mod tests {
     //! `k` numbers name paper traces of the controls contract.
 
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use orch_engine::joined_controls::{DRAIN_BOUND, Fences};
+    use tokio::sync::watch;
 
     use super::super::ledger::STORAGE_BOUND;
     use super::*;
+    use crate::session::intake::StopProgress;
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -283,6 +329,123 @@ mod tests {
         let seen = process.at(Duration::ZERO);
         assert!(process.control.admit_build(seen));
         process
+    }
+
+    /// One latch that hands out the progress the test drives.
+    struct Latch {
+        admitted: AtomicUsize,
+        place: Option<watch::Sender<StopProgress>>,
+    }
+
+    impl Latch {
+        fn new() -> Self {
+            Self {
+                admitted: AtomicUsize::new(0),
+                place: Some(watch::channel(StopProgress::default()).0),
+            }
+        }
+
+        fn settle(&self, failed: &[&'static str], missed: &[&'static str]) {
+            self.place
+                .as_ref()
+                .expect("a place")
+                .send_replace(StopProgress {
+                    accepted: true,
+                    settled: Some(Settled {
+                        failed: failed.to_vec(),
+                        missed: missed.to_vec(),
+                    }),
+                });
+        }
+    }
+
+    impl StopAdmission for Latch {
+        fn admit(&self) -> Option<Attached> {
+            self.admitted.fetch_add(1, Ordering::SeqCst);
+            self.place.as_ref().map(|place| Attached {
+                progress: place.subscribe(),
+                cutoff: tokio::time::Instant::now() + CUTOFF,
+            })
+        }
+    }
+
+    const CUTOFF: Duration = Duration::from_secs(20);
+
+    fn refusal(code: ErrorCode, message: &str) -> ErrorBody {
+        ErrorBody::new(code, message, Execution::Unknown)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stop_waits_for_the_outcome_and_answers_clean() {
+        let latch = Latch::new();
+        let started = tokio::time::Instant::now();
+        let later = async {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            latch.settle(&[], &[]);
+        };
+        let (reply, ()) = tokio::join!(answer(&latch), later);
+        assert_eq!(reply, Ok(StopOutcome { clean: true }));
+        assert_eq!(started.elapsed(), Duration::from_secs(12));
+        assert_eq!(latch.admitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stop_never_answers_an_incomplete_stop_as_done() {
+        let latch = Latch::new();
+        let later = async { latch.settle(&["runs"], &["reads"]) };
+        let (reply, ()) = tokio::join!(answer(&latch), later);
+        assert_eq!(
+            reply,
+            Err(refusal(
+                ErrorCode::General,
+                "daemon cleanup was incomplete; recovery evidence is kept; failed: runs; missed: reads"
+            ))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stop_without_a_place_to_watch_says_only_that() {
+        let latch = Latch {
+            admitted: AtomicUsize::new(0),
+            place: None,
+        };
+        assert_eq!(
+            answer(&latch).await,
+            Err(refusal(
+                ErrorCode::Overloaded,
+                "daemon.stop was received, but no place is left to watch it"
+            ))
+        );
+        assert_eq!(latch.admitted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_stop_gives_up_at_the_cutoff_or_when_the_latch_is_gone() {
+        let unknown = refusal(
+            ErrorCode::General,
+            "the daemon stop did not report its outcome",
+        );
+        let latch = Latch::new();
+        let started = tokio::time::Instant::now();
+        assert_eq!(answer(&latch).await, Err(unknown.clone()));
+        assert_eq!(started.elapsed(), CUTOFF);
+
+        let mut latch = Latch::new();
+        let place = latch.place.take().expect("a place");
+        let progress = place.subscribe();
+        drop(place);
+        struct Gone(watch::Receiver<StopProgress>);
+        impl StopAdmission for Gone {
+            fn admit(&self) -> Option<Attached> {
+                Some(Attached {
+                    progress: self.0.clone(),
+                    cutoff: tokio::time::Instant::now() + CUTOFF,
+                })
+            }
+        }
+        let started = tokio::time::Instant::now();
+        assert_eq!(answer(&Gone(progress)).await, Err(unknown));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]

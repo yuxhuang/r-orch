@@ -76,7 +76,7 @@ const PUBLICATION_BOUND: Duration = Duration::from_secs(1);
 const REPLY_BOUND: Duration = Duration::from_secs(1);
 /// How long after T0 a caller of a Stop is written to at all: [`STOP_BOUND`]
 /// for the outcome and [`REPLY_BOUND`] to get it out.
-const WIRE_BOUND: Duration = STOP_BOUND.saturating_add(REPLY_BOUND);
+pub(crate) const WIRE_BOUND: Duration = STOP_BOUND.saturating_add(REPLY_BOUND);
 
 type StopResult = std::result::Result<Option<NativeShutdown>, StopFailure>;
 
@@ -366,6 +366,7 @@ impl Bound {
             self.control
                 .step(|_, seen| seen.fresh() && intake.ready(&server));
         }
+        let _ = self.control.server.set(Arc::downgrade(&server));
         self.server = Some(server);
     }
 
@@ -391,6 +392,7 @@ impl Bound {
             Err(_) => LineEnd::Failed,
         };
         self.control.settle(composition, stop_failed);
+        // The intake joins both intent and handed-over session writers.
         self.close_intake().await;
         removal
     }
@@ -658,6 +660,7 @@ pub(crate) struct StopControl {
     stage: Mutex<&'static str>,
     /// The intake to tell about a Stop from any source.
     intake: OnceLock<Weak<Intake>>,
+    server: OnceLock<Weak<Server>>,
     observers: Observers,
     /// From the use of the READY permit until the publication has ended.
     publishing: AtomicBool,
@@ -722,6 +725,7 @@ impl StopControl {
             notified: Notify::new(),
             stage: Mutex::new("startup"),
             intake: OnceLock::new(),
+            server: OnceLock::new(),
             observers: Observers::default(),
             publishing: AtomicBool::new(false),
             ordinary: AtomicBool::new(false),
@@ -772,6 +776,11 @@ impl StopControl {
     /// T0 without a lock, then the waiters.
     fn publish_stop(&self, at: Instant) {
         self.controls.fences().publish_stop(at.into_std());
+        if let Some(t0) = self.t0()
+            && let Some(intake) = self.intake.get().and_then(Weak::upgrade)
+        {
+            intake.limit_replies(t0 + WIRE_BOUND);
+        }
         self.notified.notify_waiters();
     }
 
@@ -871,7 +880,8 @@ impl StopControl {
     fn hold(&self, intake: &Arc<Intake>) {
         // One intake for each start.
         let _ = self.intake.set(Arc::downgrade(intake));
-        if self.t0().is_some() {
+        if let Some(t0) = self.t0() {
+            intake.limit_replies(t0 + WIRE_BOUND);
             intake.stop();
         }
     }
@@ -1014,6 +1024,8 @@ impl StopControl {
     async fn expire_storage(self: Arc<Self>) {
         let t0 = self.admitted().await;
         sleep_until(t0 + STORAGE_BOUND).await;
+        #[cfg(test)]
+        Hooks::pause(&self.hooks.before_storage_sweep, None).await;
         self.sweep(t0);
         sleep_until(t0 + STOP_BOUND).await;
         self.ledger.settle_by_guard();
@@ -1046,6 +1058,9 @@ impl StopControl {
         let Some(settled) = settled_stop_reply(&self.ledger) else {
             return;
         };
+        if let Some(intake) = self.intake.get().and_then(Weak::upgrade) {
+            intake.limit_replies(Instant::now() + REPLY_BOUND);
+        }
         self.observers.decided.store(true, Ordering::SeqCst);
         // The settled word also fixes whether Accepted won. Publish it with
         // the outcome even if the admission's own watch update was stalled.
@@ -1235,6 +1250,7 @@ struct Hooks {
     owner_stop_started: Mutex<Option<oneshot::Sender<Instant>>>,
     /// Between the engine's stop and the outcome to the intake's callers.
     after_settlement: Mutex<Option<Pause>>,
+    before_storage_sweep: Mutex<Option<Pause>>,
     /// Between that outcome and the close of the intake.
     after_outcome: Mutex<Option<Pause>>,
     /// Between the close of the intake and the release of the composer's share.
@@ -1328,6 +1344,7 @@ struct Startup {
     control: Arc<StopControl>,
     ready: oneshot::Receiver<Result<()>>,
     driver: JoinHandle<StopResult>,
+    timed_out: Option<&'static str>,
     stopped: Option<StopResult>,
 }
 
@@ -1390,6 +1407,7 @@ impl Startup {
             control,
             ready: startup,
             driver,
+            timed_out: None,
             stopped: None,
         }
     }
@@ -1407,16 +1425,35 @@ impl Startup {
     async fn wait_stopped(&mut self) -> &StopResult {
         if self.stopped.is_none() {
             let admitted = self.control.admitted().await;
-            self.stopped = Some(
+            if self.timed_out.is_none() {
                 match timeout_at(admitted + STOP_BOUND, &mut self.driver).await {
-                    Ok(outcome) => outcome
-                        .map_err(StopFailure::from)
-                        .and_then(|outcome| outcome),
-                    Err(_) => Err(StopFailure::Incomplete(
-                        *self.control.stage.lock().expect("composition stop stage"),
-                    )),
-                },
-            );
+                    Ok(outcome) => {
+                        self.stopped = Some(
+                            outcome
+                                .map_err(StopFailure::from)
+                                .and_then(|outcome| outcome),
+                        );
+                    }
+                    Err(_) => {
+                        self.timed_out =
+                            Some(*self.control.stage.lock().expect("composition stop stage"));
+                    }
+                }
+            }
+            if let Some(stage) = self.timed_out {
+                if self
+                    .control
+                    .server
+                    .get()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|server| server.has_joined_connections())
+                {
+                    // Retain the timeout result across waiter cancellation,
+                    // but let active sessions finish within the wire budget.
+                    let _ = timeout_at(admitted + WIRE_BOUND, &mut self.driver).await;
+                }
+                self.stopped = Some(Err(StopFailure::Incomplete(stage)));
+            }
         }
         self.stopped.as_ref().expect("recorded stop outcome")
     }
@@ -2122,9 +2159,10 @@ mod tests {
     use super::*;
     use crate::ops::authorization::joined_controls::ledger::Outcome;
     use crate::ops::authorization::joined_controls::stop::{
-        OBSERVER_PLACES, Phase as ControlPhase,
+        OBSERVER_PLACES, Phase as ControlPhase, answer,
     };
-    use crate::session::Peer;
+    use crate::session::joined::{self, Answer, Requests, Work};
+    use crate::session::{JoinedConnection, JoinedSessions, Peer};
     use crate::start_locks::tests::lifetime::{
         Witness, assert_persisted, contend, held_write, until_entered, witness,
     };
@@ -2143,12 +2181,16 @@ mod tests {
         },
         storage::paths::Paths,
     };
+    use orch_proto::error::ErrorBody;
     use orch_proto::frame::limits;
     use orch_proto::handshake::{
         Caller as WireCaller, CallerKind, HandshakeReply, Hello, HelloFrame, ProjectId, RejectCode,
         Reply, SessionMode, StopState,
     };
+    use orch_proto::ops::Request;
+    use orch_proto::ops::results::StopOutcome;
     use orch_proto::path::WirePath;
+    use orch_proto::v3::request::RequestFrame3;
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
@@ -3757,6 +3799,302 @@ mod tests {
         assert!(server.wait_idle(PROOF_BOUND).await);
         drop(server);
         assert_eq!(daemon.running.shutdown().await.code, 0);
+    }
+
+    /// A session front that answers `daemon.stop` on the composer's own latch,
+    /// and may stay busy for a while after its connection has ended.
+    struct StopSessions {
+        latch: Arc<StopControl>,
+        lingers: Duration,
+        ended: Arc<AtomicBool>,
+        reply_padding: usize,
+        callers: Option<Arc<tokio::sync::Barrier>>,
+    }
+
+    struct Stops {
+        latch: Arc<StopControl>,
+        reply_padding: usize,
+        callers: Option<Arc<tokio::sync::Barrier>>,
+    }
+
+    impl Requests for Stops {
+        fn accept(&mut self, frame: RequestFrame3) -> Work {
+            assert!(matches!(frame.req, Request::DaemonStop(_)), "a stop alone");
+            let latch = self.latch.clone();
+            let reply_padding = self.reply_padding;
+            let callers = self.callers.clone();
+            Box::pin(async move {
+                let id = frame.id.0.get();
+                if let Some(callers) = callers {
+                    callers.wait().await;
+                }
+                let line = match answer(&*latch).await {
+                    Ok(outcome) => format!("{{\"id\":{id},\"clean\":{}}}", outcome.clean),
+                    Err(error) => format!(
+                        "{{\"id\":{id},\"err\":\"{:?}\",\"execution\":\"{:?}\"}}",
+                        error.code, error.execution
+                    ),
+                };
+                let mut line = line.into_bytes();
+                line.resize(line.len() + reply_padding, b' ');
+                line.push(b'\n');
+                Answer::Change(line)
+            })
+        }
+
+        fn retire(&mut self) {}
+    }
+
+    impl JoinedSessions for StopSessions {
+        fn serve(
+            &self,
+            connection: JoinedConnection,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<(), ErrorBody>> + Send + '_>> {
+            Box::pin(async move {
+                let JoinedConnection {
+                    reader,
+                    write,
+                    session,
+                    peer,
+                    drain,
+                    ..
+                } = connection;
+                let mut requests = Stops {
+                    latch: self.latch.clone(),
+                    reply_padding: self.reply_padding,
+                    callers: self.callers.clone(),
+                };
+                joined::open(session, peer)
+                    .1
+                    .serve(reader, write, drain, &mut requests)
+                    .await;
+                sleep(self.lingers).await;
+                self.ended.store(true, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        fn session_counts(&self, _: u32, _: u64) {}
+    }
+
+    /// A composed start over an invented project whose sessions reach `latch`.
+    async fn stop_front(
+        fixture: &Fixture,
+        latch: &Arc<StopControl>,
+        lingers: Duration,
+        reply_padding: usize,
+        callers: Option<Arc<tokio::sync::Barrier>>,
+    ) -> (Startup, Arc<AtomicBool>) {
+        let ended = Arc::new(AtomicBool::new(false));
+        let server = Server::joined(
+            fixture.config(),
+            Arc::new(StopSessions {
+                latch: latch.clone(),
+                lingers,
+                ended: ended.clone(),
+                reply_padding,
+                callers,
+            }),
+        );
+        let mut front = fixture.front();
+        front.serve = Box::new(move |_: &NativeRuntime| Some(server));
+        let project = fixture.project.clone();
+        let mut startup = Startup::begin(
+            latch.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| Ok(()),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY was published");
+        (startup, ended)
+    }
+
+    fn joined_hello(config: &ServerConfig) -> Hello {
+        let mut hello = session_hello(config);
+        hello.protocol = orch_proto::v3::PROTOCOL;
+        hello
+    }
+
+    async fn stop_session(
+        fixture: &Fixture,
+        latch: &Arc<StopControl>,
+        lingers: Duration,
+    ) -> (Startup, Client, Arc<AtomicBool>) {
+        let (startup, ended) = stop_front(fixture, latch, lingers, 0, None).await;
+        let mut session = connect(fixture, Some(joined_hello(&fixture.config()))).await;
+        assert!(matches!(reply(&mut session).await, Reply::Welcome(w) if w.compatible));
+        (startup, session, ended)
+    }
+
+    #[tokio::test]
+    async fn a_session_stop_is_answered_and_the_session_outlives_no_lock() {
+        let fixture = Fixture::new();
+        let latch = Arc::new(StopControl::new());
+        let (mut startup, mut session, ended) =
+            stop_session(&fixture, &latch, Duration::from_millis(200)).await;
+        within(
+            session
+                .get_mut()
+                .write_all(b"{\"id\":1,\"req\":{\"op\":\"daemon.stop\",\"args\":{}}}\n"),
+        )
+        .await
+        .expect("send the stop");
+        let mut line = String::new();
+        within(session.read_line(&mut line)).await.expect("a reply");
+        assert_eq!(line, "{\"id\":1,\"clean\":true}\n");
+        // The client leaves, so the session ends without its drain's linger.
+        drop(session);
+        assert_clean(within(startup.wait_stopped()).await);
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "the stop ended beside a session that was still being served"
+        );
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_session_that_does_not_end_cannot_hold_the_stop() {
+        let fixture = Fixture::new();
+        let latch = Arc::new(StopControl::new());
+        let (mut startup, session, ended) =
+            stop_session(&fixture, &latch, Duration::from_secs(600)).await;
+        startup.request_stop(Instant::now());
+        drop(session);
+        assert_clean(within(startup.wait_stopped()).await);
+        assert!(!ended.load(Ordering::SeqCst));
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn two_session_stops_share_the_one_stop_of_the_latch() {
+        let fixture = Fixture::new();
+        let latch = Arc::new(StopControl::new());
+        let (mut startup, session, _) = stop_session(&fixture, &latch, Duration::ZERO).await;
+        let (first, second) =
+            within(async { tokio::join!(answer(&*latch), answer(&*latch)) }).await;
+        assert_eq!(first, Ok(StopOutcome { clean: true }));
+        assert_eq!(second, first);
+        drop(session);
+        assert_clean(within(startup.wait_stopped()).await);
+        assert_eq!(latch.hooks.seals.lock().expect("seal record").len(), 1);
+        fixture.released().await;
+    }
+
+    const SESSION_STOP: &[u8] = b"{\"id\":1,\"req\":{\"op\":\"daemon.stop\",\"args\":{}}}\n";
+
+    async fn dial_stop(startup: &Startup, config: &ServerConfig) -> BufReader<DuplexStream> {
+        let mut peer = dial(startup, config, 1024);
+        send_hello(&mut peer, joined_hello(config)).await;
+        assert!(matches!(reply(&mut peer).await, Reply::Welcome(w) if w.compatible));
+        peer
+    }
+
+    #[tokio::test]
+    async fn composed_stop_cuts_a_backpressured_session_before_unlock() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let legacy_before = fixture.legacy_lock();
+        let latch = Arc::new(StopControl::new());
+        let (mut startup, _) = stop_front(&fixture, &latch, Duration::ZERO, 8 * 1024, None).await;
+        let mut peer = dial_stop(&startup, &fixture.config()).await;
+        peer.write_all(SESSION_STOP).await.expect("send the Stop");
+        assert_eq!(
+            within(peer.fill_buf()).await.expect("a partial Stop reply")[0],
+            b'{'
+        );
+        fixture.assert_both_held(&legacy_before).await;
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        let partial = ended_now(&mut peer).await;
+        assert!(!partial.is_empty() && !partial.contains(&b'\n'));
+    }
+
+    #[tokio::test]
+    async fn composed_stop_flushes_two_writable_sessions_under_both_locks() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let legacy_before = fixture.legacy_lock();
+        let latch = Arc::new(StopControl::new());
+        let (at_outcome, finish) = arm(&latch.hooks.after_outcome);
+        let both = Arc::new(tokio::sync::Barrier::new(2));
+        let (mut startup, _) = stop_front(&fixture, &latch, Duration::ZERO, 0, Some(both)).await;
+        let config = fixture.config();
+        let mut first = dial_stop(&startup, &config).await;
+        let mut second = dial_stop(&startup, &config).await;
+        first
+            .write_all(SESSION_STOP)
+            .await
+            .expect("send the first Stop");
+        second
+            .write_all(SESSION_STOP)
+            .await
+            .expect("send the second Stop");
+        within(at_outcome).await.expect("outcome published");
+        for peer in [&mut first, &mut second] {
+            let mut line = String::new();
+            within(peer.read_line(&mut line))
+                .await
+                .expect("read the Stop reply");
+            assert_eq!(line, "{\"id\":1,\"clean\":true}\n");
+        }
+        fixture.assert_both_held(&legacy_before).await;
+        assert_eq!(latch.hooks.seals.lock().expect("seal record").len(), 1);
+        drop(first);
+        drop(second);
+        finish.send(()).expect("finish the Stop");
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn composed_stop_keeps_writer_custody_after_a_near_bound_waiter_or_driver_loss() {
+        async fn loses(abort_driver: bool) {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let latch = Arc::new(StopControl::new());
+            let (settled, finish) = arm(&latch.hooks.after_settlement);
+            let (at_sweep, sweep) = arm(&latch.hooks.before_storage_sweep);
+            let (mut startup, _) =
+                stop_front(&fixture, &latch, Duration::ZERO, 8 * 1024, None).await;
+            let mut peer = dial_stop(&startup, &fixture.config()).await;
+            peer.write_all(SESSION_STOP).await.expect("send the Stop");
+            within(settled).await.expect("owner returned the locks");
+            let t0 = latch.admitted().await;
+            sleep_until(t0 + STOP_BOUND).await;
+            at_sweep.await.expect("the storage sweep was delayed");
+            sweep.send(()).expect("fix the outcome at the Stop bound");
+            let prefix = within(peer.fill_buf()).await.expect("a partial reply");
+            assert!(prefix.starts_with(br#"{"id":1,"err":"General","execution":"Unknown"}"#));
+            assert!(
+                timeout(Duration::from_millis(50), startup.wait_stopped())
+                    .await
+                    .is_err(),
+                "the waiter must give the reply its remaining wire budget"
+            );
+            fixture.assert_both_held(&legacy_before).await;
+
+            if abort_driver {
+                startup.driver.abort();
+            }
+            drop(startup);
+            // Check closure while the original driver is still at the gate.
+            // Wait until the cutoff before reading, so the read cannot make
+            // room for the rest of the answer before it is due.
+            sleep_until(t0 + WIRE_BOUND).await;
+            if !abort_driver {
+                let partial = rest(&mut peer).await;
+                assert!(!partial.is_empty() && !partial.contains(&b'\n'));
+                finish.send(()).expect("finish after the cutoff");
+            }
+            fixture.released().await;
+            let remaining = ended_now(&mut peer).await;
+            assert!(!remaining.contains(&b'\n'));
+        }
+
+        tokio::join!(loses(false), loses(true));
     }
 
     #[tokio::test]
