@@ -173,6 +173,7 @@ where
 impl joined::Requests for Requests<'_> {
     fn accept_db(&mut self, frame: DbFrame) -> Work {
         let id = frame.id();
+        let read = frame.is_read();
         let (operation, class) = match frame {
             DbFrame::Status(_) => (DaemonOperation::ReadDbStatus, OpClass::Read),
             DbFrame::Verify(_) => (DaemonOperation::ReadDbVerify, OpClass::Read),
@@ -193,7 +194,10 @@ impl joined::Requests for Requests<'_> {
             |authority| authority.caller.clone(),
         ) {
             Ok(caller) => caller,
-            Err(error) => return Box::pin(std::future::ready(Answer::Read(Err(error)))),
+            Err(error) => {
+                let error = db_reply_error(read, error);
+                return Box::pin(std::future::ready(Answer::Read(Err(error))));
+            }
         };
         let observed = Observed::register(
             Arc::clone(self.observations),
@@ -203,7 +207,12 @@ impl joined::Requests for Requests<'_> {
         let work = (self.run_db)(caller, frame, context);
         Box::pin(async move {
             let _observed = observed;
-            work.await
+            match work.await {
+                Answer::Read(result) => {
+                    Answer::Read(result.map_err(|error| db_reply_error(read, error)))
+                }
+                answer => answer,
+            }
         })
     }
 
@@ -359,6 +368,15 @@ async fn run_database(
     ReadReply::new(ok, || name.into())
 }
 
+/// Storage codecs can report an uncertain backend outcome. A DB read cannot
+/// commit a change, so only its certainty needs to be corrected at this boundary.
+fn db_reply_error(read: bool, mut error: ErrorBody) -> ErrorBody {
+    if read {
+        error.execution = Execution::NotExecuted;
+    }
+    error
+}
+
 fn cancelled_read() -> ErrorBody {
     ErrorBody::new(
         ErrorCode::Conflict,
@@ -414,9 +432,18 @@ mod size_tests;
 
 #[cfg(test)]
 mod database_tests {
+    use orch_engine::NativeReadError;
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{
+        ConnectionRole, QueryCell, QuerySink, SqliteStorage, StorageOptions, Synchronous,
+        VerifyOptions, open_connection,
+    };
     use orch_proto::handshake::{CallerKind, SessionMode};
+    use orch_proto::v3::db_query::QueryRefusal;
+    use orch_proto::v3::response::ErrFrame3;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
+    use super::super::super::db_query::reply::{Encoding, query_error};
     use super::super::tests::{Refusing, daemon_over, owner_of};
     use super::*;
     use crate::ops::authorization::tests::{session, task, worker};
@@ -534,6 +561,271 @@ mod database_tests {
             };
             assert_eq!(error.code, ErrorCode::ShuttingDown);
             assert_eq!(error.execution, Execution::NotExecuted);
+        }
+    }
+
+    enum StorageFailure {
+        Status,
+        Verify,
+        Query,
+        PruneSelection,
+    }
+
+    #[tokio::test]
+    async fn joined_db_status_reports_storage_failure_as_not_executed() {
+        exercise_storage_failure(StorageFailure::Status).await;
+    }
+
+    #[tokio::test]
+    async fn joined_db_verify_reports_inner_worker_loss_as_not_executed() {
+        exercise_storage_failure(StorageFailure::Verify).await;
+    }
+
+    #[tokio::test]
+    async fn joined_db_query_reports_inner_worker_loss_as_not_executed() {
+        exercise_storage_failure(StorageFailure::Query).await;
+    }
+
+    #[tokio::test]
+    async fn joined_db_prune_reports_failed_selection_with_mode_specific_certainty() {
+        exercise_storage_failure(StorageFailure::PruneSelection).await;
+    }
+
+    async fn exercise_storage_failure(failure: StorageFailure) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().expect("a fresh invented DB router project");
+        let path = root.path();
+        std::fs::create_dir(path.join(".orchestry")).expect("create the synthetic project marker");
+        let image = path.join("fake-agent");
+        std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("write the unused fake agent");
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+            .expect("make the unused fake agent executable");
+        let data = Arc::new(
+            DataDir::acquire(
+                &path.join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "invented".into(),
+                    binary_version: "test".into(),
+                    executable: "/synthetic/orch".into(),
+                },
+            )
+            .expect("hold the invented data directory"),
+        );
+        let caller = owner_of(PROJECT);
+        let store = Arc::new(
+            SqliteStorage::open(Arc::clone(&data), StorageOptions::default())
+                .expect("open invented SQLite storage"),
+        );
+        store
+            .saved_dispatch(caller.clone())
+            .expect("get the saved state capability")
+            .save(false)
+            .await
+            .expect("save dispatch off for this project");
+
+        let daemon = daemon_over(PROJECT, caller, &Arc::new(Refusing::default()));
+        let (base, channel) = super::super::tests::joined_session();
+        let mut requests = bind(&base, &daemon).expect("bind the fixture owner");
+        // Feed the already-admitted wire route with genuine storage errors. The
+        // reachability guard reserves construction of the joined owner elsewhere.
+        let storage = Arc::clone(&store);
+        let lose_query_worker = AtomicBool::new(true);
+        requests.run_db = Box::new(move |caller, frame, context| {
+            let storage = Arc::clone(&storage);
+            let lose_worker = matches!(frame, DbFrame::Query(_))
+                && lose_query_worker.swap(false, Ordering::SeqCst);
+            Box::pin(async move {
+                Answer::Read(
+                    storage_fault_reply(&storage, caller, frame, &context, lose_worker).await,
+                )
+            })
+        });
+        let (client, stream) = tokio::io::duplex(4096);
+        let (read, write) = tokio::io::split(stream);
+        let (answers, mut send) = tokio::io::split(client);
+        let (_stop, drain) = watch::channel(false);
+        let serving = channel.serve(
+            FrameReader::new(BufReader::new(read)),
+            write,
+            drain,
+            &mut requests,
+        );
+        let asking = async {
+            let mut answers = BufReader::new(answers).lines();
+            let mut ask = async |line: &[u8]| {
+                send.write_all(line).await.expect("send the DB frame");
+                send.write_all(b"\n").await.expect("terminate the frame");
+                answers
+                    .next_line()
+                    .await
+                    .expect("read the response")
+                    .expect("one response")
+            };
+            let assert_failure = |answer: String, request: &[u8], execution| {
+                let reply: ErrFrame3 = serde_json::from_str(&answer).expect("a typed wire error");
+                assert_eq!(reply.id, typed(request).id());
+                assert_eq!(
+                    reply.err,
+                    ErrorBody::new(ErrorCode::General, "storage operation failed", execution,)
+                );
+            };
+
+            let fault_writer = || {
+                open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("open the synthetic fault writer")
+            };
+            match failure {
+                StorageFailure::Status => {
+                    fault_writer()
+                        .execute(
+                            "INSERT INTO daemon_config (key, value, revision)
+                             VALUES ('generation', 'invalid', 1)",
+                            [],
+                        )
+                        .expect("store a malformed generation");
+                    assert_failure(ask(READS[0]).await, READS[0], Execution::NotExecuted);
+                    fault_writer()
+                        .execute("DELETE FROM daemon_config WHERE key = 'generation'", [])
+                        .expect("restore the invented generation state before Stop");
+                }
+                StorageFailure::Verify => {
+                    store.before_next_verified_facts(|| {
+                        panic!("invented loss of the verification worker")
+                    });
+                    assert_failure(ask(READS[1]).await, READS[1], Execution::NotExecuted);
+                }
+                StorageFailure::Query => {
+                    assert_failure(ask(READS[2]).await, READS[2], Execution::NotExecuted);
+                    let retry = ask(READS[2]).await;
+                    assert!(serde_json::from_str::<OkFrame3>(&retry).is_ok(), "{retry}");
+                }
+                StorageFailure::PruneSelection => {
+                    fault_writer()
+                        .execute_batch("ALTER TABLE run_events RENAME TO synthetic_run_events")
+                        .expect("remove the expected event table from the scan");
+                    assert_failure(ask(READS[3]).await, READS[3], Execution::NotExecuted);
+                    assert_failure(ask(PRUNE).await, PRUNE, Execution::Unknown);
+                    fault_writer()
+                        .execute_batch("ALTER TABLE synthetic_run_events RENAME TO run_events")
+                        .expect("restore the synthetic event table before Stop");
+                }
+            }
+            send.shutdown().await.expect("close the client");
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(serving, asking)
+        })
+        .await
+        .expect("the synthetic database reads finish");
+        drop(requests);
+        store.close().await.expect("close the synthetic storage");
+    }
+
+    async fn storage_fault_reply(
+        storage: &SqliteStorage,
+        caller: Caller,
+        frame: DbFrame,
+        context: &OpContext,
+        lose_worker: bool,
+    ) -> Result<ReadReply, ErrorBody> {
+        let project = caller.project.clone();
+        let name = frame.name();
+        match frame {
+            DbFrame::Status(_) => {
+                let error = storage
+                    .database_records(caller)
+                    .await
+                    .expect_err("the malformed records fail inside storage");
+                Err(native_error(NativeReadError::Store(error)))
+            }
+            DbFrame::Verify(_) => {
+                let error = storage
+                    .verified_status(
+                        caller,
+                        &project,
+                        VerifyOptions {
+                            quick: true,
+                            blobs: false,
+                            deadline: Instant::now() + Duration::from_secs(30),
+                            rows_per_walk: 1_000_000,
+                        },
+                    )
+                    .await
+                    .expect_err("the verification worker fails inside storage");
+                Err(native_error(NativeReadError::Store(error)))
+            }
+            DbFrame::Query(frame) => {
+                let DbQueryRequest::Query(args) = frame.req;
+                let ok = reply_with(
+                    DbQuery {
+                        id: frame.id,
+                        statement: args.statement.into_inner(),
+                        limit: args.limit.map(RowLimit::get),
+                    },
+                    Instant::now() + QUERY_MAX_RUN,
+                    || 0,
+                    |statement, limit, deadline, encoding| async move {
+                        storage
+                            .query(
+                                caller,
+                                &project,
+                                statement,
+                                limit,
+                                deadline,
+                                FaultingQuerySink {
+                                    encoding,
+                                    lose_worker,
+                                },
+                            )
+                            .await
+                            .map(|sink| sink.encoding)
+                            .map_err(query_error)
+                    },
+                )
+                .await?;
+                ReadReply::new(ok, || name.into())
+            }
+            DbFrame::Prune(frame) => {
+                let error = prune_events(
+                    &DbPruneBinding::local_owner(context, &project),
+                    &project,
+                    context,
+                    &frame,
+                    std::future::pending(),
+                    |_| {
+                        storage
+                            .begin_event_prune(caller)
+                            .map_err(|error| NativeReadError::Store(error.into()))
+                    },
+                )
+                .await
+                .expect_err("the prune selection fails inside storage");
+                Err(error)
+            }
+        }
+    }
+
+    struct FaultingQuerySink {
+        encoding: Encoding,
+        lose_worker: bool,
+    }
+
+    impl QuerySink for FaultingQuerySink {
+        type Error = QueryRefusal;
+
+        fn columns(&mut self, names: &[&str]) -> Result<(), Self::Error> {
+            assert!(
+                !self.lose_worker,
+                "invented loss of the SQLite query worker"
+            );
+            self.encoding.columns(names)
+        }
+
+        fn row(&mut self, values: &[QueryCell<'_>]) -> Result<(), Self::Error> {
+            self.encoding.row(values)
         }
     }
 
