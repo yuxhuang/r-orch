@@ -10,7 +10,11 @@ use std::ops::ControlFlow;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
 use orch_engine::container::JoinedRequestHandle;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
-use orch_infra::sqlite::{ActiveClaim, AttachmentRead, WriteAttempt};
+use orch_infra::data_dir::staging::Staging;
+use orch_infra::sqlite::{
+    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, PublishedAttachments,
+    SqliteStorage, WriteAttempt,
+};
 use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
@@ -142,6 +146,49 @@ impl Runtime for HandleRuntime {
         work: WriteWork,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
         self.handle.stop_agent(caller, agent, work)
+    }
+
+    fn open_staging(&self, caller: &Caller) -> Result<Staging, NativeReadError> {
+        self.handle.open_staging(caller)
+    }
+
+    fn check_attachment_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.handle.check_attachment_names(caller, names, work)
+    }
+
+    fn publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = Result<PublishedAttachments, NativeReadError>> + Send + 'static {
+        self.handle.publish_attachments(caller, files)
+    }
+
+    fn publish_sources<T, P>(
+        &self,
+        caller: Caller,
+        publish: P,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
+    {
+        self.handle.publish_sources(caller, publish)
+    }
+
+    fn write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+        custody: Box<dyn orch_engine::container::AttachmentCustody>,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        self.handle.write_attached(caller, files, work, custody)
     }
 
     fn expire_context(

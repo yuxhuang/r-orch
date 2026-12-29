@@ -1,5 +1,6 @@
 //! Attachment preflight components shared by the eventual served write path.
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -59,20 +60,26 @@ impl InFlightKeys {
     /// The lookup uses the full authenticated scope both times. The narrower
     /// runtime reservation prevents overlapping work without holding a lock
     /// across a durable lookup. Carry New's reservation into the admitted job.
-    pub(super) async fn admit(
+    ///
+    /// The lookup is a plain closure returning its future: an async closure's
+    /// future cannot be proved `Send` on a served connection.
+    pub(super) async fn admit<F>(
         &self,
         scope: Option<&RequestScope>,
-        mut lookup: impl AsyncFnMut(&RequestScope) -> Result<KeyCheck, ErrorBody>,
-    ) -> Result<Admission, ErrorBody> {
+        mut lookup: impl FnMut(RequestScope) -> F,
+    ) -> Result<Admission, ErrorBody>
+    where
+        F: Future<Output = Result<KeyCheck, ErrorBody>>,
+    {
         let Some(scope) = scope else {
             return Ok(Admission::New(None));
         };
-        let initial = lookup(scope).await?;
+        let initial = lookup(scope.clone()).await?;
         if initial != KeyCheck::New {
             return answer_key(initial, None);
         }
         let reservation = self.reserve(scope)?;
-        answer_key(lookup(scope).await?, Some(reservation))
+        answer_key(lookup(scope.clone()).await?, Some(reservation))
     }
 }
 
@@ -89,7 +96,7 @@ fn answer_key(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum SourceKind {
+pub(in crate::ops::authorization::joined_changes::attachments) enum SourceKind {
     Ordinary,
     Ticket,
 }
@@ -97,7 +104,7 @@ pub(super) enum SourceKind {
 /// Route by daemon-owned path namespaces, even when the ticket table has no
 /// entry. Only exact ticket spellings are eligible for the subsequent lookup.
 /// The ordinary opener independently excludes aliases to all protected roots.
-pub(super) fn classify(
+pub(in crate::ops::authorization::joined_changes::attachments) fn classify(
     paths: &[PathBuf],
     ticket_root: &Path,
     transfer_root: &Path,
@@ -142,7 +149,9 @@ pub(super) fn classify(
     kind.ok_or_else(|| refuse("no attachment sources"))
 }
 
-pub(super) fn ordinary_names(paths: &[PathBuf]) -> Result<Vec<String>, ErrorBody> {
+pub(in crate::ops::authorization::joined_changes::attachments) fn ordinary_names(
+    paths: &[PathBuf],
+) -> Result<Vec<String>, ErrorBody> {
     let mut seen = HashMap::new();
     paths
         .iter()

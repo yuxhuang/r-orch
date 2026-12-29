@@ -99,7 +99,7 @@ fn metadata_of(file: &File, path: &Path) -> Result<Metadata, ErrorBody> {
     })
 }
 
-fn uncertain(path: &Path) -> ErrorBody {
+pub(super) fn uncertain(path: &Path) -> ErrorBody {
     refuse(&format!(
         "Cannot prove attachment source identity: {}",
         path.display()

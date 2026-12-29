@@ -1,18 +1,53 @@
 //! Byte accounting for ordinary sources whose opener has proved provenance.
 use std::cell::Cell;
+use std::future::Future;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{self, Caller, StoreError};
 use orch_infra::sqlite::{DeletionExclusion, PublishedAttachments, SqliteStorage};
-use orch_proto::error::ErrorBody;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 
-use crate::ops::protocol3::Executed;
+use crate::ops::protocol3::{Executed, store_error_with_execution};
 
 mod admission;
 #[cfg(target_os = "linux")]
 mod source;
+
+pub(super) use admission::{SourceKind, classify, ordinary_names};
+
+/// Publish the named sources of one request. Each is opened once, proved
+/// outside the data directory `scratch` belongs to, and read from that one
+/// open object. Any failure registers nothing; objects already published stay
+/// unnamed for the sweep.
+#[cfg(target_os = "linux")]
+pub(in crate::ops::authorization) fn publish_paths(
+    storage: &SqliteStorage,
+    caller: Caller,
+    exclusion: &DeletionExclusion,
+    cancelled: &AtomicBool,
+    scratch: &orch_infra::data_dir::staging::Staging,
+    sources: Vec<(String, std::path::PathBuf)>,
+) -> Result<PublishedAttachments, ErrorBody> {
+    let descriptors = std::fs::File::open("/proc/self/fd")
+        .map_err(|_| crate::ops::protocol3::refuse("cannot prove attachment source identity"))?;
+    let refused = Cell::new(None);
+    let opened = sources.into_iter().map(|(name, path)| {
+        source::open_checked(&path, &descriptors, |held| {
+            scratch
+                .prove_outside(held)
+                .map_err(|_| source::uncertain(&path))
+        })
+        .map(|(file, len)| (name, file, len))
+        .map_err(|error| {
+            refused.set(Some(error));
+            StoreError::Unrepresentable
+        })
+    });
+    publish(storage, caller, exclusion, cancelled, opened)
+        .map_err(|error| refused.take().unwrap_or_else(|| error.answer()))
+}
 
 #[derive(Default)]
 pub(in crate::ops::authorization::joined_changes) struct AttachmentKeys(admission::InFlightKeys);
@@ -23,11 +58,14 @@ pub(super) enum KeyAdmission {
 }
 
 impl AttachmentKeys {
-    pub(super) async fn admit(
+    pub(super) async fn admit<F>(
         &self,
         scope: Option<&RequestScope>,
-        lookup: impl AsyncFnMut(&RequestScope) -> Result<KeyCheck, ErrorBody>,
-    ) -> Result<KeyAdmission, ErrorBody> {
+        lookup: impl FnMut(RequestScope) -> F,
+    ) -> Result<KeyAdmission, ErrorBody>
+    where
+        F: Future<Output = Result<KeyCheck, ErrorBody>>,
+    {
         match self.0.admit(scope, lookup).await? {
             admission::Admission::New(key) => Ok(KeyAdmission::New(
                 key.map(|key| Box::new(key) as Box<dyn Send>),
@@ -48,6 +86,20 @@ pub(super) enum PublicationError {
     Cancelled,
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl PublicationError {
+    /// Publication comes before the write, so no refusal here ran the change.
+    fn answer(&self) -> ErrorBody {
+        let code = match self {
+            Self::Size => ErrorCode::InvalidArguments,
+            Self::Cancelled => ErrorCode::Conflict,
+            Self::Store(error) => {
+                return store_error_with_execution(error, Execution::NotExecuted);
+            }
+        };
+        ErrorBody::new(code, &self.to_string(), Execution::NotExecuted)
+    }
 }
 
 #[derive(Clone, Copy)]

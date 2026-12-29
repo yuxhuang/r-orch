@@ -170,6 +170,16 @@ fn row(subject: Subject<'_>) -> Row {
     use Request as R;
     use Subject::{Daemon, Request as Wire};
     match subject {
+        // A task with attachments has the daemon read the named sources, so it
+        // is the owner's alone (E718).
+        Wire(R::TaskCreate(args))
+            if args
+                .attachments
+                .as_ref()
+                .is_some_and(|sources| !sources.is_empty()) =>
+        {
+            Row::CatalogueOwner
+        }
         // The reads of the 1.0 catalogue.
         Wire(
             R::StatusGet(_)

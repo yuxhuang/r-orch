@@ -20,17 +20,18 @@ async fn in_flight_delivery_refuses_with_retryable_certainty_but_replays_first()
     let first = scope("project", "first");
     let second = scope("project", "second");
     let other_project = scope("other", "first");
-    let Ok(Admission::New(Some(reservation))) =
-        keys.admit(Some(&first), async |_| Ok(KeyCheck::New)).await
+    let Ok(Admission::New(Some(reservation))) = keys
+        .admit(Some(&first), |_| async { Ok(KeyCheck::New) })
+        .await
     else {
         panic!("first delivery must receive the reservation");
     };
     let mut checks = 0;
     let Err(error) = keys
-        .admit(Some(&second), async |actual| {
-            assert_eq!(actual, &second);
+        .admit(Some(&second), |actual| {
+            assert_eq!(actual, second);
             checks += 1;
-            Ok(KeyCheck::New)
+            async { Ok(KeyCheck::New) }
         })
         .await
     else {
@@ -40,29 +41,32 @@ async fn in_flight_delivery_refuses_with_retryable_certainty_but_replays_first()
     assert_eq!(error.code, ErrorCode::Overloaded);
     assert_eq!(error.execution, Execution::NotExecuted);
     assert!(matches!(
-        keys.admit(Some(&first), async |_| Ok(KeyCheck::Replay("body".into()))).await,
+        keys.admit(Some(&first), |_| async { Ok(KeyCheck::Replay("body".into())) }).await,
         Ok(Admission::Replay(Executed::Replayed(Some(body)))) if body == "body"
     ));
     assert!(matches!(
-        keys.admit(Some(&first), async |_| Ok(KeyCheck::ReplayWithoutResult))
-            .await,
+        keys.admit(Some(&first), |_| async {
+            Ok(KeyCheck::ReplayWithoutResult)
+        })
+        .await,
         Ok(Admission::Replay(Executed::Replayed(None)))
     ));
     let Err(error) = keys
-        .admit(Some(&first), async |_| Ok(KeyCheck::Mismatch))
+        .admit(Some(&first), |_| async { Ok(KeyCheck::Mismatch) })
         .await
     else {
         panic!("mismatch must be refused before reservation");
     };
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(matches!(
-        keys.admit(Some(&other_project), async |_| Ok(KeyCheck::New))
+        keys.admit(Some(&other_project), |_| async { Ok(KeyCheck::New) })
             .await,
         Ok(Admission::New(Some(_)))
     ));
     drop(reservation);
     assert!(matches!(
-        keys.admit(Some(&second), async |_| Ok(KeyCheck::New)).await,
+        keys.admit(Some(&second), |_| async { Ok(KeyCheck::New) })
+            .await,
         Ok(Admission::New(Some(_)))
     ));
 }
@@ -74,21 +78,25 @@ async fn delayed_new_snapshot_is_rechecked_after_the_winning_delivery_releases()
     let (snapshot, observed) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel();
     let mut snapshot = Some((snapshot, released));
-    let delayed = keys.admit(Some(&scope), async |actual| {
-        assert_eq!(actual, &scope);
-        match snapshot.take() {
-            Some((snapshot, released)) => {
-                snapshot.send(()).expect("winner awaits initial snapshot");
-                released.await.expect("winner has released the key");
-                Ok(KeyCheck::New)
+    let delayed = keys.admit(Some(&scope), |actual| {
+        assert_eq!(actual, scope);
+        let first = snapshot.take();
+        async {
+            match first {
+                Some((snapshot, released)) => {
+                    snapshot.send(()).expect("winner awaits initial snapshot");
+                    released.await.expect("winner has released the key");
+                    Ok(KeyCheck::New)
+                }
+                None => Ok(KeyCheck::Replay("winner".into())),
             }
-            None => Ok(KeyCheck::Replay("winner".into())),
         }
     });
     let winner = async {
         observed.await.expect("delayed delivery observed New");
-        let Ok(Admission::New(Some(reservation))) =
-            keys.admit(Some(&scope), async |_| Ok(KeyCheck::New)).await
+        let Ok(Admission::New(Some(reservation))) = keys
+            .admit(Some(&scope), |_| async { Ok(KeyCheck::New) })
+            .await
         else {
             panic!("winner must acquire the free key");
         };
@@ -111,16 +119,21 @@ async fn cancelled_recheck_releases_the_unsubmitted_reservation() {
     let mut rechecking = Some(rechecking);
     let mut initial = true;
     tokio::select! {
-        result = keys.admit(Some(&scope), async |_| {
-            if std::mem::take(&mut initial) {
-                return Ok(KeyCheck::New);
+        result = keys.admit(Some(&scope), |_| {
+            let first = std::mem::take(&mut initial);
+            if !first {
+                rechecking
+                    .take()
+                    .expect("recheck runs once")
+                    .send(())
+                    .expect("test awaits recheck");
             }
-            rechecking
-                .take()
-                .expect("recheck runs once")
-                .send(())
-                .expect("test awaits recheck");
-            std::future::pending().await
+            async move {
+                if first {
+                    return Ok(KeyCheck::New);
+                }
+                std::future::pending().await
+            }
         }) => {
             let _ = result;
             panic!("request should remain in the recheck");

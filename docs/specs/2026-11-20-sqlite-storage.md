@@ -11378,6 +11378,14 @@ meets these checks. Determine type before opening a special device for I/O and p
 even during replacement. Keep the legacy missing-file, directory and FIFO diagnostics and exit 2,
 including the five-second FIFO proof with no writer.
 
+For admitted AP3 layouts, a source whose parent chain to the held protected root stays
+unchanged from open through validation is refused before the first byte. The directory
+descriptor walk reaches that root's identity even if the root or any directory above it
+moves. AP3 trusts processes that can change entries inside the protected directory.
+Concurrent changes to the internal chain are outside this guarantee. The source's held
+descriptor supplies the bytes after validation. Alias, identity, regular-file and
+link-count checks still apply, and the opener refuses uncertainty.
+
 Clipboard staging remains a separate PNG transfer flow with held scratch handles, existing purpose
 and limits, and lookup keyed by the issuing session. Reserve the ticket namespace using daemon-owned
 staging state. A spelling in that namespace stays on the ticket route even if the entry is absent,

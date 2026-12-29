@@ -50,6 +50,7 @@ struct ServedProject {
     directory: ProjectId,
     key: String,
     seeded_task_position: Cell<Option<u64>>,
+    reopen_as: Option<Caller>,
 }
 
 impl ServedProject {
@@ -60,7 +61,18 @@ impl ServedProject {
                 .0,
             key: default_name(root).expect("the fixture project root has a default name"),
             seeded_task_position: Cell::new(None),
+            reopen_as: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reopening(mut self, caller: Caller) -> Self {
+        assert!(
+            self.seeded_task_position.get().is_some(),
+            "the fixture was seeded before restarting"
+        );
+        self.reopen_as = Some(caller);
+        self
     }
 }
 
@@ -207,15 +219,20 @@ fn connection(stream: &UnixStream, kind: CallerKind) -> (Peer, OpContext) {
 
 async fn start(root: &Path, data: &Path, served: &ServedProject) -> NativeRuntime {
     let image = root.join("unused-held-image");
-    std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("the unused image is written");
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
-        .expect("the unused image is made owner-executable");
-    // Finish fixture creation and close its writer before the runtime opens.
-    let (caller, position) = seed(data, &served.key).await;
-    served.seeded_task_position.set(Some(position));
+    let caller = if let Some(caller) = &served.reopen_as {
+        caller.clone()
+    } else {
+        std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("the unused image is written");
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+            .expect("the unused image is made owner-executable");
+        // Finish fixture creation and close its writer before the runtime opens.
+        let (caller, position) = seed(data, &served.key).await;
+        served.seeded_task_position.set(Some(position));
+        caller
+    };
     NativeRuntime::build(
         root.to_path_buf(),
-        Arc::new(DataDir::acquire(data, &holder()).expect("seeding released the data directory")),
+        Arc::new(DataDir::acquire(data, &holder()).expect("the fixture data directory is free")),
         caller,
         image,
         EnvSnapshot {

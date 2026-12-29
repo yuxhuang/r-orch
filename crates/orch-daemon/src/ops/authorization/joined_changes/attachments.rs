@@ -3,29 +3,63 @@
 use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use orch_core::ids::IdGenerator;
 use orch_core::store::request_keys::KeyCheck;
 use orch_core::store::{self, Caller, Entity, StoreError, UnitOfWork};
-use orch_engine::{NativeReadError, disk_floor::FilesystemSpace, with_attachment_key};
+use orch_engine::container::AttachmentCustody;
+use orch_engine::{NativeReadError, disk_floor::FilesystemSpace};
+use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{AttachedWork, PublishedAttachments, WriteAttempt};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::handshake::CallerKind;
 use orch_proto::ops::{Request, args::TaskUpdateFieldsArgs};
 use orch_proto::v3::revision::Revision;
 
-use super::{AdmittedChange, diagnosed, reported, staging::StagingChanges, work_admission};
+use super::staging::{StagingChanges, Tickets};
+use super::{AdmittedChange, diagnosed, reported, work_admission};
 use crate::ops::authorization::joined_reads::native_error;
+use crate::ops::authorization::refusal;
 use crate::ops::protocol3::{
     Executed, change_key, refuse, settle_change_attempt, store_error_with_execution,
 };
 use crate::ops::task_changes::{EditError, LocalTaskCreate, attached_edit, reply};
+use crate::ops::write_evidence;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "ordinary source admission is not wired yet")
-)]
 pub(super) mod ordinary;
+use ordinary::SourceKind;
+
+#[cfg(test)]
+mod tests;
+
+/// Whether `request` is a task change that names attachment sources.
+pub(in crate::ops::authorization) fn attaches(request: &Request) -> bool {
+    let sources = match request {
+        Request::TaskCreate(args) => &args.attachments,
+        Request::TaskUpdateFields(args) => &args.attachments,
+        _ => return false,
+    };
+    sources.as_ref().is_some_and(|sources| !sources.is_empty())
+}
+
+/// What one attached write holds for its request, lent to the job that owns
+/// the write. It outlives the request, and an unknown outcome parks it.
+struct Custody {
+    tickets: Option<Tickets>,
+    _key: Option<Box<dyn Send>>,
+}
+
+impl AttachmentCustody for Custody {
+    fn settled(self: Box<Self>, committed: bool) {
+        if let Some(tickets) = self.tickets {
+            tickets.settle(committed);
+        }
+    }
+}
 
 #[derive(Clone)]
 enum AttachedTask {
@@ -62,17 +96,33 @@ impl AttachedTask {
 }
 
 impl AdmittedChange {
-    pub(in crate::ops::authorization) async fn run_attached_task<P, W, A>(
+    ///
+    /// `scratch` names the ticket namespaces. `publish` takes the bytes of
+    /// staged tickets; `open_sources` opens ordinary sources itself and is not
+    /// called for a list of tickets.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each runtime seam of one attached change is passed by itself"
+    )]
+    pub(in crate::ops::authorization) async fn run_attached_task<P, O, W, A>(
         self,
-        staging: &StagingChanges,
+        staging: &Arc<StagingChanges>,
+        scratch: &Staging,
         ids: Arc<dyn IdGenerator>,
         sample: impl AsyncFnMut(store::attention::DiskSubject) -> Result<FilesystemSpace, StoreError>,
         preflight_write: impl Fn(Caller, Vec<String>, AttachedWork) -> W,
         publish: impl FnOnce(Caller, Vec<(String, Vec<u8>)>) -> P,
-        attached: impl FnOnce(Caller, PublishedAttachments, AttachedWork) -> A,
+        open_sources: impl FnOnce(Caller, Vec<(String, PathBuf)>, Arc<AtomicBool>) -> O,
+        attached: impl FnOnce(
+            Caller,
+            PublishedAttachments,
+            AttachedWork,
+            Box<dyn AttachmentCustody>,
+        ) -> A,
     ) -> Result<Option<Executed>, ErrorBody>
     where
         P: Future<Output = Result<PublishedAttachments, NativeReadError>>,
+        O: Future<Output = Result<Result<PublishedAttachments, ErrorBody>, NativeReadError>>,
         W: Future<Output = Result<WriteAttempt, NativeReadError>>,
         A: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
@@ -105,7 +155,29 @@ impl AdmittedChange {
             .iter()
             .map(|path| path.clone().into_path_buf())
             .collect();
-        let names = names(&paths);
+        // Lexical only: neither step opens, looks up or consumes a source.
+        let (ticket_root, transfer_root) = scratch
+            .namespaces()
+            .map_err(|_| refuse("attachment staging is unavailable"))?;
+        // A source refusal is for new work only: a recorded key answers first.
+        let kind = ordinary::classify(&paths, &ticket_root, &transfer_root);
+        let names = match &kind {
+            Ok(SourceKind::Ordinary) => {
+                // A declared client kind only narrows: the matrix has already
+                // admitted the owner.
+                // The CLI declares Agent when it runs with attribution.
+                if !matches!(
+                    self.client,
+                    CallerKind::Cli | CallerKind::Mcp | CallerKind::Agent
+                ) {
+                    return Err(refusal());
+                }
+                ordinary::ordinary_names(&paths)
+            }
+            Ok(SourceKind::Ticket) => names(&paths),
+            Err(error) => Err(error.clone()),
+        };
+        let classified = kind.is_ok();
 
         let shortage = work_admission::measure(&self.caller.project, sample)
             .await
@@ -125,7 +197,8 @@ impl AdmittedChange {
                     None => KeyCheck::New,
                 };
                 let target = if outcome == KeyCheck::New {
-                    if let Some(shortage) = shortage {
+                    // Sources that cannot be classified are refused before the floor.
+                    if let Some(shortage) = shortage.filter(|_| classified) {
                         return Err(shortage.into_store_error());
                     }
                     reported(
@@ -158,30 +231,35 @@ impl AdmittedChange {
         );
         // Recheck a durable New under the reservation before consuming a
         // staged ticket. The first lookup already ran in preflight.
+        let (lookup_key, lookup_write) = (&key, &preflight_write);
+        let caller = &self.caller;
         let reservation = staging
             .attachment_keys
-            .admit(key.as_ref().map(|(scope, _, _)| scope), async |scope| {
-                if let Some(check) = initial.take() {
-                    return Ok(check);
-                }
-                let (_, op, hash) = key.as_ref().expect("lookup requires a key");
-                let (send, checked) = tokio::sync::oneshot::channel();
-                let (scope, op, hash) = (scope.clone(), op.clone(), hash.clone());
-                let attempt = preflight_write(
-                    self.caller.clone(),
-                    Vec::new(),
-                    Box::new(move |unit| {
-                        let outcome = unit.check_request_key(&scope, &op, &hash, now)?;
-                        let _ = send.send(outcome);
-                        Ok(None)
-                    }),
-                )
-                .await
-                .map_err(before_write_error)?;
-                settle_change_attempt(attempt)?;
-                checked
+            .admit(key.as_ref().map(|(scope, _, _)| scope), |scope| {
+                let first = initial.take();
+                async move {
+                    if let Some(check) = first {
+                        return Ok(check);
+                    }
+                    let (_, op, hash) = lookup_key.as_ref().expect("lookup requires a key");
+                    let (send, checked) = tokio::sync::oneshot::channel();
+                    let (op, hash) = (op.clone(), hash.clone());
+                    let attempt = lookup_write(
+                        caller.clone(),
+                        Vec::new(),
+                        Box::new(move |unit| {
+                            let outcome = unit.check_request_key(&scope, &op, &hash, now)?;
+                            let _ = send.send(outcome);
+                            Ok(None)
+                        }),
+                    )
                     .await
-                    .map_err(|_| refuse("attachment preflight lost its result"))
+                    .map_err(before_write_error)?;
+                    settle_change_attempt(attempt)?;
+                    checked
+                        .await
+                        .map_err(|_| refuse("attachment preflight lost its result"))
+                }
             })
             .await?;
         let reservation = match reservation {
@@ -195,36 +273,52 @@ impl AdmittedChange {
                 Execution::NotExecuted,
             ));
         }
-        let names = names?;
-        // A ticket with an abandoned or uncertain receipt stays in custody
-        // until session retirement. Only a confirmed noncommit makes it reusable.
-        let images = staging.reserve_images(session, &paths, names.clone())?;
-        let files = match publish(self.caller.clone(), images).await {
-            Ok(files) => files,
-            Err(error) => {
-                staging.release_images(session, &paths);
-                return Err(before_write_error(error));
+        let (kind, names) = (kind?, names?);
+        // Until the write is submitted, leaving here gives the tickets back.
+        let (tickets, files) = match kind {
+            SourceKind::Ticket => {
+                let (tickets, images) = staging.reserve_images(session, &paths, names.clone())?;
+                let files = publish(self.caller.clone(), images)
+                    .await
+                    .map_err(before_write_error)?;
+                (Some(tickets), files)
             }
+            SourceKind::Ordinary => {
+                let sources = names.iter().cloned().zip(paths).collect();
+                let cancelled = Arc::clone(&self.cancelled);
+                let files = open_sources(self.caller.clone(), sources, cancelled)
+                    .await
+                    .map_err(before_write_error)??;
+                (None, files)
+            }
+        };
+        let applied = tickets.as_ref().map(Tickets::applied).unwrap_or_default();
+        let mut custody = Custody {
+            tickets,
+            _key: reservation,
         };
         let (target, mut task_id) = tokio::sync::oneshot::channel();
         let (refused, mut detail) = tokio::sync::oneshot::channel();
         let result = self
             .run(
                 move |caller, work| {
-                    with_attachment_key(reservation, async move {
-                        attached(
-                            caller,
-                            files,
-                            Box::new(move |unit| {
-                                work(unit)?;
-                                Ok(task_id.try_recv().ok())
-                            }),
-                        )
-                        .await
-                    })
+                    let (work, witness) = write_evidence::witnessed(work);
+                    if let Some(tickets) = &mut custody.tickets {
+                        tickets.submit(witness);
+                    }
+                    attached(
+                        caller,
+                        files,
+                        Box::new(move |unit| {
+                            work(unit)?;
+                            Ok(task_id.try_recv().ok())
+                        }),
+                        Box::new(custody),
+                    )
                 },
                 move |unit| {
                     let result = task.apply(unit, ids.as_ref(), names).map(|(id, reply)| {
+                        applied.store(true, Ordering::SeqCst);
                         let _ = target.send(id);
                         reply
                     });
@@ -232,17 +326,6 @@ impl AdmittedChange {
                 },
             )
             .await;
-        match &result {
-            Ok(Executed::Applied(_)) => staging.retire_images(session, &paths),
-            Ok(Executed::Replayed(_))
-            | Err(ErrorBody {
-                execution: Execution::NotExecuted,
-                ..
-            }) => {
-                staging.release_images(session, &paths);
-            }
-            Err(_) => {}
-        }
         diagnosed(result, detail.try_recv().ok()).map(Some)
     }
 }

@@ -15,9 +15,10 @@ use std::ops::ControlFlow;
 
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::{
-    ActiveClaim, Arc, AttachmentRead, Caller, CancelTask, NativeReadError, OwnedSemaphorePermit,
-    Page, PageRequest, ReadSnapshot, Record, RequestOwner, SnapshotWork, TaskCancelled,
-    WriteAttempt, WriteWork, write,
+    ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DeletionExclusion,
+    NativeReadError, OwnedSemaphorePermit, Page, PageRequest, PublishedAttachments, ReadSnapshot,
+    Record, RequestOwner, SnapshotWork, SqliteStorage, Staging, TaskCancelled, WriteAttempt,
+    WriteWork, write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -201,6 +202,68 @@ impl JoinedRequestHandle {
         let receipt = self
             .owner
             .lend(|runtime| runtime.begin_write(caller, work))
+            .and_then(|r| r);
+        write::settle(receipt, "native write receipt lost")
+    }
+
+    /// The scratch handle of the served project.
+    pub fn open_staging(&self, caller: &Caller) -> Result<Staging, NativeReadError> {
+        self.owner.lend(|runtime| runtime.open_staging(caller))?
+    }
+
+    pub fn check_attachment_names(
+        &self,
+        caller: Caller,
+        names: Vec<String>,
+        work: AttachedWork,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        let receipt = self
+            .owner
+            .lend(|runtime| runtime.begin_check_names(caller, names, work))
+            .and_then(|r| r);
+        write::settle(receipt, "native write receipt lost")
+    }
+
+    pub fn publish_attachments(
+        &self,
+        caller: Caller,
+        files: Vec<(String, Vec<u8>)>,
+    ) -> impl Future<Output = Result<PublishedAttachments, NativeReadError>> + Send + 'static {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.begin_publish_attachments(caller, files)),
+        )
+    }
+
+    pub fn publish_sources<T, P>(
+        &self,
+        caller: Caller,
+        publish: P,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.begin_publish_sources(caller, publish)),
+        )
+    }
+
+    /// [`Self::write`] for a task change that registers published objects. It
+    /// takes custody when it starts.
+    pub fn write_attached(
+        &self,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+        custody: Box<dyn super::AttachmentCustody>,
+    ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
+        // Refusal before admission drops the callback before its custody.
+        let submission = (work, custody);
+        let receipt = self
+            .owner
+            .lend(|runtime| runtime.begin_write_attached(caller, files, submission))
             .and_then(|r| r);
         write::settle(receipt, "native write receipt lost")
     }

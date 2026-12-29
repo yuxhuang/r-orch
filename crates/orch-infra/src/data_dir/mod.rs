@@ -5,6 +5,8 @@ pub mod destination;
 mod init;
 pub use init::{InitError, Initialized};
 pub mod paths;
+#[cfg(target_os = "linux")]
+mod provenance;
 pub mod spool;
 pub mod staging;
 pub mod stop_record;

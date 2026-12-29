@@ -1,7 +1,6 @@
 //! Custody of a joined interactive write until its SQLite receipt settles.
 
 use std::{
-    cell::RefCell,
     future::poll_fn,
     sync::{
         Arc, Mutex,
@@ -21,26 +20,21 @@ use super::{
 pub(super) type Receipt<T> = oneshot::Receiver<Result<T, NativeReadError>>;
 type Expired = (usize, Option<NativeReadError>);
 
-type AttachmentKey = Box<dyn Send>;
-
-tokio::task_local! {
-    static ATTACHMENT_KEY: RefCell<Option<AttachmentKey>>;
-}
-
-/// Lend a producer's reserved key to one attached write. Admission takes
-/// it before the caller can drop its receipt. Refusal leaves it here.
+/// What a producer holds for one attached write and lends to the job that owns
+/// it: its reserved request key and its staged tickets. A custody dropped
+/// without [`Self::settled`] was told nothing, and has to prove for itself
+/// that nothing was submitted before it gives anything back.
 #[doc(hidden)]
-pub async fn with_attachment_key<T>(
-    key: Option<Box<dyn Send>>,
-    write: impl Future<Output = T>,
-) -> T {
-    ATTACHMENT_KEY.scope(RefCell::new(key), write).await
+pub trait AttachmentCustody: Send {
+    /// The write's outcome is known. The owning job calls this once, before it
+    /// sends the receipt, whether or not anybody still waits for that.
+    fn settled(self: Box<Self>, committed: bool);
 }
 
 struct ParkedAttachment {
     // This same writer owns the publication's two deletion holds on Unknown.
     write: RetainedWrite,
-    _key: Option<AttachmentKey>,
+    custody: Box<dyn AttachmentCustody>,
 }
 
 type ParkedAttachments = Arc<Mutex<Vec<ParkedAttachment>>>;
@@ -117,19 +111,16 @@ impl Writes {
         storage: Arc<SqliteStorage>,
         caller: Caller,
         files: PublishedAttachments,
-        work: AttachedWork,
+        submission: (AttachedWork, Box<dyn AttachmentCustody>),
     ) -> Receipt<WriteAttempt> {
-        let key = ATTACHMENT_KEY
-            .try_with(|key| key.borrow_mut().take())
-            .ok()
-            .flatten();
         let parked = self.parked_attachments.clone();
         let deadline = Instant::now() + Duration::from_millis(200);
         self.start(async move {
+            let (work, custody) = submission;
             let mut job = AttachmentJob {
                 attachment: Some(ParkedAttachment {
                     write: storage.retained_write(caller, Lane::Entities, Some(deadline)),
-                    _key: key,
+                    custody,
                 }),
                 parked,
             };
@@ -140,8 +131,18 @@ impl Writes {
                 .write
                 .attempt_attached(files, work)
                 .await;
-            if !matches!(&result, Ok(attempt) if attempt.outcome == WriteOutcome::Unknown) {
-                job.attachment.take();
+            // An unknown outcome stays with the job, which parks it. A refusal
+            // without a receipt releases the writer and tells custody nothing.
+            match result.as_ref().map(|attempt| attempt.outcome) {
+                Ok(WriteOutcome::Unknown) => {}
+                Ok(outcome) => {
+                    if let Some(custody) =
+                        job.attachment.take().map(|attachment| attachment.custody)
+                    {
+                        custody.settled(outcome == WriteOutcome::Committed);
+                    }
+                }
+                Err(_) => drop(job.attachment.take()),
             }
             // Transfer custody before the job can send the receipt.
             drop(job);
@@ -575,6 +576,19 @@ mod attached_tests {
         );
     }
 
+    /// The token stands for what a producer holds: it is released with it.
+    impl AttachmentCustody for Arc<()> {
+        fn settled(self: Box<Self>, _committed: bool) {}
+    }
+
+    struct Told(Arc<Mutex<Vec<bool>>>);
+
+    impl AttachmentCustody for Told {
+        fn settled(self: Box<Self>, committed: bool) {
+            self.0.lock().expect("told outcomes").push(committed);
+        }
+    }
+
     fn attached_task() -> orch_domain::Task {
         orch_domain::Task {
             attachments: Some(vec![NAME.into()]),
@@ -597,20 +611,20 @@ mod attached_tests {
             let task = attached_task();
             let id = task.id.clone();
             faults.arm(fault).expect("arm only the attached commit");
-            with_attachment_key(Some(Box::new(key_token.clone())), async {
-                let receipt = writes.attached_job(
-                    storage.clone(),
-                    caller.clone(),
-                    files,
+            let receipt = writes.attached_job(
+                storage.clone(),
+                caller.clone(),
+                files,
+                (
                     Box::new(move |unit| {
                         let id = task.id.clone();
                         unit.create(Entity::Task(Box::new(task)))?;
                         Ok(Some(id))
                     }),
-                );
-                drop(receipt);
-            })
-            .await;
+                    Box::new(key_token.clone()),
+                ),
+            );
+            drop(receipt);
 
             tokio::time::timeout(BOUND, writes.drain())
                 .await
@@ -657,6 +671,48 @@ mod attached_tests {
     }
 
     #[tokio::test]
+    async fn the_owning_job_tells_custody_each_known_outcome_with_nobody_waiting() {
+        for (rollback, fault, expected) in [
+            (false, None, vec![true]),
+            (true, None, vec![false]),
+            (false, Some(CommitFault::CommittedUnknown), Vec::new()),
+            (false, Some(CommitFault::RolledBackUnknown), Vec::new()),
+        ] {
+            let project = tempfile::tempdir().expect("new invented project");
+            let (_, data, caller) = fixture(&project);
+            let (storage, faults, files, _exclusion) = publish(&data, &caller);
+            let writes = Writes::default();
+            let told = Arc::new(Mutex::new(Vec::new()));
+            if let Some(fault) = fault {
+                faults.arm(fault).expect("arm the attached commit");
+            }
+            let task = attached_task();
+            let receipt = writes.attached_job(
+                storage.clone(),
+                caller.clone(),
+                files,
+                (
+                    Box::new(move |unit| {
+                        let id = task.id.clone();
+                        unit.create(Entity::Task(Box::new(task)))?;
+                        if rollback {
+                            return Err(StoreError::Unrepresentable);
+                        }
+                        Ok(Some(id))
+                    }),
+                    Box::new(Told(told.clone())),
+                ),
+            );
+            drop(receipt);
+            tokio::time::timeout(BOUND, writes.drain())
+                .await
+                .expect("the owned write drains");
+            assert_eq!(*told.lock().expect("told outcomes"), expected);
+            storage.close().await.expect("close storage");
+        }
+    }
+
+    #[tokio::test]
     async fn attached_writer_releases_custody_after_known_commit_or_rollback() {
         for rollback in [false, true] {
             let project = tempfile::tempdir().expect("new invented project");
@@ -667,11 +723,11 @@ mod attached_tests {
             let key_token = Arc::new(());
             let task = attached_task();
             let id = task.id.clone();
-            let attempt = with_attachment_key(Some(Box::new(key_token.clone())), async {
-                let receipt = writes.attached_job(
-                    storage.clone(),
-                    caller.clone(),
-                    files,
+            let receipt = writes.attached_job(
+                storage.clone(),
+                caller.clone(),
+                files,
+                (
                     Box::new(move |unit| {
                         let id = task.id.clone();
                         unit.create(Entity::Task(Box::new(task)))?;
@@ -680,9 +736,10 @@ mod attached_tests {
                         }
                         Ok(Some(id))
                     }),
-                );
-                settle(Ok(receipt), "native write receipt lost").await
-            });
+                    Box::new(key_token.clone()),
+                ),
+            );
+            let attempt = settle(Ok(receipt), "native write receipt lost");
             let attempt = tokio::time::timeout(BOUND, attempt)
                 .await
                 .expect("attached write answers")
@@ -739,12 +796,12 @@ mod attached_tests {
         faults
             .arm(CommitFault::CommittedUnknown)
             .expect("arm attached commit");
-        let (id, receipt) = with_attachment_key(Some(Box::new(key_token.clone())), async {
-            let id = task.id.clone();
-            let receipt = writes.attached_job(
-                storage.clone(),
-                caller.clone(),
-                files,
+        let id = task.id.clone();
+        let receipt = writes.attached_job(
+            storage.clone(),
+            caller.clone(),
+            files,
+            (
                 Box::new(move |unit| {
                     let id = task.id.clone();
                     unit.create(Entity::Task(Box::new(task)))?;
@@ -754,10 +811,9 @@ mod attached_tests {
                         .expect("release callback after abort");
                     Ok(Some(id))
                 }),
-            );
-            (id, receipt)
-        })
-        .await;
+                Box::new(key_token.clone()),
+            ),
+        );
         tokio::time::timeout(BOUND, wait_for_entry)
             .await
             .expect("SQLite callback enters")

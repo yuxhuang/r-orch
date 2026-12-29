@@ -18,6 +18,7 @@ use orch_proto::v3::request::RequestFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 
+use super::super::joined_changes::staging::StagingChanges;
 use super::super::session::{Authenticated, Served};
 use super::{Call, Connection, Host, Reply, Route, Runtime, route};
 use crate::hub::Hub;
@@ -72,6 +73,7 @@ pub(super) struct Requests<'a> {
     boundary: &'a Arc<OperationBoundary>,
     clock: &'a Arc<dyn Clock>,
     observations: &'a Arc<Mutex<Observations>>,
+    staging: Arc<StagingChanges>,
     run: Run<'a>,
 }
 
@@ -125,6 +127,7 @@ where
         boundary: &daemon.boundary,
         clock: &daemon.clock,
         observations: &daemon.observations,
+        staging: daemon.host.staging(),
         run: Box::new(run),
     })
 }
@@ -158,7 +161,17 @@ impl joined::Requests for Requests<'_> {
     }
 
     fn retire(&mut self) {
+        // The controls mark every request of the session first, so that none
+        // of them stages input after its entries are removed.
         self.connection.controls.retire();
+        self.staging.remove_session(self.base.session_id);
+    }
+}
+
+/// A connection that is dropped without being retired leaves no staged input.
+impl Drop for Requests<'_> {
+    fn drop(&mut self) {
+        joined::Requests::retire(self);
     }
 }
 
