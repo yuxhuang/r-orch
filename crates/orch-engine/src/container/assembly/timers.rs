@@ -438,7 +438,6 @@ impl DiskProbe for OrParent {
 
 /// What a test sees of one runtime's maintenance passes.
 #[cfg(test)]
-#[derive(Default)]
 struct Observed {
     /// The sample's waiter returned at its time limit.
     timed_out: Arc<tokio::sync::Notify>,
@@ -447,6 +446,51 @@ struct Observed {
     /// The driver's last wait, after the evaluation retired, did not finish.
     stop_pending: tokio::sync::Notify,
     startup_blob_walk: Mutex<Option<crate::maintenance::pending_blobs::StartupWalk>>,
+    /// Durable due-time saves observed without opening a pooled read snapshot.
+    due_saved: tokio::sync::watch::Sender<BTreeMap<Job, i64>>,
+}
+
+#[cfg(test)]
+impl Default for Observed {
+    fn default() -> Self {
+        let (due_saved, _) = tokio::sync::watch::channel(BTreeMap::new());
+        Self {
+            timed_out: Arc::default(),
+            ordinary_pending: tokio::sync::Notify::new(),
+            stop_pending: tokio::sync::Notify::new(),
+            startup_blob_walk: Mutex::default(),
+            due_saved,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Observed {
+    async fn wait_for_due(&self, what: &str, check: impl Fn(&BTreeMap<Job, i64>) -> bool) {
+        let mut saved = self.due_saved.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), saved.wait_for(|due| check(due)))
+            .await
+            .unwrap_or_else(|_| panic!("never: {what}"))
+            .expect("the timer's due-save channel stayed open");
+    }
+}
+
+#[cfg(test)]
+struct ObservedDue {
+    real: Arc<dyn DueTimes>,
+    saved: tokio::sync::watch::Sender<BTreeMap<Job, i64>>,
+}
+
+#[cfg(test)]
+#[async_trait]
+impl DueTimes for ObservedDue {
+    async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.real.save(job, due_at).await?;
+        self.saved.send_modify(|due| {
+            due.insert(job, due_at);
+        });
+        Ok(())
+    }
 }
 
 /// `wait`, telling `pending` whenever a poll of it does not finish.
@@ -592,6 +636,13 @@ impl Inactive {
             handover.stop.clone(),
             loaded.get(&Job::CheckpointWal).copied().unwrap_or(now),
         );
+        #[cfg(test)]
+        let due_port: Arc<dyn DueTimes> = Arc::new(ObservedDue {
+            real: ports.due,
+            saved: self.timers.observed.due_saved.clone(),
+        });
+        #[cfg(not(test))]
+        let due_port = ports.due;
         let mut handlers = super::retention::handlers(
             self.storage.clone(),
             self.caller.clone(),
@@ -599,7 +650,7 @@ impl Inactive {
             self.timers.event_pruner(self.storage.clone()),
             expiry,
             wal,
-            Arc::new(Fenced::new(ports.due, &handover)),
+            Arc::new(Fenced::new(due_port, &handover)),
         );
         handlers.storage = storage.clone();
         let pages: Fenced<dyn RowExpiryStore> = Fenced::new(ports.pages, &handover);
@@ -3193,12 +3244,23 @@ mod tests {
 
     #[test]
     fn blob_timer_replays_on_restart_and_after_the_saved_daily_sweep() {
+        use crate::maintenance::handlers::LeaseExpiry;
         use orch_core::store::intents::IntentPayload;
         use orch_infra::{
             blob::{BlobError, DiskBlobStore},
             data_dir::confined::ConfinedDir,
-            sqlite::{ConnectionRole, Synchronous, open_connection},
+            sqlite::{ConnectionRole, Synchronous, open_connection, test_support::BlobReplayPoint},
         };
+
+        // On Linux File::lock is an exclusive flock on its own open file
+        // description, on the same directory inode as SQLite's ObjectLock.
+        // Call only after all competing reads have been submitted and replied.
+        fn retire_blob_readers(data: &Path) {
+            let directory = std::fs::File::open(data).expect("open the invented data directory");
+            directory
+                .lock()
+                .expect("wait for shared blob custody to retire");
+        }
 
         with_stop_test_runtime(|| async {
             const DAY: i64 = 86_400_000;
@@ -3217,6 +3279,29 @@ mod tests {
             due.save(DueJob::SweepBlobs, saved)
                 .await
                 .expect("save an ordinary deadline");
+            // Keep the independent WAL slot's due save out of startup. A
+            // save with an uncertain COMMIT can open a read for reconciliation.
+            due.save(DueJob::CheckpointWal, T0 + 1)
+                .await
+                .expect("schedule the checkpoint after startup");
+            // Persist a future lease-expiry deadline before restart so the
+            // parallel expiry slot does not take a pooled read snapshot (and
+            // ObjectLock) concurrently with startup blob replay at T0.
+            {
+                let expiry_stop = CancellationToken::new();
+                let expiry = engine
+                    .lifecycle
+                    .timer_expiry(engine.storage.clone(), expiry_stop)
+                    .await
+                    .expect("open lease expiry before restart");
+                let lease_due = expiry
+                    .pass()
+                    .await
+                    .expect("record an ordinary lease expiry deadline");
+                assert!(lease_due > T0);
+                expiry.close();
+                expiry.settled().await;
+            }
             let pending_hash = pending.to_string();
             engine
                 .storage
@@ -3264,15 +3349,45 @@ mod tests {
                 .due_times(caller())
                 .expect("reopen due times");
             let before = runs(&engine.storage).await;
+            let data_path = root.path().join("data");
+            let startup_path = data_path.clone();
+            let first_walk = std::sync::Once::new();
+            engine.storage.observe_blob_replay(move |point| {
+                if point == BlobReplayPoint::BeforeFirstRead {
+                    first_walk.call_once(|| {
+                        // The blob pass owns the ordinary slot. Its predecessors,
+                        // including attention's admitted reads, have returned.
+                        // Initialization has answered, lease expiry is asleep,
+                        // and the blob walk's high-water read has retired.
+                        retire_blob_readers(&startup_path);
+                    });
+                }
+            });
             engine
                 .start_timers(Arc::new(Disk::default()))
                 .await
                 .expect("start the single timer");
+            let startup = &engine.timers.observed.startup_blob_walk;
             until(
                 "the startup replay settles the pending object",
-                async || matches!(disk.get(&pending), Err(BlobError::NotFound(_))),
+                async || {
+                    startup
+                        .lock()
+                        .expect("read the startup blob walk")
+                        .is_some()
+                },
             )
             .await;
+            let walk = startup
+                .lock()
+                .expect("read the startup blob walk")
+                .expect("startup blob walk recorded");
+            assert_eq!(
+                walk.retry_at, None,
+                "startup blob replay deferred unexpectedly: {:?}",
+                walk.report
+            );
+            assert!(matches!(disk.get(&pending), Err(BlobError::NotFound(_))));
             assert_eq!(
                 due.load().await.expect("load the deadline")[&DueJob::SweepBlobs],
                 saved
@@ -3282,18 +3397,84 @@ mod tests {
                 b"aged registration"
             );
 
-            time.advance_to((DAY / 2) as u64);
-            until(
-                "the completed sweep and replay save the next deadline",
-                async || {
-                    due.load()
-                        .await
-                        .expect("load the deadline")
-                        .get(&DueJob::SweepBlobs)
-                        == Some(&(saved + DAY))
-                },
-            )
+            // Move every other job's deadline past the sweep while it is
+            // still asleep. The WAL backlog is below the size trigger in
+            // this small fixture, so only its timer can start a checkpoint.
+            time.advance_to((DAY / 2 - 1) as u64);
+            engine
+                .timers
+                .observed
+                .wait_for_due("stored jobs settle before the saved sweep", |saved_due| {
+                    [
+                        Job::CheckpointWal,
+                        Job::PerformIntents,
+                        Job::EvaluateAttention,
+                        Job::ExpireRequestKeys,
+                        Job::ExpireContext,
+                        Job::ExpireMessages,
+                        Job::PruneEvents,
+                        Job::ExpireAttention,
+                        Job::OptimizeDb,
+                    ]
+                    .into_iter()
+                    .all(|job| saved_due.get(&job).is_some_and(|&at| at > saved))
+                })
+                .await;
+            until("lease expiry settles before the saved sweep", async || {
+                let view = engine
+                    .storage
+                    .read(caller())
+                    .await
+                    .expect("read lease expiry deadline");
+                view.read_expiry_job()
+                    .await
+                    .expect("read expiry job")
+                    .and_then(|job| job.due_at)
+                    .is_some_and(|at| at > saved)
+            })
             .await;
+            assert_eq!(
+                due.load().await.expect("load the deadline before sweep")[&DueJob::SweepBlobs],
+                saved
+            );
+            assert_eq!(
+                disk.get(&retired).expect("registration before its sweep"),
+                b"aged registration"
+            );
+
+            // The committed expiry deadline is in the future. Join the admitted
+            // pass before draining its roster snapshot, in case the row became
+            // visible before the pass returned. The ordinary due saves above
+            // follow completed passes, including attention's admitted work.
+            engine
+                .timers
+                .expiry
+                .get()
+                .expect("the timer owns lease expiry")
+                .settled()
+                .await;
+            // No competing job is eligible at the sweep time. Drain any
+            // remaining custody while the clock still keeps the sweep asleep.
+            // The watch below observes the save without opening a new reader.
+            tokio::task::spawn_blocking(move || retire_blob_readers(&data_path))
+                .await
+                .expect("the pre-sweep retirement barrier returned");
+            time.advance_to((DAY / 2) as u64);
+            engine
+                .timers
+                .observed
+                .wait_for_due(
+                    "the completed sweep and replay save the next deadline",
+                    |saved_due| saved_due.get(&Job::SweepBlobs) == Some(&(saved + DAY)),
+                )
+                .await;
+            assert_eq!(
+                due.load()
+                    .await
+                    .expect("load the deadline")
+                    .get(&DueJob::SweepBlobs),
+                Some(&(saved + DAY))
+            );
             assert!(matches!(disk.get(&retired), Err(BlobError::NotFound(_))));
             let view = engine
                 .storage
