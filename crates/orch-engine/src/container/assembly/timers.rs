@@ -436,7 +436,7 @@ impl DiskProbe for OrParent {
     }
 }
 
-/// What a test sees of one runtime's attention read that outlives its sample.
+/// What a test sees of one runtime's maintenance passes.
 #[cfg(test)]
 #[derive(Default)]
 struct Observed {
@@ -446,6 +446,7 @@ struct Observed {
     ordinary_pending: tokio::sync::Notify,
     /// The driver's last wait, after the evaluation retired, did not finish.
     stop_pending: tokio::sync::Notify,
+    startup_blob_walk: Mutex<Option<crate::maintenance::pending_blobs::StartupWalk>>,
 }
 
 /// `wait`, telling `pending` whenever a poll of it does not finish.
@@ -679,6 +680,8 @@ impl Inactive {
                 .expect("the timer always schedules a blob sweep");
             let jobs =
                 WithPendingBlobs::new(&sweep, &deletions, clock.as_ref(), caller, &stop, sweep_due);
+            #[cfg(test)]
+            let jobs = jobs.observing_startup(&observed.startup_blob_walk);
             let stopped = driver
                 .run(&jobs, clock.as_ref(), stop.clone(), Duration::ZERO)
                 .await;
@@ -3454,7 +3457,7 @@ mod tests {
                 b"second pending object"
             );
 
-            let runtime = open_at(root.path(), time).await;
+            let runtime = open_at(root.path(), time.clone()).await;
             let engine = runtime.inner.clone();
             let due = engine
                 .storage
@@ -3486,19 +3489,64 @@ mod tests {
             );
             drop(snapshot);
 
+            // Force one real deferral in the receipt case. Keep custody of
+            // the already published second object until a walk reports it.
+            let mut held_blob = hold_receipt.then(|| {
+                engine
+                    .storage
+                    .publish_attachments(
+                        caller(),
+                        vec![("held.txt".into(), b"second pending object".to_vec())],
+                        &orch_infra::sqlite::DeletionExclusion::default(),
+                    )
+                    .expect("hold deletion custody across the first walk")
+            });
             engine
                 .start_timers(Arc::new(Disk::default()))
                 .await
                 .expect("restart the timer");
-            until("startup settles the retained intents", async || {
-                engine
-                    .storage
-                    .highest_pending_intent(caller())
-                    .await
-                    .expect("sample the reopened project")
-                    .is_none()
-            })
-            .await;
+            let startup = &engine.timers.observed.startup_blob_walk;
+            let last_walk = || *startup.lock().expect("read the startup blob walk");
+            let settled = async {
+                loop {
+                    if let Some(walk) = last_walk()
+                        && let Some(retry_at) = walk.retry_at
+                        && retry_at > time.now_ms()
+                        && retry_at + 1 < saved
+                    {
+                        if walk.report.deferred > 0 && held_blob.take().is_some() {
+                            assert_eq!(retry_at - time.now_ms(), 300_000);
+                        }
+                        // The retry was computed before the report was
+                        // published. Let the driver take its ordinary turn.
+                        time.advance_to(
+                            u64::try_from(retry_at + 1 - T0).expect("retry after the test start"),
+                        );
+                    }
+                    if engine
+                        .storage
+                        .highest_pending_intent(caller())
+                        .await
+                        .expect("sample the reopened project")
+                        .is_none()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), settled)
+                .await
+                .unwrap_or_else(|_| match last_walk() {
+                    Some(walk) => panic!(
+                        "startup did not settle the retained intents: {:?}, retry_at={:?}, now={}, sweep_due={saved}",
+                        walk.report,
+                        walk.retry_at,
+                        time.now_ms(),
+                    ),
+                    None => panic!("startup did not settle the retained intents: no walk report"),
+                });
+            assert!(held_blob.is_none(), "startup reported the forced deferral");
             assert!(matches!(disk.get(&first), Err(BlobError::NotFound(_))));
             assert!(matches!(disk.get(&second), Err(BlobError::NotFound(_))));
             assert_eq!(
