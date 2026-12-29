@@ -30,7 +30,7 @@ fn create(key: &str, paths: &[PathBuf]) -> RequestFrame3 {
         .map(|path| WirePath::new(path).expect("a path the wire accepts"))
         .collect();
     let frame = json!({
-        "id": 1, "key": key,
+        "id": 1, "key": format!("synthetic-{key}"),
         "req": {"op": "task.create", "args": {"title": "invented", "attachments": attachments}},
     });
     RequestFrame3::parse(&frame.to_string()).expect("wire-valid attachment request")
