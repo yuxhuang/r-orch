@@ -132,6 +132,13 @@ impl Drop for Watching {
 
 pub(super) type Receipt<T> = write::Receipt<Result<T, LaunchError>>;
 
+/// The request key of one internal launch. One generated id is only 14 bytes,
+/// under the 16-byte minimum of a request key, so three are joined the way the
+/// observation nonce is (`peer_facade_native.rs`): 42 bytes, 126 random bits.
+fn launch_key(ids: &dyn IdGenerator) -> String {
+    (0..3).map(|_| ids.generate("launch")).collect()
+}
+
 pub(super) async fn answer<T>(receipt: Receipt<T>) -> Result<T, LaunchError> {
     receipt.await.map_err(|_| LaunchError::Lost)??
 }
@@ -550,7 +557,7 @@ impl Routes {
             let start = Request {
                 task: task.clone(),
                 agent: agent.clone(),
-                key: self.ids.generate("launch"),
+                key: launch_key(self.ids.as_ref()),
                 explicit,
             };
             let (receipt, _job) = match self.lifecycle.start_controlled(start, launch.clone()).await
@@ -752,7 +759,30 @@ impl Skips {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container::EngineSeams;
     use crate::joined_controls::{Certainty, Effect};
+    use orch_core::store::{Principal, request_keys::RequestScope};
+
+    #[test]
+    fn a_generated_launch_key_is_a_valid_request_key() {
+        // The production default seam: the real `NanoIdGenerator`.
+        let ids = EngineSeams::default().ids;
+        let caller = Caller {
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+            project: "project".into(),
+        };
+        // The id alone is 14 bytes and is refused: the cause of the Lost starts.
+        RequestScope::of(&caller, &ids.generate("launch"))
+            .expect_err("a bare generated id is under the key minimum");
+        let mut seen = BTreeSet::new();
+        for _ in 0..200 {
+            let key = launch_key(ids.as_ref());
+            RequestScope::of(&caller, &key).expect("a launch key is a valid request key");
+            assert!(seen.insert(key), "launch keys do not repeat");
+        }
+    }
 
     #[tokio::test]
     async fn aborting_a_retained_round_sender_preserves_unknown() {
