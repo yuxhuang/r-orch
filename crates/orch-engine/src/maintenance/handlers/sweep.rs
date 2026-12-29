@@ -21,8 +21,12 @@ const DEFERRED_MS: NonZeroU64 = NonZeroU64::new(5 * 60 * 1_000).unwrap();
 /// What one retirement page did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retirement {
-    /// A deletion hold is out: nothing changed.
+    /// A naming walk is in progress.
+    Checking,
+    /// A deletion hold or incomplete observation left the cursor in place.
     Deferred,
+    /// Restart the round on its ordinary retry interval.
+    Restart,
     /// The page committed.
     Page {
         /// Registrations removed, each with its pending `blob.delete` intent.
@@ -133,6 +137,8 @@ impl<'a> WithSweep<'a> {
                     progress.listed = !more;
                     progress.after = next;
                 }
+                Ok(Retirement::Checking) => more = true,
+                Ok(Retirement::Restart) => progress.after = None,
                 Ok(Retirement::Deferred) => {}
                 Err(error) => {
                     failed.get_or_insert(error);
@@ -181,3 +187,119 @@ impl Jobs for WithSweep<'_> {
 #[cfg(test)]
 #[path = "tests/sweep.rs"]
 mod tests;
+
+#[cfg(test)]
+mod naming_tests {
+    use super::*;
+    use orch_core::store::Principal;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    #[derive(Default)]
+    struct Rig {
+        cursors: Mutex<Vec<Option<String>>>,
+        other_jobs: Mutex<Vec<Job>>,
+    }
+
+    impl Clock for Rig {
+        fn now_ms(&self) -> i64 {
+            NOW
+        }
+
+        fn now_iso(&self) -> String {
+            orch_core::clock::iso_from_epoch_ms(NOW)
+        }
+    }
+
+    #[async_trait]
+    impl BlobSweeper for Rig {
+        async fn retire_page(
+            &self,
+            _: Caller,
+            after: Option<String>,
+            _: i64,
+        ) -> store::Result<Retirement> {
+            let mut cursors = self.cursors.lock().expect("record the asked cursor");
+            cursors.push(after);
+            Ok(match cursors.len() {
+                1 => Retirement::Page {
+                    retired: 0,
+                    next: Some("7.2".into()),
+                },
+                2 => Retirement::Checking,
+                _ => Retirement::Page {
+                    retired: 1,
+                    next: None,
+                },
+            })
+        }
+
+        async fn clear_temporaries(&self, _: i64) -> store::Result<Temporaries> {
+            Ok(Temporaries::Cleared(0))
+        }
+    }
+
+    #[async_trait]
+    impl Jobs for Rig {
+        async fn run(&self, job: Job) -> Result<Ran, JobError> {
+            self.other_jobs
+                .lock()
+                .expect("record another job")
+                .push(job);
+            Ok(Ran::NotWired)
+        }
+
+        async fn look(&self) -> Result<WalSample, JobError> {
+            Ok(WalSample::NotWired)
+        }
+
+        async fn checkpoint(&self, _: CheckpointTrigger) -> Result<i64, JobError> {
+            Ok(NOW)
+        }
+
+        async fn save_due(&self, _: Job, _: i64) -> store::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_running_check_is_asked_again_and_blocks_no_other_job() {
+        let _project = tempfile::tempdir().expect("create an invented project folder");
+        let rig = Rig::default();
+        let caller = Caller {
+            project: "synthetic-project".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        let sweep = WithSweep::new(&rig, &rig, &rig, caller);
+        for _ in 0..2 {
+            assert_eq!(
+                sweep.run(Job::SweepBlobs).await.expect("ask for one step"),
+                Ran::Completed { next_due_at: NOW }
+            );
+        }
+        assert_eq!(
+            sweep
+                .run(Job::OptimizeDb)
+                .await
+                .expect("ask for the independent job"),
+            Ran::NotWired
+        );
+        assert_eq!(
+            sweep
+                .run(Job::SweepBlobs)
+                .await
+                .expect("finish the same round"),
+            Ran::Completed {
+                next_due_at: NOW + PERIOD_MS.get() as i64
+            }
+        );
+        let cursors = rig.cursors.lock().expect("read the asked cursors");
+        assert_eq!(&*cursors, &[None, Some("7.2".into()), Some("7.2".into())]);
+        assert_eq!(
+            &*rig.other_jobs.lock().expect("read the other job calls"),
+            &[Job::OptimizeDb]
+        );
+    }
+}

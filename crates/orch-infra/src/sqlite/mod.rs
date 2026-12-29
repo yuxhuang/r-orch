@@ -361,9 +361,9 @@ pub use storage::{
     ActiveClaim, AttachedWork, AttachmentDamage, AttachmentRead, BlobRetirement, BootstrapSnapshot,
     CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd, DueJob, DueTimeStore,
     ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_WRITE_BYTES, PeerRoute,
-    PublishedAttachments, RetainedWrite, SavedDispatch, SavedDispatchStore, SnapshotRetirement,
-    SqliteStorage, StorageOptions, VerifiedFacts, VerifiedStatus, VerifyOptions, WriteAttempt,
-    import_working_bytes,
+    PendingBlobPage, PublishedAttachments, RetainedWrite, SavedDispatch, SavedDispatchStore,
+    SnapshotRetirement, SqliteStorage, StorageOptions, VerifiedFacts, VerifiedStatus,
+    VerifyOptions, WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]

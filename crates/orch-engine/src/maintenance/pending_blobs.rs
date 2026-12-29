@@ -1,0 +1,179 @@
+//! The walk over the pending `blob.delete` intents (R28). A walk samples
+//! the highest pending intent ID and goes from the lowest ID up to it, a page
+//! at a time. A decoded row that stays pending does not hold up later rows.
+//! An unreadable row ends the pass. The cursor is in memory only, so the next
+//! walk starts at the lowest ID again. It has no timer of its own. Inactive:
+//! nothing in the daemon calls it or binds [`PendingBlobPages`] to storage.
+
+use async_trait::async_trait;
+use orch_core::clock::Clock;
+use orch_core::store::{self, Caller};
+use tokio_util::sync::CancellationToken;
+
+/// What one page did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PendingPage {
+    pub checking: bool,
+    pub incomplete: bool,
+    pub scanned: usize,
+    pub settled: usize,
+    /// Postponed by a deletion hold. The row stays pending.
+    pub deferred: usize,
+    /// Not performed. The row stays pending.
+    pub refused: usize,
+    /// No confirmed outcome. A later walk asks again.
+    pub unconfirmed: usize,
+    /// The cursor of the next page. `None`: nothing through the sample is left.
+    pub next: Option<u64>,
+}
+
+/// The storage side of the walk.
+#[async_trait]
+pub trait PendingBlobPages: Send + Sync {
+    /// The highest ID of the project's pending intents, of every kind.
+    async fn highest_pending(&self, caller: Caller) -> store::Result<Option<u64>>;
+
+    /// Perform the pending blob deletions among one bounded page of intents
+    /// with IDs above `after` and not above `through`, on the maintenance lane.
+    /// It waits for no deletion hold. Row decoding failure aborts the page
+    /// with `InvalidIntent("unreadable_pending_intent")`, optionally followed
+    /// by a space and the positive decimal row ID.
+    async fn replay_page(
+        &self,
+        caller: Caller,
+        after: u64,
+        through: u64,
+        now_ms: i64,
+    ) -> store::Result<PendingPage>;
+}
+
+/// What one walk did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PendingWalk {
+    pub pages: usize,
+    pub scanned: usize,
+    pub settled: usize,
+    pub deferred: usize,
+    pub refused: usize,
+    pub unconfirmed: usize,
+    /// The walk was cut off before it reached the sample, by a stop or a failed
+    /// read.
+    pub incomplete: bool,
+}
+
+/// The walk of a daemon's start. The start must not wait for it: the caller
+/// runs it beside its other work.
+pub async fn at_startup(
+    pages: &dyn PendingBlobPages,
+    clock: &dyn Clock,
+    caller: Caller,
+    stop: &CancellationToken,
+) -> PendingWalk {
+    walk("startup", pages, clock, caller, stop).await
+}
+
+/// The walk after a completed blob sweep, for the rows that the sweep added and
+/// those left pending before. It is due when the sweep is.
+pub async fn after_sweep(
+    pages: &dyn PendingBlobPages,
+    clock: &dyn Clock,
+    caller: Caller,
+    stop: &CancellationToken,
+) -> PendingWalk {
+    walk("after_sweep", pages, clock, caller, stop).await
+}
+
+async fn walk(
+    entry: &'static str,
+    pages: &dyn PendingBlobPages,
+    clock: &dyn Clock,
+    caller: Caller,
+    stop: &CancellationToken,
+) -> PendingWalk {
+    let project = caller.project.clone();
+    let mut done = PendingWalk::default();
+    let failure = through_the_sample(&mut done, pages, clock, caller, stop)
+        .await
+        .err();
+    done.incomplete |= failure.is_some();
+    if done.incomplete || done.deferred + done.refused + done.unconfirmed != 0 {
+        // Interpret only the row locator. Never log the port's diagnostic text.
+        let (reason, intent_id) = match failure {
+            Some(store::StoreError::InvalidIntent(reason)) => {
+                let (code, id) = reason.split_once(' ').unwrap_or((&reason, ""));
+                if code == "unreadable_pending_intent" {
+                    let id = id.parse::<u64>().ok().filter(|&id| id > 0);
+                    (Some("pending intent row could not be read"), id)
+                } else {
+                    (Some("pending intent storage read failed"), None)
+                }
+            }
+            Some(_) => (Some("pending intent storage read failed"), None),
+            None => (None, None),
+        };
+        tracing::warn!(
+            %project,
+            entry,
+            error = reason.map(tracing::field::display),
+            intent_id,
+            pages = done.pages,
+            scanned = done.scanned,
+            settled = done.settled,
+            deferred = done.deferred,
+            refused = done.refused,
+            unconfirmed = done.unconfirmed,
+            incomplete = done.incomplete,
+            "the walk left pending blob deletions unresolved or unexamined"
+        );
+    }
+    done
+}
+
+/// Adds every page to `done`. A stop is asked before the sample and before each
+/// page; a page that has begun finishes.
+async fn through_the_sample(
+    done: &mut PendingWalk,
+    pages: &dyn PendingBlobPages,
+    clock: &dyn Clock,
+    caller: Caller,
+    stop: &CancellationToken,
+) -> store::Result<()> {
+    if stop.is_cancelled() {
+        done.incomplete = true;
+        return Ok(());
+    }
+    let Some(through) = pages.highest_pending(caller.clone()).await? else {
+        return Ok(());
+    };
+    let mut next = Some(0);
+    while let Some(after) = next {
+        if stop.is_cancelled() {
+            done.incomplete = true;
+            break;
+        }
+        let page = pages
+            .replay_page(caller.clone(), after, through, clock.now_ms())
+            .await?;
+        if page.checking {
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+            continue;
+        }
+        if !page.incomplete || page.scanned != 0 {
+            done.pages += 1;
+        }
+        done.scanned += page.scanned;
+        done.settled += page.settled;
+        done.deferred += page.deferred;
+        done.refused += page.refused;
+        done.unconfirmed += page.unconfirmed;
+        if page.incomplete {
+            done.incomplete = true;
+            break;
+        }
+        next = page.next;
+    }
+    Ok(())
+}

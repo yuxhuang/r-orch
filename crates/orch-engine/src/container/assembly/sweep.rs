@@ -40,6 +40,8 @@ impl BlobSweeper for SqliteBlobSweeper {
             .retire_blob_page(caller, self.exclusion.clone(), after, now_ms)
             .await?;
         Ok(match done {
+            BlobRetirement::Checking => Retirement::Checking,
+            BlobRetirement::Restart => Retirement::Restart,
             BlobRetirement::Deferred => Retirement::Deferred,
             BlobRetirement::Page { retired, next } => Retirement::Page { retired, next },
         })

@@ -1,23 +1,27 @@
 //! R60 selection and retirement of registered objects. Retirement removes rows and records the
 //! `blob.delete` intents. It unlinks nothing.
 
+#[cfg(test)]
 use std::sync::Arc;
 
 use orch_core::store::Caller;
 use orch_core::store::intents::IntentPayload;
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
+#[cfg(test)]
 use serde_json::Map;
 
+#[cfg(test)]
 use super::super::retry_message::RetryReader;
-use super::{
-    BlobHash, DeletionExclusion, Intents, Result, SqliteError, WriteReceipt, naming_is_bounded,
-};
-use crate::blob::DiskBlobStore;
-use crate::sqlite::WriterHandle;
+#[cfg(test)]
+use super::{BlobHash, WriteReceipt};
+use super::{DeletionExclusion, Intents, Result, SqliteError};
+#[cfg(test)]
+use crate::{blob::DiskBlobStore, sqlite::WriterHandle};
 
 const PAGE_SIZE: i64 = 128;
-const GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+pub(in crate::sqlite) const GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 
+#[cfg(test)]
 pub(in crate::sqlite) struct SweepPage {
     pub(in crate::sqlite) eligible: Vec<BlobHash>,
     pub(in crate::sqlite) next: Option<BlobHash>,
@@ -25,6 +29,7 @@ pub(in crate::sqlite) struct SweepPage {
 
 /// What one retirement unit did.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(in crate::sqlite) enum Retirement {
     /// A [`DeletionHold`](super::DeletionHold) is out: no mark, registration or intent changed.
     Deferred,
@@ -36,6 +41,7 @@ pub(in crate::sqlite) enum Retirement {
 }
 
 /// Submits [`retire`] as its own unit on the maintenance lane.
+#[cfg(test)]
 pub(in crate::sqlite) fn submit_retirement(
     writer: &WriterHandle,
     disk: Arc<DiskBlobStore>,
@@ -62,6 +68,7 @@ pub(in crate::sqlite) fn submit_retirement(
 /// a retirement, which unlinks nothing: the performer takes it again over its unlink.
 ///
 /// An object with no registration is never selected, so no intent names it (issue 391).
+#[cfg(test)]
 pub(in crate::sqlite) fn retire(
     tx: &Transaction<'_>,
     disk: &DiskBlobStore,
@@ -76,6 +83,7 @@ pub(in crate::sqlite) fn retire(
         .unwrap_or(Ok(Retirement::Deferred))
 }
 
+#[cfg(test)]
 fn retire_page(
     tx: &Transaction<'_>,
     disk: &DiskBlobStore,
@@ -83,9 +91,6 @@ fn retire_page(
     after: Option<&BlobHash>,
     now_ms: i64,
 ) -> Result<Retirement> {
-    if !naming_is_bounded(tx)? {
-        return Ok(Retirement::Deferred);
-    }
     let page = select_and_age(tx, disk, &caller.project, after, now_ms)?;
     let mut intents = Intents::new(tx, caller);
     let mut issued = Vec::with_capacity(page.eligible.len());
@@ -114,6 +119,7 @@ fn retire_page(
 /// [`retire`] is the step that acts on it.
 /// Every registration must have aged before nomination: a publisher may have re-registered
 /// a shared hash and dropped its name between visits to the selected project.
+#[cfg(test)]
 pub(in crate::sqlite) fn select_and_age(
     tx: &Transaction<'_>,
     disk: &DiskBlobStore,
@@ -223,4 +229,95 @@ pub(in crate::sqlite) fn select_and_age(
         eligible,
         next: last.filter(|_| count == PAGE_SIZE),
     })
+}
+
+/// Commit-sized retirement over a completed observation. Its cursor is
+/// derived by storage only after the writer's commit receipt succeeds.
+pub(in crate::sqlite) enum CheckedPage {
+    Deferred,
+    Invalidated,
+    Ceiling,
+    Page { retired: usize, end: usize },
+}
+
+pub(in crate::sqlite) fn retire_checked(
+    tx: &Transaction<'_>,
+    exclusion: &DeletionExclusion,
+    caller: &Caller,
+    (candidates, start): (&[super::names::Candidate], usize),
+    check: &super::names::Check,
+    note: &super::names::Note,
+    now_ms: i64,
+) -> Result<CheckedPage> {
+    if !check.still_valid(tx)? {
+        return Ok(CheckedPage::Invalidated);
+    }
+    if super::names::blobs_ceiling(tx)? {
+        return Ok(CheckedPage::Ceiling);
+    }
+    exclusion
+        .if_idle(|| {
+            let projects: i64 =
+                tx.query_row("SELECT count(*) FROM projects", [], |row| row.get(0))?;
+            let width = (4096 / projects.max(1)).clamp(1, PAGE_SIZE) as usize;
+            let mut active = (start..candidates.len()).filter(|&index| check.acts(index));
+            let indexes: Vec<_> = active.by_ref().take(width).collect();
+            let end = active.next().unwrap_or(candidates.len());
+            let _muted = note.mute();
+            let cutoff = now_ms - GRACE_MS;
+            let mut retired = 0;
+            let mut intents = Intents::new(tx, caller);
+            let hashes: Vec<_> = indexes
+                .iter()
+                .map(|&index| candidates[index].hash.to_string())
+                .collect();
+            let indexed = super::names::indexed(tx, &hashes, cutoff)?;
+            for ((index, hash), indexed) in indexes.into_iter().zip(hashes).zip(indexed) {
+                if note.noted(index) {
+                    continue;
+                }
+                let candidate = candidates[index];
+                let seen = check.named(&candidate.hash).ok_or_else(|| {
+                    SqliteError::Unrepresentable("incomplete blob naming observation".into())
+                })?;
+                let row: Option<(i64, Option<i64>)> = tx.query_row(
+                    "SELECT rowid,unreferenced_since FROM blobs WHERE project_id=?1 AND sha256=?2",
+                    params![caller.project, hash],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).optional()?;
+                let Some((id, since)) = row else {
+                    continue;
+                };
+                if id != candidate.id {
+                    continue;
+                }
+                match (seen || indexed.named, since) {
+                    (true, Some(_)) => {
+                        tx.execute(
+                            "UPDATE blobs SET unreferenced_since=NULL WHERE rowid=?1",
+                            [id],
+                        )?;
+                    }
+                    (false, None) => {
+                        tx.execute(
+                            "UPDATE blobs SET unreferenced_since=?2 WHERE rowid=?1",
+                            params![id, now_ms],
+                        )?;
+                    }
+                    (false, Some(since)) if since < 0 => {
+                        return Err(SqliteError::Unrepresentable(
+                            "negative blob age mark".into(),
+                        ));
+                    }
+                    (false, Some(since)) if since <= cutoff && indexed.all_aged => {
+                        tx.execute("DELETE FROM blobs WHERE rowid=?1", [id])?;
+                        intents.add_intent(&IntentPayload::BlobDelete { hash }, now_ms)?;
+                        retired += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(CheckedPage::Page { retired, end })
+        })
+        .unwrap_or(Ok(CheckedPage::Deferred))
 }

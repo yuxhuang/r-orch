@@ -879,6 +879,21 @@ impl Drop for EndSignal {
 
 type Job = Box<dyn FnOnce(&mut ConnectionHandle<'_>, &Gate) + Send>;
 type Settlement = Box<dyn FnOnce(WriteOutcome) + Send>;
+#[cfg(feature = "test-support")]
+type BlobTurnObserver = mpsc::SyncSender<(&'static str, Duration)>;
+
+#[cfg(feature = "test-support")]
+struct ObservedBlobTurn(BlobTurnObserver, &'static str, Instant);
+
+#[cfg(feature = "test-support")]
+impl Drop for ObservedBlobTurn {
+    fn drop(&mut self) {
+        let _ = self.0.try_send((self.1, self.2.elapsed()));
+    }
+}
+
+type AdoptionHold = Mutex<Option<super::blob_delete::ObjectHold>>;
+type BlobNote = Arc<Mutex<std::sync::Weak<super::blob_delete::names::Note>>>;
 
 /// `PRAGMA synchronous` reads `FULL` as this.
 const FULL_SYNCHRONOUS: i64 = 2;
@@ -918,6 +933,8 @@ pub struct Writer<'a> {
     _queue_reservation: crate::import::memory::Reservation,
     #[cfg(test)]
     admission: std::sync::Weak<Admission>,
+    // Dropped after the SQLite connection and before signalling writer exit.
+    _unknown_adoption_hold: Arc<AdoptionHold>,
     _end: EndSignal,
 }
 
@@ -935,6 +952,10 @@ struct Admission {
     objects: Arc<super::blob_delete::ObjectLock>,
     /// An unknown FULL commit disables blob retirement and unlink until reopen.
     blob_settlement_unknown: Arc<AtomicBool>,
+    blob_note: BlobNote,
+    #[cfg(feature = "test-support")]
+    blob_turn_observer: Mutex<Option<BlobTurnObserver>>,
+    unknown_adoption_hold: std::sync::Weak<AdoptionHold>,
 }
 
 impl Admission {
@@ -1043,6 +1064,22 @@ impl<'a> Writer<'a> {
             super::open_connection_with_memory(data, ConnectionRole::Writer, sync, memory)?;
         let objects = Arc::new(super::blob_delete::ObjectLock::of(data, disk)?);
         let gate = Gate::install(&mut connection)?;
+        let blob_note: BlobNote = Arc::default();
+        let note = Arc::clone(&blob_note);
+        connection.for_migration().update_hook(Some(
+            move |_: rusqlite::hooks::Action, database: &str, table: &str, id| {
+                if database == "main"
+                    && table == "blobs"
+                    && let Some(active) = note
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .upgrade()
+                {
+                    active.observe(id);
+                }
+            },
+        ))?;
+        let unknown_adoption_hold = Arc::new(AdoptionHold::default());
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 #[cfg(test)]
@@ -1062,6 +1099,10 @@ impl<'a> Writer<'a> {
                 shared: Arc::clone(&shared),
                 objects,
                 blob_settlement_unknown: Arc::default(),
+                blob_note,
+                #[cfg(feature = "test-support")]
+                blob_turn_observer: Mutex::new(None),
+                unknown_adoption_hold: Arc::downgrade(&unknown_adoption_hold),
             }),
             state: state.clone(),
         };
@@ -1074,6 +1115,7 @@ impl<'a> Writer<'a> {
                 _queue_reservation: queue_reservation,
                 #[cfg(test)]
                 admission: Arc::downgrade(&handle.admission),
+                _unknown_adoption_hold: unknown_adoption_hold,
                 _end: end,
             },
             handle,
@@ -1245,6 +1287,7 @@ impl Drop for Writer<'_> {
         // an in-memory database). A writer dropped inside a transaction is the
         // failed-rollback case, so the hooks go first.
         let connection = self.connection.for_migration();
+        let _ = connection.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
         let _ = connection.rollback_hook(None::<fn()>);
         let _ = connection.commit_hook(None::<fn() -> bool>);
         let _ = connection.wal_hook(None::<fn(&mut Wal, c_int) -> rusqlite::Result<()>>);
@@ -1414,6 +1457,105 @@ impl WriterHandle {
         Ok((receipt, episode))
     }
 
+    #[cfg(feature = "test-support")]
+    pub(in crate::sqlite) fn observe_blob_turns_for_test(
+        &self,
+    ) -> mpsc::Receiver<(&'static str, Duration)> {
+        // One sample per turn for a generated 100,000-intent replay.
+        let (send, receive) = mpsc::sync_channel(131_072);
+        *self
+            .admission
+            .blob_turn_observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(send);
+        receive
+    }
+
+    #[cfg(feature = "test-support")]
+    fn blob_turn_observer(&self) -> Option<BlobTurnObserver> {
+        self.admission
+            .blob_turn_observer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Fix the naming ends on the single writer, before its first reader.
+    pub(in crate::sqlite) fn begin_blob_names(
+        &self,
+        note: Option<Arc<super::blob_delete::names::Note>>,
+    ) -> Result<WriteReceipt<Option<super::blob_delete::names::Ends>>> {
+        let active = Arc::clone(&self.admission.blob_note);
+        let episode = Episode::new(
+            self.state.clone(),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        #[cfg(feature = "test-support")]
+        let observer = self.blob_turn_observer();
+        self.enqueue_episode(
+            Lane::Maintenance,
+            episode,
+            move |connection, gate, state, episode| {
+                #[cfg(feature = "test-support")]
+                let _timing = observer.map(|send| ObservedBlobTurn(send, "start", Instant::now()));
+                state.ensure_available()?;
+                gate.draining()?;
+                episode.check(gate.now())?;
+                let ends = super::blob_delete::names::Ends::sample(connection)
+                    .map_err(|error| observed(state, error))?;
+                if ends.is_some()
+                    && let Some(note) = note
+                {
+                    *active.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&note);
+                }
+                Ok(ends)
+            },
+            || {},
+            false,
+            None,
+        )
+    }
+
+    pub(in crate::sqlite) fn blob_settlement_unknown(&self) -> bool {
+        self.admission
+            .blob_settlement_unknown
+            .load(Ordering::Relaxed)
+    }
+
+    /// Keep the adoption's custody through settlement, including after a caller
+    /// abandons its receipt. An unknown answer blocks further blob actions until reopen.
+    pub(in crate::sqlite) fn submit_blob_adoption<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        hold: super::blob_delete::ObjectHold,
+        deferred: T,
+        work: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<WriteReceipt<T>> {
+        let episode = Episode::new(self.state.clone(), Some(deadline));
+        let uncertain = self.admission.blob_settlement_unknown.clone();
+        let custody = self.admission.unknown_adoption_hold.clone();
+        self.enqueue_episode(
+            Lane::Maintenance,
+            episode,
+            move |connection, gate, state, episode| {
+                if uncertain.load(Ordering::Relaxed) {
+                    return Ok(deferred);
+                }
+                let result =
+                    run_blob_settlement(connection, gate, state, episode, &uncertain, work);
+                if episode.snapshot().0 == WriteOutcome::Unknown
+                    && let Some(custody) = custody.upgrade()
+                {
+                    *custody.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+                }
+                result
+            },
+            || {},
+            false,
+            None,
+        )
+    }
+
     /// Commit a retirement at FULL. Record uncertainty on the writer before
     /// sending the receipt, even when nobody is still waiting for its answer.
     pub(in crate::sqlite) fn submit_blob_retirement<T: Send + 'static>(
@@ -1427,10 +1569,15 @@ impl WriterHandle {
         );
         episode.sync_commit = true;
         let uncertain = self.admission.blob_settlement_unknown.clone();
+        #[cfg(feature = "test-support")]
+        let observer = self.blob_turn_observer();
         self.enqueue_episode(
             Lane::Maintenance,
             episode,
             move |connection, gate, state, episode| {
+                #[cfg(feature = "test-support")]
+                let _timing =
+                    observer.map(|send| ObservedBlobTurn(send, "retirement", Instant::now()));
                 if uncertain.load(Ordering::Relaxed) {
                     return Ok(deferred);
                 }
@@ -1453,10 +1600,14 @@ impl WriterHandle {
         let mut episode = Episode::new(self.state.clone(), None);
         episode.sync_commit = true;
         let uncertain = self.admission.blob_settlement_unknown.clone();
+        #[cfg(feature = "test-support")]
+        let observer = self.blob_turn_observer();
         self.enqueue_episode(
             Lane::Maintenance,
             episode,
             move |connection, gate, state, episode| {
+                #[cfg(feature = "test-support")]
+                let _timing = observer.map(|send| ObservedBlobTurn(send, "replay", Instant::now()));
                 if uncertain.load(Ordering::Relaxed) {
                     return Ok(deferred);
                 }
