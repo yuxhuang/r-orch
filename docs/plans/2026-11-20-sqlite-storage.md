@@ -2255,14 +2255,105 @@ these tests land together; `full` gets no first use before them.
 
 | Id | Task | Covers | Scope (paths) | Depends on | Verify | PR |
 |---|---|---|---|---|---|---|
-| T24 | The switch: the daemon opens the data directory and SQLite after the independent activation gates, including the imported blocked retry disposition and F-peer under [Ordinary R39 finish and recovery](#ordinary-r39-finish-and-recovery). R138 requires startup to refuse a standing restore marker before opening SQLite. The switch also covers `orch init` and the pointer file, read without following a link and accepted only as one project id; discovery; the two `orch-peer` changes; the README upgrade notes and the RUNBOOK entries for the switch. Before serving backup or export, satisfy the [durable copy ID proof](#durable-copy-id-proof). Before enabling the archive commands, verify T23 evidence for full-backup fidelity (G4) and restore confirmation and fencing (G9). The file adapter stays selectable by tests only. See [R49 proof](#r49-catalogue-and-runtime-proof). | R34, R75, R77, R80, R89, R92, R107 (the pointer), R121 (the check at a start), R133 (`orch init`), R135, R138 | `crates/orch-daemon/src/lifecycle.rs`, `crates/orch-daemon/src/discovery.rs`, `crates/orch-client/src/discovery.rs`, `crates/orch-cli/src/commands/init*`, `crates/orch-peer/src/`, `README.md`, `docs/RUNBOOK.md` | T12 to T23 | `cargo test --workspace`; `./xtask/gate.sh full`; `cargo test -p orch-cli --test project_pointer` | 23 |
+| T24 | The switch: the daemon opens the data directory and SQLite after the independent activation gates, including the imported blocked retry disposition and F-peer under [Ordinary R39 finish and recovery](#ordinary-r39-finish-and-recovery). R138 requires startup to refuse a standing restore marker before opening SQLite. The switch also covers `orch init` and the pointer file, read without following a link and accepted only as one project id; discovery; the two `orch-peer` changes; the README upgrade notes and the RUNBOOK entries for the switch. Before serving backup or export, satisfy the [durable copy ID proof](#durable-copy-id-proof). Before enabling the archive commands, verify T23 evidence for full-backup fidelity (G4) and restore confirmation and fencing (G9). The file adapter stays selectable by tests only. See [R49 proof](#r49-catalogue-and-runtime-proof). Complete the [ordinary attachment prerequisites](#ordinary-attachment-prerequisites-for-slice-5) before slice 5, including hosted replacements for all nine legacy attachment cases. | R34, R75, R77, R80, R89, R92, R107 (the pointer), R121 (the check at a start), R133 (`orch init`), R135, R138 | `crates/orch-daemon/src/lifecycle.rs`, `crates/orch-daemon/src/discovery.rs`, `crates/orch-client/src/discovery.rs`, `crates/orch-cli/src/commands/init*`, `crates/orch-peer/src/`, `README.md`, `docs/RUNBOOK.md` | T12 to T23 | `cargo test --workspace`; `./xtask/gate.sh full`; `cargo test -p orch-cli --test project_pointer` | 23 |
 | T25 | Removal: the file backend and the 1.0 traits move to `orch-file-reference`; TRAITS-FROZEN §2 rewritten; the `crate-graph` rule | R16, R17 | `crates/orch-core/src/storage.rs`, `crates/orch-infra/src/storage/`, `crates/orch-file-reference/`, `docs/TRAITS-FROZEN.md`, `xtask/` | T24 | `cargo xtask crate-graph`; suite on both backends; the `git grep` of R16 | 24 |
-| T26 | Documentation: manual, RUNBOOK, ARCHITECTURE, README upgrade notes, CHANGELOG, `docs/storage.md`. Carry the [restore disclosure and manual recovery handoff](#restore-disposition-qualification) and the [separate archive recovery procedure](#archive-import-proof-plan). | R88, R115, R136, R138 | `docs/`, `README.md`, `CHANGELOG.md` | T24 | Fact check against the code at the candidate commit; `cargo test -p xtask`; the command that installs 1.0 beside 1.1 run as written (recorded check on a Linux host, spec R136); the README upgrade notes and the CHANGELOG state that the release was qualified on Linux only and that macOS is untested until after 2.0 (spec R88, R136) | 25 |
+| T26 | Documentation: manual, RUNBOOK, ARCHITECTURE, README upgrade notes, CHANGELOG, `docs/storage.md`. Carry the [restore disclosure and manual recovery handoff](#restore-disposition-qualification) and the [separate archive recovery procedure](#archive-import-proof-plan). After qualifying the read command, document its spelling, byte stdout and failure behavior for new and imported files. State the owner authority, path resolution, protected-directory exclusion and limits of 64 MiB per file and 256 MiB per request before deduplication in the applicable manual and upgrade guidance. | R88, R115, R136, R138 | `docs/`, `README.md`, `CHANGELOG.md` | T24 | Fact check against the code at the candidate commit; `cargo test -p xtask`; the command that installs 1.0 beside 1.1 run as written (recorded check on a Linux host, spec R136); the README upgrade notes and the CHANGELOG state that the release was qualified on Linux only and that macOS is untested until after 2.0 (spec R88, R136) | 25 |
 | T28 | [#887](https://github.com/yuxhuang/r-orch/issues/887): account for silent Codex lifecycle usage. May land before or after 1.1 | R86, R87 (local observation), OB-1 | [Scoped slices below](#t28-codex-lifecycle-usage-accounting-887) | Reviewed and landed frozen contract before code | Linux focused vectors and controls, independent code and security review, Linux check and test, and separate OB-1 proof | Pending |
 | T27 | Proof: the importer on a copy of the live project; the peer check on a second Linux host; the cold gate; the spec's Verification table; spec and plan `done` | R71, R89, R91, G1 to G6, G8 and G9 (G7 was retired on 2026-11-21) | `docs/specs/`, `docs/plans/`; records outside the repository | T25, T26 | `cargo xtask import-verify --source <copy> --record <dir>`; `./xtask/gate.sh full` on native Linux (the macOS run is withdrawn: the spec's record K); the Linux sleep/wake check of spec R42 is issue 110's and is not recorded | 26 |
 
 Docs travel with their change: each product PR adds its CHANGELOG line and the RUNBOOK entry for any new
 message; T26 writes what spans the stack.
+
+#### Ordinary attachment prerequisites for slice 5
+
+Private inactive publication support and attachment read client preparation may proceed on their
+signed inputs before central landing. Land the reviewed central spec, plan and ADR before any other
+attachment production edits and before either private change is marked Ready for review.
+Hold ordinary source work for the signed publication
+interface and independently reviewed settlement repair. Assembly waits for S3-e to land.
+Integrated slice 1 remains a prerequisite of slice 2. The ordinary attachment design decision clears
+only the attachment decision hold for slice 2. The staged migration retains file-daemon coverage
+until named joined replacements pass hosted Linux CI. Slice 2 keeps the protocol 3 codec proof and
+both directions of the two-binary skew proof.
+
+Keep the producer changes inactive. Require independent code and defensive security review and
+applicable hosted Linux proofs on the actual candidate merge before slice 5. Keep the existing
+startup and activation gates. The switch composition must prove the attachment routing it serves.
+The pinned local create cut excludes peer assignees and reserved labels. A proof on that cut cannot
+qualify another create branch.
+
+| Piece | Scope and dependency | Evidence owed |
+| --- | --- | --- |
+| Publication and settlement | Qualify the inactive storage path and its handoff first. Publish one file at a time under deletion and object exclusion, then commit task state, ordered names, registrations, references and key result in one unit. | Check write admission, exclusion lifetime and race-safe revision and name checks. Inject refusal after publication and after registration starts. Compare durable state before and after, including old title, revision, references, bytes and key result. Confirm sweep of only newly unnamed objects and keep a protected committed or deduplicated object as a control. Reconcile unknown settlement separately. |
+| Attachment read command | The inactive client can proceed independently over the existing typed read operation. Hosted joined proof needs the admitted read route and a synthetic import. | Retrieve exact bytes from a new and an imported reference with the same command. Verify empty and chunked maximum replies, stored basename addressability, scope and refusal behavior. |
+| Ordinary source admission | Require the signed publication interface and passing settlement repair reviews before admitting the ordinary route. Enforce the signed authority, replay, regular-file and protected-root requirements on the served router. Keep clipboard routing separate. | Prove both owner routes, refusals before I/O, object-bound protection under replacement, replay and mismatch without source I/O, mixed-list refusal and preserved append collisions. |
+| Clipboard naming | Use the existing session-owned clipboard producer and transfer admission. | Across daemon restart prove distinct names and exact old and new bytes, including a collision control for exclusive creation. |
+| Resource evidence | Use the inactive publication path and synthetic boundary and realistic multi-file and concurrent workloads including two simultaneous 256 MiB requests. | Record per-file and workload sizes, concurrency, resident memory, disk use, unpublished and unreferenced bytes, publication and commit duration and scoped refusal effects. Measure peak scratch use and memory at the entry and byte boundaries before switch qualification. |
+
+##### Named hosted parity vectors
+
+Names in the right column are acceptance vector IDs. Bind each to exact hosted test selectors and results before replacing any matching protocol 2 case in `crates/orch-cli/tests/task_attach.rs`.
+
+| Legacy case | Hosted vector and required witness |
+| --- | --- |
+| `an_absolute_existing_file_is_copied_and_referenced_by_the_task` | **attach-absolute-bytes**. Check the attachment name in create and show. Independently assert the name stored on the durable task and on its durable reference. Check exact binary bytes through the read command and the durable reference, and verify the source bytes are unchanged. |
+| `several_comma_separated_paths_are_all_attached_in_order` | **attach-cli-cwd-order**. Mix absolute and relative sources with whitespace and empty entries, and run the CLI away from the project root with distinguishable bytes. Check the order and bytes through the CLI. Independently check the ordered names on the durable task, match each by name to its durable reference, and assert exact bytes through each corresponding reference. An ordinary file named `.png` can contain arbitrary bytes. |
+| `a_missing_file_fails_with_exit_2_and_creates_no_task` | **attach-missing-atomic**. A valid source followed by a missing one returns exit 2 with the existing missing-file diagnostic, naming the source. Check no task or reference and no leaked publication or staging custody. |
+| `a_directory_source_fails_with_exit_2_without_saving_or_copying_anything` | **attach-directory-atomic**. A valid source followed by a directory returns exit 2 and names the refused source, with no task or reference and no leaked publication or staging custody. |
+| `duplicate_basenames_fail_with_exit_2_without_saving_or_overwriting_files` | **attach-duplicate-basename**. Keep exit 2, basename diagnostic, no task or reference, both original sources intact, and no leaked publication or staging custody. |
+| `case_variant_basenames_fail_with_exit_2_without_saving_or_copying_anything` | **attach-case-duplicate-basename**. Keep exit 2 and the duplicate diagnostic including both supplied paths. Check unchanged sources, no task or reference and no leaked publication or staging custody. |
+| `a_fifo_source_is_rejected_with_exit_2_without_waiting_for_a_writer` | **attach-fifo-no-wait**. Keep exit 2 and the source diagnostic within the five-second bound with no FIFO writer. Check no task or reference and no leaked publication or staging custody. |
+| `an_append_collision_returns_exit_2_and_preserves_cli_visible_task_and_bytes` | **attach-append-collision**. Use the admitted task append operation with a simultaneous title change. Require the existing collision diagnostic (`Attachment already exists: same.txt`) and the refusal classification equivalent to exit 2. Check unchanged CLI-visible task, durable revision and references, and original bytes. |
+| `without_attach_the_task_has_no_attachments_field` | **attach-omitted-json**. Keep the attachments field absent from CLI create JSON. |
+
+For every refusal, collect successful pre/post observations of the task, references and applicable
+object and staging custody. Fail the proof if any required inspection fails. The missing legacy
+attachment directory is insufficient evidence of no joined publication. Keep all nine legacy cases
+until all nine exact hosted selectors and successful results are recorded. Retire the legacy cases
+separately from the switch.
+
+Also require these hosted vectors.
+
+- **attach-mcp-project-root** proves the owner MCP route with relative and absolute entries,
+  ignored empty entries, the existing UTF-8 refusal, exact bytes and order. Run MCP away from the
+  selected project root.
+- **attach-owner-and-private-sources** proves served-router owner CLI and MCP success, plain
+  task-create and authorized read controls, and refusals for task-bound, worker, unauthenticated,
+  mismatched or wrong-project and read-only sessions. Include a lease-valid task with owner-like
+  attribution and check that the MCP allowlist stays narrow. Use an independent access counter or
+  equivalent witness to prove rejection before source access. For refused private or nonregular
+  objects prove zero byte reads independently. Cover direct and normalized paths, ancestor and final
+  symlinks, hard links, bind and mount aliases, magic links, ambiguous and unprovable resolution,
+  the regular and nonregular matrix, and bounded final-name and ancestor replacement. Include an
+  eligible ordinary file and an eligible symlink as positive controls.
+- **attach-key-replay** proves both a recorded result and a committed outcome without a retained
+  body before source access. Exercise each outcome after source removal and below the disk floor.
+  Prove changed-body refusal after removal and concurrent delivery in the same replay domain.
+  Observe handoff and repeated preflight, final transaction checks and one durable outcome.
+  Independently assert zero source I/O and zero new publications for each replay outcome and for
+  mismatch. Observe final settlement separately from preflight.
+- **attach-size-and-rollback** proves empty files, 64 MiB per file and 256 MiB per request inclusive.
+  Accept four 64 MiB files. Refuse one extra byte in a fifth file even when the first four share
+  content under distinct names. Test each limit at opening and during reads, including growth
+  across each boundary by one byte. Count bytes before deduplication. Assert both limits in each
+  size error and independent evidence of atomic refusal. Prove bounded concurrent publication. Cover cancellation and disk-floor admission, later-file and
+  registration failure, atomic refusal and eventual sweep. Include an independent committed or
+  deduplicated object control, and an append collision against a durable reference absent from the
+  task projection.
+- **attach-read-new-and-imported** proves the same command retrieves exact bytes including empty
+  and chunked maximum results, project and principal isolation, valid single-name addressability for
+  new and supported imported names, and absent, invalid-name and damaged-object refusals. Inspect
+  charge and integrity handling and prove reads work without legacy file fallback.
+- **attach-clipboard-restart** proves successful settlement and no fallback for invalid, wrong-purpose,
+  foreign, absent, consumed and applicable expiry cases. Include a lookup miss inside the reserved
+  namespace, aliases into protected staging and transfer roots, mixed and ambiguous lists, and an
+  ordinary file with a PNG suffix and arbitrary bytes. Across restart prove distinct names and
+  preserved original and new bytes.
+
+Hosted joined fixtures use only invented temporary projects, private homes, data directories and
+sockets, and a fake agent program. First joined execution is in authorized hosted CI and recorded as
+“not run locally.” Stop for a separate decision if implementation needs a new operation, wire
+shape, schema, migration, upload path or permission.
 
 ### T28: Codex lifecycle usage accounting (#887)
 
