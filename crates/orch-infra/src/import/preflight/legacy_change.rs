@@ -1,5 +1,4 @@
-//! The read-only comparison of R121: has the 1.0 state changed since a finished import
-//! recorded it? Nothing calls it yet; the start check and `orch db status` do not use it.
+//! Confined, read-only observations of the recorded 1.0 files for R121.
 //!
 //! It compares the recorded facts and no others. A file that is gone is no difference,
 //! and a legacy file with no recorded fact is not looked at. Files are found by the same
@@ -8,11 +7,12 @@
 
 use super::source::{Kind, contains_bounded, kind};
 use super::{ENTRY_LIMIT, hash_bounded};
-use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
+use crate::data_dir::confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess};
 use crate::import::completion::{LEGACY_PATHS, LegacyFile};
 use crate::import::document::Limits;
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Seek};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 /// Why the comparison has no answer. A caller must not read any of these as "unchanged".
@@ -53,19 +53,9 @@ fn compare(
             return Err(LegacyChangeError::Manifest);
         }
     }
-    let root = ConfinedDir::open(project).map_err(|source| LegacyChangeError::Source {
-        path: "project directory",
-        source,
-    })?;
-    let orch = match kind(&root, OsStr::new(".orchestry")) {
-        Ok(found) => directory(&root, ".orchestry", found)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(LegacyChangeError::Source {
-                path: ".orchestry",
-                source: error.into(),
-            });
-        }
+    let (_root, orch) = open_project(project)?;
+    let Some(orch) = orch else {
+        return Ok(Vec::new());
     };
     let mut changed = Vec::new();
     for path in LEGACY_PATHS {
@@ -79,6 +69,24 @@ fn compare(
     Ok(changed)
 }
 
+fn open_project(project: &Path) -> Result<(ConfinedDir, Option<ConfinedDir>), LegacyChangeError> {
+    let root = ConfinedDir::open(project).map_err(|source| LegacyChangeError::Source {
+        path: "project directory",
+        source,
+    })?;
+    let orch = match kind(&root, OsStr::new(".orchestry")) {
+        Ok(found) => Some(directory(&root, ".orchestry", found)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(LegacyChangeError::Source {
+                path: ".orchestry",
+                source: error.into(),
+            });
+        }
+    };
+    Ok((root, orch))
+}
+
 /// Whether the file at `path` is there and is not what `fact` recorded.
 fn differs(
     orch: &ConfinedDir,
@@ -87,30 +95,415 @@ fn differs(
     entry_limit: u64,
 ) -> Result<bool, LegacyChangeError> {
     let failed = |source| LegacyChangeError::Source { path, source };
+    let changed = with_file(orch, path, entry_limit, |_, _, file| {
+        if file.metadata().map_err(|error| failed(error.into()))?.len() != fact.size {
+            return Ok(true);
+        }
+        let hash = hash_bounded(file, Limits::JSON.bytes).map_err(|error| failed(error.into()))?;
+        Ok(hash != fact.sha256)
+    })?;
+    Ok(changed.unwrap_or(false))
+}
+
+fn with_file<T>(
+    orch: &ConfinedDir,
+    path: &'static str,
+    entry_limit: u64,
+    read: impl FnOnce(&ConfinedDir, &OsStr, std::fs::File) -> Result<T, LegacyChangeError>,
+) -> Result<Option<T>, LegacyChangeError> {
+    let failed = |source| LegacyChangeError::Source { path, source };
     let subdirectory;
     let (dir, name) = match path.split_once('/') {
         None => (orch, path),
         Some((parent, name)) => {
             let Some(found) = listed(orch, parent, parent, entry_limit)? else {
-                return Ok(false);
+                return Ok(None);
             };
             subdirectory = directory(orch, parent, found)?;
             (&subdirectory, name)
         }
     };
     let Some(found) = listed(dir, name, path, entry_limit)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    // Asked before the open, so that a special file is never opened (R103).
+    // Refuse special entries before trying to open them (R103).
     if let Some(why) = found.why_not_file() {
         return Err(LegacyChangeError::Refused { path, why });
     }
     let file = dir.open_file(name, FileAccess::Untrusted).map_err(failed)?;
-    if file.metadata().map_err(|e| failed(e.into()))?.len() != fact.size {
-        return Ok(true);
+    read(dir, OsStr::new(name), file).map(Some)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct LegacyObservation {
+    root: EntryIdentity,
+    orch: Option<EntryIdentity>,
+    files: Vec<Option<ObservedFile>>,
+}
+
+impl LegacyObservation {
+    /// Retain the last recorded fact for an absent file. If it reappears,
+    /// the next ordinary start still checks it.
+    pub(crate) fn baseline(&self, recorded: &[LegacyFile]) -> Vec<LegacyFile> {
+        self.files
+            .iter()
+            .zip(recorded)
+            .map(|(current, old)| current.as_ref().map_or(old, |file| &file.fact).clone())
+            .collect()
     }
-    let hash = hash_bounded(file, Limits::JSON.bytes).map_err(|e| failed(e.into()))?;
-    Ok(hash != fact.sha256)
+}
+
+#[derive(PartialEq, Eq)]
+struct ObservedFile {
+    directory: EntryIdentity,
+    stamp: FileStamp,
+    fact: LegacyFile,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    links: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<std::fs::Metadata> for FileStamp {
+    fn from(metadata: std::fs::Metadata) -> Self {
+        Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+            links: metadata.nlink(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        }
+    }
+}
+
+#[cfg(test)]
+type ObserveEntryHook = Box<dyn FnMut(&'static str)>;
+
+#[cfg(test)]
+thread_local! {
+    static OBSERVE_ENTRY_HOOK: std::cell::RefCell<Option<ObserveEntryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_observe_entry_hook(hook: Option<ObserveEntryHook>) {
+    OBSERVE_ENTRY_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
+enum HeldEntry {
+    MissingOrch,
+    AbsentDir {
+        parent: &'static str,
+    },
+    AbsentFile {
+        path: &'static str,
+        parent: Option<(&'static str, ConfinedDir)>,
+        name: &'static str,
+    },
+    Present {
+        path: &'static str,
+        parent: Option<(&'static str, ConfinedDir)>,
+        name: &'static str,
+        file: std::fs::File,
+        observed: ObservedFile,
+    },
+}
+
+/// Observe only the already-validated manifest's fixed names. Presence is
+/// retained separately from the facts so appearing or disappearing between
+/// the two observations is drift even if the effective baseline is identical.
+///
+/// Bounded descriptors for `.orchestry`, opened subdirectories and all present
+/// recorded files (at most [`LEGACY_PATHS`] entries) are retained across the
+/// scan and revalidated together in an end-of-walk pass before returning.
+/// Resampling alone cannot make a filesystem scan atomic with a subsequent
+/// SQLite `COMMIT` against an unrelated concurrent writer; cooperative
+/// exclusion of 1.0/1.1 daemons through settlement belongs to the startup
+/// caller's lock custody.
+pub(crate) fn observe_legacy_files(
+    project: &Path,
+    recorded: &[LegacyFile],
+) -> Result<LegacyObservation, LegacyChangeError> {
+    observe_legacy_files_with(
+        project,
+        recorded,
+        #[cfg(test)]
+        |path| {
+            OBSERVE_ENTRY_HOOK.with(|slot| {
+                if let Some(hook) = slot.borrow_mut().as_mut() {
+                    hook(path);
+                }
+            });
+        },
+    )
+}
+
+fn observe_legacy_files_with(
+    project: &Path,
+    recorded: &[LegacyFile],
+    #[cfg(test)] mut after_entry: impl FnMut(&'static str),
+) -> Result<LegacyObservation, LegacyChangeError> {
+    for (index, fact) in recorded.iter().enumerate() {
+        if fact.validate().is_err() || recorded[..index].iter().any(|f| f.path == fact.path) {
+            return Err(LegacyChangeError::Manifest);
+        }
+    }
+    let (root, orch) = open_project(project)?;
+    let root_id = root
+        .identity()
+        .map_err(|source| LegacyChangeError::Source {
+            path: "project directory",
+            source,
+        })?;
+    let orch_id = orch
+        .as_ref()
+        .map(ConfinedDir::identity)
+        .transpose()
+        .map_err(|source| LegacyChangeError::Source {
+            path: ".orchestry",
+            source,
+        })?;
+    let mut held = Vec::with_capacity(recorded.len());
+    for fact in recorded {
+        let path = LEGACY_PATHS
+            .into_iter()
+            .find(|path| *path == fact.path)
+            .ok_or(LegacyChangeError::Manifest)?;
+        let entry = match &orch {
+            None => HeldEntry::MissingOrch,
+            Some(orch) => observe_entry(orch, path, ENTRY_LIMIT)?,
+        };
+        held.push(entry);
+        #[cfg(test)]
+        after_entry(path);
+    }
+
+    // End-of-walk revalidation while every opened descriptor is still held.
+    let current_root = ConfinedDir::open(project).map_err(|source| LegacyChangeError::Source {
+        path: "project directory",
+        source,
+    })?;
+    if current_root
+        .identity()
+        .map_err(|source| LegacyChangeError::Source {
+            path: "project directory",
+            source,
+        })?
+        != root_id
+    {
+        return Err(LegacyChangeError::Refused {
+            path: "project directory",
+            why: "changed while reading",
+        });
+    }
+    match &orch {
+        Some(orch) => root
+            .check_held_dir(OsStr::new(".orchestry"), orch)
+            .map_err(|source| LegacyChangeError::Source {
+                path: ".orchestry",
+                source,
+            })?,
+        None => ensure_absent_kind(&root, ".orchestry", ".orchestry")?,
+    }
+    for entry in &held {
+        match entry {
+            HeldEntry::MissingOrch => {}
+            HeldEntry::AbsentDir { parent } => {
+                if let Some(orch) = &orch {
+                    ensure_absent(orch, parent, parent, ENTRY_LIMIT)?;
+                }
+            }
+            HeldEntry::AbsentFile { path, parent, name } => {
+                if let Some(orch) = &orch {
+                    match parent {
+                        Some((parent_name, subdir)) => {
+                            orch.check_held_dir(OsStr::new(parent_name), subdir)
+                                .map_err(|source| LegacyChangeError::Source { path, source })?;
+                            ensure_absent(subdir, name, path, ENTRY_LIMIT)?;
+                        }
+                        None => ensure_absent(orch, name, path, ENTRY_LIMIT)?,
+                    }
+                }
+            }
+            HeldEntry::Present {
+                path,
+                parent,
+                name,
+                file,
+                observed,
+            } => {
+                if let Some(orch) = &orch {
+                    let failed = |source| LegacyChangeError::Source { path, source };
+                    let dir = match parent {
+                        Some((parent_name, subdir)) => {
+                            orch.check_held_dir(OsStr::new(parent_name), subdir)
+                                .map_err(failed)?;
+                            subdir
+                        }
+                        None => orch,
+                    };
+                    dir.check_held_entry(OsStr::new(name), file)
+                        .map_err(failed)?;
+                    if file_stamp(file, path)? != observed.stamp {
+                        return Err(LegacyChangeError::Refused {
+                            path,
+                            why: "changed while reading",
+                        });
+                    }
+                    let mut handle = file;
+                    handle
+                        .seek(io::SeekFrom::Start(0))
+                        .map_err(|error| failed(error.into()))?;
+                    let sha256 = hash_bounded(handle, Limits::JSON.bytes)
+                        .map_err(|error| failed(error.into()))?;
+                    if sha256 != observed.fact.sha256 {
+                        return Err(LegacyChangeError::Refused {
+                            path,
+                            why: "changed while reading",
+                        });
+                    }
+                    dir.check_held_entry(OsStr::new(name), file)
+                        .map_err(failed)?;
+                    if file_stamp(file, path)? != observed.stamp {
+                        return Err(LegacyChangeError::Refused {
+                            path,
+                            why: "changed while reading",
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(orch) = &orch {
+        root.check_held_dir(OsStr::new(".orchestry"), orch)
+            .map_err(|source| LegacyChangeError::Source {
+                path: ".orchestry",
+                source,
+            })?;
+    }
+    let files = held
+        .into_iter()
+        .map(|entry| match entry {
+            HeldEntry::Present { observed, .. } => Some(observed),
+            HeldEntry::MissingOrch | HeldEntry::AbsentDir { .. } | HeldEntry::AbsentFile { .. } => {
+                None
+            }
+        })
+        .collect();
+    Ok(LegacyObservation {
+        root: root_id,
+        orch: orch_id,
+        files,
+    })
+}
+
+fn file_stamp(file: &std::fs::File, path: &'static str) -> Result<FileStamp, LegacyChangeError> {
+    file.metadata()
+        .map(FileStamp::from)
+        .map_err(|error| LegacyChangeError::Source {
+            path,
+            source: error.into(),
+        })
+}
+
+fn observe_entry(
+    orch: &ConfinedDir,
+    path: &'static str,
+    entry_limit: u64,
+) -> Result<HeldEntry, LegacyChangeError> {
+    let failed = |source| LegacyChangeError::Source { path, source };
+    let (parent, name) = match path.split_once('/') {
+        None => (None, path),
+        Some((parent_name, name)) => {
+            let Some(found) = listed(orch, parent_name, parent_name, entry_limit)? else {
+                return Ok(HeldEntry::AbsentDir {
+                    parent: parent_name,
+                });
+            };
+            let subdir = directory(orch, parent_name, found)?;
+            (Some((parent_name, subdir)), name)
+        }
+    };
+    let dir = parent.as_ref().map_or(orch, |(_, subdir)| subdir);
+    let Some(found) = listed(dir, name, path, entry_limit)? else {
+        return Ok(HeldEntry::AbsentFile { path, parent, name });
+    };
+    if let Some(why) = found.why_not_file() {
+        return Err(LegacyChangeError::Refused { path, why });
+    }
+    let file = dir.open_file(name, FileAccess::Untrusted).map_err(failed)?;
+    let before = file_stamp(&file, path)?;
+    let sha256 = hash_bounded(&file, Limits::JSON.bytes).map_err(|error| failed(error.into()))?;
+    dir.check_held_entry(OsStr::new(name), &file)
+        .map_err(failed)?;
+    if before != file_stamp(&file, path)? {
+        return Err(LegacyChangeError::Refused {
+            path,
+            why: "changed while reading",
+        });
+    }
+    if let Some((parent_name, subdir)) = &parent {
+        orch.check_held_dir(OsStr::new(parent_name), subdir)
+            .map_err(failed)?;
+    }
+    let directory = dir.identity().map_err(failed)?;
+    Ok(HeldEntry::Present {
+        path,
+        parent,
+        name,
+        file,
+        observed: ObservedFile {
+            directory,
+            fact: LegacyFile {
+                path: path.into(),
+                size: before.size,
+                sha256,
+            },
+            stamp: before,
+        },
+    })
+}
+
+fn ensure_absent(
+    dir: &ConfinedDir,
+    name: &'static str,
+    path: &'static str,
+    entry_limit: u64,
+) -> Result<(), LegacyChangeError> {
+    if listed(dir, name, path, entry_limit)?.is_some() {
+        return Err(LegacyChangeError::Refused {
+            path,
+            why: "changed while reading",
+        });
+    }
+    ensure_absent_kind(dir, name, path)
+}
+
+fn ensure_absent_kind(
+    dir: &ConfinedDir,
+    name: &'static str,
+    path: &'static str,
+) -> Result<(), LegacyChangeError> {
+    match kind(dir, OsStr::new(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(LegacyChangeError::Refused {
+            path,
+            why: "changed while reading",
+        }),
+        Err(error) => Err(LegacyChangeError::Source {
+            path,
+            source: error.into(),
+        }),
+    }
 }
 
 /// Opens the directory `name`, of kind `found`, without following a link.
@@ -488,5 +881,113 @@ mod tests {
             ["state.json"]
         );
         assert_eq!(snapshot(root.path()), before);
+    }
+
+    #[test]
+    fn end_of_walk_revalidation_catches_mid_walk_edit_rename_and_hard_link() {
+        let (root, facts) = project();
+        let first = facts[0].path.as_str();
+        let result = observe_legacy_files_with(root.path(), &facts, |path| {
+            if path == first {
+                rewrite_same_size(root.path(), first);
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(LegacyChangeError::Refused {
+                path,
+                why: "changed while reading",
+            }) if path == first
+        ));
+
+        // Atomic rename replacement with identical bytes changes the inode.
+        let (root, facts) = project();
+        let first = facts[0].path.as_str();
+        let result = observe_legacy_files_with(root.path(), &facts, |path| {
+            if path == first {
+                let target = file(root.path(), first);
+                let bytes = fs::read(&target).expect("read original bytes");
+                let replacement = root.path().join("replacement");
+                fs::write(&replacement, bytes).expect("write replacement");
+                fs::rename(&replacement, &target).expect("swap entry by rename");
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(LegacyChangeError::Source { path, .. }) if path == first
+        ));
+
+        // Adding a hard link after the initial open changes nlink.
+        let (root, facts) = project();
+        let first = facts[0].path.as_str();
+        let result = observe_legacy_files_with(root.path(), &facts, |path| {
+            if path == first {
+                let alias = root.path().join("extra-link");
+                fs::hard_link(file(root.path(), first), &alias).expect("add hard link");
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(LegacyChangeError::Refused {
+                path,
+                why: "changed while reading",
+            }) if path == first
+        ));
+    }
+
+    #[test]
+    fn end_of_walk_revalidation_catches_mid_walk_appearance_of_absent_entries() {
+        // Absent file appears while a later file is scanned.
+        let (root, facts) = project();
+        let first = facts[0].path.as_str();
+        fs::remove_file(file(root.path(), first)).expect("remove earlier file");
+        let result = observe_legacy_files_with(root.path(), &facts, |path| {
+            if path == first {
+                fs::write(file(root.path(), first), b"late").expect("create earlier file");
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(LegacyChangeError::Refused {
+                path,
+                why: "changed while reading",
+            }) if path == first
+        ));
+
+        // Absent subdirectory appears while a later file is scanned.
+        let (root, facts) = project();
+        let first = facts[0].path.as_str();
+        let subdir = first.split_once('/').expect("subdir entry").0;
+        fs::remove_dir_all(root.path().join(".orchestry").join(subdir)).expect("remove subdir");
+        let result = observe_legacy_files_with(root.path(), &facts, |path| {
+            if path == first {
+                fs::create_dir(root.path().join(".orchestry").join(subdir))
+                    .expect("recreate subdir");
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(LegacyChangeError::Refused {
+                path,
+                why: "changed while reading",
+            }) if path == subdir
+        ));
+
+        // Absent `.orchestry` directory appears mid-walk.
+        let (root, facts) = project();
+        let first = facts[0].path.as_str();
+        fs::remove_dir_all(root.path().join(".orchestry")).expect("remove legacy dir");
+        let result = observe_legacy_files_with(root.path(), &facts, |path| {
+            if path == first {
+                fs::create_dir(root.path().join(".orchestry")).expect("create legacy dir");
+            }
+        });
+        assert!(matches!(
+            result,
+            Err(LegacyChangeError::Refused {
+                path: ".orchestry",
+                why: "changed while reading",
+            })
+        ));
     }
 }
