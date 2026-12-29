@@ -625,6 +625,74 @@ async fn a_multipart_read_refuses_a_duplicate_part_field_after_a_valid_prefix() 
 }
 
 #[tokio::test]
+async fn a_zero_part_read_refuses_orphaned_malformed_and_positional_summaries() {
+    let digest = crate::call::hex_sha256(b"[1]");
+    let cases = [
+        format!(
+            r#"{{"id":1,"commit_seq":42,"ok":{{"streamed":true,"encoding":"json_utf8","bytes":3,"sha256":"{digest}"}}}}"#
+        ),
+        format!(
+            r#"{{"id":1,"commit_seq":42,"ok":{{"streamed":false,"encoding":"json_utf8","bytes":3,"sha256":"{digest}"}}}}"#
+        ),
+        format!(
+            r#"{{"id":1,"commit_seq":42,"ok":{{"streamed":true,"encoding":"bogus","bytes":3,"sha256":"{digest}"}}}}"#
+        ),
+        r#"{"id":1,"commit_seq":42,"ok":{"streamed":true}}"#.to_owned(),
+        format!(
+            r#"{{"id":1,"commit_seq":42,"ok":{{"streamed":true,"encoding":"json_utf8","bytes":3,"sha256":"{digest}","extra":1}}}}"#
+        ),
+        r#"{"id":1,"commit_seq":42,"ok":{"\u0073treamed":true}}"#.to_owned(),
+        r#"{"id":1,"commit_seq":42,"ok":{"streamed":false,"streamed":true}}"#.to_owned(),
+        format!(r#"{{"id":1,"commit_seq":42,"ok":[true,"json_utf8",3,"{digest}"]}}"#),
+        format!(r#"{{"id":1,"commit_seq":42,"ok":[false,"json_utf8",3,"{digest}"]}}"#),
+        r#"{"id":1,"commit_seq":42,"ok":[true,"json_utf8"]}"#.to_owned(),
+        format!(r#"{{"id":1,"commit_seq":42,"ok":[true,"bogus",3,"{digest}"]}}"#),
+    ];
+
+    let harness = Harness::new();
+    for case in cases {
+        let line = format!("{case}\n");
+        let frame =
+            RequestFrame3::parse(r#"{"id":1,"req":{"op":"task.get","args":{"id":"tsk_fixture"}}}"#)
+                .expect("parse task.get frame");
+        let (wire, sent) = peer(Reply::Multipart(line.into_bytes()));
+        let err = harness
+            .invoke(frame, &mut VecDeque::from([wire]))
+            .await
+            .expect_err(&format!("zero-part summary must be refused: {case}"));
+        assert_unknown(err);
+        assert!(sent.await.expect("peer task finishes").is_some());
+    }
+}
+
+#[tokio::test]
+async fn a_zero_part_read_preserves_ordinary_inline_arrays_and_nested_streamed_keys() {
+    let harness = Harness::new();
+    for (req_json, ok_json) in [
+        (r#"{"id":1,"req":{"op":"task.list","args":{}}}"#, r#"[]"#),
+        (
+            r#"{"id":1,"req":{"op":"task.list","args":{}}}"#,
+            r#"[{"id":"tsk_1"}]"#,
+        ),
+        (r#"{"id":1,"req":{"op":"task.list","args":{}}}"#, r#"[1]"#),
+        (
+            r#"{"id":1,"req":{"op":"config.get","args":{"key":"custom"}}}"#,
+            r#"{"key":"custom","value":{"streamed":true}}"#,
+        ),
+    ] {
+        let line = format!(r#"{{"id":1,"commit_seq":42,"ok":{ok_json}}}"#) + "\n";
+        let frame = RequestFrame3::parse(req_json).expect("parse read request");
+        let (wire, sent) = peer(Reply::Multipart(line.into_bytes()));
+        let ok = harness
+            .invoke(frame, &mut VecDeque::from([wire]))
+            .await
+            .expect("ordinary inline read reply must succeed");
+        assert_eq!(ok.ok.get(), ok_json);
+        assert!(sent.await.expect("peer task finishes").is_some());
+    }
+}
+
+#[tokio::test]
 async fn resends_exact_frame_once_and_returns_the_replay() {
     let harness = Harness::new();
     let mut previous_key = None;

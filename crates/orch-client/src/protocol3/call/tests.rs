@@ -1281,9 +1281,15 @@ async fn cancel_sends_v3_request_cancel_handles_both_orders_and_frees_lane() {
         if terminal_is_err {
             let error = cancelled.expect_err("expected terminal error");
             assert!(
-                matches!(&error, ClientError::Remote(err) if err.code == ErrorCode::Conflict),
+                matches!(
+                    &error,
+                    CancelError::OriginalRemote(err)
+                        if err.code == ErrorCode::Conflict
+                            && err.execution == Execution::NotExecuted
+                ),
                 "{error:?}"
             );
+            assert_eq!(error.exit_code(), 1);
             assert_eq!(client.last_commit_seq(), None);
         } else {
             let ok = cancelled.expect("expected terminal ok");
@@ -1301,7 +1307,7 @@ async fn cancel_sends_v3_request_cancel_handles_both_orders_and_frees_lane() {
 }
 
 #[tokio::test]
-async fn refused_cancel_returns_refusal_and_keeps_lane_poisoned() {
+async fn refused_cancel_returns_distinct_refusal_and_keeps_lane_poisoned() {
     let (_dir, mut client, task) = session(|mut read, mut write| async move {
         let _follow = recv_v3(&mut read).await;
         let cancel = recv_v3(&mut read).await;
@@ -1334,7 +1340,14 @@ async fn refused_cancel_returns_refusal_and_keeps_lane_poisoned() {
         .expect("begin logs.follow");
     let error = logs.cancel().await.expect_err("cancel refusal");
     assert!(
-        matches!(&error, ClientError::Remote(err) if err.code == ErrorCode::Overloaded),
+        matches!(
+            &error,
+            CancelError::CancelRefused {
+                refusal,
+                original: OriginalOutcome::Unknown,
+            } if refusal.code == ErrorCode::Overloaded
+                && refusal.execution == Execution::NotExecuted
+        ),
         "{error:?}"
     );
     assert_eq!(error.exit_code(), 7);
@@ -1345,17 +1358,20 @@ async fn refused_cancel_returns_refusal_and_keeps_lane_poisoned() {
 
 #[tokio::test]
 async fn protocol_violation_during_cancel_keeps_lane_poisoned() {
+    #[derive(Clone, Copy)]
     enum CancelFault {
         PartAfterOriginalTerminal,
         NonNullCancelAck,
         ReplayedCancelAck,
         DuplicateCancelAck,
+        CancelRefusalAfterCancelAck,
     }
     for fault in [
         CancelFault::PartAfterOriginalTerminal,
         CancelFault::NonNullCancelAck,
         CancelFault::ReplayedCancelAck,
         CancelFault::DuplicateCancelAck,
+        CancelFault::CancelRefusalAfterCancelAck,
     ] {
         let (_dir, mut client, task) = session(move |mut read, mut write| async move {
             let follow = recv_v3(&mut read).await;
@@ -1379,6 +1395,21 @@ async fn protocol_violation_during_cancel_keeps_lane_poisoned() {
                     send(&mut write, &ok_applied(cancel.id, &Value::Null, 1)).await;
                     send(&mut write, &ok_applied(cancel.id, &Value::Null, 1)).await;
                 }
+                CancelFault::CancelRefusalAfterCancelAck => {
+                    send(&mut write, &ok_applied(cancel.id, &Value::Null, 1)).await;
+                    send(
+                        &mut write,
+                        &ErrFrame3 {
+                            id: cancel.id,
+                            err: ErrorBody::new(
+                                ErrorCode::Overloaded,
+                                "duplicate terminal for cancel",
+                                Execution::NotExecuted,
+                            ),
+                        },
+                    )
+                    .await;
+                }
             }
             assert!(
                 read.read_line(MAX_FRAME_BYTES)
@@ -1400,7 +1431,20 @@ async fn protocol_violation_during_cancel_keeps_lane_poisoned() {
             .await
             .expect("begin logs.follow");
         let error = logs.cancel().await.expect_err("cancel fault must fail");
-        assert_unknown(&error);
+        match &error {
+            CancelError::Client { error, original } => {
+                assert_unknown(error);
+                if matches!(fault, CancelFault::PartAfterOriginalTerminal) {
+                    assert!(
+                        matches!(original, OriginalOutcome::Ok(ok) if ok.commit_seq == 1),
+                        "expected retained original ok, got {original:?}"
+                    );
+                } else {
+                    assert!(original.is_unknown(), "expected unknown, got {original:?}");
+                }
+            }
+            other => panic!("expected CancelError::Client, got {other:?}"),
+        }
         assert_lane_poisoned(&mut client).await;
         drop(client);
         task.await.expect("server task finishes cleanly");
@@ -1434,7 +1478,13 @@ async fn cancel_timeout_poisons_lane_at_stop_completion_deadline() {
         .expect("begin logs.follow");
     let started = tokio::time::Instant::now();
     let error = logs.cancel().await.expect_err("cancel must time out");
-    assert_unknown(&error);
+    match &error {
+        CancelError::Client { error, original } => {
+            assert_unknown(error);
+            assert!(original.is_unknown());
+        }
+        other => panic!("expected CancelError::Client timeout, got {other:?}"),
+    }
     assert_eq!(started.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
     assert_lane_poisoned(&mut client).await;
     drop(client);
@@ -1556,6 +1606,7 @@ async fn stalled_request_write_times_out_and_poisons_lane_without_resend() {
 // -- Send bounds and absent socket -------------------------------------------
 
 fn assert_send<T: Send>(_: &T) {}
+fn assert_send_type<T: Send>() {}
 
 fn assert_call_futures_are_send(session: &mut Session) {
     assert_send(&session.begin(task_get("tsk_1")));
@@ -1571,6 +1622,8 @@ fn assert_call_futures_are_send(session: &mut Session) {
         assert_send(&call.cancel());
         Ok::<(), ClientError>(())
     });
+    assert_send_type::<CancelError>();
+    assert_send_type::<OriginalOutcome>();
 }
 
 #[test]
@@ -1599,6 +1652,8 @@ fn public_session_and_call_futures_are_send() {
 #[tokio::test]
 async fn connect_against_absent_socket_reports_connection_failure() {
     let (_dir, project) = fixture_project();
+    std::fs::write(project.root.join(".orch-project"), "proj_fixture\n")
+        .expect("write pointer file");
     let config = ClientConfig {
         cwd: project.root.clone(),
         project_root: Some(project.root.clone()),
@@ -1612,7 +1667,16 @@ async fn connect_against_absent_socket_reports_connection_failure() {
         .await
         .err()
         .expect("absent socket must fail");
-    assert!(matches!(error, ClientError::Connection(_)), "{error:?}");
+    assert!(
+        matches!(
+            error,
+            ClientError::Connection(NoDaemon::NoDaemon {
+                detail: NoDaemonDetail::NoSocket,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
     assert_eq!(error.exit_code(), 7);
 }
 
@@ -1657,4 +1721,681 @@ async fn unary_invoke_shares_object_validation_and_rejects_positional_array_err(
     .expect_err("positional array err must be rejected");
     assert_unknown(&error);
     server.await.expect("server task finishes cleanly");
+}
+
+// -- SR-1: retained handle cannot reopen a permanently failed lane -----------
+
+#[tokio::test]
+async fn retained_call_cannot_reopen_lane_or_write_cancel_after_receive_or_validation_failure() {
+    #[derive(Clone, Copy)]
+    enum Fault {
+        MalformedFrame,
+        MisaddressedOk,
+        BadReadChunk,
+        BadEventPart,
+        BadTerminalDigest,
+        OrphanedSummary,
+    }
+
+    for use_finish in [false, true] {
+        for fault in [
+            Fault::MalformedFrame,
+            Fault::MisaddressedOk,
+            Fault::BadReadChunk,
+            Fault::BadEventPart,
+            Fault::BadTerminalDigest,
+            Fault::OrphanedSummary,
+        ] {
+            let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+                let req = recv_v3(&mut read).await;
+                let id = req.id;
+                match fault {
+                    Fault::MalformedFrame => {
+                        write
+                            .write_all(b"{\"id\":1,\"ok\":null,\"commit_seq\":1,\"extra\":true}\n")
+                            .await
+                            .expect("write malformed frame");
+                        write.flush().await.expect("flush malformed frame");
+                    }
+                    Fault::MisaddressedOk => {
+                        send_line(&mut write, &json!({"id": 99, "ok": null, "commit_seq": 1}))
+                            .await;
+                    }
+                    Fault::BadReadChunk => {
+                        send_line(&mut write, &chunk_part(id, 1, b"{}")).await;
+                    }
+                    Fault::BadEventPart => {
+                        send_line(
+                            &mut write,
+                            &json!({"id": id.0.get(), "part": {"n": 0, "kind": "event", "data": "not-an-object"}}),
+                        )
+                        .await;
+                    }
+                    Fault::BadTerminalDigest => {
+                        let raw = br#"{"id":"tsk_1"}"#;
+                        send_line(&mut write, &chunk_part(id, 0, raw)).await;
+                        send_line(
+                            &mut write,
+                            &json!({
+                                "id": id.0.get(),
+                                "commit_seq": 4,
+                                "ok": {
+                                    "streamed": true,
+                                    "encoding": "json_utf8",
+                                    "bytes": raw.len(),
+                                    "sha256": hex_sha256(b"wrong"),
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    Fault::OrphanedSummary => {
+                        send_line(&mut write, &streamed_summary(id, b"{}", 4)).await;
+                    }
+                }
+                // Trailing valid correlated terminal that a retained Call must
+                // NEVER read to reopen the poisoned lane.
+                send(&mut write, &ok_applied(id, &json!({"id": "tsk_1"}), 77)).await;
+                assert!(
+                    read.read_line(MAX_FRAME_BYTES)
+                        .await
+                        .expect("wait for eof")
+                        .is_none(),
+                    "retained failed call must write neither cancel nor follow-up requests"
+                );
+            })
+            .await;
+
+            let req = if matches!(fault, Fault::BadEventPart) {
+                CallRequest::new(Request::LogsFollow(args::LogsFollowArgs {
+                    run_id: None,
+                    task_id: None,
+                    agent_id: None,
+                }))
+            } else {
+                task_get("tsk_1")
+            };
+            let mut call = client.begin(req).await.expect("begin call");
+            let first_err = call.next().await.expect_err("initial receive must fail");
+            assert_unknown(&first_err);
+
+            // Retained handle: another next() must fail closed without reading
+            // the trailing correlated terminal.
+            let second_err = call
+                .next()
+                .await
+                .expect_err("retained call.next must stay failed");
+            assert_unknown(&second_err);
+
+            if use_finish {
+                let finish_err = call
+                    .finish()
+                    .await
+                    .expect_err("retained call.finish must stay failed");
+                assert_unknown(&finish_err);
+            } else {
+                let cancel_err = call
+                    .cancel()
+                    .await
+                    .expect_err("retained call.cancel must fail without writing");
+                match &cancel_err {
+                    CancelError::Client { error, original } => {
+                        assert_unknown(error);
+                        assert!(original.is_unknown());
+                    }
+                    other => panic!("expected CancelError::Client, got {other:?}"),
+                }
+            }
+
+            assert_eq!(
+                client.last_commit_seq(),
+                None,
+                "trailing terminal must never have been consumed"
+            );
+            assert_lane_poisoned(&mut client).await;
+            drop(client);
+            task.await.expect("server task finishes cleanly");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_call_cannot_reopen_lane_or_write_cancel_after_interrupted_next_poll() {
+    for use_finish in [false, true] {
+        let (_dir, mut client, task) = session(|mut read, mut write| async move {
+            let req = recv_v3(&mut read).await;
+            // Send a partial line prefix without LF so FrameReader::read_line
+            // consumes bytes into its local buffer before the outer timeout
+            // cancels Call::next.
+            write
+                .write_all(b"{\"id\":1,\"ok\":")
+                .await
+                .expect("write line prefix");
+            write.flush().await.expect("flush line prefix");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // Finish the truncated line and follow with a fresh valid terminal.
+            write
+                .write_all(b"{},\"commit_seq\":7}\n")
+                .await
+                .expect("write line suffix");
+            send(&mut write, &ok_applied(req.id, &json!({"id": "tsk_1"}), 8)).await;
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for eof")
+                    .is_none(),
+                "interrupted lane must never write cancel or follow-up requests"
+            );
+        })
+        .await;
+
+        let mut call = client.begin(task_get("tsk_1")).await.expect("begin read");
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), call.next()).await;
+        assert!(timed_out.is_err(), "outer timeout cancels Call::next");
+
+        // Let the peer complete its line and send a valid terminal.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let retry_err = call
+            .next()
+            .await
+            .expect_err("retained call.next after interrupted poll must fail");
+        assert_unknown(&retry_err);
+
+        if use_finish {
+            let finish_err = call
+                .finish()
+                .await
+                .expect_err("retained call.finish after interrupted poll must fail");
+            assert_unknown(&finish_err);
+        } else {
+            let cancel_err = call
+                .cancel()
+                .await
+                .expect_err("retained call.cancel after interrupted poll must not write");
+            match &cancel_err {
+                CancelError::Client { error, original } => {
+                    assert_unknown(error);
+                    assert!(original.is_unknown());
+                }
+                other => panic!("expected CancelError::Client, got {other:?}"),
+            }
+        }
+
+        assert_eq!(client.last_commit_seq(), None);
+        assert_lane_poisoned(&mut client).await;
+        drop(client);
+        task.await.expect("server task finishes cleanly");
+    }
+}
+
+#[tokio::test]
+async fn cancel_on_finished_call_writes_nothing_and_leaves_healthy_lane_usable() {
+    let (_dir, mut client, task) = session(|mut read, mut write| async move {
+        let first = recv_v3(&mut read).await;
+        assert_eq!(first.id.0.get(), 1);
+        send(
+            &mut write,
+            &ok_applied(first.id, &json!({"id": "tsk_1"}), 5),
+        )
+        .await;
+
+        let second = recv_v3(&mut read).await;
+        assert_eq!(second.id.0.get(), 2);
+        assert_eq!(second.req.name(), "task.get");
+        send(
+            &mut write,
+            &ok_applied(second.id, &json!({"id": "tsk_2"}), 6),
+        )
+        .await;
+    })
+    .await;
+
+    let mut call = client.begin(task_get("tsk_1")).await.expect("begin read");
+    assert!(matches!(
+        call.next().await.expect("read done"),
+        Progress::Done(ok) if ok.commit_seq == 5
+    ));
+    let err = call
+        .cancel()
+        .await
+        .expect_err("cancelling finished call must refuse locally");
+    assert_eq!(err.exit_code(), 2);
+    assert!(
+        matches!(
+            err,
+            CancelError::Client {
+                ref error,
+                original: OriginalOutcome::Unknown,
+            } if matches!(**error, ClientError::InvalidArguments(_))
+        ),
+        "{err:?}"
+    );
+
+    let ok2 = client
+        .call(task_get("tsk_2"))
+        .await
+        .expect("healthy lane remains usable");
+    assert_eq!(ok2.commit_seq, 6);
+    task.await.expect("server task finishes cleanly");
+}
+
+// -- SR-2: distinct cancel refusal vs original execution certainty -----------
+
+#[tokio::test]
+async fn refused_cancel_preserves_distinct_certainty_and_retained_original_in_both_orders() {
+    #[derive(Clone, Copy)]
+    enum Order {
+        CancelRefusalFirst,
+        OriginalOkThenCancelRefusal,
+        OriginalErrThenCancelRefusal,
+    }
+
+    for order in [
+        Order::CancelRefusalFirst,
+        Order::OriginalOkThenCancelRefusal,
+        Order::OriginalErrThenCancelRefusal,
+    ] {
+        let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+            let write_req = recv_v3(&mut read).await;
+            assert_eq!(write_req.id.0.get(), 1);
+            assert_eq!(write_req.req.name(), "task.delete");
+            let cancel_req = recv_v3(&mut read).await;
+            assert_eq!(cancel_req.id.0.get(), 2);
+
+            let mut cancel_refusal = ErrorBody::new(
+                ErrorCode::NotPermitted,
+                "cancel \u{1b}[31m refused",
+                Execution::NotExecuted,
+            );
+            cancel_refusal.exit_code = 2;
+            cancel_refusal = cancel_refusal.with_hint("retry cancel only");
+
+            match order {
+                Order::CancelRefusalFirst => {
+                    send(
+                        &mut write,
+                        &ErrFrame3 {
+                            id: cancel_req.id,
+                            err: cancel_refusal,
+                        },
+                    )
+                    .await;
+                }
+                Order::OriginalOkThenCancelRefusal => {
+                    send(&mut write, &ok_applied(write_req.id, &Value::Null, 44)).await;
+                    send(
+                        &mut write,
+                        &ErrFrame3 {
+                            id: cancel_req.id,
+                            err: cancel_refusal,
+                        },
+                    )
+                    .await;
+                }
+                Order::OriginalErrThenCancelRefusal => {
+                    send(
+                        &mut write,
+                        &ErrFrame3 {
+                            id: write_req.id,
+                            err: ErrorBody::new(
+                                ErrorCode::StaleRevision,
+                                "revision mismatch",
+                                Execution::NotExecuted,
+                            ),
+                        },
+                    )
+                    .await;
+                    send(
+                        &mut write,
+                        &ErrFrame3 {
+                            id: cancel_req.id,
+                            err: cancel_refusal,
+                        },
+                    )
+                    .await;
+                }
+            }
+
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for eof")
+                    .is_none(),
+                "lane must remain poisoned with no later writes"
+            );
+        })
+        .await;
+
+        let delete = CallRequest {
+            req: Request::TaskDelete(args::TaskDeleteArgs {
+                id: Id::new("tsk_cancel_write").expect("valid id"),
+            }),
+            key: Some(RequestKey::new("write-cancel-key").expect("valid key")),
+            expected_revision: Revision::new(3),
+            page: None,
+            agent_limit: Default::default(),
+        };
+        let call = client.begin(delete).await.expect("begin write");
+        let err = call
+            .cancel()
+            .await
+            .expect_err("refused cancel must return CancelError::CancelRefused");
+        assert_eq!(
+            err.exit_code(),
+            7,
+            "cancel refusal must never inherit the cancel refusal's exit code as original outcome"
+        );
+        let rendered = err.render(false);
+        assert!(
+            !rendered.contains('\u{1b}'),
+            "controls must be escaped: {rendered:?}"
+        );
+        assert!(rendered.contains("request cancel refused"), "{rendered}");
+        assert!(rendered.contains("retry cancel only"), "{rendered}");
+
+        match (order, err) {
+            (
+                Order::CancelRefusalFirst,
+                CancelError::CancelRefused {
+                    refusal,
+                    original: OriginalOutcome::Unknown,
+                },
+            ) => {
+                assert_eq!(refusal.code, ErrorCode::NotPermitted);
+                assert_eq!(refusal.execution, Execution::NotExecuted);
+                assert_eq!(client.last_commit_seq(), None);
+            }
+            (
+                Order::OriginalOkThenCancelRefusal,
+                CancelError::CancelRefused {
+                    refusal,
+                    original: OriginalOutcome::Ok(ok),
+                },
+            ) => {
+                assert_eq!(refusal.code, ErrorCode::NotPermitted);
+                assert_eq!(ok.commit_seq, 44);
+                assert_eq!(ok.ok.get(), "null");
+                assert_eq!(client.last_commit_seq(), Some(44));
+            }
+            (
+                Order::OriginalErrThenCancelRefusal,
+                CancelError::CancelRefused {
+                    refusal,
+                    original: OriginalOutcome::Remote(orig),
+                },
+            ) => {
+                assert_eq!(refusal.code, ErrorCode::NotPermitted);
+                assert_eq!(orig.code, ErrorCode::StaleRevision);
+                assert_eq!(orig.execution, Execution::NotExecuted);
+                assert_eq!(client.last_commit_seq(), None);
+            }
+            (_, other) => panic!("unexpected cancel error: {other:?}"),
+        }
+
+        assert_lane_poisoned(&mut client).await;
+        drop(client);
+        task.await.expect("server task finishes cleanly");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_timeout_after_original_terminal_retains_original_and_poisons_lane() {
+    let (_dir, mut client, task) = session(|mut read, mut write| async move {
+        let req = recv_v3(&mut read).await;
+        let _cancel = recv_v3(&mut read).await;
+        send(&mut write, &ok_applied(req.id, &json!({"id": "tsk_1"}), 51)).await;
+        // Cancel ack never arrives.
+        assert!(
+            read.read_line(MAX_FRAME_BYTES)
+                .await
+                .expect("wait for eof")
+                .is_none()
+        );
+    })
+    .await;
+
+    let call = client.begin(task_get("tsk_1")).await.expect("begin read");
+    let started = tokio::time::Instant::now();
+    let err = call
+        .cancel()
+        .await
+        .expect_err("missing cancel ack must time out");
+    assert_eq!(started.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+    match err {
+        CancelError::Client {
+            error,
+            original: OriginalOutcome::Ok(ok),
+        } => {
+            assert_unknown(&error);
+            assert_eq!(ok.commit_seq, 51);
+        }
+        other => panic!("expected Client timeout with retained Ok, got {other:?}"),
+    }
+    assert_eq!(client.last_commit_seq(), Some(51));
+    assert_lane_poisoned(&mut client).await;
+    drop(client);
+    task.await.expect("server task finishes cleanly");
+}
+
+// -- SR-3: zero-part orphaned & malformed summaries vs ordinary arrays -------
+
+#[tokio::test]
+async fn zero_part_orphaned_and_malformed_summaries_are_refused_across_all_call_modes() {
+    let digest = hex_sha256(b"{\"id\":\"tsk_1\"}");
+    let raw_cases: Vec<(&str, String)> = vec![
+        (
+            "valid orphaned summary object",
+            format!(
+                r#"{{"id":1,"commit_seq":7,"ok":{{"streamed":true,"encoding":"json_utf8","bytes":14,"sha256":"{digest}"}}}}"#
+            ),
+        ),
+        (
+            "streamed false summary object",
+            format!(
+                r#"{{"id":1,"commit_seq":7,"ok":{{"streamed":false,"encoding":"json_utf8","bytes":14,"sha256":"{digest}"}}}}"#
+            ),
+        ),
+        (
+            "malformed encoding summary object",
+            format!(
+                r#"{{"id":1,"commit_seq":7,"ok":{{"streamed":true,"encoding":"bogus","bytes":14,"sha256":"{digest}"}}}}"#
+            ),
+        ),
+        (
+            "partial summary object",
+            r#"{"id":1,"commit_seq":7,"ok":{"streamed":true}}"#.to_owned(),
+        ),
+        (
+            "extra field summary object",
+            format!(
+                r#"{{"id":1,"commit_seq":7,"ok":{{"streamed":true,"encoding":"json_utf8","bytes":14,"sha256":"{digest}","extra":1}}}}"#
+            ),
+        ),
+        (
+            "non-bool streamed discriminator",
+            r#"{"id":1,"commit_seq":7,"ok":{"streamed":"yes"}}"#.to_owned(),
+        ),
+        (
+            "unicode-escaped streamed key",
+            r#"{"id":1,"commit_seq":7,"ok":{"\u0073treamed":true}}"#.to_owned(),
+        ),
+        (
+            "duplicate streamed key",
+            r#"{"id":1,"commit_seq":7,"ok":{"streamed":false,"streamed":true}}"#.to_owned(),
+        ),
+        (
+            "valid positional array summary",
+            format!(r#"{{"id":1,"commit_seq":7,"ok":[true,"json_utf8",14,"{digest}"]}}"#),
+        ),
+        (
+            "false positional array summary",
+            format!(r#"{{"id":1,"commit_seq":7,"ok":[false,"json_utf8",14,"{digest}"]}}"#),
+        ),
+        (
+            "truncated positional array summary",
+            r#"{"id":1,"commit_seq":7,"ok":[true,"json_utf8"]}"#.to_owned(),
+        ),
+        (
+            "extra element positional array summary",
+            format!(r#"{{"id":1,"commit_seq":7,"ok":[true,"json_utf8",14,"{digest}","extra"]}}"#),
+        ),
+        (
+            "bad encoding positional array summary",
+            format!(r#"{{"id":1,"commit_seq":7,"ok":[true,"bogus",14,"{digest}"]}}"#),
+        ),
+    ];
+
+    type RequestBuilder = fn() -> CallRequest;
+    let modes: [(&str, RequestBuilder); 3] = [
+        ("ReadChunks", || task_get("tsk_1")),
+        ("EventStream", || {
+            CallRequest::new(Request::LogsFollow(args::LogsFollowArgs {
+                run_id: None,
+                task_id: None,
+                agent_id: None,
+            }))
+        }),
+        ("Unary", || {
+            CallRequest::new(Request::TaskDelete(args::TaskDeleteArgs {
+                id: Id::new("tsk_1").expect("valid id"),
+            }))
+        }),
+    ];
+
+    for (mode_name, make_req) in modes {
+        for &(label, ref line) in &raw_cases {
+            let line = format!("{line}\n");
+            let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+                let req = recv_v3(&mut read).await;
+                write
+                    .write_all(line.as_bytes())
+                    .await
+                    .expect("write summary frame");
+                write.flush().await.expect("flush summary frame");
+                // Trailing valid terminal must never reopen the lane.
+                send(&mut write, &ok_applied(req.id, &Value::Null, 9)).await;
+                assert!(
+                    read.read_line(MAX_FRAME_BYTES)
+                        .await
+                        .expect("wait for eof")
+                        .is_none(),
+                    "{mode_name}/{label}: poisoned lane must not write again"
+                );
+            })
+            .await;
+
+            let mut call = client.begin(make_req()).await.expect("begin call");
+            let err = call
+                .next()
+                .await
+                .expect_err(&format!("{mode_name}/{label} must be refused"));
+            assert_unknown(&err);
+            let retry_err = call.next().await.expect_err(&format!(
+                "{mode_name}/{label}: retained handle stays failed"
+            ));
+            assert_unknown(&retry_err);
+            drop(call);
+            assert_eq!(client.last_commit_seq(), None);
+            assert_lane_poisoned(&mut client).await;
+            drop(client);
+            task.await.expect("server task finishes cleanly");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ordinary_inline_arrays_and_nested_streamed_fields_are_preserved() {
+    let (_dir, mut client, task) = session(|mut read, mut write| async move {
+        // 1: empty array on task.list (ReadChunks)
+        let r1 = recv_v3(&mut read).await;
+        send(&mut write, &ok_applied(r1.id, &json!([]), 10)).await;
+
+        // 2: object array on task.list (ReadChunks)
+        let r2 = recv_v3(&mut read).await;
+        send(
+            &mut write,
+            &ok_applied(r2.id, &json!([{"id": "tsk_1", "title": "ordinary"}]), 11),
+        )
+        .await;
+
+        // 3: ordinary non-summary scalar array on run.events (ReadChunks)
+        let r3 = recv_v3(&mut read).await;
+        send(&mut write, &ok_applied(r3.id, &json!([1, 2, 3]), 12)).await;
+
+        // 4: object array on message.send (Unary)
+        let r4 = recv_v3(&mut read).await;
+        send(
+            &mut write,
+            &ok_applied(r4.id, &json!([{"id": "msg_1", "body": "ok"}]), 13),
+        )
+        .await;
+
+        // 5: config.get carrying a nested user object that contains "streamed"
+        let r5 = recv_v3(&mut read).await;
+        send(
+            &mut write,
+            &ok_applied(
+                r5.id,
+                &json!({"key": "user.custom", "value": {"streamed": true, "encoding": "json_utf8"}}),
+                14,
+            ),
+        )
+        .await;
+    })
+    .await;
+
+    let ok1 = client
+        .call(CallRequest::new(Request::TaskList(args::TaskListArgs {
+            status: None,
+            goal_id: None,
+        })))
+        .await
+        .expect("empty inline array preserved");
+    assert_eq!(ok1.ok.get(), "[]");
+
+    let ok2 = client
+        .call(CallRequest::new(Request::TaskList(args::TaskListArgs {
+            status: None,
+            goal_id: None,
+        })))
+        .await
+        .expect("inline object array preserved");
+    assert_eq!(ok2.ok.get(), r#"[{"id":"tsk_1","title":"ordinary"}]"#);
+
+    let ok3 = client
+        .call(CallRequest::new(Request::RunEvents(args::RunEventsArgs {
+            run_id: Id::new("run_1").expect("valid run id"),
+        })))
+        .await
+        .expect("inline scalar array preserved");
+    assert_eq!(ok3.ok.get(), "[1,2,3]");
+
+    let ok4 = client
+        .call(CallRequest::new(Request::MessageSend(
+            args::MessageSendArgs {
+                to_agent_id: Id::new("agt_1").expect("valid agent id"),
+                body: orch_proto::bounded::Text::new("ok").expect("valid body"),
+                subject: orch_proto::bounded::ShortText::new("subj").expect("valid subject"),
+                from_agent_id: Id::new("agt_2").expect("valid from agent id"),
+                reply_to: None,
+                ttl_ms: None,
+            },
+        )))
+        .await
+        .expect("unary inline array preserved");
+    assert_eq!(ok4.ok.get(), r#"[{"id":"msg_1","body":"ok"}]"#);
+
+    let ok5 = client
+        .call(CallRequest::new(Request::ConfigGet(args::ConfigGetArgs {
+            key: Id::new("user.custom").expect("valid key"),
+        })))
+        .await
+        .expect("nested streamed key inside config value preserved");
+    assert_eq!(
+        ok5.ok.get(),
+        r#"{"key":"user.custom","value":{"streamed":true,"encoding":"json_utf8"}}"#
+    );
+    assert_eq!(client.last_commit_seq(), Some(14));
+    task.await.expect("server task finishes cleanly");
 }
