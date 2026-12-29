@@ -20,6 +20,8 @@ use orch_engine::container::{
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
+use orch_infra::models::DiscoveryRuntime;
+use orch_infra::process::gate::SpawnWork;
 use orch_infra::sqlite::{
     ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
     PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
@@ -130,14 +132,7 @@ impl Route {
     /// Their handlers retain that refusal precedence until they are composed.
     /// The composed registry list is checked here, before it opens a file.
     fn checks_cancellation(self) -> bool {
-        self == Route::DispatchSet
-            || (self.is_read()
-                && !matches!(
-                    self,
-                    Route::GlobalRead
-                        | Route::CatalogueRead
-                        | Route::LogsFollow
-                ))
+        self == Route::DispatchSet || (self.is_read() && self != Route::LogsFollow)
     }
 }
 
@@ -503,6 +498,12 @@ pub(super) trait Host: Sync {
     fn global_config(
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
+    /// Trusted startup model discovery runtime; refuses once Stop seals spawn custody.
+    fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody>;
+    /// Spawn custody sealed by the daemon's Stop latch, when composed.
+    fn discovery_work(&self) -> Option<Arc<SpawnWork>> {
+        None
+    }
     /// The router puts no deadline on the probes and does not interrupt them
     /// once they started: the composed host bounds and cancels them. A run that
     /// did not finish is an error, never a report.

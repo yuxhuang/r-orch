@@ -18,9 +18,11 @@ use orch_domain::doctor::{CheckStatus as ProbeStatus, DoctorReport as ProbeRepor
 use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_infra::models::DiscoveryRuntime;
+use orch_infra::process::gate::SpawnWork;
 use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::FileRemoteStore;
-use orch_proto::error::ErrorBody;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::args::DispatchSetArgs;
 use orch_proto::ops::results::{
     CheckStatus, DaemonStatus, DispatchState, DoctorCheck, DoctorReport, StopOutcome,
@@ -60,6 +62,11 @@ pub(crate) struct HostFacts {
     /// The daemon as it was composed. The session counts are overlaid.
     pub(crate) status: DaemonStatus,
     pub(crate) global_config: Arc<dyn GlobalConfigStore>,
+    /// Trusted startup discovery runtime built from the sanitized start-time
+    /// environment snapshot, never derived from the live process environment.
+    pub(crate) discovery: Arc<dyn DiscoveryRuntime>,
+    /// Spawn custody sealed synchronously when Stop is admitted.
+    pub(crate) discovery_work: Arc<SpawnWork>,
     pub(crate) probes: Box<dyn Fn() -> ProbeRun + Send + Sync>,
     pub(crate) disk: Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync>,
     pub(crate) task_ids: Arc<dyn IdGenerator>,
@@ -117,6 +124,21 @@ impl Host for JoinedHost {
 
     async fn global_config(&self) -> orch_core::Result<orch_domain::GlobalConfig> {
         self.facts.global_config.read().await
+    }
+
+    fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {
+        if self.facts.discovery_work.is_sealed() {
+            return Err(ErrorBody::new(
+                ErrorCode::ShuttingDown,
+                "daemon is shutting down",
+                Execution::NotExecuted,
+            ));
+        }
+        Ok(Arc::clone(&self.facts.discovery))
+    }
+
+    fn discovery_work(&self) -> Option<Arc<SpawnWork>> {
+        Some(Arc::clone(&self.facts.discovery_work))
     }
 
     async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {

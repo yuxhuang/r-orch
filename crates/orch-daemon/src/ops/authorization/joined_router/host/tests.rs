@@ -5,6 +5,8 @@
 use std::sync::atomic::AtomicBool;
 
 use orch_engine::NativeReadError;
+use orch_infra::models::SnapshotDiscoveryRuntime;
+use orch_infra::process::EnvSnapshot;
 use orch_infra::storage::global_config::FileGlobalConfigStore;
 use orch_infra::storage::paths::Paths;
 use orch_proto::handshake::{
@@ -64,6 +66,11 @@ fn stalled_probes(stall: Arc<Stall>) -> Box<dyn Fn() -> ProbeRun + Send + Sync> 
 
 fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>) -> HostFacts {
     let path = |text: &str| WirePath::new(text).expect("an invented path");
+    let discovery = Arc::new(SnapshotDiscoveryRuntime::new(EnvSnapshot {
+        base: vec![("HOME".into(), root.as_os_str().to_owned())],
+        forced: Vec::new(),
+    }));
+    let discovery_work = Arc::clone(discovery.spawn_work());
     HostFacts {
         remote_files: FileRemoteStore::new(orch_infra::storage::Paths::new(root)),
         status: DaemonStatus {
@@ -87,6 +94,8 @@ fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>
             removed_env: Vec::new(),
         },
         global_config: Arc::new(FileGlobalConfigStore::at(root.join("global.yml"))),
+        discovery,
+        discovery_work,
         probes,
         disk: Arc::new(|_| {
             Box::pin(std::future::ready(Ok(FilesystemSpace {
@@ -575,4 +584,73 @@ async fn joined_host_opens_the_served_registry_and_asks_composition_about_an_ali
         let answer = front.host.peer_alias_in_use(owner.clone(), alias.into());
         assert_eq!(answer.await.expect("the fixture answers"), held, "{alias}");
     }
+}
+
+#[tokio::test]
+async fn joined_host_discovery_refuses_once_stop_seals_spawn_work() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let host_facts = facts(root.path(), Box::new(|| Box::pin(std::future::pending())));
+    let work = Arc::clone(&host_facts.discovery_work);
+    let host = JoinedHost::new(host_facts);
+
+    let discovery = host.discovery().expect("discovery is open before Stop");
+    assert_eq!(discovery.codex_home(), root.path().join(".codex"));
+
+    work.seal();
+    let error = host
+        .discovery()
+        .err()
+        .expect("sealed spawn custody refuses discovery");
+    assert_eq!(error.code, ErrorCode::ShuttingDown);
+    assert_eq!(error.execution, Execution::NotExecuted);
+}
+
+#[tokio::test]
+async fn a_protocol_3_session_serves_host_reads_and_refuses_after_discovery_seal() {
+    let daemon = daemon(Refusing::default());
+    let mut client = session(&daemon).await;
+
+    let global = ask(&mut client, 1, "config.global.get", r#"{"key":"palette"}"#).await;
+    assert_eq!(global["ok"]["key"], "palette", "{global}");
+    assert_eq!(global["ok"]["value"], "amber", "{global}");
+
+    let models = ask(
+        &mut client,
+        2,
+        "models.catalog",
+        r#"{"adapters":["shell"]}"#,
+    )
+    .await;
+    assert_eq!(models["ok"][0]["adapter"], "shell", "{models}");
+    assert!(daemon.runtime.calls().is_empty());
+
+    daemon
+        .host
+        .discovery_work()
+        .expect("joined host carries spawn custody")
+        .seal();
+    let stopped_global = ask(&mut client, 3, "config.global.show", "{}").await;
+    assert_eq!(
+        stopped_global["err"]["code"], "shutting_down",
+        "{stopped_global}"
+    );
+    assert_eq!(
+        stopped_global["err"]["execution"], "not_executed",
+        "{stopped_global}"
+    );
+    let stopped_models = ask(
+        &mut client,
+        4,
+        "models.catalog",
+        r#"{"adapters":["shell"]}"#,
+    )
+    .await;
+    assert_eq!(
+        stopped_models["err"]["code"], "shutting_down",
+        "{stopped_models}"
+    );
+    assert_eq!(
+        stopped_models["err"]["execution"], "not_executed",
+        "{stopped_models}"
+    );
 }

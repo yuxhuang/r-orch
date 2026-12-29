@@ -593,6 +593,15 @@ impl Host for Refusing {
         std::future::ready(Err(orch_core::Error::other("no host preferences")))
     }
 
+    fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {
+        self.note("discovery");
+        Err(ErrorBody::new(
+            ErrorCode::General,
+            "no host discovery runtime",
+            Execution::NotExecuted,
+        ))
+    }
+
     async fn doctor(&self) -> Result<DoctorReport, ErrorBody> {
         self.note("doctor");
         Ok(DoctorReport {
@@ -935,12 +944,10 @@ fn seams(route: Route) -> &'static [&'static str] {
         // not read and the health sample is what fails.
         Route::DaemonStatus => &["read_active", "health"],
         Route::Doctor => &["admit_health_read", "doctor", "health"],
+        Route::GlobalRead => &["global_config"],
+        Route::CatalogueRead => &["discovery"],
         // The build's own catalogues ask nothing of either.
-        Route::EmbeddedCatalogue
-        | Route::GlobalRead
-        | Route::CatalogueRead
-        | Route::LogsFollow
-        | Route::RegistryRead => &[],
+        Route::EmbeddedCatalogue | Route::LogsFollow | Route::RegistryRead => &[],
         Route::Change(_)
         | Route::Staging
         | Route::SessionControl
@@ -1000,6 +1007,29 @@ async fn joined_router_answers_not_executed_for_every_read_that_fails() {
                 let error = read_not_executed(routed, Err(native_error(failure())))
                     .expect_err("a failed read stays failed");
                 assert_eq!(error, expected, "{operation}");
+            } else if routed == Route::GlobalRead {
+                let error = reply.expect_err("a failed global config read gives no reply");
+                let host_failed =
+                    crate::ops::service_error(orch_core::Error::other("no host preferences"));
+                assert_eq!(
+                    error,
+                    ErrorBody {
+                        execution: Execution::NotExecuted,
+                        ..host_failed
+                    },
+                    "{operation}"
+                );
+            } else if routed == Route::CatalogueRead {
+                let error = reply.expect_err("a failed catalogue read gives no reply");
+                assert_eq!(
+                    error,
+                    ErrorBody::new(
+                        ErrorCode::General,
+                        "no host discovery runtime",
+                        Execution::NotExecuted,
+                    ),
+                    "{operation}"
+                );
             } else {
                 let error = reply.expect_err("a failed read gives no reply");
                 assert_eq!(error, expected, "{operation}");

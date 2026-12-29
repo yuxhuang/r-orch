@@ -379,6 +379,9 @@ impl Bound {
     /// ended.
     async fn finish(mut self, stop_failed: bool) -> Removal {
         self.end_sessions();
+        if let Some(admitted) = self.control.t0() {
+            self.control.drain_discovery(admitted).await;
+        }
         let first = RemoveFirst::new(&self.endpoint, Box::new(()));
         let removal = self.control.remove_endpoint(first).await;
         let composition = match removal {
@@ -558,6 +561,7 @@ impl Composition {
         if let Some(transport) = self.transport.take() {
             let _ = timeout_at(admitted + DRAIN_BOUND, transport.shutdown()).await;
         }
+        control.drain_discovery(admitted).await;
         control.ended(Line::Transport);
     }
 
@@ -638,12 +642,15 @@ struct Observers {
 /// The one latch of a start and its stop. T0 and the loss of ownership are
 /// published without a lock (controls rule 2). A step then takes the control
 /// mutex, the book below it, and reads both once.
-struct StopControl {
+pub(crate) struct StopControl {
     controls: Arc<Controls>,
     control: Mutex<Control>,
     /// Empty before the build has returned and once the seal has run. Taken
     /// before the control mutex, never under it.
     seal: Mutex<Option<Seal>>,
+    /// Diagnostic discovery spawn custody sealed synchronously on Stop before
+    /// the locked step and drained within `DRAIN_BOUND`.
+    discovery_work: Mutex<Option<Arc<orch_infra::process::gate::SpawnWork>>>,
     ledger: Ledger,
     notified: Notify,
     stage: Mutex<&'static str>,
@@ -672,13 +679,43 @@ pub(crate) fn settled_stop_reply(ledger: &Ledger) -> Option<Settled> {
     })
 }
 
+/// Trusted diagnostic discovery for one native start: the sanitized start-time
+/// environment with this daemon's forced routing, never the live process
+/// environment.
+pub(crate) fn startup_discovery(
+    snapshot: &crate::env::Snapshot,
+    project_root: &Path,
+    socket: Option<&Path>,
+) -> Arc<orch_infra::models::SnapshotDiscoveryRuntime> {
+    Arc::new(orch_infra::models::SnapshotDiscoveryRuntime::new(
+        orch_infra::process::EnvSnapshot {
+            base: snapshot.base.clone(),
+            forced: crate::env::forced(project_root, socket),
+        },
+    ))
+}
+
+/// Builds the trusted startup discovery runtime from the sanitized snapshot and
+/// binds its spawn custody to `control`'s Stop latch.
+pub(crate) fn bind_startup_discovery(
+    control: &StopControl,
+    snapshot: &crate::env::Snapshot,
+    project_root: &Path,
+    socket: Option<&Path>,
+) -> Arc<orch_infra::models::SnapshotDiscoveryRuntime> {
+    let runtime = startup_discovery(snapshot, project_root, socket);
+    control.hold_discovery_work(Arc::clone(runtime.spawn_work()));
+    runtime
+}
+
 impl StopControl {
     /// Made before the start takes its locks.
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             controls: Arc::new(Controls::new(|| Instant::now().into_std())),
             control: Mutex::default(),
             seal: Mutex::default(),
+            discovery_work: Mutex::default(),
             ledger: Ledger::default(),
             notified: Notify::new(),
             stage: Mutex::new("startup"),
@@ -723,7 +760,7 @@ impl StopControl {
     /// The one step of every source of Stop: T0 without a lock, then the
     /// waiters, then the seal and the locked step. Answers T0, which only the
     /// first call sets.
-    fn admit(&self, at: Instant) -> Instant {
+    pub(crate) fn admit(&self, at: Instant) -> Instant {
         self.publish_stop(at);
         self.lock_stop();
         self.after_stop();
@@ -749,6 +786,45 @@ impl StopControl {
         self.seal_admitted();
     }
 
+    /// Binds this start's discovery spawn custody to the Stop latch. If Stop
+    /// was already admitted, seals it immediately so no diagnostic spawn opens
+    /// after Stop.
+    pub(crate) fn hold_discovery_work(&self, work: Arc<orch_infra::process::gate::SpawnWork>) {
+        let mut slot = self
+            .discovery_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let seal_now = self.t0().is_some();
+        *slot = Some(Arc::clone(&work));
+        drop(slot);
+        if seal_now {
+            work.seal();
+        }
+    }
+
+    fn seal_discovery(&self) {
+        let work = self
+            .discovery_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(work) = work {
+            work.seal();
+        }
+    }
+
+    async fn drain_discovery(&self, admitted: Instant) {
+        let work = self
+            .discovery_work
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(work) = work {
+            work.seal();
+            let _ = timeout_at(admitted + DRAIN_BOUND, work.wait_idle()).await;
+        }
+    }
+
     /// The seal of an admitted Stop, run once, before the locked step and so
     /// before `Accepted`. It runs under its slot's lock: whoever passes here has
     /// a sealed runtime, and no other source of Stop still holds it when its
@@ -757,6 +833,7 @@ impl StopControl {
         let Some(t0) = self.t0() else {
             return;
         };
+        self.seal_discovery();
         let mut slot = self.seal.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(seal) = slot.take() {
             #[cfg(test)]
@@ -7846,5 +7923,49 @@ mod tests {
         assert_eq!(stop_state(&mut stop).await, Some(StopState::Completed));
         assert_clean(within(startup.wait_stopped()).await);
         fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn bind_startup_discovery_uses_sanitized_snapshot_and_seals_on_stop() {
+        use orch_infra::models::DiscoveryRuntime;
+        use std::ffi::OsString;
+
+        let root = tempfile::tempdir().expect("invented project root");
+        let codex_dir = root.path().join("snapshot-codex");
+        let socket = root.path().join("run/orch.sock");
+        let snapshot = crate::env::capture([
+            (OsString::from("HOME"), root.path().as_os_str().to_owned()),
+            (
+                OsString::from("CODEX_HOME"),
+                codex_dir.as_os_str().to_owned(),
+            ),
+            (
+                OsString::from("ORCH_SOCKET"),
+                OsString::from("/foreign/socket"),
+            ),
+            (OsString::from("ORCH_AGENT_ID"), OsString::from("agt_leak")),
+        ]);
+        let control = StopControl::new();
+        let discovery = bind_startup_discovery(&control, &snapshot, root.path(), Some(&socket));
+        assert_eq!(discovery.codex_home(), codex_dir);
+        assert!(!discovery.spawn_work().is_sealed());
+        assert!(discovery.spawn_work().is_idle());
+
+        control.admit(Instant::now());
+        assert!(discovery.spawn_work().is_sealed());
+        let err = discovery
+            .run_command("nonexistent-synthetic-probe", &[])
+            .await
+            .expect_err("sealed spawn custody refuses new probes before spawn");
+        let message = err.to_string();
+        assert!(
+            message.contains("diagnostic spawn admission closed")
+                || message.contains("diagnostic cancelled"),
+            "{message}"
+        );
+
+        // Late binding after Stop seals immediately.
+        let late = bind_startup_discovery(&control, &snapshot, root.path(), Some(&socket));
+        assert!(late.spawn_work().is_sealed());
     }
 }
