@@ -5869,7 +5869,10 @@ mod disk_floor_route {
     use crate::attention::inputs::DiskProbe;
     use crate::container::assembly::Inactive;
     use crate::disk_floor::FilesystemSpace;
-    use crate::orchestrator::lifecycle_v2::assembly::admission::DiskAdmission;
+    use crate::orchestrator::lifecycle_v2::assembly::{
+        self, StartReceipt, admission::DiskAdmission,
+    };
+    use joined_controls::{Book, Row};
     use std::path::{Path, PathBuf};
 
     const DATA: &str = "/invented/data";
@@ -6137,6 +6140,209 @@ mod disk_floor_route {
             assert_eq!(held.state().await, started);
             held.close().await;
         }
+    }
+
+    fn receipt_request(key: &str) -> assembly::Request {
+        let Dispatch {
+            task,
+            agent,
+            key,
+            explicit,
+        } = request(key);
+        assembly::Request {
+            task,
+            agent,
+            key,
+            explicit,
+        }
+    }
+
+    #[tokio::test]
+    async fn start_receipt_follows_release_and_precedes_job_completion() {
+        let held = held(TaskStatus::Todo, 0).await;
+        let (controls, batch) = e709_controls(&held.owner).await;
+        let launch =
+            Launch::open(controls.clone(), Origin::Batch(batch), Row::Off).expect("launch request");
+        let (at_release, release_reached) = oneshot::channel();
+        let (release, hold_release) = oneshot::channel();
+        let (at_outcome, outcome_reached) = oneshot::channel();
+        let (complete, hold_outcome) = oneshot::channel();
+        let lifecycle = &held.owner.lifecycle;
+        lifecycle
+            .runtime()
+            .bound_test
+            .as_ref()
+            .expect("test owner")
+            .controls
+            .lock()
+            .expect("control setup")
+            .insert(
+                ORIGINAL_TASK.into(),
+                Box::new(move |control| {
+                    *control.seams.before_release.lock().expect("hold release") =
+                        Some((at_release, hold_release));
+                    *control
+                        .seams
+                        .before_worker_outcome
+                        .lock()
+                        .expect("hold job") = Some((at_outcome, hold_outcome));
+                }),
+            );
+        let (began, job) = lifecycle
+            .start_controlled(receipt_request("receipt"), Arc::new(launch))
+            .await
+            .expect("retained worker");
+        let mut began = std::pin::pin!(began.wait());
+        let mut job = std::pin::pin!(job.wait());
+        tokio::time::timeout(HANG_GUARD, release_reached)
+            .await
+            .expect("worker before release")
+            .expect("release barrier");
+        assert!(futures::poll!(began.as_mut()).is_pending());
+        assert!(futures::poll!(job.as_mut()).is_pending());
+        release.send(()).expect("allow release");
+        let began = tokio::time::timeout(HANG_GUARD, began.as_mut())
+            .await
+            .expect("start decision")
+            .expect("start reply");
+        let Began::Released { run } = began else {
+            panic!("expected release, got {began:?}");
+        };
+        controls.step(|book, seen| book.release_batch(batch, seen));
+        assert!(
+            controls.step(Book::register_batch).is_ok(),
+            "released seat settled"
+        );
+        tokio::time::timeout(HANG_GUARD, outcome_reached)
+            .await
+            .expect("worker before completion reply")
+            .expect("job barrier");
+        assert!(futures::poll!(job.as_mut()).is_pending());
+        complete.send(()).expect("allow completion reply");
+        let completion = tokio::time::timeout(HANG_GUARD, job.as_mut())
+            .await
+            .expect("worker completion")
+            .expect("completion reply");
+        assert!(!completion.failed());
+        let (replayed, replay_job) = lifecycle
+            .start_controlled(
+                receipt_request("receipt"),
+                Arc::new(Launch::open(controls, Origin::Owner, Row::Off).expect("replay observer")),
+            )
+            .await
+            .expect("stored receipt");
+        assert!(matches!(
+            replayed.wait().await.expect("replay reply"),
+            Began::Replayed { run: Some(replay) } if replay == run
+        ));
+        assert!(replay_job.wait().await.expect("replay job").replayed());
+        held.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_receipt_refuses_stale_batches_and_observes_stop() {
+        let held = held(TaskStatus::Todo, 0).await;
+        let (controls, batch) = e709_controls(&held.owner).await;
+        let before = held.state().await;
+        let lifecycle = &held.owner.lifecycle;
+        let stale = Launch::open(controls.clone(), Origin::Batch(batch + 1), Row::Off)
+            .expect("stale batch request");
+        let (began, job) = lifecycle
+            .start_controlled(receipt_request("stale"), Arc::new(stale))
+            .await
+            .expect("worker");
+        let began = tokio::time::timeout(HANG_GUARD, began.wait())
+            .await
+            .expect("early refusal")
+            .expect("refusal reply");
+        assert!(matches!(
+            began, Began::Ended(outcome)
+                if outcome.typed() == assembly::typed::Settled::Blocked("interrupted")
+        ));
+        assert!(job.wait().await.expect("completion reply").blocked());
+        assert_eq!(held.probe.samples.load(Ordering::SeqCst), 0);
+        assert_eq!(held.state().await, before);
+
+        held.probe.read(Reading::Hung, Reading::Free(AT_FLOOR));
+        let active = Launch::open(controls.clone(), Origin::Batch(batch), Row::Off)
+            .expect("active batch request");
+        let (began, job) = lifecycle
+            .start_controlled(receipt_request("stop"), Arc::new(active))
+            .await
+            .expect("worker");
+        tokio::time::timeout(HANG_GUARD, held.probe.entered.notified())
+            .await
+            .expect("active batch reached disk sampling");
+        controls.fences().publish_stop(std::time::Instant::now());
+        let began = tokio::time::timeout(HANG_GUARD, began.wait())
+            .await
+            .expect("Stop cuts off sampling")
+            .expect("refusal reply");
+        assert!(matches!(
+            began, Began::Ended(outcome)
+                if outcome.typed() == assembly::typed::Settled::Blocked("shutting_down")
+        ));
+        assert!(job.wait().await.expect("completion reply").blocked());
+        assert_eq!(held.state().await, before);
+        held.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_receipt_refuses_a_batch_without_the_lifecycle_book() {
+        let held = held(TaskStatus::Todo, 0).await;
+        let before = held.state().await;
+        let controls = Arc::new(joined_controls::Controls::new(std::time::Instant::now));
+        controls.step(Book::activate);
+        let batch = controls.step(Book::register_batch).expect("foreign batch");
+        let launch =
+            Launch::open(controls, Origin::Batch(batch), Row::Off).expect("launch request");
+        let (began, job) = held
+            .owner
+            .lifecycle
+            .start_controlled(receipt_request("no-book"), Arc::new(launch))
+            .await
+            .expect("worker");
+        let began = tokio::time::timeout(HANG_GUARD, began.wait())
+            .await
+            .expect("no-book refusal")
+            .expect("refusal reply");
+        assert!(matches!(
+            began, Began::Ended(outcome)
+                if outcome.typed() == assembly::typed::Settled::Blocked("interrupted")
+        ));
+        assert!(job.wait().await.expect("completion reply").blocked());
+        assert_eq!(held.probe.samples.load(Ordering::SeqCst), 0);
+        assert_eq!(held.state().await, before);
+        held.close().await;
+    }
+
+    #[tokio::test]
+    async fn start_receipt_reports_worker_lost() {
+        let held = held(TaskStatus::Todo, 0).await;
+        let (controls, batch) = e709_controls(&held.owner).await;
+        let launch = Launch::open(controls, Origin::Batch(batch), Row::Off).expect("active batch");
+        held.probe.read(Reading::Hung, Reading::Free(AT_FLOOR));
+        let (send, response) = oneshot::channel();
+        let job = held
+            .owner
+            .lifecycle
+            .runtime()
+            .start_controlled(request("lost"), Arc::new(launch), send)
+            .await
+            .expect("worker");
+        tokio::time::timeout(HANG_GUARD, held.probe.entered.notified())
+            .await
+            .expect("worker is waiting before final admission");
+        job.worker.as_ref().expect("owned worker").abort();
+        let result = tokio::time::timeout(HANG_GUARD, StartReceipt(response).wait())
+            .await
+            .expect("loss closes the receipt");
+        assert_eq!(
+            result.expect_err("lost start").typed(),
+            assembly::typed::Failure::WorkerLost
+        );
+        assert!(matches!(job.wait().await, Err(Error::WorkerLost)));
+        held.close().await;
     }
 
     #[derive(Debug, Clone, Copy)]

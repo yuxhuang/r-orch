@@ -456,6 +456,7 @@ impl Fixture {
             Arc::new(Control::new()),
             runtime.authority.clone(),
             runtime.continuations.clone(),
+            &mut None,
         )
         .await
         .expect("start worker");

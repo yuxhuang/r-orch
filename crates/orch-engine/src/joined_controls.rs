@@ -1064,7 +1064,7 @@ impl Book {
             return Err(Refusal::Interrupted);
         }
         if let Origin::Batch(id) = origin
-            && self.batch != Batch::Active(id)
+            && !self.batch_is_active(id)
         {
             return Err(Refusal::Interrupted);
         }
@@ -1228,6 +1228,11 @@ impl Book {
         self.batch = Batch::Active(self.batches);
         self.batch_released = false;
         Ok(self.batches)
+    }
+
+    /// Checks the id against the batch after the current observation is applied.
+    pub(crate) fn batch_is_active(&self, id: u64) -> bool {
+        self.batch == Batch::Active(id)
     }
 
     /// A cancel or a disconnect of the batch's observer.
