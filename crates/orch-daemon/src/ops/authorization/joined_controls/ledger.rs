@@ -270,6 +270,16 @@ impl Ledger {
         self.cut(Cut::Deadline { t0, now }, || ());
     }
 
+    #[cfg(test)]
+    pub(crate) fn sweep_between(&self, t0: Instant, now: Instant, between: impl FnMut()) -> u32 {
+        self.cut(Cut::Deadline { t0, now }, between)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn word(&self) -> u64 {
+        self.0.load(SeqCst)
+    }
+
     /// The caller has taken irreversible ordinary custody. The same word
     /// still has to establish a published Build or that none was admitted.
     pub(crate) fn finish_ordinary(&self) {
@@ -375,6 +385,16 @@ mod tests {
     //! `k` numbers name paper traces of the controls contract.
 
     use super::*;
+    use crate::composition::settled_stop_reply;
+    use crate::session::intake::{Attached, Intake, Settled, StopAdmission, StopProgress};
+    use crate::session::{Peer, ServerConfig};
+    use orch_proto::handshake::{
+        HandshakeReply, Hello, HelloFrame, ProjectId, RejectCode, Reply, StopState,
+    };
+    use orch_proto::path::WirePath;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::sync::watch;
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -757,6 +777,295 @@ mod tests {
                         assert!(!ledger.accept());
                         assert_eq!(ledger.0.load(SeqCst), settled);
                     }
+                }
+            }
+        }
+    }
+
+    /// The ten lines that precede the storage quartet and the composition, by
+    /// their wire names, in the order of the report.
+    const TEN_NAMES: &str = "build, transport, seats and drain places, runs and reaping, \
+         finishes, disposals, owed off, save in flight, collectors and events, maintenance";
+    const STORAGE_NAMES: &str = "reads, checkpoint call, writer lanes, storage close";
+    const INCOMPLETE: &str = "daemon cleanup was incomplete; recovery evidence is kept";
+
+    /// The five policies that can hold a stale word: reconciliation, +10 s,
+    /// +15 s, authorized ordinary force and the direct guard.
+    const POLICIES: usize = 5;
+    /// The five policies again as winners, then the composition ending done
+    /// and failed, then the storage quartet ending done and failed.
+    const WINNERS: usize = 9;
+
+    fn stale_policy(index: usize, t0: Instant) -> Cut {
+        match index {
+            0 => Cut::Reconcile,
+            1 => Cut::Deadline {
+                t0,
+                now: t0 + DRAIN_BOUND,
+            },
+            2 => Cut::Deadline {
+                t0,
+                now: t0 + STORAGE_BOUND,
+            },
+            3 => Cut::Ordinary,
+            4 => Cut::Guard,
+            _ => unreachable!("five policies"),
+        }
+    }
+
+    fn apply_winner(ledger: &Ledger, t0: Instant, index: usize) {
+        match index {
+            0 => ledger.reconcile(),
+            1 => ledger.sweep(t0, t0 + DRAIN_BOUND),
+            2 => ledger.sweep(t0, t0 + STORAGE_BOUND),
+            3 => ledger.finish_ordinary(),
+            4 => {
+                ledger.settle_by_guard();
+            }
+            5 => {
+                ledger.record(Line::Composition, LineEnd::Done, t0, t0);
+            }
+            6 => {
+                ledger.record(Line::Composition, LineEnd::Failed, t0, t0);
+            }
+            7 => {
+                ledger.record_close(LineEnd::Done, t0, t0);
+            }
+            8 => {
+                ledger.record_close(LineEnd::Failed, t0, t0);
+            }
+            _ => unreachable!("nine winners"),
+        }
+    }
+
+    /// What an Open NotAdmitted word becomes after these steps in this order,
+    /// by plain rules and per line, in the order of `Line::ALL`. Nothing changes
+    /// once every line has ended.
+    fn expected_values(steps: &[usize]) -> [u64; 15] {
+        let mut lines = [0_u64; 15];
+        for &step in steps {
+            if lines.iter().all(|value| *value != 0) {
+                break;
+            }
+            if step <= 3 {
+                // Absence is credited to the fourteen lines but the composition.
+                for value in lines[..14].iter_mut().filter(|value| **value == 0) {
+                    *value = DONE;
+                }
+            }
+            match step {
+                2 | 3 if lines[14] == 0 => lines[14] = MISSED,
+                4 => {
+                    for value in lines.iter_mut().filter(|value| **value == 0) {
+                        *value = MISSED;
+                    }
+                }
+                5 | 6 if lines[14] == 0 => lines[14] = if step == 5 { DONE } else { FAILED },
+                7 | 8 if lines[10] == 0 => {
+                    for value in &mut lines[10..14] {
+                        *value = if step == 7 { DONE } else { FAILED };
+                    }
+                }
+                _ => {}
+            }
+        }
+        lines
+    }
+
+    /// The complete word of a NotAdmitted ledger that was never accepted.
+    fn not_admitted_word(lines: [u64; 15]) -> u64 {
+        let state = if lines.iter().all(|value| *value != 0) {
+            SETTLED
+        } else {
+            OPEN
+        };
+        let mut word = NOT_ADMITTED | state;
+        for (index, value) in lines.into_iter().enumerate() {
+            word |= value << (2 * index);
+        }
+        word
+    }
+
+    /// A stale NotAdmitted loser: the winner has changed the word after the
+    /// loser's read and before its first strong compare-and-swap.
+    fn stale_loser_after(winner: usize, stale: usize, t0: Instant) -> (Ledger, u32) {
+        let ledger = Ledger::default();
+        assert!(ledger.open(true));
+        let mut first_cas = true;
+        let failed = ledger.cut(stale_policy(stale, t0), || {
+            if first_cas {
+                first_cas = false;
+                assert_eq!(ledger.word(), OPEN | NOT_ADMITTED);
+                apply_winner(&ledger, t0, winner);
+                assert_eq!(
+                    ledger.word(),
+                    not_admitted_word(expected_values(&[winner])),
+                    "stale policy {stale} after winner {winner}, before retry"
+                );
+            }
+        });
+        (ledger, failed)
+    }
+
+    #[test]
+    fn e722_stale_not_admitted_losers_meet_every_admissible_winner() {
+        let t0 = Instant::now();
+        for stale in 0..POLICIES {
+            for winner in 0..WINNERS {
+                let (ledger, failed) = stale_loser_after(winner, stale, t0);
+                let at = format!("stale policy {stale} after winner {winner}");
+                assert_eq!(failed, 1, "{at}");
+                let word = ledger.0.load(SeqCst);
+                assert_eq!(
+                    word,
+                    not_admitted_word(expected_values(&[winner, stale])),
+                    "{at}"
+                );
+                assert_eq!(word & ACCEPTED, 0, "{at}");
+                assert!(!ledger.accepted(), "{at}");
+                apply_winner(&ledger, t0, stale);
+                assert_eq!(ledger.word(), word, "{at}, then the same policy again");
+                if word & STATE_MASK != SETTLED {
+                    continue;
+                }
+                // A settled word is immutable under every later change.
+                for late in 0..WINNERS {
+                    apply_winner(&ledger, t0, late);
+                    assert_eq!(ledger.0.load(SeqCst), word, "{at}, then {late}");
+                }
+                for line in Line::ALL {
+                    assert!(!ledger.record(line, LineEnd::Done, t0, t0), "{at}");
+                }
+                assert!(!ledger.accept(), "{at}");
+                assert!(!ledger.open(false), "{at}");
+                assert_eq!(ledger.0.load(SeqCst), word, "{at}");
+            }
+        }
+    }
+
+    /// The reply the owner's Stop gets after the winner and then the stale
+    /// loser, written out by hand. `None`: the word is not settled and nothing
+    /// is sent. `Some(None)`: a clean stop.
+    fn expected_reply(winner: usize, stale: usize) -> Option<Option<String>> {
+        let missed = |names: &str| Some(Some(format!("{INCOMPLETE}; missed: {names}")));
+        match (winner, stale) {
+            (0..=3, _) if winner >= 2 || stale >= 2 => missed("composition"),
+            (0..=3, _) => None,
+            (4, _) => missed(&format!("{TEN_NAMES}, {STORAGE_NAMES}, composition")),
+            (5, 0..=3) => Some(None),
+            (5, _) => missed(&format!("{TEN_NAMES}, {STORAGE_NAMES}")),
+            (6, 0..=3) => Some(Some(format!("{INCOMPLETE}; failed: composition"))),
+            (6, _) => Some(Some(format!(
+                "{INCOMPLETE}; failed: composition; missed: {TEN_NAMES}, {STORAGE_NAMES}"
+            ))),
+            (7, 0 | 1) | (8, 0 | 1) => None,
+            (7, 2 | 3) => missed("composition"),
+            (7, _) => missed(&format!("{TEN_NAMES}, composition")),
+            (8, 2 | 3) => Some(Some(format!(
+                "{INCOMPLETE}; failed: {STORAGE_NAMES}; missed: composition"
+            ))),
+            (8, _) => Some(Some(format!(
+                "{INCOMPLETE}; failed: {STORAGE_NAMES}; missed: {TEN_NAMES}, composition"
+            ))),
+            _ => unreachable!("nine winners and five policies"),
+        }
+    }
+
+    /// The composer's side of an owner's Stop, with an outcome already settled.
+    struct Composer {
+        progress: watch::Sender<StopProgress>,
+        cutoff: tokio::time::Instant,
+    }
+
+    impl StopAdmission for Composer {
+        fn admit(&self) -> Option<Attached> {
+            Some(Attached {
+                progress: self.progress.subscribe(),
+                cutoff: self.cutoff,
+            })
+        }
+    }
+
+    /// The real startup intake answers a Stop over an invented stream, so the
+    /// reply is the one that the real renderer writes for a settled outcome.
+    async fn stop_reply(settled: Settled) -> Reply {
+        let euid = nix::unistd::geteuid().as_raw();
+        let project = ProjectId { dev: 7, ino: 11 };
+        let config = ServerConfig {
+            project_root: "/invented/project".into(),
+            project_id: project,
+            instance: "ledger-test".into(),
+            pid: 4242,
+            protocol: orch_proto::LOCAL_PROTOCOL,
+            binary: orch_proto::BINARY_VERSION.into(),
+            euid,
+        };
+        let composer = Arc::new(Composer {
+            progress: watch::channel(StopProgress {
+                accepted: false,
+                settled: Some(settled),
+            })
+            .0,
+            cutoff: tokio::time::Instant::now() + Duration::from_secs(20),
+        });
+        let intake = Intake::new(config, composer, None);
+        let (client, daemon) = tokio::io::duplex(1024 * 1024);
+        intake.admit(
+            daemon,
+            Peer {
+                uid: Some(euid),
+                pid: None,
+            },
+        );
+        let root = WirePath::new("/invented/project").expect("a short path");
+        let mut frame = serde_json::to_vec(&HelloFrame {
+            hello: Hello::stop(root, project),
+        })
+        .expect("a hello encodes");
+        frame.push(b'\n');
+        let mut client = BufReader::new(client);
+        client.write_all(&frame).await.expect("the hello is sent");
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_line(&mut line))
+            .await
+            .expect("a reply in time")
+            .expect("a readable reply");
+        tokio::time::timeout(Duration::from_secs(10), intake.close())
+            .await
+            .expect("nothing is left waiting");
+        serde_json::from_str::<HandshakeReply>(&line)
+            .expect("a handshake reply")
+            .into_reply()
+            .expect("exactly one of welcome and reject")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn e722_every_settled_stale_loser_word_gets_its_exact_ordered_stop_reply() {
+        let t0 = Instant::now();
+        for stale in 0..POLICIES {
+            for winner in 0..WINNERS {
+                let at = format!("stale policy {stale} after winner {winner}");
+                let (ledger, _) = stale_loser_after(winner, stale, t0);
+                let expected = expected_reply(winner, stale);
+                let Some(settled) = settled_stop_reply(&ledger) else {
+                    assert_eq!(expected, None, "{at}");
+                    continue;
+                };
+                let expected = expected.expect("a reply is owed to a settled word");
+                let outcome = ledger
+                    .outcome()
+                    .expect("the publisher read a terminal word");
+                match (stop_reply(settled).await, expected) {
+                    (Reply::Welcome(welcome), None) => {
+                        assert_eq!(welcome.stop_state, Some(StopState::Completed), "{at}");
+                        assert!(outcome.clean(), "{at}");
+                    }
+                    (Reply::Reject(reject), Some(text)) => {
+                        assert_eq!(reject.code, RejectCode::StopFailed, "{at}");
+                        assert_eq!(reject.message.as_str(), text, "{at}");
+                        assert!(!outcome.clean(), "{at}");
+                    }
+                    (reply, expected) => panic!("{at}: {reply:?} against {expected:?}"),
                 }
             }
         }
