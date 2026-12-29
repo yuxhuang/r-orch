@@ -20,7 +20,7 @@
 //! A claim that cannot send leaves its reservation held, and nothing submits
 //! it again.
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -37,7 +37,10 @@ use orch_core::{
 use orch_domain::{Agent, OrchestratorConfig, Task, TaskStatus};
 
 use super::{
-    assembly::Lifecycle,
+    assembly::{
+        Lifecycle,
+        admission::{DiskAdmission, Held, Refusal as Floor},
+    },
     coordinator::{self, Blocked},
     permanent_failure,
     start::{self, StartError},
@@ -171,6 +174,15 @@ pub(crate) struct Outbound {
     drain: drain::Drain,
     /// Where a stored receipt is read once the writer refuses its lookup (R139).
     receipts: Option<Arc<dyn start::Receipts>>,
+    /// The disk floor that a remote start is held to (R85). Only an inactive
+    /// composition installs one, and a runtime without one measures nothing.
+    disk: OnceLock<Arc<DiskAdmission>>,
+    /// The Book whose Stop and loss cut a sample. A runtime without one still
+    /// rechecks the seal and the saved switch after the wait.
+    controls: OnceLock<Arc<joined_controls::Controls>>,
+    /// Restart authority sampled again after a wait. Bound only by an inactive
+    /// composition; the peer phase still samples before its pin.
+    authority: OnceLock<Arc<crate::container::restart_authority::Authority>>,
 }
 
 impl Outbound {
@@ -205,7 +217,44 @@ impl Outbound {
             events,
             drain: drain::Drain::default(),
             receipts: None,
+            disk: OnceLock::new(),
+            controls: OnceLock::new(),
+            authority: OnceLock::new(),
         }
+    }
+
+    /// Every remote start that reaches its claim from here on measures `disk`
+    /// first (R85). The first call decides. Inactive: nothing in production
+    /// calls it.
+    #[allow(
+        dead_code,
+        reason = "inactive until a composition owns the paths and the probe"
+    )]
+    pub(crate) fn ask_disk(&self, disk: Arc<DiskAdmission>) {
+        let _ = self.disk.set(disk);
+    }
+
+    /// The Book whose Stop cuts a sample and whose loss outranks it. The first
+    /// call decides. Inactive: nothing in production calls it.
+    #[allow(
+        dead_code,
+        reason = "inactive until a composition owns the start controls"
+    )]
+    pub(crate) fn ask_controls(&self, controls: Arc<joined_controls::Controls>) {
+        let _ = self.controls.set(controls);
+    }
+
+    /// Recheck this authority after a sample. The first call decides. Inactive:
+    /// nothing in production calls it.
+    #[allow(
+        dead_code,
+        reason = "inactive until a composition binds the restart authority"
+    )]
+    pub(crate) fn bind_authority(
+        &self,
+        authority: Arc<crate::container::restart_authority::Authority>,
+    ) {
+        let _ = self.authority.set(authority);
     }
 
     /// Takes the seal that the owner's local route reads, so that one store
@@ -453,6 +502,72 @@ impl Outbound {
                 exhausted: Mutex::new(None),
             })
         });
+        // R85: measured under the claim gate, after every replay and before the
+        // final seat, so it precedes each write of this start. A refusal is a
+        // start not made. Whatever stops starts is asked again after the sample.
+        if let Some(disk) = self.disk.get() {
+            let latch = self.drain.latch();
+            let book = self.controls.get().cloned();
+            let authority = self.authority.get().cloned();
+            let stopped = async {
+                let published = async {
+                    match book.as_ref() {
+                        Some(book) => book.fences().stopped().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let lost_authority = async {
+                    match authority.as_ref() {
+                        Some(authority) => authority.wait_stopped().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let sealed = async {
+                    while !latch.load(Ordering::Acquire) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    () = published => {}
+                    () = lost_authority => {}
+                    () = sealed => {}
+                }
+            };
+            let fences = async {
+                if self.drain.is_sealed() {
+                    return Some(blocked(Blocked::Controls(
+                        joined_controls::Refusal::ShuttingDown,
+                    )));
+                }
+                if let Some(refusal) = self.lifecycle.switch_refusal(origin).await {
+                    return Some(blocked(Blocked::Controls(refusal)));
+                }
+                if authority
+                    .as_ref()
+                    .is_some_and(|authority| authority.sample_stop().is_err())
+                {
+                    return Some(Err(Error(coordinator::Error::elapsed_stopped(None, None))));
+                }
+                match self.recheck(task, &input.projection, &instance).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(())) => Some(blocked(Blocked::Unavailable)),
+                    Err(error) => Some(Err(error)),
+                }
+            };
+            match disk.hold(stopped, fences).await {
+                None => {}
+                Some(Held::Fence(outcome)) => return outcome,
+                Some(Held::Floor(floor)) => {
+                    return blocked(match floor {
+                        Floor::Low => Blocked::DiskFloor,
+                        Floor::Unavailable => Blocked::DiskUnavailable,
+                    });
+                }
+                Some(Held::Stopped) => {
+                    return blocked(Blocked::Controls(joined_controls::Refusal::ShuttingDown));
+                }
+            }
+        }
         // Final admission, directly before the claim is handed over. A seal
         // that came after the place was given returns it with the gate: no
         // claim and no Submit exist.
