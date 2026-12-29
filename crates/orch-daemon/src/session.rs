@@ -44,6 +44,9 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 pub(crate) mod intake;
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the joined request loop is inactive until T24")]
+pub(crate) mod joined;
 
 /// Largest raw result streamed as `result_chunk` parts. Above the 1 MiB frame
 /// bound a result is chunked; above this it is an explicit error, never a
