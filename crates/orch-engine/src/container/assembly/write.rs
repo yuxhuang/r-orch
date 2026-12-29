@@ -1,179 +1,143 @@
 //! Custody of a joined interactive write until its SQLite receipt settles.
 
 use std::{
+    future::poll_fn,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use orch_core::store::Lane;
-
-use tokio::sync::{Mutex, oneshot};
-use tokio::task::JoinSet;
+use tokio::{sync::oneshot, task::JoinSet};
 
 use super::{
-    AttachedWork, Caller, Error, Inactive, NativeReadError, PublishedAttachments, RetainedWrite,
-    StoreError, WriteAttempt, WriteWork,
+    Caller, Error, Inactive, NativeReadError, RetainedWrite, SqliteStorage, StoreError,
+    WriteAttempt, WriteWork,
 };
+
+pub(super) type Receipt<T> = oneshot::Receiver<Result<T, NativeReadError>>;
+type Expired = (usize, Option<NativeReadError>);
 
 #[derive(Default)]
 pub(super) struct Writes(Mutex<JoinSet<()>>, #[cfg(test)] probe::Slot);
 
 impl Writes {
+    pub(super) fn start<T: Send + 'static>(
+        &self,
+        job: impl Future<Output = Result<T, NativeReadError>> + Send + 'static,
+    ) -> Receipt<T> {
+        let (reply, receipt) = oneshot::channel();
+        let mut jobs = self.0.lock().expect("native write jobs");
+        while jobs.try_join_next().is_some() {}
+        jobs.spawn(async move {
+            let _ = reply.send(job.await);
+        });
+        receipt
+    }
+
+    /// Test only: end every running job the way a runtime that goes away
+    /// does, dropping each answer it still owed.
+    #[cfg(test)]
+    pub(super) fn abort_all(&self) {
+        self.0.lock().expect("native write jobs").abort_all();
+    }
+
     pub(super) async fn drain(&self) {
         // Leave the set in the owner if the shutdown waiter goes away.
-        let mut jobs = self.0.lock().await;
         #[cfg(test)]
-        let outstanding = jobs.len();
-        let wait = async { while jobs.join_next().await.is_some() {} };
+        let outstanding = self.0.lock().expect("native write jobs").len();
+        let wait = async {
+            while poll_fn(|cx| self.0.lock().expect("native write jobs").poll_join_next(cx))
+                .await
+                .is_some()
+            {}
+        };
         #[cfg(test)]
         let wait = self.1.report_wait(wait, outstanding);
         wait.await;
     }
-}
 
-impl Inactive {
-    pub(super) async fn write(
+    pub(super) fn write_job<F>(
         &self,
-        caller: Caller,
-        work: WriteWork,
-    ) -> Result<WriteAttempt, NativeReadError> {
-        self.write_job(caller, |mut write| async move { write.attempt(work).await })
-            .await
-    }
-
-    pub(super) async fn write_attached(
-        &self,
-        caller: Caller,
-        files: PublishedAttachments,
-        work: AttachedWork,
-    ) -> Result<WriteAttempt, NativeReadError> {
-        self.write_job(caller, |mut write| async move {
-            write.attempt_attached(files, work).await
-        })
-        .await
-    }
-
-    pub(super) async fn write_job<F>(
-        &self,
+        storage: Arc<SqliteStorage>,
         caller: Caller,
         run: impl FnOnce(RetainedWrite) -> F + Send + 'static,
-    ) -> Result<WriteAttempt, NativeReadError>
+    ) -> Receipt<WriteAttempt>
     where
         F: Future<Output = orch_core::store::Result<WriteAttempt>> + Send + 'static,
     {
-        if caller.project != self.caller.project {
-            return Err(NativeReadError::NotPermitted);
-        }
-        // Refuse without waiting for a drain already holding the job set.
-        if self.work.is_sealed() {
-            return Err(NativeReadError::Stopping);
-        }
-        let (reply, receipt) = oneshot::channel();
-        {
-            let mut jobs = self.writes.0.lock().await;
-            // Stop seals before taking this lock. If admission wins the seal
-            // check, the drain cannot take the set until the job is registered.
-            if self.work.is_sealed() {
-                return Err(NativeReadError::Stopping);
-            }
-            while jobs.try_join_next().is_some() {}
-            let storage = self.storage.clone();
-            let deadline = Instant::now() + Duration::from_millis(200);
-            jobs.spawn(async move {
-                let write = storage.retained_write(caller, Lane::Entities, Some(deadline));
-                let result = run(write).await;
-                let _ = reply.send(result);
-            });
-        }
-        Ok(receipt
-            .await
-            .map_err(|_| StoreError::Backend(Error::other("native write receipt lost")))??)
+        let deadline = Instant::now() + Duration::from_millis(200);
+        self.start(async move {
+            let write = storage.retained_write(caller, Lane::Entities, Some(deadline));
+            Ok(run(write).await?)
+        })
     }
+}
 
-    pub(super) async fn stop_agent(
+pub(super) async fn settle<T>(
+    receipt: Result<Receipt<T>, NativeReadError>,
+    lost: &'static str,
+) -> Result<T, NativeReadError> {
+    receipt?
+        .await
+        .map_err(|_| StoreError::Backend(Error::other(lost)))?
+}
+
+impl Inactive {
+    pub(super) fn begin_stop_agent(
         &self,
         caller: Caller,
         agent: String,
         work: WriteWork,
-    ) -> Result<WriteAttempt, NativeReadError> {
-        if caller.project != self.caller.project
-            || !matches!(caller.principal, orch_core::store::Principal::Owner { .. })
-            || agent.contains('@')
-        {
-            return Err(NativeReadError::NotPermitted);
-        }
-        if self.work.is_sealed() {
-            return Err(NativeReadError::Stopping);
-        }
-        let (reply, receipt) = oneshot::channel();
-        {
-            let mut jobs = self.writes.0.lock().await;
-            if self.work.is_sealed() {
-                return Err(NativeReadError::Stopping);
-            }
-            while jobs.try_join_next().is_some() {}
-            let storage = self.storage.clone();
-            let lifecycle = self.lifecycle.clone();
-            jobs.spawn(async move {
-                let result = lifecycle.stop_agent(storage, caller, agent, work).await;
-                let _ = reply.send(result);
-            });
-        }
-        receipt
-            .await
-            .map_err(|_| StoreError::Backend(Error::other("agent stop receipt lost")))?
+    ) -> Receipt<WriteAttempt> {
+        let storage = self.storage.clone();
+        let lifecycle = self.lifecycle.clone();
+        self.transitions
+            .start(async move { lifecycle.stop_agent(storage, caller, agent, work).await })
     }
 
-    pub(super) async fn expire_context(
+    pub(super) fn begin_expiry(
         &self,
         caller: Caller,
         now: String,
-    ) -> Result<(usize, Option<NativeReadError>), NativeReadError> {
-        if caller.project != self.caller.project {
-            return Err(NativeReadError::NotPermitted);
-        }
-        if self.work.is_sealed() {
-            return Err(NativeReadError::Stopping);
-        }
-        let (reply, receipt) = oneshot::channel();
+    ) -> (Receipt<Expired>, Arc<AtomicBool>) {
         let submitted = Arc::new(AtomicBool::new(false));
-        {
-            let mut jobs = self.writes.0.lock().await;
-            if self.work.is_sealed() {
-                return Err(NativeReadError::Stopping);
-            }
-            while jobs.try_join_next().is_some() {}
-            let storage = self.storage.clone();
+        let seen = submitted.clone();
+        let storage = self.storage.clone();
+        #[cfg(test)]
+        let storage = self.writes.1.hold(storage);
+        let work = self.work.clone();
+        let receipt = self.writes.start(async move {
+            let result = crate::maintenance::context_expiry::sweep(
+                storage.as_ref(),
+                caller,
+                &now,
+                || work.is_sealed(),
+                &seen,
+            )
+            .await;
             #[cfg(test)]
-            let storage = self.writes.1.hold(storage);
-            let work = self.work.clone();
-            let submitted = submitted.clone();
-            jobs.spawn(async move {
-                let result = crate::maintenance::context_expiry::sweep(
-                    storage.as_ref(),
-                    caller,
-                    &now,
-                    || work.is_sealed(),
-                    &submitted,
-                )
-                .await;
-                #[cfg(test)]
-                storage.report_settled(&result);
-                let _ = reply.send(result);
-            });
-        }
-        match receipt.await {
-            Ok(result) => result,
-            Err(_) => {
-                let error = StoreError::Backend(Error::other("context expiry receipt lost")).into();
-                if submitted.load(Ordering::Relaxed) {
-                    Ok((0, Some(error)))
-                } else {
-                    Err(error)
-                }
+            storage.report_settled(&result);
+            result
+        });
+        (receipt, submitted)
+    }
+}
+
+pub(super) async fn settle_expiry(
+    receipt: Result<(Receipt<Expired>, Arc<AtomicBool>), NativeReadError>,
+) -> Result<Expired, NativeReadError> {
+    let (receipt, submitted) = receipt?;
+    match receipt.await {
+        Ok(result) => result,
+        Err(_) => {
+            let error = StoreError::Backend(Error::other("context expiry receipt lost")).into();
+            if submitted.load(Ordering::Relaxed) {
+                Ok((0, Some(error)))
+            } else {
+                Err(error)
             }
         }
     }
