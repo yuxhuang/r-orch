@@ -2,13 +2,20 @@
 //! the highest pending intent ID and goes from the lowest ID up to it, a page
 //! at a time. A decoded row that stays pending does not hold up later rows.
 //! An unreadable row ends the pass. The cursor is in memory only, so the next
-//! walk starts at the lowest ID again. It has no timer of its own. Inactive:
-//! nothing in the daemon calls it or binds [`PendingBlobPages`] to storage.
+//! walk starts at the lowest ID again. It has no timer of its own.
+
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use orch_core::clock::Clock;
 use orch_core::store::{self, Caller};
 use tokio_util::sync::CancellationToken;
+
+use super::{
+    driver::{CheckpointTrigger, JobError, Jobs, Ran, WalSample},
+    handlers::SWEEP_RETRY_MS,
+    timer::{Job, next_due_at},
+};
 
 /// What one page did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -59,6 +66,125 @@ pub struct PendingWalk {
     /// The walk was cut off before it reached the sample, by a stop or a failed
     /// read.
     pub incomplete: bool,
+}
+
+impl PendingWalk {
+    fn needs_retry(&self) -> bool {
+        self.incomplete || self.deferred != 0 || self.unconfirmed != 0
+    }
+}
+
+/// Pending deletions share the sweep's ordinary slot and timer. A retry
+/// never starts a second sweep or consumes the saved daily deadline.
+pub(crate) struct WithPendingBlobs<'a> {
+    jobs: &'a dyn Jobs,
+    pages: &'a dyn PendingBlobPages,
+    clock: &'a dyn Clock,
+    caller: Caller,
+    stop: &'a CancellationToken,
+    stage: Mutex<Stage>,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Startup { sweep_due: i64 },
+    Sweep,
+    AfterSweep { next_due_at: i64 },
+    Save { next_due_at: i64 },
+}
+
+impl<'a> WithPendingBlobs<'a> {
+    pub(crate) fn new(
+        jobs: &'a dyn Jobs,
+        pages: &'a dyn PendingBlobPages,
+        clock: &'a dyn Clock,
+        caller: Caller,
+        stop: &'a CancellationToken,
+        sweep_due: i64,
+    ) -> Self {
+        Self {
+            jobs,
+            pages,
+            clock,
+            caller,
+            stop,
+            stage: Mutex::new(Stage::Startup { sweep_due }),
+        }
+    }
+
+    fn set_stage(&self, stage: Stage) {
+        *self.stage.lock().expect("replace the pending blob stage") = stage;
+    }
+
+    async fn run_sweep(&self) -> Result<Ran, JobError> {
+        let stage = *self.stage.lock().expect("read the pending blob stage");
+        let next_due_at = match stage {
+            Stage::Startup { sweep_due } => {
+                let report =
+                    at_startup(self.pages, self.clock, self.caller.clone(), self.stop).await;
+                if report.needs_retry() {
+                    return self.retry();
+                }
+                self.set_stage(Stage::Sweep);
+                return Ok(Ran::Retry {
+                    next_due_at: sweep_due,
+                });
+            }
+            // A failed due save retries the save alone. If the deadline was
+            // already in storage, the driver may have skipped writing it.
+            Stage::Save { next_due_at } if self.clock.now_ms() < next_due_at => {
+                return Ok(Ran::Completed { next_due_at });
+            }
+            Stage::Sweep | Stage::Save { .. } => {
+                let ran = self.jobs.run(Job::SweepBlobs).await?;
+                let Ran::Completed { next_due_at } = ran else {
+                    return Ok(ran);
+                };
+                self.set_stage(Stage::AfterSweep { next_due_at });
+                next_due_at
+            }
+            Stage::AfterSweep { next_due_at } => next_due_at,
+        };
+        let report = after_sweep(self.pages, self.clock, self.caller.clone(), self.stop).await;
+        if report.needs_retry() {
+            return self.retry();
+        }
+        self.set_stage(Stage::Save { next_due_at });
+        Ok(Ran::Completed { next_due_at })
+    }
+
+    fn retry(&self) -> Result<Ran, JobError> {
+        let next_due_at = next_due_at(self.clock.now_ms(), SWEEP_RETRY_MS)
+            .ok_or("the next pending blob walk is past the largest timestamp")?;
+        Ok(Ran::Retry { next_due_at })
+    }
+}
+
+#[async_trait]
+impl Jobs for WithPendingBlobs<'_> {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        if job == Job::SweepBlobs {
+            self.run_sweep().await
+        } else {
+            self.jobs.run(job).await
+        }
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        self.jobs.look().await
+    }
+
+    async fn checkpoint(&self, trigger: CheckpointTrigger) -> Result<i64, JobError> {
+        self.jobs.checkpoint(trigger).await
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.jobs.save_due(job, due_at).await?;
+        if job == Job::SweepBlobs {
+            self.set_stage(Stage::Sweep);
+        }
+        Ok(())
+    }
 }
 
 /// The walk of a daemon's start. The start must not wait for it: the caller
@@ -130,7 +256,7 @@ async fn walk(
 }
 
 /// Adds every page to `done`. A stop is asked before the sample and before each
-/// page; a page that has begun finishes.
+/// page; the storage binding can stop a page before its next submission.
 async fn through_the_sample(
     done: &mut PendingWalk,
     pages: &dyn PendingBlobPages,

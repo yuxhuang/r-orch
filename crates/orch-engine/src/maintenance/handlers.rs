@@ -260,6 +260,7 @@ mod row_expiry;
 pub use row_expiry::WithRowExpiry;
 
 mod sweep;
+pub(super) use sweep::DEFERRED_MS as SWEEP_RETRY_MS;
 pub use sweep::{BlobSweeper, Retirement, Temporaries, WithSweep};
 
 #[cfg(test)]

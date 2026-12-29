@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::{
-    SqliteStorage,
+    ReadView, Result, SqliteStorage,
     sweep::{NamingOutcome, NamingTask},
 };
 use crate::blob::BlobError;
@@ -18,6 +18,27 @@ use rusqlite::params;
 use tokio::sync::oneshot;
 
 const PAGE_SIZE: usize = 16;
+
+/// The timer's Stop fence for each synchronous replay submission.
+pub trait BlobReplayFence: Clone + Send + Sync + 'static {
+    /// Hold admission open for one transfer to a storage worker.
+    fn permit(&self) -> Option<impl Sized + '_>;
+}
+
+impl BlobReplayFence for () {
+    fn permit(&self) -> Option<impl Sized + '_> {
+        Some(())
+    }
+}
+
+pub(super) fn hand_in<T>(fence: &impl BlobReplayFence, submit: impl FnOnce() -> T) -> Option<T> {
+    let _permit = fence.permit()?;
+    Some(submit())
+}
+
+pub(super) fn replay_stopping() -> StoreError {
+    super::backend("blob replay is stopping")
+}
 
 pub(super) struct DeletionWindow {
     project: String,
@@ -45,6 +66,48 @@ pub struct PendingBlobPage {
 }
 
 impl SqliteStorage {
+    /// Observe replay admission, the actual read and the deletion writer turn.
+    /// Read and settlement observers may hold their respective storage workers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn observe_blob_replay(
+        &self,
+        observer: impl Fn(crate::sqlite::test_support::BlobReplayPoint) + Send + Sync + 'static,
+    ) {
+        *self
+            .owner
+            .blob_replay_observer
+            .lock()
+            .expect("install the synthetic blob replay observer") = Some(Arc::new(observer));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::sqlite) fn blob_replay_observer(
+        &self,
+    ) -> Option<crate::sqlite::test_support::BlobReplayObserver> {
+        self.owner
+            .blob_replay_observer
+            .lock()
+            .expect("read the synthetic blob replay observer")
+            .clone()
+    }
+
+    pub(super) async fn read_blob_page<T: Send + 'static>(
+        &self,
+        fence: &impl BlobReplayFence,
+        caller: Caller,
+        read: impl FnOnce(&ReadView<'_, '_>) -> Result<T> + Send + 'static,
+    ) -> store::Result<T> {
+        self.read_settled_with(caller, read, |request| {
+            hand_in(fence, || self.queue_read(request)).ok_or_else(replay_stopping)??;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observe) = self.blob_replay_observer() {
+                observe(crate::sqlite::test_support::BlobReplayPoint::ReadSubmitted);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// The highest ID of the project's pending intents, of every kind: where a
     /// walk that starts now ends. Only an owner may ask.
     pub async fn highest_pending_intent(&self, caller: Caller) -> store::Result<Option<u64>> {
@@ -73,6 +136,21 @@ impl SqliteStorage {
         through: u64,
         now_ms: i64,
     ) -> store::Result<PendingBlobPage> {
+        self.replay_pending_blob_page_fenced(caller, after, through, now_ms, ())
+            .await
+    }
+
+    /// As above, with the timer's Stop permit acquired for every storage hand-in.
+    /// The permit is held only through synchronous submission. A closed
+    /// fence ends the page after any previously accepted receipt has settled.
+    pub async fn replay_pending_blob_page_fenced(
+        &self,
+        caller: Caller,
+        after: u64,
+        through: u64,
+        now_ms: i64,
+        fence: impl BlobReplayFence,
+    ) -> store::Result<PendingBlobPage> {
         super::outbound::owner(&caller)?;
         let Ok(mut window) = self.owner.blob_deletion.try_lock() else {
             return Ok(PendingBlobPage {
@@ -87,9 +165,17 @@ impl SqliteStorage {
             *window = None;
         }
         if window.is_none() {
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observe) = self.blob_replay_observer() {
+                tokio::task::spawn_blocking(move || {
+                    observe(crate::sqlite::test_support::BlobReplayPoint::BeforeFirstRead);
+                })
+                .await
+                .expect("the first-read observation returned");
+            }
             let project = caller.project.clone();
             let batch = self
-                .read_settled(caller.clone(), move |view| {
+                .read_blob_page(&fence, caller.clone(), move |view| {
                     if blobs_ceiling(view.tx)? {
                         return Ok(None);
                     }
@@ -141,6 +227,7 @@ impl SqliteStorage {
                     caller.clone(),
                     Candidates::Rows(Arc::new(candidates)),
                     None,
+                    fence.clone(),
                 )
             });
             *window = Some(DeletionWindow {
@@ -183,8 +270,14 @@ impl SqliteStorage {
         // Wait for the worker to release its read custody before submitting
         // any deletion. The performer still rechecks all live naming rows.
         let (report_unreadable, mut unreadable) = oneshot::channel();
+        #[cfg(any(test, feature = "test-support"))]
+        let observe_read = self.blob_replay_observer();
         let rows = self
-            .read_settled(caller.clone(), move |view| {
+            .read_blob_page(&fence, caller.clone(), move |view| {
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(observe) = observe_read {
+                    observe(crate::sqlite::test_support::BlobReplayPoint::Reading);
+                }
                 Intents::new(view.tx, view.caller).list_pending_intents_through(
                     after,
                     end,
@@ -223,19 +316,28 @@ impl SqliteStorage {
             if kind != IntentKind::BlobDelete || !kind.repeats_after_restart() {
                 continue;
             }
-            let receipt = match submit_covered_blob_delete(
-                self,
-                caller.clone(),
-                row.id,
-                now_ms,
-                check.clone(),
-            ) {
+            let who = caller.clone();
+            let coverage = check.clone();
+            let Some(submission) = hand_in(&fence, || {
+                submit_covered_blob_delete(self, who, row.id, now_ms, coverage)
+            }) else {
+                *window = None;
+                page.incomplete = true;
+                return Ok(page);
+            };
+            let receipt = match submission {
                 Ok(receipt) => receipt,
                 Err(_) => {
                     page.refused += 1;
                     continue;
                 }
             };
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(observe) = self.blob_replay_observer() {
+                observe(crate::sqlite::test_support::BlobReplayPoint::Submitted(
+                    row.id,
+                ));
+            }
             match tokio::task::spawn_blocking(move || receipt.wait()).await {
                 Ok(Ok(BlobDeleteOutcome::NamingInvalid)) => {
                     *window = None;

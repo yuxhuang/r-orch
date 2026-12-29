@@ -57,6 +57,18 @@ pub struct ExpiryScan {
     pub failed: bool,
 }
 
+/// Observation points for one pending deletion page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobReplayPoint {
+    BeforeFirstRead,
+    ReadSubmitted,
+    Reading,
+    Submitted(u64),
+    Settling(u64),
+}
+
+pub(super) type BlobReplayObserver = Arc<dyn Fn(BlobReplayPoint) + Send + Sync>;
+
 /// Durable settlement hidden from the writer's receipt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitFault {

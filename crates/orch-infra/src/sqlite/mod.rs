@@ -358,12 +358,12 @@ mod non_task_cursor;
 )]
 mod storage;
 pub use storage::{
-    ActiveClaim, AttachedWork, AttachmentDamage, AttachmentRead, BlobRetirement, BootstrapSnapshot,
-    CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd, DueJob, DueTimeStore,
-    ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_WRITE_BYTES, PeerRoute,
-    PendingBlobPage, PublishedAttachments, RetainedWrite, SavedDispatch, SavedDispatchStore,
-    SnapshotRetirement, SqliteStorage, StorageOptions, VerifiedFacts, VerifiedStatus,
-    VerifyOptions, WriteAttempt, import_working_bytes,
+    ActiveClaim, AttachedWork, AttachmentDamage, AttachmentRead, BlobReplayFence, BlobRetirement,
+    BootstrapSnapshot, CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd, DueJob,
+    DueTimeStore, ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES,
+    MAX_ATTACHED_WRITE_BYTES, PeerRoute, PendingBlobPage, PublishedAttachments, RetainedWrite,
+    SavedDispatch, SavedDispatchStore, SnapshotRetirement, SqliteStorage, StorageOptions,
+    VerifiedFacts, VerifiedStatus, VerifyOptions, WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]
