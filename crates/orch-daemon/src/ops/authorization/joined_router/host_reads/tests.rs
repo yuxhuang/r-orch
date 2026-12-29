@@ -175,6 +175,10 @@ impl Runtime for SnapshotRuntime {
         std::future::ready(Err(NativeReadError::Stopping))
     }
 
+    fn dispatch_sample(&self) -> orch_engine::joined_controls::Sample {
+        panic!("host reads must not sample dispatch");
+    }
+
     fn saved_dispatch(
         &self,
         _caller: Caller,
