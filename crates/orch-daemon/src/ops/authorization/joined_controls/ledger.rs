@@ -50,6 +50,13 @@ impl Line {
         Line::Composition,
     ];
 
+    pub(crate) const STORAGE: [Line; 4] = [
+        Line::Reads,
+        Line::Checkpoint,
+        Line::WriterLanes,
+        Line::StorageClose,
+    ];
+
     /// How long after T0 the line may still end.
     pub(crate) fn bound(self) -> Duration {
         match self {
@@ -111,6 +118,43 @@ const OPEN: u64 = 1 << 30;
 const SETTLED: u64 = 2 << 30;
 const STATE_MASK: u64 = 3 << 30;
 const ACCEPTED: u64 = 1 << 32;
+const NOT_ADMITTED: u64 = 1 << 33;
+
+const BEFORE_BUILD: [Line; 6] = [
+    Line::Transport,
+    Line::Runs,
+    Line::Finishes,
+    Line::Disposals,
+    Line::Collectors,
+    Line::Maintenance,
+];
+
+#[derive(Clone, Copy)]
+enum Cut {
+    Reconcile,
+    Deadline { t0: Instant, now: Instant },
+    Ordinary,
+    Guard,
+}
+
+fn value(line: Line, end: LineEnd, t0: Instant, reading: Instant) -> u64 {
+    if !line.may_begin(t0, reading) {
+        return MISSED;
+    }
+    match end {
+        LineEnd::Done => DONE,
+        LineEnd::Failed => FAILED,
+    }
+}
+
+fn credit(mut word: u64, absent: impl Fn(Line) -> bool) -> u64 {
+    for line in Line::ALL {
+        if bits(word, line) == 0 && absent(line) {
+            word |= DONE << line.shift();
+        }
+    }
+    word
+}
 
 fn bits(word: u64, line: Line) -> u64 {
     (word >> line.shift()) & LINE_MASK
@@ -153,70 +197,132 @@ impl Outcome {
 pub(crate) struct Ledger(AtomicU64);
 
 impl Ledger {
-    /// Repeats one compare-and-set until it succeeds or `change` declines.
-    fn update(&self, change: impl Fn(u64) -> Option<u64>) -> bool {
-        let mut word = self.0.load(SeqCst);
-        while let Some(new) = change(word) {
-            match self.0.compare_exchange(word, new, SeqCst, SeqCst) {
-                Ok(_) => return true,
-                Err(current) => word = current,
-            }
-        }
-        false
-    }
-
-    /// Unopened to open. The opener then looks at the parts and reports those
-    /// already at rest.
-    pub(crate) fn open(&self) -> bool {
-        self.0.compare_exchange(0, OPEN, SeqCst, SeqCst).is_ok()
-    }
-
-    /// A line has ended. `reading` is the caller's one look at the clock after
-    /// that end held; at or after the line's limit the line is missed. Only an
-    /// open line of an open ledger changes, so the first final change wins.
-    pub(crate) fn report(&self, line: Line, end: LineEnd, t0: Instant, reading: Instant) -> bool {
-        let value = match end {
-            _ if !line.may_begin(t0, reading) => MISSED,
-            LineEnd::Done => DONE,
-            LineEnd::Failed => FAILED,
-        };
-        self.update(|word| {
-            (word & STATE_MASK == OPEN && bits(word, line) == 0)
-                .then(|| settle_if_closed(word | value << line.shift()))
-        })
-    }
-
-    /// At a limit, the open lines of that limit are missed.
-    pub(crate) fn sweep(&self, t0: Instant, now: Instant) {
-        self.update(|word| {
-            let swept = miss(word, |line| !line.may_begin(t0, now));
-            (word & STATE_MASK == OPEN && swept != word).then(|| settle_if_closed(swept))
-        });
-    }
-
-    /// The exit guard's own settlement at T0 + 19 s, also of an unopened
-    /// ledger. It waits for nobody and allocates nothing. Every failure is a
-    /// real change of the word, so with N lines it fails at most N + 2 times.
-    /// Answers how often it failed.
-    pub(crate) fn settle_by_guard(&self) -> u32 {
-        self.settle_by_guard_between(|| ())
-    }
-
-    fn settle_by_guard_between(&self, mut between: impl FnMut()) -> u32 {
+    /// Recompute against the winning word, with the caller's original sample.
+    fn update_between(
+        &self,
+        change: impl Fn(u64) -> Option<u64>,
+        mut between: impl FnMut(),
+    ) -> (bool, u32) {
         let mut failed = 0;
         let mut word = self.0.load(SeqCst);
-        while word & STATE_MASK != SETTLED {
-            let settled = settle_if_closed(miss(word, |_| true));
+        while let Some(new) = change(word) {
             between();
-            match self.0.compare_exchange(word, settled, SeqCst, SeqCst) {
-                Ok(_) => break,
+            match self.0.compare_exchange(word, new, SeqCst, SeqCst) {
+                Ok(_) => return (true, failed),
                 Err(current) => {
                     word = current;
                     failed += 1;
                 }
             }
         }
-        failed
+        (false, failed)
+    }
+
+    fn update(&self, change: impl Fn(u64) -> Option<u64>) -> bool {
+        self.update_between(change, || ()).0
+    }
+
+    pub(crate) fn open(&self, not_admitted: bool) -> bool {
+        let classification = if not_admitted { NOT_ADMITTED } else { 0 };
+        self.0
+            .compare_exchange(0, OPEN | classification, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    /// Ordinary ends settle one line. A late Build is classified only by cut.
+    pub(crate) fn record(&self, line: Line, end: LineEnd, t0: Instant, reading: Instant) -> bool {
+        let value = value(line, end, t0, reading);
+        if Line::STORAGE.contains(&line) || (line == Line::Build && value == MISSED) {
+            return false;
+        }
+        self.update(|word| {
+            (word & STATE_MASK == OPEN && bits(word, line) == 0)
+                .then(|| settle_if_closed(word | value << line.shift()))
+        })
+    }
+
+    /// All four storage lines describe the same result and the same reading.
+    pub(crate) fn record_close(&self, end: LineEnd, t0: Instant, reading: Instant) -> bool {
+        let value = value(Line::Reads, end, t0, reading);
+        self.update(|word| {
+            (word & STATE_MASK == OPEN && bits(word, Line::Reads) == 0).then(|| {
+                let quartet = Line::STORAGE
+                    .into_iter()
+                    .fold(word, |word, line| word | value << line.shift());
+                settle_if_closed(quartet)
+            })
+        })
+    }
+
+    pub(crate) fn not_admitted(&self) -> bool {
+        self.0.load(SeqCst) & NOT_ADMITTED != 0
+    }
+
+    pub(crate) fn build_published(&self) -> bool {
+        matches!(bits(self.0.load(SeqCst), Line::Build), DONE | FAILED)
+    }
+
+    pub(crate) fn reconcile(&self) {
+        self.cut(Cut::Reconcile, || ());
+    }
+
+    pub(crate) fn sweep(&self, t0: Instant, now: Instant) {
+        self.cut(Cut::Deadline { t0, now }, || ());
+    }
+
+    /// The caller has taken irreversible ordinary custody. The same word
+    /// still has to establish a published Build or that none was admitted.
+    pub(crate) fn finish_ordinary(&self) {
+        self.cut(Cut::Ordinary, || ());
+    }
+
+    /// Direct fallback, including from Unopened. At most N+2 failures:
+    /// opening, Accepted, and one first final transition per line.
+    pub(crate) fn settle_by_guard(&self) -> u32 {
+        self.cut(Cut::Guard, || ())
+    }
+
+    fn cut(&self, policy: Cut, between: impl FnMut()) -> u32 {
+        self.update_between(
+            |word| {
+                let state = word & STATE_MASK;
+                if matches!(policy, Cut::Guard) {
+                    return (state != SETTLED).then(|| settle_if_closed(miss(word, |_| true)));
+                }
+                if state != OPEN {
+                    return None;
+                }
+
+                let not_admitted = word & NOT_ADMITTED != 0;
+                let credited = if not_admitted {
+                    credit(word, |line| line != Line::Composition)
+                } else {
+                    word
+                };
+                let next = match policy {
+                    Cut::Reconcile => credited,
+                    Cut::Deadline { t0, now } => {
+                        let classified =
+                            if now >= t0 + DRAIN_BOUND && bits(credited, Line::Build) == 0 {
+                                credit(credited, |line| BEFORE_BUILD.contains(&line))
+                            } else {
+                                credited
+                            };
+                        miss(classified, |line| !line.may_begin(t0, now))
+                    }
+                    Cut::Ordinary
+                        if not_admitted || matches!(bits(word, Line::Build), DONE | FAILED) =>
+                    {
+                        miss(credited, |_| true)
+                    }
+                    Cut::Ordinary => return None,
+                    Cut::Guard => unreachable!("the direct guard is handled before classification"),
+                };
+                (next != word).then(|| settle_if_closed(next))
+            },
+            between,
+        )
+        .1
     }
 
     /// The admission of `Accepted`: once, and only while open and unsettled.
@@ -227,10 +333,23 @@ impl Ledger {
         })
     }
 
+    pub(crate) fn accepted(&self) -> bool {
+        self.0.load(SeqCst) & ACCEPTED != 0
+    }
+
     #[cfg(test)]
     pub(crate) fn line_is_open(&self, line: Line) -> bool {
         let word = self.0.load(SeqCst);
         word & STATE_MASK == OPEN && bits(word, line) == 0
+    }
+
+    /// Whether every line but `line` has ended done, so that only `line` can
+    /// still say that the stop was not clean.
+    pub(crate) fn all_done_but(&self, line: Line) -> bool {
+        let word = self.0.load(SeqCst);
+        Line::ALL
+            .into_iter()
+            .all(|other| other == line || bits(word, other) == DONE)
     }
 
     pub(crate) fn outcome(&self) -> Option<Outcome> {
@@ -261,16 +380,27 @@ mod tests {
 
     fn opened() -> Ledger {
         let ledger = Ledger::default();
-        assert!(ledger.open());
+        assert!(ledger.open(false));
         ledger
     }
 
     /// Reports every line but `except` as done, punctually.
+    fn record(ledger: &Ledger, line: Line, end: LineEnd, t0: Instant, at: Instant) -> bool {
+        if Line::STORAGE.contains(&line) {
+            ledger.record_close(end, t0, at)
+        } else {
+            ledger.record(line, end, t0, at)
+        }
+    }
+
     fn done_except(ledger: &Ledger, t0: Instant, except: &[Line]) {
         for line in Line::ALL {
-            if !except.contains(&line) {
-                assert!(ledger.report(line, LineEnd::Done, t0, t0));
+            if !except.contains(&line) && !Line::STORAGE.contains(&line) {
+                ledger.record(line, LineEnd::Done, t0, t0);
             }
+        }
+        if !except.iter().any(|line| Line::STORAGE.contains(line)) {
+            ledger.record_close(LineEnd::Done, t0, t0);
         }
     }
 
@@ -295,10 +425,20 @@ mod tests {
                 let ledger = opened();
                 done_except(&ledger, t0, &[line]);
                 assert_eq!(ledger.outcome(), None, "{line:?} is open");
-                assert!(ledger.report(line, LineEnd::Done, t0, reading));
+                if line == Line::Build && missed {
+                    assert!(!ledger.record(line, LineEnd::Done, t0, reading));
+                    ledger.sweep(t0, reading);
+                } else {
+                    assert!(record(&ledger, line, LineEnd::Done, t0, reading));
+                }
                 let outcome = ledger.outcome().expect("a settled ledger");
                 assert_eq!(outcome.clean(), !missed, "{line:?}");
-                assert_eq!(outcome.missed == [line], missed);
+                let expected = if Line::STORAGE.contains(&line) {
+                    &Line::STORAGE[..]
+                } else {
+                    std::slice::from_ref(&line)
+                };
+                assert_eq!(outcome.missed == expected, missed);
             }
         }
     }
@@ -309,11 +449,17 @@ mod tests {
         let mut names = std::collections::BTreeSet::new();
         for line in Line::ALL {
             let ledger = opened();
-            assert!(ledger.report(line, LineEnd::Failed, t0, t0));
+            assert!(record(&ledger, line, LineEnd::Failed, t0, t0));
             done_except(&ledger, t0, &[line]);
             let outcome = ledger.outcome().expect("a settled ledger");
             assert!(!outcome.clean(), "{line:?}");
-            assert_eq!((outcome.failed, outcome.missed), (vec![line], vec![]));
+            let expected = if Line::STORAGE.contains(&line) {
+                &Line::STORAGE[..]
+            } else {
+                std::slice::from_ref(&line)
+            };
+            assert_eq!(outcome.failed, expected);
+            assert!(outcome.missed.is_empty());
             names.insert(line.name());
         }
         assert_eq!(names.len(), Line::ALL.len(), "each line has its own name");
@@ -323,8 +469,8 @@ mod tests {
     fn a_failed_line_is_named_and_the_first_final_change_wins() {
         let t0 = Instant::now();
         let ledger = opened();
-        assert!(ledger.report(Line::Build, LineEnd::Failed, t0, t0));
-        assert!(!ledger.report(Line::Build, LineEnd::Done, t0, t0));
+        assert!(ledger.record(Line::Build, LineEnd::Failed, t0, t0));
+        assert!(!ledger.record(Line::Build, LineEnd::Done, t0, t0));
         done_except(&ledger, t0, &[Line::Build]);
         let outcome = ledger.outcome().expect("a settled ledger");
         assert_eq!(outcome.failed, [Line::Build]);
@@ -337,14 +483,14 @@ mod tests {
         let ledger = opened();
         ledger.sweep(t0, t0 + DRAIN_BOUND);
         assert_eq!(ledger.outcome(), None, "the storage lines stay open");
-        assert!(!ledger.report(Line::OwedOff, LineEnd::Done, t0, t0));
-        assert!(ledger.report(Line::Reads, LineEnd::Done, t0, t0 + DRAIN_BOUND));
+        assert!(!ledger.record(Line::OwedOff, LineEnd::Done, t0, t0));
+        assert!(ledger.record_close(LineEnd::Done, t0, t0 + DRAIN_BOUND));
         ledger.sweep(t0, t0 + STORAGE_BOUND);
         let settled = ledger.outcome().expect("a settled ledger");
-        assert_eq!(settled.missed.len(), 14);
+        assert_eq!(settled.missed.len(), 5);
         assert!(!settled.missed.contains(&Line::Reads));
         for line in Line::ALL {
-            assert!(!ledger.report(line, LineEnd::Done, t0, t0));
+            assert!(!ledger.record(line, LineEnd::Done, t0, t0));
         }
         assert_eq!(ledger.settle_by_guard(), 0);
         assert_eq!(ledger.outcome(), Some(settled));
@@ -360,7 +506,7 @@ mod tests {
             if sweep_first {
                 ledger.sweep(t0, t0 + STORAGE_BOUND);
             }
-            let counted = ledger.report(Line::StorageClose, LineEnd::Done, t0, reading);
+            let counted = ledger.record_close(LineEnd::Done, t0, reading);
             assert_eq!(counted, !sweep_first);
             assert_eq!(
                 ledger.outcome().expect("a settled ledger").clean(),
@@ -373,11 +519,11 @@ mod tests {
     fn k84_the_guard_settles_an_unopened_ledger_and_nothing_reopens_it() {
         let t0 = Instant::now();
         let ledger = Ledger::default();
-        assert!(!ledger.report(Line::Build, LineEnd::Done, t0, t0));
+        assert!(!ledger.record(Line::Build, LineEnd::Done, t0, t0));
         assert!(!ledger.accept(), "not open");
         assert_eq!(ledger.settle_by_guard(), 0);
-        assert!(!ledger.open());
-        assert!(!ledger.report(Line::Build, LineEnd::Done, t0, t0));
+        assert!(!ledger.open(false));
+        assert!(!ledger.record(Line::Build, LineEnd::Done, t0, t0));
         assert!(!ledger.accept());
         assert_eq!(
             ledger.outcome().expect("a settled ledger").missed,
@@ -405,7 +551,7 @@ mod tests {
         // K-88d: admission between the guard's read and its change.
         let ledger = opened();
         let mut admitted = false;
-        let failed = ledger.settle_by_guard_between(|| {
+        let failed = ledger.cut(Cut::Guard, || {
             if !admitted {
                 admitted = ledger.accept();
             }
@@ -419,15 +565,242 @@ mod tests {
         // K-88e: opening, admission and every report each hit the guard once.
         let ledger = Ledger::default();
         let mut steps = 0;
-        let failed = ledger.settle_by_guard_between(|| {
+        let failed = ledger.cut(Cut::Guard, || {
             match steps {
-                0 => assert!(ledger.open()),
+                0 => assert!(ledger.open(false)),
                 1 => assert!(ledger.accept()),
-                n => assert!(ledger.report(Line::ALL[n - 2], LineEnd::Done, t0, t0)),
+                2..=11 => assert!(ledger.record(Line::ALL[steps - 2], LineEnd::Done, t0, t0)),
+                12 => assert!(ledger.record_close(LineEnd::Done, t0, t0)),
+                _ => assert!(ledger.record(Line::Composition, LineEnd::Done, t0, t0)),
             }
             steps += 1;
         });
-        assert_eq!(failed, 17);
+        assert_eq!(failed, 14);
         assert!(ledger.outcome().expect("a settled ledger").clean());
+    }
+
+    #[test]
+    fn e722_all_settlement_orders_keep_first_finals_and_the_storage_quartet() {
+        let t0 = Instant::now();
+        let at_cut = t0 + DRAIN_BOUND;
+        let at_storage = t0 + STORAGE_BOUND;
+        let cut = || Cut::Deadline { t0, now: at_cut };
+        let storage = || Cut::Deadline {
+            t0,
+            now: at_storage,
+        };
+
+        // Interleave the two deadlines, reconciliation, eligible force and
+        // guard, with every prior Composition state. Force and guard may also
+        // lose a strong CAS after reading the pre-winner word.
+        for composition in [0, DONE, FAILED] {
+            for first in 0..5 {
+                for second in 0..5 {
+                    let ledger = Ledger::default();
+                    assert!(ledger.open(true));
+                    assert!(ledger.accept());
+                    if composition != 0 {
+                        let end = if composition == DONE {
+                            LineEnd::Done
+                        } else {
+                            LineEnd::Failed
+                        };
+                        assert!(ledger.record(Line::Composition, end, t0, t0));
+                    }
+                    let apply = |index| match index {
+                        0 => ledger.reconcile(),
+                        1 => ledger.sweep(t0, at_cut),
+                        2 => ledger.sweep(t0, at_storage),
+                        3 => ledger.finish_ordinary(),
+                        4 => {
+                            ledger.settle_by_guard();
+                        }
+                        _ => unreachable!("five policies"),
+                    };
+                    apply(first);
+                    let mut absent = if first == 4 { MISSED } else { DONE };
+                    let mut last = composition;
+                    if first >= 2 && last == 0 {
+                        last = MISSED;
+                    }
+                    assert_vector(&ledger, absent, last, true);
+                    apply(second);
+                    if last == 0 && second >= 2 {
+                        last = MISSED;
+                    }
+                    assert_vector(&ledger, absent, last, true);
+                    for late in 0..5 {
+                        apply(late);
+                        if last == 0 && late >= 2 {
+                            last = MISSED;
+                        }
+                        assert_vector(&ledger, absent, last, true);
+                    }
+                    assert!(!ledger.accept());
+                    assert!(!ledger.open(false));
+                    assert!(!ledger.record(Line::Build, LineEnd::Done, t0, t0));
+                    assert!(!ledger.record_close(LineEnd::Failed, t0, t0));
+                    assert_vector(&ledger, absent, last, true);
+
+                    let ledger = Ledger::default();
+                    assert!(ledger.open(true));
+                    absent = if second == 4 { MISSED } else { DONE };
+                    let policy = if first == 4 { Cut::Guard } else { storage() };
+                    let count = ledger.cut(policy, || match second {
+                        0 => ledger.reconcile(),
+                        1 => ledger.sweep(t0, at_cut),
+                        2 => ledger.sweep(t0, at_storage),
+                        3 => ledger.finish_ordinary(),
+                        4 => {
+                            ledger.settle_by_guard();
+                        }
+                        _ => unreachable!("five policies"),
+                    });
+                    assert_eq!(count, 1, "the first attempt used the stale word");
+                    assert_vector(&ledger, absent, MISSED, false);
+                }
+            }
+        }
+
+        // Opener and Accepted can win before the direct guard or both lose.
+        let unopened = Ledger::default();
+        assert!(!unopened.record(Line::Build, LineEnd::Done, t0, t0));
+        unopened.settle_by_guard();
+        assert_vector(&unopened, MISSED, MISSED, false);
+        assert!(!unopened.open(true));
+        assert!(!unopened.accept());
+
+        // A staged sample gains authority only on publication. Compare an
+        // early, equality, late and absent Build against each first cutoff.
+        for source in [None, Some(at_cut - MS), Some(at_cut), Some(at_cut + MS)] {
+            for end in [LineEnd::Done, LineEnd::Failed] {
+                for (first, expected_credited) in
+                    [(cut(), true), (storage(), true), (Cut::Guard, false)]
+                {
+                    for report_first in [false, true] {
+                        let ledger = opened();
+                        let publish =
+                            || source.is_some_and(|at| ledger.record(Line::Build, end, t0, at));
+                        let timely = source.is_some_and(|at| at < at_cut);
+                        if report_first {
+                            assert_eq!(publish(), timely);
+                        }
+                        ledger.finish_ordinary();
+                        assert_eq!(ledger.outcome().is_some(), report_first && timely);
+                        ledger.cut(first, || ());
+                        let stored = ledger.0.load(SeqCst);
+                        let build = if report_first && timely {
+                            value(Line::Build, end, t0, t0)
+                        } else {
+                            MISSED
+                        };
+                        assert_eq!(bits(stored, Line::Build), build);
+                        for line in BEFORE_BUILD {
+                            assert_eq!(
+                                bits(stored, line),
+                                if expected_credited && build == MISSED {
+                                    DONE
+                                } else {
+                                    MISSED
+                                }
+                            );
+                        }
+                        assert!(!publish());
+                        ledger.sweep(t0, at_storage);
+                        let settled = ledger.0.load(SeqCst);
+                        ledger.sweep(t0, at_cut);
+                        ledger.finish_ordinary();
+                        ledger.settle_by_guard();
+                        assert!(!ledger.accept());
+                        assert_eq!(ledger.0.load(SeqCst), settled);
+                    }
+                }
+            }
+        }
+
+        // Equal and late storage samples lose the deadline even when first to
+        // publish. A stale deadline must retain the winner's entire quartet.
+        for end in [LineEnd::Done, LineEnd::Failed] {
+            for at in [at_storage - MS, at_storage, at_storage + MS] {
+                for policy in [storage(), Cut::Ordinary, Cut::Guard] {
+                    for report_first in [false, true] {
+                        let ledger = opened();
+                        assert!(ledger.record(Line::Build, LineEnd::Done, t0, t0));
+                        if report_first {
+                            let mut published = false;
+                            assert_eq!(
+                                ledger.cut(policy, || {
+                                    if !published {
+                                        assert!(ledger.record_close(end, t0, at));
+                                        published = true;
+                                    }
+                                }),
+                                1
+                            );
+                        } else {
+                            ledger.cut(policy, || ());
+                            assert!(!ledger.record_close(end, t0, at));
+                        }
+                        let settled = ledger.0.load(SeqCst);
+                        assert_eq!(settled & STATE_MASK, SETTLED);
+                        for line in Line::STORAGE {
+                            assert_eq!(
+                                bits(settled, line),
+                                if report_first {
+                                    value(line, end, t0, at)
+                                } else {
+                                    MISSED
+                                }
+                            );
+                            assert!(!ledger.record(line, end, t0, at));
+                        }
+                        assert!(!ledger.accept());
+                        assert_eq!(ledger.0.load(SeqCst), settled);
+                    }
+                }
+            }
+        }
+    }
+
+    fn assert_vector(ledger: &Ledger, absent: u64, composition: u64, accepted: bool) {
+        let word = ledger.0.load(SeqCst);
+        for line in Line::ALL {
+            assert_eq!(
+                bits(word, line),
+                if line == Line::Composition {
+                    composition
+                } else {
+                    absent
+                },
+                "{line:?}"
+            );
+        }
+        assert_eq!(word & ACCEPTED != 0, accepted);
+        assert_eq!(
+            word & STATE_MASK,
+            if composition == 0 { OPEN } else { SETTLED }
+        );
+        if composition == 0 {
+            assert_eq!(ledger.outcome(), None);
+        } else {
+            let outcome = ledger.outcome().expect("a settled word");
+            assert_eq!(outcome.clean(), absent == DONE && composition == DONE);
+            assert_eq!(
+                outcome.failed,
+                if composition == FAILED {
+                    vec![Line::Composition]
+                } else {
+                    vec![]
+                }
+            );
+            let mut missed = Vec::new();
+            if absent == MISSED {
+                missed.extend(&Line::ALL[..14]);
+            }
+            if composition == MISSED {
+                missed.push(Line::Composition);
+            }
+            assert_eq!(outcome.missed, missed);
+        }
     }
 }

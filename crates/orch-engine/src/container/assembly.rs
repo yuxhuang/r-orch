@@ -1775,17 +1775,19 @@ impl NativeRuntime {
     }
 
     /// Stop a begun composed build. Its future gives the build's own return
-    /// instant separately from the subsequent transport cleanup.
+    /// instant separately from subsequent cleanup, and explicitly requests
+    /// parking when the ledger or a later unwind rules out ordinary custody.
     pub fn stop_begun_build_with_return_time<B>(
         data: Arc<DataDir>,
         admitted: tokio::time::Instant,
         build: B,
         give_back: oneshot::Sender<Arc<DataDir>>,
+        report: Option<StopReporter>,
     ) -> NativeStop
     where
-        B: Future<Output = (tokio::time::Instant, Result<Self>)> + Send + 'static,
+        B: Future<Output = (tokio::time::Instant, bool, Result<Self>)> + Send + 'static,
     {
-        Self::start_begun_stop(data, admitted, build, Some(give_back), None)
+        Self::start_begun_stop(data, admitted, build, Some(give_back), report)
     }
 
     fn start_begun_stop<B>(
@@ -1796,7 +1798,7 @@ impl NativeRuntime {
         report: Option<StopReporter>,
     ) -> NativeStop
     where
-        B: Future<Output = (tokio::time::Instant, Result<Self>)> + Send + 'static,
+        B: Future<Output = (tokio::time::Instant, bool, Result<Self>)> + Send + 'static,
     {
         let progress = Arc::new(StopProgress {
             report,
@@ -1809,8 +1811,8 @@ impl NativeRuntime {
             give_back,
         };
         let settlement = async move {
-            let (returned_at, built) = build.await;
-            if returned_at >= admitted + STOP_DRAIN {
+            let (returned_at, must_park, built) = build.await;
+            if must_park || returned_at >= admitted + STOP_DRAIN {
                 return Err(Self::park(built, directory, admitted));
             }
             match built {
@@ -1984,9 +1986,9 @@ impl NativeRuntime {
     }
 }
 
-async fn time_build<T>(build: impl Future<Output = T>) -> (tokio::time::Instant, T) {
+async fn time_build<T>(build: impl Future<Output = T>) -> (tokio::time::Instant, bool, T) {
     let built = build.await;
-    (tokio::time::Instant::now(), built)
+    (tokio::time::Instant::now(), false, built)
 }
 
 #[cfg(test)]

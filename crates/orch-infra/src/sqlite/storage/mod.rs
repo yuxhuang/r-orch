@@ -576,6 +576,8 @@ struct Owner {
     /// Set by `observe_expiry_pages`.
     #[cfg(any(test, feature = "test-support"))]
     expiry_observer: Mutex<Option<ExpiryObserver>>,
+    #[cfg(any(test, feature = "test-support"))]
+    close_hook: Option<Arc<super::test_support::StorageCloseHook>>,
     #[cfg(test)]
     close_control: Option<Arc<CloseControl>>,
 }
@@ -785,6 +787,10 @@ impl SqliteStorage {
         let construction_probe = options.construction_probe.clone();
         #[cfg(test)]
         let close_control = options.close_control.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        let close_hook = super::test_support::take_storage_close_hook(&data);
+        #[cfg(any(test, feature = "test-support"))]
+        let worker_close_hook = close_hook.clone();
         let thread = storage_thread_builder(
             "sqlite-owner",
             #[cfg(test)]
@@ -950,6 +956,14 @@ impl SqliteStorage {
                     handle.close();
                     Ok(())
                 })?;
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(hook) = worker_close_hook
+                    && hook.fail_worker
+                    && hook.entered.load(Ordering::Acquire)
+                {
+                    (hook.observe)(super::test_support::StorageCloseEvent::WorkerFault);
+                    panic!("injected SQLite close worker fault");
+                }
                 Ok::<_, SqliteError>(())
             })();
             if let Err(error) = setup {
@@ -977,6 +991,8 @@ impl SqliteStorage {
                     before_facts: Mutex::new(None),
                     #[cfg(any(test, feature = "test-support"))]
                     expiry_observer: Mutex::new(None),
+                    #[cfg(any(test, feature = "test-support"))]
+                    close_hook,
                     #[cfg(test)]
                     close_control,
                 });
@@ -1132,6 +1148,17 @@ impl SqliteStorage {
     /// An export that runs is waited for first: it holds the directory and its
     /// WAL until it has settled.
     pub async fn close(&self) -> store::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        let hook = self.owner.close_hook.as_ref().filter(|hook| {
+            if hook.entered.load(Ordering::Acquire) {
+                return false;
+            }
+            let first = !hook.entered.swap(true, Ordering::AcqRel);
+            if first {
+                (hook.observe)(super::test_support::StorageCloseEvent::Entered);
+            }
+            first
+        });
         self.owner.stop();
         // Before the job that takes the worker handle: a cancelled wait leaves
         // the handle for the next close.
@@ -1140,7 +1167,7 @@ impl SqliteStorage {
         // Test observation only: one attempt identity per call, assigned here.
         #[cfg(test)]
         let attempt = owner.close_control.as_ref().map(|c| c.begin());
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             let probe = owner.close_control.clone().zip(attempt);
             #[cfg(test)]
@@ -1172,8 +1199,13 @@ impl SqliteStorage {
             joined
         })
         .await
-        .map_err(|_| backend("SQLite close worker failed"))??;
-        Ok(())
+        .map_err(|_| backend("SQLite close worker failed"))
+        .and_then(|joined| joined);
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = hook {
+            (hook.observe)(super::test_support::StorageCloseEvent::Returned(&result));
+        }
+        result
     }
 }
 /// Test observation of `close`: which attempt took the sole worker handle, and
