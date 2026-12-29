@@ -3,8 +3,39 @@ use std::cell::Cell;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{self, Caller, StoreError};
 use orch_infra::sqlite::{DeletionExclusion, PublishedAttachments, SqliteStorage};
+use orch_proto::error::ErrorBody;
+
+use crate::ops::protocol3::Executed;
+
+mod admission;
+#[cfg(target_os = "linux")]
+mod source;
+
+#[derive(Default)]
+pub(in crate::ops::authorization::joined_changes) struct AttachmentKeys(admission::InFlightKeys);
+
+pub(super) enum KeyAdmission {
+    New(Option<Box<dyn Send>>),
+    Replay(Executed),
+}
+
+impl AttachmentKeys {
+    pub(super) async fn admit(
+        &self,
+        scope: Option<&RequestScope>,
+        lookup: impl AsyncFnMut(&RequestScope) -> Result<KeyCheck, ErrorBody>,
+    ) -> Result<KeyAdmission, ErrorBody> {
+        match self.0.admit(scope, lookup).await? {
+            admission::Admission::New(key) => Ok(KeyAdmission::New(
+                key.map(|key| Box::new(key) as Box<dyn Send>),
+            )),
+            admission::Admission::Replay(result) => Ok(KeyAdmission::Replay(result)),
+        }
+    }
+}
 
 const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const REQUEST_LIMIT: u64 = 256 * 1024 * 1024;
