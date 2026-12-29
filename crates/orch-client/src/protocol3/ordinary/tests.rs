@@ -3212,6 +3212,33 @@ async fn connect_socket_path_respects_busy_wait_cutoff_and_in_flight_success() {
 }
 
 #[test]
+fn config_value_preserves_null_and_distinguishes_an_absent_member() {
+    for (raw, expected_value, expected_revision) in [
+        (
+            r#"{"key":"agents.max_concurrent","value":null,"revision":2}"#,
+            Some(Value::Null),
+            Some(rev(2)),
+        ),
+        (r#"{"key":"agents.max_concurrent"}"#, None, None),
+        (
+            r#"{"key":"agents.max_concurrent","value":6,"revision":3}"#,
+            Some(json!(6)),
+            Some(rev(3)),
+        ),
+        (
+            r#"{"key":"agents.max_concurrent","value":{"nested":[null,false]}}"#,
+            Some(json!({"nested": [null, false]})),
+            None,
+        ),
+    ] {
+        let reply = ConfigValue3::decode_strict(raw).expect("decode config reply");
+        assert_eq!(reply.key, "agents.max_concurrent");
+        assert_eq!(reply.value, expected_value, "{raw}");
+        assert_eq!(reply.revision, expected_revision, "{raw}");
+    }
+}
+
+#[test]
 fn strict_reply_rejects_malformed_shapes_across_all_v3_response_types() {
     // AgentView3: unknown field, null effective_config, positional array, missing agent revision.
     let agent_json = serde_json::to_string(&Versioned {
@@ -3268,6 +3295,8 @@ fn strict_reply_rejects_malformed_shapes_across_all_v3_response_types() {
         r#"{"key":"project.name","revision":0}"#,
         r#"["project.name","x",1]"#,
         r#"{"key":"a","key":"b"}"#,
+        r#"{"key":"a","value":null,"value":6}"#,
+        r#"{"key":"a","value":{"nested":null,"nested":6}}"#,
     ] {
         assert!(
             ConfigValue3::decode_strict(bad).is_err(),

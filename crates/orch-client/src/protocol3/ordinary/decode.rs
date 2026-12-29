@@ -539,11 +539,16 @@ impl StrictReply for GoalView3 {
     }
 }
 
+fn present_value<'de, D: Deserializer<'de>>(d: D) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigValue3Wire {
     key: String,
-    #[serde(default)]
+    /// A stored `null` is a value: only an absent member is no value.
+    #[serde(default, deserialize_with = "present_value")]
     value: Option<serde_json::Value>,
     #[serde(default, deserialize_with = "present_revision")]
     revision: Option<Revision>,
