@@ -2,11 +2,8 @@
 pub mod backup;
 pub mod confined;
 pub mod destination;
-#[allow(
-    dead_code,
-    reason = "T24 init stays switched off pending first-use admission"
-)]
-pub(crate) mod init;
+mod init;
+pub use init::{InitError, Initialized};
 pub mod paths;
 pub mod spool;
 pub mod staging;
@@ -75,6 +72,31 @@ impl DataDirError {
             _ => 1,
         }
     }
+}
+
+/// Create a SQLite project or verify a complete prior initialization.
+///
+/// The caller supplies the legacy discovery check and its resolved paths.
+/// Publication, including the final pointer, remains under storage custody.
+pub fn init(
+    project_dir: &Path,
+    data_home: &Path,
+    data_dir: Option<&Path>,
+    agent_context: bool,
+    holder: &Holder,
+    scan_legacy: fn(std::os::fd::BorrowedFd<'_>, &Path) -> Result<bool, String>,
+) -> Result<Initialized, InitError> {
+    init::initialize(
+        &init::InitRequest {
+            project_dir,
+            data_home,
+            data_dir,
+            agent_context,
+            holder,
+        },
+        scan_legacy,
+        &mut |_| Ok(()),
+    )
 }
 
 /// Holds the stable lock inode for the lifetime of a daemon or offline command.

@@ -1,4 +1,4 @@
-//! R34 `orch init` for a 1.1 project, switched off: nothing calls it yet.
+//! R34 `orch init` for a 1.1 project.
 //!
 //! Create only in an empty destination. Keep custody through the durable
 //! database and discovery record, then publish the pointer last. Both
@@ -100,7 +100,7 @@ fn refuse_restore_marker(root: &ConfinedDir) -> Result<(), DataDirError> {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum InitError {
+pub enum InitError {
     #[error(transparent)]
     Location(#[from] DataDirError),
     #[error(transparent)]
@@ -131,12 +131,12 @@ pub(crate) struct InitRequest<'a> {
 
 /// The outcome, with the stored trust policy for the caller to report.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Initialized {
-    pub(crate) project_id: String,
-    pub(crate) data_dir: PathBuf,
+pub struct Initialized {
+    pub project_id: String,
+    pub data_dir: PathBuf,
     /// Whether this call established the project, or found it established.
-    pub(crate) created: bool,
-    pub(crate) preapproval: bool,
+    pub created: bool,
+    pub preapproval: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,6 +150,10 @@ pub(crate) enum Step<'a> {
     Pointer,
     Done,
     /// The sync that makes this name durable.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "barrier path is used by fault injection")
+    )]
     Barrier(&'a Path),
 }
 
