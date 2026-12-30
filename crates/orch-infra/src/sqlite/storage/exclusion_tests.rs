@@ -389,6 +389,11 @@ async fn f15_pinned_readers_and_outbound_hold() {
     let f = Fixture::new(StorageOptions {
         // A paused snapshot must not reach the idle bound on a loaded host.
         snapshot_idle: Duration::from_secs(120),
+        // The attachment read is held before its open is acknowledged, while this test
+        // retires the object and runs the performer. The hold counts against the 200 ms
+        // read admission, which a loaded host can use up (issue 1656). This test is about
+        // what a pinned read keeps on disk, not how fast a reader is admitted.
+        unbounded_read_admission: true,
         ..StorageOptions::default()
     });
     let readers = f.storage.owner.shared.active_reads.clone();
