@@ -7341,24 +7341,38 @@ mod rq12 {
         assert_ne!(after.task, before.task);
         assert_ne!(after.agent, before.agent);
         assert!(after.retry.is_some());
-        // Ended run with the exact lease: release only.
+        let with_completed_start = |rig: &Rig, mut expected: Snap| {
+            let mut intent = rig.intent.clone();
+            assert_eq!(expected.start_intent.as_ref(), Some(&intent));
+            assert_eq!(intent.done_at, None);
+            assert!(matches!(
+                &intent.payload,
+                orch_core::store::intents::IntentPayload::ProcessStart { run } if run == RUN
+            ));
+            assert!(expected.intents.contains(&intent), "own start is pending");
+            expected.intents.retain(|pending| pending.id != intent.id);
+            intent.done_at = Some(rig.runtime.deps.clock.now_ms());
+            expected.start_intent = Some(intent);
+            expected
+        };
+        // Ended run with the exact lease: release it and complete the start.
         let rig = Rig::new(None).await;
         rig.end_run().await;
         let before = rig.snap().await;
         let out = rig.fail_start(&Control::new()).await;
         start_primary(&out);
-        let after = rig.snap().await;
-        assert!(after.lease.is_none());
-        unchanged_but(&before, &after, true, false, false);
-        // Ended run, no lease: nothing is written at all.
+        let mut expected = with_completed_start(&rig, before);
+        expected.lease = None;
+        assert_eq!(rig.snap().await, expected);
+        // Ended run, no lease: only the start intent is completed.
         let rig = Rig::new(None).await;
         rig.end_run().await;
         rig.drop_lease().await;
         let before = rig.snap().await;
         let out = rig.fail_start(&Control::new()).await;
         start_primary(&out);
-        assert_eq!(rig.snap().await, before);
-        // Unfinished run, no exact lease, a replacement kept: run only.
+        assert_eq!(rig.snap().await, with_completed_start(&rig, before));
+        // Unfinished run with a replacement lease: end the run and its start intent.
         let rig = Rig::new(None).await;
         let replacement = rig.replace_lease().await;
         let before = rig.snap().await;
@@ -7367,7 +7381,9 @@ mod rq12 {
         let after = rig.snap().await;
         assert!(is_run(&after, RunStatus::Failed));
         assert_eq!(after.other_lease, Some(replacement));
-        unchanged_but(&before, &after, false, true, false);
+        let mut expected = with_completed_start(&rig, before);
+        expected.run.clone_from(&after.run);
+        assert_eq!(after, expected);
         // Closure of an unfinished claim after a permanent refusal.
         let rig = Rig::new(None).await;
         rig.put_retry().await;
@@ -9841,6 +9857,23 @@ mod rq7 {
             });
         }
         assert_eq!(after.gaps, expected.gaps, "{context}: gaps");
+        if !succeeded {
+            // Only this failed-start caller hands its claimed intent to finish.
+            let mut intent = before
+                .start_intent
+                .clone()
+                .expect("claimed start intent before settlement");
+            assert_eq!(intent.done_at, None, "{context}: start was pending");
+            assert!(
+                matches!(&intent.payload, orch_core::store::intents::IntentPayload::ProcessStart { run }
+                    if run == &record.run),
+                "{context}: own process.start payload"
+            );
+            assert!(expected.intents.contains(&intent), "{context}: pending row");
+            expected.intents.retain(|pending| pending.id != intent.id);
+            intent.done_at = Some(record.policy.now_ms);
+            expected.start_intent = Some(intent);
+        }
         assert_eq!(
             after, &expected,
             "{context}: other intents and whole finish"
