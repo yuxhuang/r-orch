@@ -46,7 +46,7 @@ def owner(root, short, executable):
     )
     assert watch.stdout.readline() == b"ready\n"
     child = subprocess.Popen(
-        [executable, "600"], env={"ORCH_TEST_SOCKET_ROOT": short},
+        [executable, "600"], env={}, cwd=short,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     print(json.dumps([child.pid, watch.pid]), flush=True)
@@ -148,31 +148,52 @@ class WatchdogTests(unittest.TestCase):
         self.assertFalse(exited(sibling[1], 0), "live sibling was signalled")
         self.assertTrue(sibling[3].exists() and sibling[4].exists())
 
-    def test_foreign_same_executable_without_marker_survives(self):
-        child = subprocess.Popen([str(self.exe), "600"], env={})
+    def test_foreign_same_executable_elsewhere_survives(self):
+        child = subprocess.Popen([str(self.exe), "600"], env={}, cwd=self.base)
         self.ready_child(child, self.exe)
         self.kill_owner(self.fixture("victim"))
-        self.assertIsNone(child.poll(), "unmarked fixture was signalled")
+        self.assertIsNone(child.poll(), "a process outside the fixture was signalled")
 
-    def test_matching_marker_with_wrong_executable_survives(self):
+    def test_private_folder_with_wrong_executable_survives(self):
         victim = self.fixture("victim")
         child = subprocess.Popen(
             [sys.executable, "-I", "-S", "-c", "import time; time.sleep(600)"],
-            env={"ORCH_TEST_SOCKET_ROOT": str(victim[4])},
+            env={}, cwd=victim[4],
         )
         self.ready_child(child, sys.executable)
         self.kill_owner(victim)
-        self.assertIsNone(child.poll(), "marker alone authorised signalling")
+        self.assertIsNone(child.poll(), "a folder alone authorised signalling")
 
-    def test_marker_prefix_is_not_ownership(self):
-        victim = self.fixture("victim")
+    def test_wrong_executable_in_a_private_folder_is_reported(self):
+        root, short = self.base / "report-root", self.base / "report-short"
+        root.mkdir()
+        short.mkdir()
         child = subprocess.Popen(
-            [str(self.exe), "600"],
-            env={"ORCH_TEST_SOCKET_ROOT": str(victim[4]) + "-sibling"},
+            [sys.executable, "-I", "-S", "-c", "import time; time.sleep(600)"],
+            env={}, cwd=short,
         )
+        self.ready_child(child, sys.executable)
+        watch = subprocess.run(
+            [sys.executable, "-I", "-S", str(WATCHDOG), str(root), str(short), str(self.exe)],
+            stdin=subprocess.DEVNULL, capture_output=True, env={}, cwd="/", timeout=8,
+        )
+        self.assertEqual(watch.returncode, 0, watch.stderr)
+        self.assertIn(f"pid {child.pid} left running".encode(), watch.stderr)
+        self.assertIsNone(child.poll(), "a folder alone authorised signalling")
+
+    def test_sibling_folder_prefix_is_not_ownership(self):
+        victim = self.fixture("victim")
+        sibling = Path(str(victim[4]) + "-sibling")
+        sibling.mkdir()
+        child = subprocess.Popen([str(self.exe), "600"], env={}, cwd=sibling)
         self.ready_child(child, self.exe)
         self.kill_owner(victim)
-        self.assertIsNone(child.poll(), "a marker prefix authorised signalling")
+        self.assertIsNone(child.poll(), "a path prefix authorised signalling")
+
+    def test_owned_process_in_a_removed_folder_is_still_ended(self):
+        victim = self.fixture("victim")
+        shutil.rmtree(victim[4])
+        self.kill_owner(victim)
 
     def test_replacement_directory_is_preserved(self):
         victim = self.fixture("victim")

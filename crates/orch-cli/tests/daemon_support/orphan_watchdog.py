@@ -1,9 +1,10 @@
 """Linux test-fixture backstop; invoked with python -I -S, never installed.
 
 The parent alone holds stdin's write end (CLOEXEC). EOF covers SIGKILL without
-polling a reusable parent PID. No process is selected by name or argv: require
-the exact private socket-root environment entry AND an allowed executable inode.
-pidfds pin that process across the final identity check and signal.
+polling a reusable parent PID. No process is selected by name, arguments or
+environment: require an allowed executable inode AND a working directory inside
+the fixture's private folders. pidfds pin that process across the final identity
+check and signal. Another executable working there is reported, never signalled.
 """
 import os
 import select
@@ -22,19 +23,30 @@ def identity(path):
 root, short, *executables = sys.argv[1:]
 directories = [(path, identity(path)) for path in (root, short)]
 allowed = {identity(path) for path in executables}
-marker = os.fsencode("ORCH_TEST_SOCKET_ROOT=" + short)
+# Resolved now: the folders may be gone by the time the owner is.
+private = [os.path.realpath(path) for path in (root, short)]
+unproven = set()
+
+
+def inside(pid):
+    try:
+        # A removed working directory reads as "... (deleted)" and still counts.
+        cwd = os.readlink(f"/proc/{pid}/cwd").removesuffix(" (deleted)")
+    except OSError:
+        return False
+    return any(cwd == path or cwd.startswith(path + "/") for path in private)
 
 
 def owned(pid):
-    try:
-        if identity(f"/proc/{pid}/exe") not in allowed:
-            return False
-        with open(f"/proc/{pid}/environ", "rb") as env:
-            # A fixture has a tiny cleared environment. Fail closed on overflow.
-            data = env.read(65537)
-        return len(data) <= 65536 and marker in data.split(b"\0")
-    except (OSError, ValueError):
+    if not inside(pid):
         return False
+    try:
+        if identity(f"/proc/{pid}/exe") in allowed:
+            return True
+        unproven.add(int(pid))
+    except (OSError, ValueError):
+        pass
+    return False
 
 
 # Refuse the fixture before launching anything if this kernel lacks pidfds.
@@ -58,7 +70,7 @@ while time.monotonic() < deadline:
             fd = None
             try:
                 fd = os.pidfd_open(int(entry.name))
-                # PID reuse before open must not admit another executable/marker.
+                # PID reuse before open must not admit another executable/folder.
                 if owned(entry.name):
                     signal.pidfd_send_signal(fd, signal.SIGKILL)
                     victims.append(fd)
@@ -72,6 +84,14 @@ while time.monotonic() < deadline:
     for fd in victims:
         select.select([fd], [], [], max(0, deadline - time.monotonic()))
         os.close(fd)
+
+for pid in sorted(unproven):
+    if inside(pid):
+        try:
+            print(f"watchdog: pid {pid} left running, ownership not proven",
+                  file=sys.stderr, flush=True)
+        except OSError:
+            pass
 
 # Do not remove a replacement path or follow a symlink at an owned root.
 # shutil.rmtree uses its descriptor-relative symlink-safe implementation here.

@@ -419,9 +419,12 @@ fn sent_environment_path_and_ignore_stdin_are_exact() {
         &launch(b"private-tool", &[b"/proc/self/environ"], &env, false),
     );
     held(&mut child, 1, 2);
-    assert_eq!(
-        std::fs::read(format!("/proc/{}/environ", child.id())).unwrap(),
-        b""
+    // Never print the bytes: a leak here would be the parent's environment.
+    assert!(
+        std::fs::read(format!("/proc/{}/environ", child.id()))
+            .unwrap()
+            .is_empty(),
+        "the held bootstrap has an environment"
     );
     assert_eq!(
         std::fs::read(format!("/proc/{}/cmdline", child.id()))
@@ -437,7 +440,10 @@ fn sent_environment_path_and_ignore_stdin_are_exact() {
     let mut expected = b"ONLY=synthetic\0PATH=".to_vec();
     expected.extend(path);
     expected.push(0);
-    assert_eq!(out, expected);
+    assert!(
+        out == expected,
+        "the launched environment differs from the one sent"
+    );
     assert!(err.is_empty());
     let mut child = spawn(BINS[0]);
     hello(&mut child);

@@ -308,12 +308,11 @@ fn tui_retry_reaches_the_daemon_after_the_owner_starts_it() {
     });
     assert!(!pane.has_exited(), "screen:\n{screen}");
     // Only the owner's daemon and the TUI exist: the TUI started nothing.
-    let exe = env!("CARGO_BIN_EXE_orch");
+    let clients = pane.client_pids();
     let daemons: Vec<_> = watch
-        .new_orch_in_scene(&scene, &pane.client_pids())
+        .new_orch_in_scene(&scene, &clients)
         .into_iter()
-        .filter(|p| p.command.starts_with(&format!("{exe} daemon start")))
-        .filter(|p| p.command.contains("daemon start") && is_alive(p.pid))
+        .filter(|p| !clients.contains(&p.pid) && is_alive(p.pid))
         .collect();
     assert!(
         daemons.iter().any(|p| p.pid == daemon.pid),
@@ -485,86 +484,98 @@ fn process_watch_flags_a_daemon_started_during_the_window() {
     assert!(caught.is_err(), "the watch missed a running daemon");
 }
 
-/// Synthetic process with orch argv, no product behavior. A release file gives
-/// even the reparented fixture bounded, signal-free teardown.
-struct SyntheticOrch {
+/// A real stand-in of this build (`orch mcp`, no daemon needed) working in
+/// `scene`'s project. Closing its stdin ends it, so it is never signalled by
+/// number, even once reparented.
+struct StandIn {
     pid: u32,
-    dir: tempfile::TempDir,
+    /// The stand-in itself, or the shell that started it and has ended.
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
 }
 
-impl SyntheticOrch {
-    fn start(scene: Option<&Scene>, detached: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let release = dir.path().join("release");
-        let mut cmd = std::process::Command::new("/usr/bin/python3");
-        cmd.env_clear().current_dir("/");
-        if let Some(scene) = scene {
-            cmd.env("ORCH_SOCKET", &scene.socket)
-                .env("ORCH_PROJECT_ROOT", &scene.root);
-        }
-        cmd.args([
-            "-c",
-            r#"import os,sys
-if sys.argv[4] == 'detach':
-    if os.fork(): sys.exit(0)
-    os.setsid()
-    if os.fork(): os._exit(0)
-code = '''import os,sys,time
-from pathlib import Path
-Path(sys.argv[1]).write_text(str(os.getpid()))
-deadline=time.monotonic()+30
-while not Path(sys.argv[2]).exists() and time.monotonic()<deadline:
-    time.sleep(0.05)
-'''
-os.execve('/usr/bin/python3', [sys.argv[1], '-c', code, sys.argv[2], sys.argv[3]], dict(os.environ))
-"#,
-            &format!("{} daemon start", env!("CARGO_BIN_EXE_orch")),
-            pid_file.to_str().unwrap(),
-            release.to_str().unwrap(),
-            if detached { "detach" } else { "attached" },
-        ]);
-        // Attached fixtures are also released by file. Keep the child handle
-        // until it exits rather than ever signalling a process-table match.
+impl StandIn {
+    fn start(scene: &Scene, detached: bool) -> Self {
+        let orch = env!("CARGO_BIN_EXE_orch");
+        let mut cmd = if detached {
+            // A background job gets `/dev/null` as stdin unless redirected.
+            let script = r#"exec 3<&0; "$@" <&3 3<&- >/dev/null 2>&1 & echo $!"#;
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", script, "sh", orch]);
+            cmd
+        } else {
+            std::process::Command::new(orch)
+        };
+        let shared = scene.orch();
+        cmd.arg("mcp")
+            .env_clear()
+            .envs(shared.get_envs().filter_map(|(k, v)| Some((k, v?))))
+            .current_dir(&scene.root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
         let child = cmd.spawn().unwrap();
-        let pid = wait_for(READY, "the synthetic process to exec", || {
-            let pid: u32 = std::fs::read_to_string(&pid_file).ok()?.parse().ok()?;
-            orch_processes(&process_table())
-                .iter()
-                .any(|p| p.pid == pid)
-                .then_some(pid)
+        // The guard is in place before anything else can fail.
+        let mut stand_in = Self {
+            pid: child.id(),
+            child,
+            stdin: None,
+        };
+        // Taken now: `try_wait` and `wait` close a stdin the child still owns.
+        stand_in.stdin = stand_in.child.stdin.take();
+        if detached {
+            let mut stdout = std::io::BufReader::new(stand_in.child.stdout.take().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = std::io::BufRead::read_line(&mut stdout, &mut line);
+                let _ = tx.send(line);
+            });
+            let line = rx.recv_timeout(READY).expect("the stand-in's pid");
+            stand_in.pid = line.trim().parse().expect("a pid");
+            wait_for(READY, "the launching shell to end", || {
+                stand_in.child.try_wait().unwrap()
+            });
+        }
+        let exe = orch_exe();
+        wait_for(READY, "the stand-in to exec", || {
+            runs(stand_in.pid, &exe).then_some(())
         });
-        std::thread::spawn(move || {
-            let mut child = child;
-            let _ = child.wait();
-        });
-        Self { pid, dir }
+        stand_in
     }
 }
 
-impl Drop for SyntheticOrch {
+impl Drop for StandIn {
     fn drop(&mut self) {
-        std::fs::write(self.dir.path().join("release"), "exit").unwrap();
-        wait_for(READY, "the synthetic process to exit", || {
-            (!orch_processes(&process_table())
-                .iter()
-                .any(|p| p.pid == self.pid))
-            .then_some(())
-        });
+        self.stdin = None;
+        let exe = orch_exe();
+        let deadline = std::time::Instant::now() + READY;
+        while runs(self.pid, &exe) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Only the retained handle is ever killed; a detached one has ended
+        // with its stdin.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if runs(self.pid, &exe) {
+            eprintln!("stand-in pid {} did not end with its stdin", self.pid);
+        }
     }
 }
 
 #[test]
 fn process_watch_ignores_foreign_same_path_before_and_during_the_cell() {
     let _serial = serial();
-    let before = SyntheticOrch::start(None, false);
+    // The same binary at the same path, working for somebody else.
+    let foreign = Scene::new(Cond::NoSocket);
+    let before = StandIn::start(&foreign, false);
     let scene = Scene::new(Cond::NoSocket);
     let watch = Watch::begin();
     let pane = TuiPane::launch(&scene, "tui", &[]);
     pane.wait_screen("the no-daemon screen", |s| {
         s.contains("No orch daemon is running for")
     });
-    let during = SyntheticOrch::start(None, false);
+    let during = StandIn::start(&foreign, false);
     let clients = pane.client_pids();
     assert_eq!(
         clients.len(),
@@ -586,7 +597,7 @@ fn process_watch_flags_a_scene_daemon_after_loss_of_ancestry() {
     let _serial = serial();
     let scene = Scene::new(Cond::NoSocket);
     let watch = Watch::begin();
-    let daemon = SyntheticOrch::start(Some(&scene), true);
+    let daemon = StandIn::start(&scene, true);
     wait_for(
         READY,
         "the synthetic daemon to lose its launcher ancestry",

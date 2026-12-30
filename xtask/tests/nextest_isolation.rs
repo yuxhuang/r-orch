@@ -217,7 +217,7 @@ const LEDGER: &[(&str, Verdict)] = &[
         "crates/orch-cli/tests/daemon_admission.rs",
         Verdict::Scoped(
             "every cell calls assert_only_own_clients, which counts only processes that run \
-             from the cell's private hard link of the binary, or carry its sandbox's markers \
+             from the cell's private hard link of the binary, or work in its sandbox's folders \
              (daemon_support/frontends.rs `Own`). The static SERIAL is inert under nextest",
         ),
     ),
@@ -226,14 +226,14 @@ const LEDGER: &[(&str, Verdict)] = &[
         Verdict::Scoped(
             "the process_table() read at :663 looks up its own daemon by pid \
              and walks that one process's ancestry; the two new_orch_of uses at \
-             :487,:489 filter by this sandbox's ORCH_SOCKET marker",
+             :487,:489 filter by this sandbox's private folders",
         ),
     ),
     (
         "crates/orch-cli/tests/daemon_lifecycle_nospawn.rs",
         Verdict::Scoped(
             "every process_table() comparison is filtered through the case's `Own` (its \
-             private hard link of the binary, or its sandbox's markers), its client's pid and \
+             private hard link of the binary, or its sandbox's folders), its client's pid and \
              group, or its own temporary directories. The static SERIAL is inert under nextest",
         ),
     ),
@@ -261,7 +261,7 @@ const LEDGER: &[(&str, Verdict)] = &[
         "crates/orch-cli/tests/daemon_skew_two_binaries.rs",
         Verdict::Scoped(
             "the watch counts only processes that run from the pair's private hard links of \
-             the two binaries, or carry its sandbox's markers (`Own`). The static LOCK is inert \
+             the two binaries, or work in its sandbox's folders (`Own`). The static LOCK is inert \
              under nextest; the build into the shared seam target is serialised by cargo's own \
              lock",
         ),
@@ -270,7 +270,7 @@ const LEDGER: &[(&str, Verdict)] = &[
         "crates/orch-cli/tests/daemon_support/frontends.rs",
         Verdict::Scoped(
             "shared helpers, not a test. The scoped ones filter by scene \
-             identity or by one test's `Own` names and markers; the unscoped \
+             identity or by one test's `Own` names and folders; the unscoped \
              new_orch is called only for pid membership, and \
              free_loopback_port at :472 releases the ephemeral port it returns \
              — both call-site rules below enforce who may use them",
@@ -347,7 +347,7 @@ const LEDGER: &[(&str, Verdict)] = &[
         WATCH_SHUTDOWN,
         Verdict::Scoped(
             "the detached supervisor checks only its launcher's child PID (parent, executable \
-             and private fixture markers), and reads its own thread's children for the \
+             private fixture folder and own session), and reads its own thread's children for the \
              empty-start check and to reap adopted descendants. The fsync preload reads only \
              the fixture daemon's own descriptor to identify the held stage",
         ),
@@ -1028,7 +1028,7 @@ const WATCH_SHUTDOWN: &str = "crates/orch-cli/tests/watch_shutdown.rs";
 const WATCH_SHUTDOWN_OBSERVATIONS: &[&str] = &[
     r#"with open(f"/proc/{pid}/status", "rb") as status:"#,
     r#"if not os.path.samefile(f"/proc/{pid}/exe", executable):"#,
-    r#"with open(f"/proc/{pid}/environ", "rb") as env:"#,
+    r#"if os.path.realpath(f"/proc/{pid}/cwd") != os.path.realpath(root):"#,
     r#"with open("/proc/thread-self/children", "rb") as children:"#,
     r#"with open("/proc/thread-self/children", "rb") as children:"#,
     r#"snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);"#,

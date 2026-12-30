@@ -18,8 +18,10 @@ pub mod frontends;
 mod orphans;
 
 use serde_json::Value;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -536,50 +538,102 @@ pub fn start_ready(sandbox: &Sandbox, extra: &[&str], tag: &str) -> DaemonChild 
 
 // ── process table ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One row of the process table: numbers only. No command line or environment
+/// is ever read; who a process is comes from its executable and working
+/// directory links ([`runs`], [`works_in`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Proc {
     pub pid: u32,
     pub ppid: u32,
     pub pgid: u32,
-    pub command: String,
 }
 
-pub fn process_table() -> Vec<Proc> {
-    let mut cmd = Command::new("/bin/ps");
-    cmd.args(["-axo", "pid=,ppid=,pgid=,command="])
-        .process_group(0);
-    let out = output_with_deadline(cmd, CALL);
-    assert!(out.status.success());
-    text(&out.stdout)
+/// The arguments of the only `ps` table these tests take.
+pub const TABLE: [&str; 2] = ["-axo", "pid=,ppid=,pgid="];
+
+/// The rows of `ps` [`TABLE`] output.
+pub fn parse_table(out: &[u8]) -> Vec<Proc> {
+    text(out)
         .lines()
         .filter_map(|line| {
-            let mut rest = line.trim_start();
-            let mut next = || {
-                let end = rest.find(char::is_whitespace)?;
-                let (head, tail) = rest.split_at(end);
-                rest = tail.trim_start();
-                head.parse::<u32>().ok()
-            };
-            let pid = next()?;
-            let ppid = next()?;
-            let pgid = next()?;
+            let mut numbers = line.split_whitespace().map(|field| field.parse().ok());
             Some(Proc {
-                pid,
-                ppid,
-                pgid,
-                command: rest.to_owned(),
+                pid: numbers.next()??,
+                ppid: numbers.next()??,
+                pgid: numbers.next()??,
             })
         })
         .collect()
 }
 
-/// Processes of the `orch` binary under test (`argv[0]` is its exact path).
+pub fn process_table() -> Vec<Proc> {
+    let mut cmd = Command::new("/bin/ps");
+    cmd.args(TABLE).process_group(0);
+    let out = output_with_deadline(cmd, CALL);
+    assert!(out.status.success());
+    parse_table(&out.stdout)
+}
+
+/// `path` as the kernel spells it in a process link.
+pub fn canonical(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The binary under test, as a process link spells it.
+pub fn orch_exe() -> PathBuf {
+    canonical(Path::new(env!("CARGO_BIN_EXE_orch")))
+}
+
+/// What a live process executes (`txt`) or works in (`cwd`). Empty once it has
+/// exited, or when the link is not ours to read.
+#[cfg(target_os = "linux")]
+fn process_links(pid: u32, which: &str) -> Vec<PathBuf> {
+    let name = if which == "txt" { "exe" } else { which };
+    fs::read_link(format!("/proc/{pid}/{name}"))
+        .into_iter()
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_links(pid: u32, which: &str) -> Vec<PathBuf> {
+    let mut cmd = Command::new("/usr/sbin/lsof");
+    cmd.args(["-a", "-p", &pid.to_string(), "-d", which, "-Fn"])
+        .process_group(0);
+    text(&output_with_deadline(cmd, CALL).stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix('n'))
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// The path of the executable `pid` runs, for diagnostics.
+pub fn executable(pid: u32) -> Option<PathBuf> {
+    process_links(pid, "txt").into_iter().next()
+}
+
+/// `pid` runs the executable at the canonical path `exe`.
+pub fn runs(pid: u32, exe: &Path) -> bool {
+    process_links(pid, "txt").iter().any(|link| link == exe)
+}
+
+/// `pid` works inside one of the canonical `dirs`. A removed working directory
+/// reads as `... (deleted)` and still counts.
+pub fn works_in(pid: u32, dirs: &[PathBuf]) -> bool {
+    process_links(pid, "cwd").iter().any(|link| {
+        let bytes = link.as_os_str().as_bytes();
+        let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+        let cwd = Path::new(OsStr::from_bytes(bytes));
+        dirs.iter().any(|dir| cwd.starts_with(dir))
+    })
+}
+
+/// Processes of the `orch` binary under test.
 pub fn orch_processes(table: &[Proc]) -> Vec<Proc> {
-    let exe = env!("CARGO_BIN_EXE_orch");
+    let exe = orch_exe();
     table
         .iter()
-        .filter(|p| p.command == exe || p.command.starts_with(&format!("{exe} ")))
-        .cloned()
+        .filter(|p| runs(p.pid, &exe))
+        .copied()
         .collect()
 }
 
