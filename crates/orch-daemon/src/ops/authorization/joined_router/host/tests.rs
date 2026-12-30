@@ -65,6 +65,18 @@ fn stalled_probes(stall: Arc<Stall>) -> Box<dyn Fn() -> ProbeRun + Send + Sync> 
 }
 
 fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>) -> HostFacts {
+    fixture_facts(
+        root,
+        probes,
+        Arc::new(crate::composition::StopControl::new()),
+    )
+}
+
+pub(crate) fn fixture_facts(
+    root: &std::path::Path,
+    probes: Box<dyn Fn() -> ProbeRun + Send + Sync>,
+    stop: Arc<dyn StopAdmission>,
+) -> HostFacts {
     let path = |text: &str| WirePath::new(text).expect("an invented path");
     let discovery = Arc::new(SnapshotDiscoveryRuntime::new(EnvSnapshot {
         base: vec![("HOME".into(), root.as_os_str().to_owned())],
@@ -105,6 +117,8 @@ fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>
         }),
         task_ids: Arc::new(orch_infra::ids::NanoIdGenerator),
         associations: Arc::new(|_, alias| Box::pin(std::future::ready(Ok(alias == "held")))),
+        requests: None,
+        stop,
     }
 }
 

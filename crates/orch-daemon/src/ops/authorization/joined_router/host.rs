@@ -18,6 +18,7 @@ use orch_domain::doctor::{CheckStatus as ProbeStatus, DoctorReport as ProbeRepor
 use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::joined_controls::{Answer, SetRefusal, Setting};
 use orch_infra::models::DiscoveryRuntime;
 use orch_infra::process::gate::SpawnWork;
 use orch_infra::storage::global_config::FileGlobalConfigStore;
@@ -37,6 +38,7 @@ use super::{DiskSample, Host, LogAuthority, Runtime, unavailable};
 use crate::hub::Hub;
 use crate::ops::Observations;
 use crate::ops::state_projection::DaemonProcess;
+use crate::session::intake::StopAdmission;
 use crate::session::{JoinedConnection, JoinedSessions};
 
 /// The longest one `doctor.run` waits for the composed probes. Each probe has
@@ -78,6 +80,21 @@ impl From<Arc<FileGlobalConfigStore>> for HostGlobalConfig {
     }
 }
 
+/// The switch authority of the same weak runtime used for joined reads.
+#[async_trait::async_trait]
+pub(crate) trait DispatchRequests: Send + Sync {
+    async fn set_dispatch(
+        &self,
+        caller: &Caller,
+        setting: Setting,
+    ) -> Result<Result<(Answer, Option<StoreError>), SetRefusal>, NativeReadError>;
+
+    fn saved_dispatch(
+        &self,
+        caller: Caller,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, NativeReadError>> + Send>>;
+}
+
 /// What composition owns and the host only asks for.
 pub(crate) struct HostFacts {
     /// Registry snapshots rooted at the project the joined front serves.
@@ -94,6 +111,10 @@ pub(crate) struct HostFacts {
     pub(crate) disk: Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync>,
     pub(crate) task_ids: Arc<dyn IdGenerator>,
     pub(crate) associations: Associations,
+    /// The same weak handle used by the router's runtime adapter.
+    pub(crate) requests: Option<Arc<dyn DispatchRequests>>,
+    /// The latch shared with this start's intake and shutdown driver.
+    pub(crate) stop: Arc<dyn StopAdmission>,
 }
 
 /// The production [`Host`].
@@ -141,10 +162,6 @@ impl Host for JoinedHost {
             busy_rejections: self.busy_rejections.load(Ordering::SeqCst),
             ..self.facts.status.clone()
         }
-    }
-
-    fn dispatch_live(&self) -> bool {
-        live_status::dispatch_live(self)
     }
 
     async fn global_config(&self) -> orch_core::Result<orch_domain::GlobalConfig> {
@@ -227,8 +244,12 @@ impl Host for JoinedHost {
         Arc::clone(&self.staging)
     }
 
-    async fn set_dispatch(&self, setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
-        switch::run(self, setting).await
+    async fn set_dispatch(
+        &self,
+        caller: &Caller,
+        setting: &DispatchSetArgs,
+    ) -> Result<DispatchState, ErrorBody> {
+        switch::run(self, caller, setting).await
     }
 
     async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
@@ -340,9 +361,114 @@ impl JoinedSessions for Front<HandleRuntime, JoinedHost> {
     }
 }
 
-mod live_status;
 mod stop;
 mod switch;
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod dispatch_tests {
+    use orch_engine::joined_controls::{Cause, Certainty, Sample};
+    use orch_proto::ops::args::DispatchSwitch;
+
+    use super::*;
+    use crate::ops::authorization::fixture_facts;
+
+    struct FailedSave(Caller);
+
+    #[async_trait::async_trait]
+    impl DispatchRequests for FailedSave {
+        async fn set_dispatch(
+            &self,
+            caller: &Caller,
+            setting: Setting,
+        ) -> Result<Result<(Answer, Option<StoreError>), SetRefusal>, NativeReadError> {
+            if caller != &self.0 {
+                return Err(NativeReadError::NotPermitted);
+            }
+            assert_eq!(setting, Setting::Off);
+            Ok(Ok((
+                Answer {
+                    number: 1,
+                    cause: Cause::OwnEnd,
+                    certainty: Certainty::NotExecuted,
+                    sample: Sample {
+                        dispatch_on: false,
+                        batch_active: false,
+                    },
+                    final_off: true,
+                },
+                Some(StoreError::CounterExhausted),
+            )))
+        }
+
+        fn saved_dispatch(
+            &self,
+            caller: Caller,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, NativeReadError>> + Send>> {
+            let result = if caller == self.0 {
+                Ok(Some(true))
+            } else {
+                Err(NativeReadError::NotPermitted)
+            };
+            Box::pin(std::future::ready(result))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_switch_delegate_preserves_refusal_and_the_failed_save() {
+        let root = tempfile::tempdir().expect("a new invented project");
+        let caller = Caller {
+            project: root.path().to_str().expect("an invented UTF-8 path").into(),
+            principal: Principal::Owner {
+                identity: "uid:1234".into(),
+            },
+        };
+        let mut facts = fixture_facts(
+            root.path(),
+            Box::new(|| Box::pin(std::future::pending())),
+            Arc::new(crate::composition::StopControl::new()),
+        );
+        facts.requests = Some(Arc::new(FailedSave(caller.clone())));
+        let host = JoinedHost::new(facts, Arc::new(orch_infra::clock::SystemClock));
+        let setting = DispatchSetArgs {
+            dispatch: DispatchSwitch::Off,
+        };
+        let other = Caller {
+            principal: Principal::Owner {
+                identity: "uid:4321".into(),
+            },
+            ..caller.clone()
+        };
+
+        assert_eq!(
+            host.set_dispatch(&other, &setting)
+                .await
+                .expect_err("the delegate refuses the other caller"),
+            crate::ops::authorization::refusal()
+        );
+        let error = host
+            .set_dispatch(&caller, &setting)
+            .await
+            .expect_err("the save is definitively refused");
+        assert_eq!(
+            (error.code, error.execution),
+            (ErrorCode::General, Execution::NotExecuted)
+        );
+        assert_eq!(
+            error.message.as_str(),
+            "Automatic starts are paused in this daemon only. The saved setting could not be changed."
+        );
+        assert_eq!(
+            host.facts
+                .requests
+                .as_deref()
+                .expect("the switch is bound to the fixture")
+                .saved_dispatch(caller)
+                .await
+                .expect("read the saved setting"),
+            Some(true)
+        );
+    }
+}

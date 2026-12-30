@@ -6,18 +6,19 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use orch_core::clock::Clock;
 use orch_core::store::wal::WalBacklog;
-use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, WriteWork};
+use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
 use orch_engine::container::{
     JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, NativeEvents, OperationBoundary,
     Round, RoundResult,
 };
-use orch_engine::joined_controls::Sample;
+use orch_engine::joined_controls::{Answer, Sample, SetRefusal, Setting};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
@@ -31,18 +32,36 @@ use tokio::sync::OwnedSemaphorePermit;
 use super::super::db_query::reply::{Encoding, query_error};
 use super::super::joined_reads::native_error;
 use super::Runtime;
-use super::host::{Front, HostFacts, JoinedHost};
+use super::host::{DispatchRequests, Front, HostFacts, JoinedHost};
 use crate::hub::Hub;
 use crate::session::JoinedSessions;
 
 /// One operation's view of the engine, supplied by composition.
 pub(in crate::ops::authorization) struct HandleRuntime {
-    handle: JoinedRequestHandle,
+    handle: Arc<JoinedRequestHandle>,
 }
 
 impl HandleRuntime {
-    pub(in crate::ops::authorization) fn new(handle: JoinedRequestHandle) -> Self {
+    pub(in crate::ops::authorization) fn new(handle: Arc<JoinedRequestHandle>) -> Self {
         Self { handle }
+    }
+}
+
+#[async_trait::async_trait]
+impl DispatchRequests for JoinedRequestHandle {
+    async fn set_dispatch(
+        &self,
+        caller: &Caller,
+        setting: Setting,
+    ) -> Result<Result<(Answer, Option<StoreError>), SetRefusal>, NativeReadError> {
+        JoinedRequestHandle::set_dispatch(self, caller, setting).await
+    }
+
+    fn saved_dispatch(
+        &self,
+        caller: Caller,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<bool>, NativeReadError>> + Send>> {
+        Box::pin(JoinedRequestHandle::saved_dispatch(self, caller))
     }
 }
 
@@ -62,8 +81,10 @@ pub(crate) struct Composed {
 /// so this front, never keeps the runtime or its storage alive.
 pub(crate) fn joined_front(
     handle: JoinedRequestHandle,
-    composed: Composed,
+    mut composed: Composed,
 ) -> Arc<dyn JoinedSessions> {
+    let handle = Arc::new(handle);
+    composed.host.requests = Some(handle.clone());
     Arc::new(Front {
         project: composed.project,
         runtime: Arc::new(HandleRuntime::new(handle)),
@@ -202,7 +223,7 @@ impl Runtime for HandleRuntime {
         &self,
         caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
-        self.handle.saved_dispatch(caller)
+        DispatchRequests::saved_dispatch(&*self.handle, caller)
     }
 
     fn dispatch_sample(&self) -> Sample {

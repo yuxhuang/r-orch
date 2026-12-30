@@ -3,4 +3,4 @@
 mod launch;
 pub(crate) mod ledger;
 pub(crate) mod stop;
-mod switch;
+pub(super) mod switch;

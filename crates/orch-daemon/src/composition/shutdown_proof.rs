@@ -142,7 +142,7 @@ impl Invented {
                 binary: orch_proto::BINARY_VERSION.into(),
                 euid: nix::unistd::geteuid().as_raw(),
             },
-            serve: Box::new(|_: &NativeRuntime| None),
+            serve: Box::new(|_: &NativeRuntime, _| None),
             dispatch: None,
         }
     }

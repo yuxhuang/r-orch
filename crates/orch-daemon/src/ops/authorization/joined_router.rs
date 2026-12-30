@@ -537,11 +537,6 @@ pub(super) trait Host: Sync {
     fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore;
     fn process(&self) -> DaemonProcess;
     fn status(&self) -> DaemonStatus;
-    #[allow(
-        dead_code,
-        reason = "the final P6 host integration removes this dormant seam"
-    )]
-    fn dispatch_live(&self) -> bool;
     fn global_config(
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
@@ -573,6 +568,7 @@ pub(super) trait Host: Sync {
     /// The composer owns saved-state settlement and live dispatch admission.
     fn set_dispatch(
         &self,
+        caller: &Caller,
         setting: &DispatchSetArgs,
     ) -> impl Future<Output = Result<DispatchState, ErrorBody>> + Send;
     /// The composer owns Stop through the actual shutdown outcome.
@@ -1226,7 +1222,8 @@ impl<'a> Call<'a> {
                     let Request::DispatchSet(args) = &request.req else {
                         unreachable!("only dispatch.set selects the switch route");
                     };
-                    let body = crate::ops::encode(host.set_dispatch(args).await?)?;
+                    let state = host.set_dispatch(&self.authenticated.caller, args).await?;
+                    let body = crate::ops::encode(state)?;
                     ReadReply::new(
                         OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
                         || request.req.name().to_owned(),
@@ -1449,3 +1446,6 @@ pub(crate) use runtime::{Composed, joined_front};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use host::tests::fixture_facts;
