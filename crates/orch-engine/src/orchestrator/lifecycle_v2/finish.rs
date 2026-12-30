@@ -13,6 +13,7 @@ use orch_core::store::{
     UnitOfWork,
     attention::{DeadlineGate, RetryDeletionRoute, RetryOperation},
     finish::*,
+    intents::{IntentPayload, MAX_ROWS},
     retries::Retry,
 };
 use orch_domain::{
@@ -142,6 +143,9 @@ async fn finish_unit(
                         unit.record_event_gap(&record.run, after, dropped)?;
                     }
                 }
+                if !matches!(outcome, FinishOutcome::Refused(_)) {
+                    complete_start_intent(unit, &record.run, record.policy.now_ms)?;
+                }
                 // After the root's own writes, so its errors are answered first.
                 let mut events = Vec::new();
                 if running
@@ -253,6 +257,33 @@ fn historical_auto(unit: &dyn UnitOfWork, r: &FinishRecord, finish: &mut RunFini
     }
     Ok(())
 }
+
+/// A run that is over has no start in progress. A confirmed start completed its
+/// own `process.start` intent; a failed one leaves that to its finish. An
+/// unfinished run keeps it, which is how restart recovery finds the run.
+fn complete_start_intent(unit: &mut dyn UnitOfWork, run: &str, now_ms: i64) -> Result<()> {
+    let over = unit
+        .get(EntityKind::Run, run)?
+        .is_some_and(|row| matches!(row.entity, Entity::Run(stored) if !unfinished(stored.status)));
+    if !over {
+        return Ok(());
+    }
+    let mut after = 0;
+    loop {
+        let page = unit.list_pending_intents(after, MAX_ROWS)?;
+        let Some(last) = page.last() else {
+            return Ok(());
+        };
+        after = last.id;
+        if let Some(intent) = page.iter().find(|intent| {
+            matches!(&intent.payload, IntentPayload::ProcessStart { run: started } if started == run)
+        }) {
+            unit.finish_intent(intent.id, now_ms)?;
+            return Ok(());
+        }
+    }
+}
+
 /// Only the assignee's own completion may be approved. After a reassignment the
 /// finish holds no proof that the run's merge happened, so it neither marks the
 /// task Done, whatever was recorded, nor removes the workspace.
@@ -533,6 +564,7 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
                         now_ms: record.policy.now_ms,
                     },
                 )?;
+                complete_start_intent(u, &record.run, record.policy.now_ms)?;
                 *staged
                     .staged
                     .lock()

@@ -24,6 +24,7 @@ struct Landed {
     usage: Option<orch_core::RunUsage>,
     totals: orch_core::store::finish::ProjectTotals,
     leases: usize,
+    pending_intents: usize,
 }
 
 /// What the run left in storage, read from one snapshot.
@@ -34,6 +35,7 @@ struct Durable {
     usage: Option<orch_core::RunUsage>,
     totals: orch_core::store::finish::ProjectTotals,
     leases: usize,
+    pending_intents: usize,
 }
 
 async fn read_back(storage: &dyn Storage) -> Durable {
@@ -51,6 +53,7 @@ async fn read_back(storage: &dyn Storage) -> Durable {
         usage: view.read_run_usage(RUN).await.unwrap(),
         totals: view.read_totals().await.unwrap(),
         leases: view.read_leases().await.unwrap().len(),
+        pending_intents: view.read_pending_intents(0, 16).await.unwrap().len(),
     }
 }
 
@@ -80,6 +83,7 @@ async fn settle_before_spawn(
         usage: durable.usage,
         totals: durable.totals,
         leases: durable.leases,
+        pending_intents: durable.pending_intents,
     }
 }
 
@@ -169,6 +173,10 @@ async fn a_failure_before_the_spawn_records_the_requested_model_and_no_counter()
         );
         assert_eq!(landed.status, Some(RunStatus::Failed), "{backend}");
         assert_eq!(landed.leases, 0, "{backend}: the claim is released");
+        assert_eq!(
+            landed.pending_intents, 0,
+            "{backend}: the settled run keeps no pending start intent"
+        );
         // Requested, not reported: nothing ran to report a model or a version.
         assert_eq!(landed.usage, Some(requested_only()), "{backend}");
         assert_no_tokens_charged(&landed.totals, backend);
@@ -186,6 +194,10 @@ async fn a_cancellation_before_the_spawn_records_the_requested_model_and_no_coun
         );
         assert_eq!(landed.status, Some(RunStatus::Cancelled), "{backend}");
         assert_eq!(landed.leases, 0, "{backend}: the claim is released");
+        assert_eq!(
+            landed.pending_intents, 0,
+            "{backend}: the settled run keeps no pending start intent"
+        );
         assert_eq!(landed.usage, Some(requested_only()), "{backend}");
         assert_no_tokens_charged(&landed.totals, backend);
     }
@@ -279,6 +291,10 @@ fn assert_ended_uncharged(
     assert_eq!(seen.status, Some(status), "{at}");
     assert!(seen.finished_at.is_some(), "{at}: no finish time");
     assert_eq!(seen.leases, 0, "{at}: the claim is released");
+    assert_eq!(
+        seen.pending_intents, 0,
+        "{at}: a start intent stays pending"
+    );
     // Present, not merely empty: a missing record is not an unknown one.
     assert_eq!(seen.usage.as_ref(), Some(usage), "{at}");
     assert_no_tokens_charged(&seen.totals, at);
@@ -340,6 +356,8 @@ enum Unsettled {
     /// The owner is of another generation than the claim: R36 keeps the
     /// record, and nothing is written.
     Kept,
+    /// The agent no longer names the task: only the R41 closure applies.
+    Closed,
 }
 
 /// Fail one claimed start before its spawn, unbound, over the SQLite
@@ -360,9 +378,24 @@ async fn settle_unsettled(
     let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&f).await;
     let prepared = unbound_claim(&f).await;
     let lineage = match how {
-        Unsettled::Full => prepared.lease.lineage.clone(),
+        Unsettled::Full | Unsettled::Closed => prepared.lease.lineage.clone(),
         Unsettled::Kept => "synthetic-another-generation".to_owned(),
     };
+    if matches!(how, Unsettled::Closed) {
+        let agent = prepared.lease.agent.clone();
+        f.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let row = unit.get(EntityKind::Agent, &agent)?.expect("claimed agent");
+                let Entity::Agent(mut agent) = row.entity else {
+                    panic!("not an agent")
+                };
+                agent.current_task = Some("tsk_synthetic_elsewhere".into());
+                unit.update(Entity::Agent(agent), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
     let runtime = Runtime::new(deps, spool, lineage).unwrap();
     let full = if matches!(how, Unsettled::Full) {
         Some(runtime.finish.fill_queue().await)
@@ -429,6 +462,7 @@ async fn a_refused_finish_keeps_the_failed_start_an_error_that_holds_its_claim()
     assert_eq!(durable.status, Some(RunStatus::Preparing));
     assert_eq!(durable.finished_at, None);
     assert_eq!(durable.leases, 1, "the claim stays held");
+    assert_eq!(durable.pending_intents, 1, "recovery still has its locator");
     assert!(report.recovery_required);
     assert_eq!(report.last_error, Some(FinishFailure::Full));
 }
@@ -450,6 +484,25 @@ async fn a_kept_finish_keeps_the_failed_start_an_error_that_holds_its_claim() {
     assert_eq!(durable.status, Some(RunStatus::Preparing));
     assert_eq!(durable.finished_at, None);
     assert_eq!(durable.leases, 1, "the claim stays held");
+    assert_eq!(durable.pending_intents, 1, "recovery still has its locator");
     assert!(report.recovery_required);
     assert_eq!(report.last_error, None, "nothing was refused");
+}
+
+/// The R41 closure ends the run without settling a failure: the start stays
+/// the worker's error, and the ended run keeps no pending start intent.
+#[tokio::test]
+async fn a_closed_failed_start_stays_an_error_and_completes_its_start_intent() {
+    let (result, durable, _) = settle_unsettled(Unsettled::Closed).await;
+    let error = result.as_ref().expect_err("a closure is no outcome");
+    assert!(
+        matches!(
+            error,
+            Error::Start(start) if matches!(start.as_ref(), StartError::AfterClaim(_))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(durable.status, Some(RunStatus::Cancelled));
+    assert_eq!(durable.leases, 0, "the closure releases the claim");
+    assert_eq!(durable.pending_intents, 0);
 }

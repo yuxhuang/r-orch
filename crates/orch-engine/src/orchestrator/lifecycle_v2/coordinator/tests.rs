@@ -3756,7 +3756,7 @@ exit 72"#.into());
                 let view = owner.storage.read(caller()).await.expect("read after the start answer");
                 let settled = x6_start_rows(view.as_ref(), &cut.claim, done.id).await;
                 match &typed {
-                    Settled::Finished(Finish::Committed) => {
+                    Settled::Finished(Finish::Committed) if !matches!(change, X6StartChange::Agent) => {
                         let Some(Record { entity: Entity::Run(run), .. }) = &settled.0 else {
                             panic!("X6 {change:?}: expected the failed run");
                         };
@@ -3765,10 +3765,36 @@ exit 72"#.into());
                         assert_eq!(settled.1, None, "X6 {change:?}: settled failure released the lease");
                     }
                     Settled::Failed(Failure::UnconfirmedStart { start, .. })
-                        if matches!(start.as_ref(), Start::AfterClaim {
-                            phase: Phase::CommitUnknown, cause, cleanup: None, delivery_cleanup: None,
-                        } if matches!(cause.as_ref(), Start::Store(Store::Backend(_)))) => {
+                        if !matches!(change, X6StartChange::Agent)
+                            && matches!(start.as_ref(), Start::AfterClaim {
+                                phase: Phase::CommitUnknown, cause, cleanup: None, delivery_cleanup: None,
+                            } if matches!(cause.as_ref(), Start::Store(Store::Backend(_)))) => {
                             assert_eq!(settled, expected, "X6 {change:?}: unconfirmed start did not settle");
+                        }
+                    // The agent no longer names this task, so the finish cannot
+                    // apply in full. The R41 closure cancels the run and releases
+                    // the claim, writes neither task nor agent, and is no settled
+                    // failure: the start stays the worker's error.
+                    Settled::Failed(Failure::Start(start))
+                        if matches!(change, X6StartChange::Agent)
+                            && matches!(start, Start::AfterClaim {
+                                phase: Phase::CommitUnknown, cause, cleanup: None, delivery_cleanup: None,
+                            } if matches!(cause.as_ref(), Start::Store(Store::Backend(_)))) => {
+                            let mut closed = expected.clone();
+                            let row = closed.0.as_mut().expect("X6 Agent: the claimed run row");
+                            row.revision = row.revision.next().expect("one closing revision");
+                            let Entity::Run(run) = &mut row.entity else { unreachable!() };
+                            let Some(Record { entity: Entity::Run(stored), .. }) = &settled.0 else {
+                                panic!("X6 Agent: expected the closed run");
+                            };
+                            assert!(stored.finished_at.is_some(), "X6 Agent: {stored:?}");
+                            run.status = RunStatus::Cancelled;
+                            run.finished_at = stored.finished_at.clone();
+                            run.error = Some("supervised process ended; finish requires recovery".into());
+                            run.error_kind = None;
+                            closed.1 = None;
+                            assert_eq!(settled, closed, "X6 Agent: closure footprint");
+                            assert_eq!(view.read_retry(&cut.claim.task).await.expect("read the retry row"), None);
                         }
                     other => panic!("X6 {change:?} failed outside fresh receipt reconciliation: {other:?}"),
                 }
