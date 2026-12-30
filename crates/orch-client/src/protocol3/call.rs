@@ -15,7 +15,7 @@ use crate::{
     Client, ClientConfig, ClientError, Progress, Project, Reader, Transport, Writer, dial_project,
 };
 use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail};
-use orch_proto::frame::{MAX_FRAME_BYTES, Part, PartKind, RequestId};
+use orch_proto::frame::{MAX_FRAME_BYTES, Part, PartKind, RequestId, WRITE_TIMEOUT};
 use orch_proto::handshake::{self, Caller, Intent, SessionMode, Welcome};
 use orch_proto::ndjson;
 use orch_proto::ops::{OpClass, Request, args};
@@ -647,9 +647,15 @@ impl Call<'_> {
                                 break 'drive false;
                             };
                             let cancel_writer = writer.take().expect("signal starts one cancel write");
+                            // The ordinary write bound, inside the completion
+                            // deadline. A late write fails the lane and is
+                            // never sent again.
                             send = Some(Box::pin(async move {
-                                cancel_writer.write_all(&bytes).await?;
-                                cancel_writer.flush().await
+                                tokio::time::timeout(WRITE_TIMEOUT, async {
+                                    cancel_writer.write_all(&bytes).await?;
+                                    cancel_writer.flush().await
+                                })
+                                .await?
                             }));
                             cancel = Some(CancelDrain { id, reply: None });
                         }
