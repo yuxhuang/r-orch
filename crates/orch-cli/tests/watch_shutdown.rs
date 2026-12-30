@@ -740,7 +740,7 @@ import subprocess
 import sys
 import time
 
-executable, socket_root, *args = sys.argv[1:]
+executable, root, *args = sys.argv[1:]
 observe = os.WEXITED | os.WNOHANG | os.WNOWAIT
 
 def detach_target(launcher, pid):
@@ -754,12 +754,11 @@ def detach_target(launcher, pid):
                 raise ValueError("detached target is not a child of the retained launcher")
         if not os.path.samefile(f"/proc/{pid}/exe", executable):
             raise ValueError("unexpected detached executable")
-        with open(f"/proc/{pid}/environ", "rb") as env:
-            data = env.read(65537)
-        marker = os.fsencode("ORCH_TEST_SOCKET_ROOT=" + socket_root)
-        if (len(data) > 65536 or marker not in data.split(b"\0")
-                or b"ORCH_DAEMON_DETACHED_CHILD=1" not in data.split(b"\0")):
-            raise ValueError("missing detached fixture identity")
+        if os.path.realpath(f"/proc/{pid}/cwd") != os.path.realpath(root):
+            raise ValueError("detached target is outside the fixture project")
+        # The detached child leads its own session before it takes any lock.
+        if os.getsid(pid) != pid:
+            raise ValueError("detached target does not lead its own session")
         signal.pidfd_send_signal(fd, signal.SIGTERM)
         return fd
     except BaseException:
@@ -868,7 +867,7 @@ fn supervisor_command(
         .current_dir(project.root())
         .args(["-I", "-S", "-c", DETACHED_SUPERVISOR])
         .arg(executable)
-        .arg(short)
+        .arg(project.root())
         .args(args)
         .stdin(Stdio::piped());
     daemon::apply_env(&mut command, socket, short);

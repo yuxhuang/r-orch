@@ -652,10 +652,6 @@ impl Host for Refusing {
         }
     }
 
-    fn dispatch_live(&self) -> bool {
-        never("dispatch_live")
-    }
-
     fn global_config(
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send {
@@ -767,7 +763,11 @@ impl Host for Refusing {
         Arc::clone(&self.staging)
     }
 
-    async fn set_dispatch(&self, _setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
+    async fn set_dispatch(
+        &self,
+        _caller: &Caller,
+        _setting: &DispatchSetArgs,
+    ) -> Result<DispatchState, ErrorBody> {
         self.note("set_dispatch");
         Err(ErrorBody::new(
             ErrorCode::General,

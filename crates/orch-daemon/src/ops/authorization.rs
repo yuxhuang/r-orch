@@ -53,6 +53,8 @@ mod joined_reads;
     reason = "joined session composition has no entry point until T24"
 )]
 mod joined_router;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use joined_router::fixture_facts;
 #[cfg(target_os = "linux")]
 #[allow(unused_imports, reason = "composition is inactive until T24")]
 pub(crate) use joined_router::{Composed, HostFacts, HostGlobalConfig, ProbeRun, joined_front};

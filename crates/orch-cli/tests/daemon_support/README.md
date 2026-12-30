@@ -13,31 +13,41 @@ Linux/Python versions fail fixture setup rather than silently omitting cleanup.
 
 ## Telling one test's processes from another's
 
-`daemon_admission`, `daemon_lifecycle_nospawn` and `daemon_skew_two_binaries` assert that a client
-starts no `orch` process. They run beside other tests, so each case runs the binary from a hard link of
-its own in the build's temporary directory (`Sandbox::with_own_binary`, `frontends::Own`). The product
-starts `orch` again only through `current_exe()`, so a process left behind by a client, detached or not,
-runs from that link. The watch counts those, and the shared binary when it carries the case's
-`ORCH_SOCKET` or `ORCH_PROJECT_ROOT`. A case killed with SIGKILL can leave its `own-*` link directory.
+`daemon_admission`, `daemon_lifecycle_nospawn`, `daemon_nodaemon_matrix` and `daemon_skew_two_binaries`
+assert that a client starts no `orch` process. They run beside other tests, so each case runs the binary
+from a hard link of its own in the build's temporary directory (`Sandbox::with_own_binary`,
+`frontends::Own`). The product starts `orch` again only through `current_exe()`, so a process left behind
+by a client, detached or not, runs from that link. The watch counts those, and the shared binary while it
+works inside the case's project or socket directory. A case killed with SIGKILL can leave its `own-*`
+link directory.
+
+## What may be read about a process
+
+Process tables hold numbers only (pid, parent, group). No test reads a command line or another process's
+environment. Who a process is comes from its executable and working-directory links. A signal needs both:
+an executable the fixture starts and a working directory inside its private folders. The TUI pane fixture
+additionally signals only what it reaches from a pid it retained or its private socket reported: that
+process, its pane group and their children. A live process that does not pass is reported and left alone.
 
 ## Watchdog budget
 
 After EOF, observation and signalling have a five-second budget. Each scan accepts
-at most 100,000 `/proc` entries and 64 KiB of environment per candidate. A target
-must have the exact `ORCH_TEST_SOCKET_ROOT` entry for this unique private directory
-and the device/inode of this checkout's orch executable, the resolved tmux binary,
-`/bin/sh`, or `/bin/sleep`. The private tmux launcher exports the marker too. A
-pidfd pins the process; ownership is checked again before sending SIGKILL through
-that descriptor. No name/argv match or discovered process group receives a signal.
-Scans repeat after process exit to cover marked children forked during cleanup.
+at most 100,000 `/proc` entries. A target must work inside this fixture's unique
+private directories and have the device/inode of this checkout's orch executable,
+the resolved tmux binary, `/bin/sh`, or `/bin/sleep`. The private tmux server and
+its clients work in the socket directory for that reason. A pidfd pins the
+process; ownership is checked again before sending SIGKILL through that
+descriptor. No name, argument or environment match and no discovered process group
+receives a signal. Another executable working there is reported on stderr and left
+running. Scans repeat after process exit to cover children forked during cleanup.
 The watcher then removes its two recorded temporary directories only while their
 device/inode identities still match, refusing a replacement root or symlink.
 
 The bounds cover observation and signalling, not arbitrary filesystem stalls or
 recursive deletion of an unbounded directory. Fixtures contain synthetic data on
 local disk. This is cooperative fixture ownership, not an access-control boundary
-against hostile same-user processes that forge markers. A process that erases its
-marker, changes to an unlisted executable, or outlives the budget may escape; the
+against hostile same-user processes. A process that leaves the private
+directories, changes to an unlisted executable, or outlives the budget may escape; the
 watchdog itself can be killed. The short allocation/readiness interval before the
 watchdog is armed is also outside the backstop. macOS retains normal drop cleanup;
 its interrupted-run verification is deferred. Normal child reaping remains with
@@ -54,8 +64,8 @@ cargo test -p orch-cli --test daemon_nodaemon_matrix
 
 The controls kill only retained synthetic child handles, use pidfd readiness for
 exit observation, and retain emergency cleanup if the watchdog is deliberately
-broken. They cover SIGKILL, live siblings sharing the same executable, foreign
-unmarked processes, incorrect executable identity, marker prefixes, and replaced
-directories. Real TUI acceptance additionally kills the matrix test once its owner
+broken. They cover SIGKILL, live siblings sharing the same executable, processes
+working elsewhere, incorrect executable identity and its report, path prefixes,
+removed and replaced directories. Real TUI acceptance additionally kills the matrix test once its owner
 daemon starts and checks the private tmux, wrappers, TUI, daemon and paths while a
 live sibling and unrelated private tmux session survive.

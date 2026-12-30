@@ -415,6 +415,8 @@ fn host_facts(
         }),
         task_ids: Arc::new(orch_infra::ids::NanoIdGenerator) as Arc<dyn IdGenerator>,
         associations: Arc::new(|_, _| panic!("host reads do not query registry associations")),
+        requests: None,
+        stop: Arc::new(StopControl::new()),
     }
 }
 

@@ -113,7 +113,7 @@ struct Listener {
 
 /// Makes the session layer for the built runtime. `None` while a native runtime
 /// has none: the waiting sessions then get no welcome.
-type Serve = Box<dyn FnOnce(&NativeRuntime) -> Option<Arc<Server>> + Send>;
+type Serve = Box<dyn FnOnce(&NativeRuntime, &Arc<StopControl>) -> Option<Arc<Server>> + Send>;
 
 /// What the startup intake needs: the daemon socket, what a welcome says, and
 /// the session layer that takes the waiting sessions at READY.
@@ -359,7 +359,11 @@ impl Bound {
     /// READY: the waiting sessions go to the session layer, unless a Stop or a
     /// loss is already visible.
     fn hand_over(&mut self, owner: &NativeRuntime) {
-        let Some(server) = self.serve.take().and_then(|serve| serve(owner)) else {
+        let Some(server) = self
+            .serve
+            .take()
+            .and_then(|serve| serve(owner, &self.control))
+        else {
             return;
         };
         if let Some(intake) = &self.intake {
@@ -2455,7 +2459,7 @@ mod tests {
             Front {
                 socket: self.socket(),
                 config: self.config(),
-                serve: Box::new(|_: &NativeRuntime| None),
+                serve: Box::new(|_: &NativeRuntime, _| None),
                 dispatch: None,
             }
         }
@@ -3765,7 +3769,7 @@ mod tests {
         let front = Front {
             socket: fixture.socket(),
             config: config.clone(),
-            serve: Box::new(move |_: &NativeRuntime| Some(served)),
+            serve: Box::new(move |_: &NativeRuntime, _| Some(served)),
             dispatch: None,
         };
         let project = fixture.project.clone();
@@ -3897,7 +3901,7 @@ mod tests {
             }),
         );
         let mut front = fixture.front();
-        front.serve = Box::new(move |_: &NativeRuntime| Some(server));
+        front.serve = Box::new(move |_: &NativeRuntime, _| Some(server));
         let project = fixture.project.clone();
         let mut startup = Startup::begin(
             latch.clone(),
@@ -4121,7 +4125,7 @@ mod tests {
         let fixture = Fixture::new();
         let project = fixture.project.clone();
         let mut front = fixture.front();
-        front.serve = Box::new(|_: &NativeRuntime| -> Option<Arc<Server>> {
+        front.serve = Box::new(|_: &NativeRuntime, _| -> Option<Arc<Server>> {
             panic!("invented session layer panic")
         });
         let mut startup = begin(fixture.locks(), fixture.listener(), front, move |data| {
@@ -4551,7 +4555,7 @@ mod tests {
             let (entered, entry) = oneshot::channel();
             let (unwind, unwound) = std::sync::mpsc::channel::<()>();
             let mut front = fixture.front();
-            front.serve = Box::new(move |_: &NativeRuntime| -> Option<Arc<Server>> {
+            front.serve = Box::new(move |_: &NativeRuntime, _| -> Option<Arc<Server>> {
                 entered.send(()).expect("report the session layer");
                 let _ = unwound.recv_timeout(PROOF_BOUND);
                 panic!("invented session layer panic")
@@ -6910,7 +6914,7 @@ mod tests {
         let (entered, entry) = oneshot::channel();
         let (unwind, unwound) = std::sync::mpsc::channel::<()>();
         let mut front = fixture.front();
-        front.serve = Box::new(move |_: &NativeRuntime| -> Option<Arc<Server>> {
+        front.serve = Box::new(move |_: &NativeRuntime, _| -> Option<Arc<Server>> {
             entered.send(()).expect("report the session layer");
             let _ = unwound.recv_timeout(PROOF_BOUND);
             panic!("invented session layer panic")

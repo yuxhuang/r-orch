@@ -455,10 +455,6 @@ impl Host for LogsHarness {
         }
     }
 
-    fn dispatch_live(&self) -> bool {
-        unexpected("dispatch_live")
-    }
-
     fn global_config(
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send {
@@ -481,7 +477,11 @@ impl Host for LogsHarness {
         Arc::clone(&self.staging)
     }
 
-    async fn set_dispatch(&self, _setting: &DispatchSetArgs) -> Result<DispatchState, ErrorBody> {
+    async fn set_dispatch(
+        &self,
+        _caller: &Caller,
+        _setting: &DispatchSetArgs,
+    ) -> Result<DispatchState, ErrorBody> {
         unexpected("set_dispatch")
     }
 
