@@ -43,12 +43,13 @@ use super::super::super::session::{Authenticated, Served};
 use super::super::super::tests::{session, task, worker};
 use super::super::tests::{decoded, frame, joined_session, owner_of};
 use super::super::{Connection, DiskSample, Host, LogAuthority, Reply, Runtime, requests};
-use super::OWNER_ONLY_REFUSAL;
 use crate::hub::Hub;
 use crate::ops::Observations;
 use crate::session::Peer;
 use crate::session::joined::{self, Answer, Requests as _, Work};
 
+const OWNER_ONLY_REFUSAL: &str =
+    "logs.follow is restricted to the local owner session until live authority is wired";
 const BOUND: Duration = Duration::from_secs(15);
 const LOCAL_RUN: &str = "run_local";
 const FOREIGN_PROJECT: &str = "invented-foreign-logs";
@@ -837,6 +838,14 @@ async fn logs_follow_refuses_unauthorized_non_local_owner_pre_cancelled_and_seal
             true,
         ),
         (
+            "owner_with_bound_lease_but_no_served_lease",
+            CallerKind::Cli,
+            owner_of(project),
+            Some(held.clone()),
+            None,
+            false,
+        ),
+        (
             "owner_with_served_lease_only",
             CallerKind::Cli,
             owner_of(project),
@@ -903,6 +912,12 @@ async fn logs_follow_refuses_unauthorized_non_local_owner_pre_cancelled_and_seal
         assert_eq!(error.execution, Execution::NotExecuted, "{label}");
         if expect_owner_only_text {
             assert_eq!(error.message.as_str(), OWNER_ONLY_REFUSAL, "{label}");
+        } else {
+            assert_eq!(
+                error.message.as_str(),
+                "operation is not permitted for this session",
+                "{label}"
+            );
         }
         assert!(parts_rx.try_recv().is_err(), "{label}: no output emitted");
     }

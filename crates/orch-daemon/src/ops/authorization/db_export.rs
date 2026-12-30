@@ -2,15 +2,14 @@
 //! registered and no connection reaches this.
 //!
 //! The session entry decides under [`DaemonOperation::ExportDatabase`], and only
-//! an admitted call runs the factory that may open a path or storage. The one
-//! narrowing of its own is to the command line: a dashboard has no export.
+//! an admitted call runs the factory that may open a path or storage. The
+//! matrix restricts export to the command line.
 
 use orch_core::store::{Caller, Principal};
 use orch_proto::error::ErrorBody;
-use orch_proto::handshake::CallerKind;
 
 use super::session::{Authenticated, Served, enter};
-use super::{Authority, DaemonOperation, Subject, refusal};
+use super::{Authority, DaemonOperation, Subject};
 use crate::ops::OpContext;
 
 pub(crate) mod reply;
@@ -56,11 +55,6 @@ impl DbExportBinding {
         connection: &'a OpContext,
         open: impl FnOnce(Authority<'a>) -> T,
     ) -> Result<T, ErrorBody> {
-        // The kind is declared by the client: it narrows and authenticates
-        // nothing.
-        if connection.session.caller.kind != CallerKind::Cli {
-            return Err(refusal());
-        }
         // No lease is served, so no expiry is checked and the time is not read.
         let served = Served {
             project,
@@ -213,6 +207,29 @@ mod tests {
     fn the_binding_of_another_connection_reaches_no_factory() {
         let binding = DbExportBinding::local_owner(&cli(), PROJECT);
         assert_no_factory(&binding, PROJECT, &cli(), "another connection");
+    }
+
+    #[test]
+    fn absent_and_retired_records_keep_the_exact_refusal() {
+        for kind in KINDS {
+            let connection = session(kind, SessionMode::Normal);
+            let mut retired = DbExportBinding::local_owner(&connection, PROJECT);
+            retired.retire();
+            let absent = DbExportBinding {
+                authenticated: None,
+            };
+            for binding in [absent, retired] {
+                let error = binding
+                    .admit::<()>(PROJECT, &connection, |_| panic!("no export factory"))
+                    .expect_err("missing export authority");
+                assert_eq!(error.code, orch_proto::error::ErrorCode::NotPermitted);
+                assert_eq!(error.execution, orch_proto::error::Execution::NotExecuted);
+                assert_eq!(
+                    error.message.as_str(),
+                    "operation is not permitted for this session"
+                );
+            }
+        }
     }
 
     #[test]

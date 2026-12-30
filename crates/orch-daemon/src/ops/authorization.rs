@@ -126,6 +126,13 @@ pub enum DaemonOperation {
 #[derive(Debug, Clone, Copy)]
 pub enum Subject<'a> {
     Request(&'a Request),
+    /// The composed log stream while live task authority is still inactive.
+    /// A served lease may exist even when the connection has no bound lease.
+    JoinedLogsFollow {
+        request: &'a Request,
+        bound_lease: bool,
+        served_lease: bool,
+    },
     Daemon(DaemonOperation),
 }
 
@@ -175,6 +182,7 @@ fn row(subject: Subject<'_>) -> Row {
     use Request as R;
     use Subject::{Daemon, Request as Wire};
     match subject {
+        Subject::JoinedLogsFollow { .. } => Row::OwnerAndTask,
         // A task with attachments has the daemon read the named sources, so it
         // is the owner's alone (E718).
         Wire(R::TaskCreate(args))
@@ -405,7 +413,32 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
     }
     match (subject, authority.session) {
         (Subject::Request(request), Some(session)) => transport::authorize(session, request),
-        (Subject::Request(_), None) => Err(refusal()),
+        (
+            Subject::JoinedLogsFollow {
+                request: request @ Request::LogsFollow(_),
+                bound_lease,
+                served_lease,
+            },
+            Some(session),
+        ) => {
+            // Keep the ordinary matrix and transport refusals ahead of the
+            // composed route's local-owner restriction.
+            transport::authorize(session, request)?;
+            if !matches!(authority.caller.principal, Principal::Owner { .. })
+                || bound_lease
+                || served_lease
+                || lease.is_some()
+                || session.session.caller.kind != CallerKind::Cli
+            {
+                return Err(ErrorBody::new(
+                    ErrorCode::NotPermitted,
+                    "logs.follow is restricted to the local owner session until live authority is wired",
+                    Execution::NotExecuted,
+                ));
+            }
+            Ok(())
+        }
+        (Subject::Request(_), None) | (Subject::JoinedLogsFollow { .. }, _) => Err(refusal()),
         // A real owner session must set preapproval or acknowledge attention.
         (Subject::Daemon(DaemonOperation::SetPolicy | DaemonOperation::AckAttention), None) => {
             Err(refusal())
@@ -434,5 +467,14 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
             }
             Ok(())
         }
+    }
+}
+
+/// Validate the ordinary-source input of an already authorized attachment
+/// change. Staged tickets have their own source validation.
+pub fn validate_ordinary_attachment_client(client: CallerKind) -> Result<(), ErrorBody> {
+    match client {
+        CallerKind::Cli | CallerKind::Mcp | CallerKind::Agent => Ok(()),
+        CallerKind::Tui | CallerKind::Web => Err(refusal()),
     }
 }

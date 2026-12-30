@@ -16,14 +16,13 @@ use orch_engine::{NativeReadError, disk_floor::FilesystemSpace};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{AttachedWork, PublishedAttachments, WriteAttempt};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::handshake::CallerKind;
 use orch_proto::ops::{Request, args::TaskUpdateFieldsArgs};
 use orch_proto::v3::revision::Revision;
 
 use super::staging::{StagingChanges, Tickets};
 use super::{AdmittedChange, diagnosed, reported, work_admission};
 use crate::ops::authorization::joined_reads::native_error;
-use crate::ops::authorization::refusal;
+use crate::ops::authorization::validate_ordinary_attachment_client;
 use crate::ops::protocol3::{
     Executed, change_key, refuse, settle_change_attempt, store_error_with_execution,
 };
@@ -164,15 +163,10 @@ impl AdmittedChange {
         let kind = ordinary::classify(&paths, &ticket_root, &transfer_root);
         let names = match &kind {
             Ok(SourceKind::Ordinary) => {
-                // A declared client kind only narrows: the matrix has already
-                // admitted the owner.
+                // AdmittedChange already carries the matrix decision. This
+                // input check only rejects ordinary sources for some clients.
                 // The CLI declares Agent when it runs with attribution.
-                if !matches!(
-                    self.client,
-                    CallerKind::Cli | CallerKind::Mcp | CallerKind::Agent
-                ) {
-                    return Err(refusal());
-                }
+                validate_ordinary_attachment_client(self.client)?;
                 ordinary::ordinary_names(&paths)
             }
             Ok(SourceKind::Ticket) => names(&paths),

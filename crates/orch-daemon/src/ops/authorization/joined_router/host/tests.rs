@@ -722,9 +722,8 @@ fn joined_host_samples_live_clock_for_log_authority() {
     let second = host.log_authority(&auth, &served);
     assert_eq!(second.now_ms, 900);
 
-    // Non-local-owner callers (task with plausible lease, or owner with a
-    // served lease) are never treated as authenticated and never copy a stale
-    // admission-time lease.
+    // The host reports the bound record's availability without copying the
+    // served lease. The matrix still refuses both leased callers.
     let held = orch_core::store::leases::Lease {
         task: "tsk_1".into(),
         agent: "agt_1".into(),
@@ -752,15 +751,30 @@ fn joined_host_samples_live_clock_for_log_authority() {
         lease: Some(&held),
         now_ms: 900,
     };
-    let task_authority = host.log_authority(&task_auth, &leased_served);
-    assert!(!task_authority.authenticated);
-    assert!(task_authority.lease.is_none());
-    assert_eq!(task_authority.now_ms, 900);
-
-    let owner_with_served_lease = host.log_authority(&auth, &leased_served);
-    assert!(!owner_with_served_lease.authenticated);
-    assert!(owner_with_served_lease.lease.is_none());
-    assert_eq!(owner_with_served_lease.now_ms, 900);
+    let context = crate::ops::authorization::tests::session(CallerKind::Cli, SessionMode::Normal);
+    let request = serde_json::from_str(r#"{"op":"logs.follow","args":{}}"#)
+        .expect("a log subscription request");
+    for mut record in [task_auth, auth] {
+        record.session_id = context.session_id;
+        let live = host.log_authority(&record, &leased_served);
+        assert!(live.authenticated);
+        assert!(live.lease.is_none());
+        assert_eq!(live.now_ms, 900);
+        let result = super::super::super::session::enter(
+            &leased_served,
+            &context,
+            live.authenticated.then_some(&record),
+            super::super::super::Subject::JoinedLogsFollow {
+                request: &request,
+                bound_lease: record.lease.is_some(),
+                served_lease: true,
+            },
+            |_| (),
+        );
+        let error = result.expect_err("a host sample does not admit a leased caller");
+        assert_eq!(error.code, ErrorCode::NotPermitted);
+        assert_eq!(error.execution, Execution::NotExecuted);
+    }
 }
 
 #[tokio::test]
@@ -790,7 +804,7 @@ async fn joined_front_admits_local_cli_owner_logs_follow_and_refuses_other_calle
         if expect_owner_only_text {
             assert_eq!(
                 reply["err"]["message"],
-                super::super::logs::OWNER_ONLY_REFUSAL,
+                "logs.follow is restricted to the local owner session until live authority is wired",
                 "{kind:?} {reply}"
             );
         }
