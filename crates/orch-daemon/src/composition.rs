@@ -45,6 +45,7 @@ use orch_engine::container::{
     NativeRuntime, NativeShutdown, NativeStopError, StartupReceipt, StartupSaveError, StopPart,
     StopReporter,
 };
+use orch_engine::events::EventBus;
 use orch_engine::joined_controls::{Book, Controls, DRAIN_BOUND, LineEnd, Seen};
 use orch_engine::maintenance::dispatch::StartupDispatch;
 use orch_infra::{data_dir::DataDir, storage::remote::FileRemoteStore};
@@ -1375,12 +1376,13 @@ impl Startup {
             Arc::new(tests::IdleDisk),
             signals,
             publish,
-            build,
+            move |data, _events| build(data),
         )
     }
 
     /// `control` is made before the caller takes `locks`. `publish` is the one
-    /// publication of READY; it may block.
+    /// publication of READY; it may block. The builder uses the supplied event
+    /// bus for the native runtime so diagnostics are installed before recovery.
     fn begin_with_disk<B, F, P>(
         control: Arc<StopControl>,
         locks: StartLocks,
@@ -1391,7 +1393,7 @@ impl Startup {
         build: B,
     ) -> Self
     where
-        B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+        B: FnOnce(Arc<DataDir>, Arc<EventBus>) -> F + Send + 'static,
         F: Future<Output = Result<NativeRuntime>> + Send + 'static,
         P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
     {
@@ -1830,6 +1832,12 @@ fn answer_stopped_build(ready: Option<oneshot::Sender<Result<()>>>, decision: &B
     }
 }
 
+fn native_events() -> Arc<EventBus> {
+    let events = Arc::new(EventBus::new());
+    crate::diagnostics::attach(&events);
+    events
+}
+
 async fn supervise<B, F, P>(
     data: Arc<DataDir>,
     (listener, front, disk): (Listener, Front, Arc<dyn DiskProbe>),
@@ -1840,7 +1848,7 @@ async fn supervise<B, F, P>(
     ready: oneshot::Sender<Result<()>>,
 ) -> StopResult
 where
-    B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+    B: FnOnce(Arc<DataDir>, Arc<EventBus>) -> F + Send + 'static,
     F: Future<Output = Result<NativeRuntime>> + Send + 'static,
     P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
 {
@@ -1868,7 +1876,7 @@ where
             // The build applies the upgrade, so ask before it opens storage.
             let upgraded = NativeRuntime::upgrade_pending(&build_data)?;
             handle
-                .block_on(build(build_data))
+                .block_on(build(build_data, native_events()))
                 .map(|owner| (owner, upgraded))
         })();
         (Instant::now(), built)
@@ -2629,6 +2637,113 @@ mod tests {
             move |_| check,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn native_diagnostics_write_each_warning_once_to_stderr_and_detached_log() {
+        #[cfg(not(feature = "testing"))]
+        use crate::test_output::capture_test_output;
+        #[cfg(feature = "testing")]
+        use crate::testing::capture_test_output;
+        use orch_domain::{
+            EffortDiagnostic, EffortReason, EffortStatus, OrchestratorEvent, OrchestratorEventType,
+        };
+        use std::os::fd::AsFd;
+
+        if capture_test_output(
+            "composition::tests::native_diagnostics_write_each_warning_once_to_stderr_and_detached_log",
+        ) {
+            return;
+        }
+        // Only this private test subprocess redirects its descriptors. It
+        // builds an inactive runtime without a listener or a launch.
+        let fixture = Fixture::new();
+        let project = &fixture.project;
+        let events = native_events();
+        let runtime = NativeRuntime::build_checked_with_events(
+            project.clone(),
+            Arc::new(DataDir::acquire(&fixture.data, &fixture.holder).expect("fixture data lock")),
+            caller(),
+            project.join("inert-image"),
+            EnvSnapshot {
+                base: vec![("HOME".into(), project.as_os_str().to_owned())],
+                forced: vec![],
+            },
+            EngineSeams {
+                global_config_path: Some(project.join("global.yml")),
+                claude_prompt_directory: Some(project.join("claude-prompts")),
+                ..Default::default()
+            },
+            events.clone(),
+            |_| async { Ok(()) },
+        )
+        .await
+        .expect("assemble the inactive native runtime");
+
+        let warnings = [
+            EffortDiagnostic {
+                status: EffortStatus::LegacyIgnored,
+                reason: EffortReason::LegacyModelRequired,
+            },
+            EffortDiagnostic {
+                status: EffortStatus::CapabilityUnknown,
+                reason: EffortReason::CodexManagedModelDefault,
+            },
+        ];
+        let mut follow = runtime
+            .follow_events(&caller())
+            .expect("same native event bus");
+        let saved = std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("save capture descriptor");
+        let foreground = fixture.root().join("foreground.stderr");
+        let captured = std::fs::File::create(&foreground).expect("private stderr capture");
+        nix::unistd::dup2_stderr(&captured).expect("capture foreground stderr");
+        let emit = || {
+            for warning in warnings {
+                events.emit(OrchestratorEvent::OrchestratorError {
+                    context: "effort preparation for run private-run-marker".into(),
+                    error: format!("{warning} (private-suffix-marker\nforged line)"),
+                    fatal: false,
+                });
+            }
+        };
+        emit();
+        nix::unistd::dup2_stderr(&saved).expect("restore stderr after foreground");
+
+        let log = crate::detach::open_log(project).expect("open the existing detached log");
+        nix::unistd::dup2_stderr(&log).expect("model the child's inherited log descriptor");
+        let detached =
+            crate::detach::DetachedLog::capture(project).expect("capture detached stderr");
+        emit();
+        drop(detached);
+        nix::unistd::dup2_stderr(&saved).expect("restore stderr after detach");
+
+        let expected = warnings.map(|warning| format!("  ⚠ effort preparation: {warning}"));
+        for path in [foreground, crate::detach::log_path(project)] {
+            let output = std::fs::read_to_string(path).expect("read the captured warning lines");
+            assert_eq!(output.lines().collect::<Vec<_>>(), expected);
+        }
+        for warning in warnings.into_iter().cycle().take(4) {
+            let event = within(follow.next())
+                .await
+                .expect("original event remains on the bus");
+            assert!(matches!(&*event,
+                OrchestratorEvent::OrchestratorError { error, .. }
+                    if error.starts_with(&warning.to_string()) && error.contains("private-suffix-marker")
+            ));
+        }
+        assert_eq!(
+            events.listener_count(OrchestratorEventType::OrchestratorError),
+            1
+        );
+        runtime
+            .stop()
+            .wait()
+            .await
+            .as_ref()
+            .expect("close the inactive native runtime");
     }
 
     async fn within<T>(future: impl Future<Output = T>) -> T {

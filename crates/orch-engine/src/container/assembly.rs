@@ -1034,6 +1034,39 @@ impl NativeRuntime {
         C: FnOnce(start_check::RecordedImport) -> F + Send + 'static,
         F: Future<Output = Result<()>> + Send + 'static,
     {
+        Self::build_checked_with_events(
+            project_root,
+            data,
+            caller,
+            image,
+            environment,
+            seams,
+            Arc::default(),
+            check,
+        )
+        .await
+    }
+
+    /// Build with the daemon's initialized event bus so its observers can see
+    /// diagnostics emitted during recovery as well as during later operations.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "composition supplies the startup observers alongside the checked build inputs"
+    )]
+    pub async fn build_checked_with_events<C, F>(
+        project_root: PathBuf,
+        data: Arc<DataDir>,
+        caller: Caller,
+        image: PathBuf,
+        environment: EnvSnapshot,
+        seams: super::EngineSeams,
+        events: Arc<EventBus>,
+        check: C,
+    ) -> Result<Self>
+    where
+        C: FnOnce(start_check::RecordedImport) -> F + Send + 'static,
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
         build_gated(
             project_root,
             data,
@@ -1041,6 +1074,7 @@ impl NativeRuntime {
             image,
             environment,
             seams,
+            events,
             ElapsedSeam::default(),
             Some(Box::new(|imported| Box::pin(check(imported)))),
             #[cfg(test)]
@@ -2428,6 +2462,7 @@ pub(crate) async fn build_with(
         image,
         environment,
         seams,
+        Arc::default(),
         elapsed,
         None,
         #[cfg(test)]
@@ -2482,6 +2517,7 @@ pub(crate) async fn build_with_seam(
         image,
         environment,
         seams,
+        Arc::default(),
         elapsed,
         None,
         seam,
@@ -2502,6 +2538,7 @@ async fn build_gated(
     image: PathBuf,
     environment: EnvSnapshot,
     seams: super::EngineSeams,
+    events: Arc<EventBus>,
     elapsed: ElapsedSeam,
     check: Option<start_check::StartCheck>,
     #[cfg(test)] seam: TestSeam,
@@ -2609,7 +2646,6 @@ async fn build_gated(
         super::restart_authority::Authority::begin(storage.clone(), caller.clone()).await
     };
     let authority = Arc::new(begun.map_err(store_error)?);
-    let events = Arc::new(EventBus::new());
     // The same inbound owner gates mirror dispatch in the lifecycle and serves
     // the transport's inbound operations; neither can admit a mirror alone.
     let inbound = Arc::new(crate::peer_facade::inbound::Inbound::new(
