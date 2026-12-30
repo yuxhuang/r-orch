@@ -1,6 +1,5 @@
 //! Message writes for the inactive joined writer, with 1.0's rules. A whole
 //! broadcast or mark-read is one unit of work, so neither is left half written.
-//! A recipient at a peer (`<id>@<alias>`) is outside this cut.
 
 use std::future::Future;
 
@@ -15,7 +14,8 @@ use orch_domain::{
 use orch_engine::NativeReadError;
 use orch_infra::ids::NanoIdGenerator;
 use orch_infra::sqlite::WriteAttempt;
-use orch_proto::error::ErrorBody;
+use orch_infra::storage::remote::RemoteAgentDirectory;
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::ops::Request;
 use orch_proto::ops::args::{MessageBroadcastArgs, MessageMarkReadArgs, MessageSendArgs};
 use orch_proto::v3::revision::{Revision, Versioned};
@@ -43,8 +43,26 @@ impl AdmittedChange {
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
         let change = match &self.request.req {
-            Request::MessageSend(args) if !args.to_agent_id.as_str().contains('@') => {
-                Change::Send(args.clone())
+            Request::MessageSend(args) => {
+                let recipient = args.to_agent_id.as_str();
+                let peer = if recipient.contains('@') {
+                    let Some(paths) = &self.peer_paths else {
+                        return Ok(None);
+                    };
+                    RemoteAgentDirectory::new(paths.clone())
+                        .accepts_recipient(recipient)
+                        .await
+                        .map_err(|_| {
+                            ErrorBody::new(
+                                ErrorCode::General,
+                                "remote recipients could not be read",
+                                Execution::NotExecuted,
+                            )
+                        })
+                } else {
+                    Ok(false)
+                };
+                Change::Send(args.clone(), peer)
             }
             Request::MessageBroadcast(args) => Change::Broadcast(args.clone()),
             Request::MessageMarkRead(args) => Change::MarkRead(args.clone()),
@@ -52,7 +70,7 @@ impl AdmittedChange {
         };
         let now_ms = self.now_ms;
         self.run_ruled(write, move |unit| match change {
-            Change::Send(args) => send(unit, args, now_ms),
+            Change::Send(args, peer) => send(unit, args, now_ms, peer),
             Change::Broadcast(args) => broadcast(unit, args, now_ms),
             Change::MarkRead(args) => mark_read(unit, args, now_ms),
         })
@@ -62,12 +80,17 @@ impl AdmittedChange {
 }
 
 enum Change {
-    Send(MessageSendArgs),
+    Send(MessageSendArgs, Result<bool, ErrorBody>),
     Broadcast(MessageBroadcastArgs),
     MarkRead(MessageMarkReadArgs),
 }
 
-fn send(unit: &mut dyn UnitOfWork, args: MessageSendArgs, now_ms: i64) -> Result<String, Refusal> {
+fn send(
+    unit: &mut dyn UnitOfWork,
+    args: MessageSendArgs,
+    now_ms: i64,
+    peer: Result<bool, ErrorBody>,
+) -> Result<String, Refusal> {
     let mut message = draft(
         unit,
         args.from_agent_id.as_str(),
@@ -80,7 +103,7 @@ fn send(unit: &mut dyn UnitOfWork, args: MessageSendArgs, now_ms: i64) -> Result
     if to.is_empty() {
         return Err(refuse("to_agent_id is required for direct messages").into());
     }
-    if unit.get(EntityKind::Agent, to)?.is_none() {
+    if !peer? && unit.get(EntityKind::Agent, to)?.is_none() {
         return Err(refuse(&format!("Recipient agent not found: {to}")).into());
     }
     message.reply_to = args.reply_to.as_ref().map(|id| id.as_str().to_owned());

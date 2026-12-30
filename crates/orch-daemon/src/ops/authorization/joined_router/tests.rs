@@ -269,6 +269,9 @@ pub(super) struct Refusing {
     remotes: Option<std::path::PathBuf>,
     /// What the host answers about unfinished peer work. Without one it fails.
     associated: Option<bool>,
+    /// A P8 test can stop between observation and the writer callback.
+    pub(super) peer_write_gate: Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>,
+    pub(super) peer_attachment_exclusion: Option<DeletionExclusion>,
     /// The answer of the next goal pause, when one is scripted; without one the
     /// pause is refused as every other seam is.
     pause: Mutex<Option<super::goal_transitions::PauseReply>>,
@@ -603,7 +606,12 @@ impl Runtime for Refusing {
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
         let storage = self.storage.clone();
         let refused = self.refuse("write");
+        let gate = self.peer_write_gate.clone();
         async move {
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
             match storage {
                 Some(storage) => storage
                     .retained_write(caller, Lane::Entities, None)
@@ -696,24 +704,46 @@ impl Runtime for Refusing {
 
     fn publish_sources<T, P>(
         &self,
-        _caller: Caller,
-        _publish: P,
+        caller: Caller,
+        publish: P,
     ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
     where
         T: Send + 'static,
         P: FnOnce(&SqliteStorage, Caller, &DeletionExclusion) -> T + Send + 'static,
     {
-        self.refuse("publish_sources")
+        let storage = self.storage.clone();
+        let exclusion = self.peer_attachment_exclusion.clone();
+        let refusal = self.refuse("publish_sources");
+        async move {
+            match (storage, exclusion) {
+                (Some(storage), Some(exclusion)) => Ok(publish(&storage, caller, &exclusion)),
+                _ => refusal.await,
+            }
+        }
     }
 
     fn write_attached(
         &self,
-        _caller: Caller,
-        _files: PublishedAttachments,
-        _work: AttachedWork,
-        _custody: Box<dyn orch_engine::container::AttachmentCustody>,
+        caller: Caller,
+        files: PublishedAttachments,
+        work: AttachedWork,
+        custody: Box<dyn orch_engine::container::AttachmentCustody>,
     ) -> impl Future<Output = Result<WriteAttempt, NativeReadError>> + Send + 'static {
-        self.refuse("write_attached")
+        let storage = self.storage.clone();
+        let enabled = self.peer_attachment_exclusion.is_some();
+        let refusal = self.refuse("write_attached");
+        async move {
+            let Some(storage) = storage.filter(|_| enabled) else {
+                return refusal.await;
+            };
+            let attempt = storage
+                .retained_write(caller, Lane::Entities, None)
+                .attempt_attached(files, work)
+                .await?;
+            assert!(attempt.result.is_ok(), "the test attachment must settle");
+            custody.settled(true);
+            Ok(attempt)
+        }
     }
 
     fn expire_context(
@@ -893,6 +923,14 @@ impl Host for Refusing {
             "no invented switch",
             Execution::NotExecuted,
         ))
+    }
+
+    fn peer_paths(&self) -> Paths {
+        Paths::new(
+            self.remotes
+                .as_ref()
+                .expect("peer work needs an invented project"),
+        )
     }
 
     fn remote_registry(&self) -> FileRemoteStore {
@@ -2177,6 +2215,7 @@ pub(super) fn with_scratch(root: &std::path::Path) -> Refusing {
     let scratch = Staging::recover(&data).expect("prepare invented scratch");
     Refusing {
         scratch: Some((scratch, data)),
+        remotes: Some(root.into()),
         ..Refusing::default()
     }
 }

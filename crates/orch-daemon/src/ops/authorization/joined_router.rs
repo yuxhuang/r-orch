@@ -30,6 +30,7 @@ use orch_infra::sqlite::{
     PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
 };
 use orch_infra::storage::global_config::FileGlobalConfigStore;
+use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::Part;
@@ -659,6 +660,9 @@ pub(super) trait Host: Sync {
     fn stop(&self) -> impl Future<Output = Result<StopOutcome, ErrorBody>> + Send;
     /// The peer registry files of the served project.
     fn remote_registry(&self) -> FileRemoteStore;
+    fn peer_paths(&self) -> Paths {
+        Paths::new(self.status().project_root.as_path())
+    }
     /// Whether unfinished peer work still names `alias`. The composed host
     /// answers from the served runtime's admitted read.
     fn peer_alias_in_use(
@@ -1422,6 +1426,17 @@ impl<'a> Call<'a> {
         let scratch = runtime
             .open_staging(&self.authenticated.caller)
             .map_err(super::joined_reads::native_error)?;
+        let change = match &self.request.req {
+            Request::TaskCreate(args)
+                if args
+                    .assignee
+                    .as_ref()
+                    .is_some_and(|id| id.as_str().contains('@')) =>
+            {
+                change.with_peer_paths(host.peer_paths())
+            }
+            _ => change,
+        };
         let protected = scratch.clone();
         let mut sampler = host.disk_sampler();
         change
@@ -1506,8 +1521,8 @@ impl<'a> Call<'a> {
             Change::Goal => Box::pin(admit()?.run_goal_change(sample(), write)).await,
             Change::Message => Box::pin(admit()?.run_message_change(write)).await,
             Change::PeerTaskCreate => Box::pin(peers::create_task(self, runtime, host)).await,
-            Change::PeerTaskAssign => Box::pin(peers::assign_task(admit()?, runtime)).await,
-            Change::PeerMessage => Box::pin(peers::send_message(admit()?, runtime)).await,
+            Change::PeerTaskAssign => Box::pin(peers::assign_task(admit()?, runtime, host)).await,
+            Change::PeerMessage => Box::pin(peers::send_message(admit()?, runtime, host)).await,
             Change::PeerAgentStop => {
                 return Box::pin(peers::stop_agent(admit()?, runtime)).await;
             }
