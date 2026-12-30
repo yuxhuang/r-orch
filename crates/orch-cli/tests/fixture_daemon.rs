@@ -6,10 +6,11 @@
 mod daemon;
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -229,53 +230,79 @@ fn teardown_of_an_already_crashed_daemon_is_clean() {
     daemon.shutdown();
 }
 
-/// A long-lived child in its own process group, outside the daemon's: this
-/// build's `orch mcp` blocks on its open stdin. Killed and reaped on drop, so
-/// a failing assertion leaves nothing behind.
+/// A long-lived process that left both the daemon's group and this test's
+/// process tree, as an escaped descendant has: a shell starts it and exits.
 #[cfg(target_os = "linux")]
-struct Escaped(std::process::Child);
+struct Orphan {
+    pid: i32,
+    binary: PathBuf,
+    /// Holds the stdin `orch mcp` blocks on.
+    _stdin: std::process::ChildStdin,
+}
 
 #[cfg(target_os = "linux")]
-impl Escaped {
-    fn spawn(program: &str, args: &[&str], cwd: &std::path::Path, home: &std::path::Path) -> Self {
-        let child = Command::new(program)
+impl Orphan {
+    fn spawn(program: &str, arg: &str, cwd: &Path, home: &Path) -> Self {
+        // A background job gets `/dev/null` as stdin unless redirected.
+        let script = r#"exec 3<&0; "$@" <&3 3<&- >/dev/null 2>&1 & echo $!"#;
+        let mut shell = Command::new("/bin/sh")
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
             .env("ORCHESTRY_GLOBAL_CONFIG_PATH", home.join("global.yml"))
             .current_dir(cwd)
-            .args(args)
+            .args(["-c", script, "sh", program, arg])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .expect("spawn escaped child");
-        Escaped(child)
-    }
-
-    fn running(&mut self) -> bool {
-        self.0.try_wait().expect("poll escaped child").is_none()
-    }
-
-    /// The signal that ended the child within a bounded window, if one did.
-    /// SIGKILL takes effect asynchronously.
-    fn ended_by(&mut self) -> Option<i32> {
+            .expect("spawn the launching shell");
+        // Taken first: `wait` closes a stdin it still owns.
+        let stdin = shell.stdin.take().expect("piped stdin");
+        let mut pid = String::new();
+        BufReader::new(shell.stdout.take().expect("piped stdout"))
+            .read_line(&mut pid)
+            .expect("read the orphan's pid");
+        assert!(shell.wait().expect("reap the shell").success());
+        let orphan = Orphan {
+            pid: pid.trim().parse().expect("a pid"),
+            binary: Path::new(program).canonicalize().expect("program exists"),
+            _stdin: stdin,
+        };
+        // Until its `exec`, the job still runs the shell's image.
         let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(status) = self.0.try_wait().expect("poll escaped child") {
-                return std::os::unix::process::ExitStatusExt::signal(&status);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
+        while !orphan.running() {
+            assert!(Instant::now() < deadline, "{program} did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
+        orphan
+    }
+
+    /// A zombie has no `exe` link, so this is false as soon as it has ended.
+    fn running(&self) -> bool {
+        std::fs::read_link(format!("/proc/{}/exe", self.pid)).is_ok_and(|exe| exe == self.binary)
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for Escaped {
+impl Drop for Orphan {
+    fn drop(&mut self) {
+        if self.running() {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(self.pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+    }
+}
+
+/// A client of the fixture: this test's own child, in its own group.
+#[cfg(target_os = "linux")]
+struct Client(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -289,20 +316,43 @@ fn teardown_kills_an_escaped_child_and_leaves_lookalikes_alone() {
     let other = Fixture::new();
     let daemon = fx.start();
     let orch = env!("CARGO_BIN_EXE_orch");
-    let mut escaped = Escaped::spawn(orch, &["mcp"], &fx.root(), &fx.home());
+    let escaped = Orphan::spawn(orch, "mcp", &fx.root(), &fx.home());
     // The same binary in somebody else's folder, and another binary in ours.
-    let mut foreign_cwd = Escaped::spawn(orch, &["mcp"], &other.root(), &other.home());
-    let mut foreign_binary = Escaped::spawn("/bin/sleep", &["300"], &fx.root(), &fx.home());
-    assert!(escaped.running(), "the escaped child must be alive");
-
-    let leaked = catch_unwind(AssertUnwindSafe(|| daemon.shutdown()));
-
-    assert!(leaked.is_err(), "a survivor must fail the teardown");
-    assert_eq!(
-        escaped.ended_by(),
-        Some(nix::sys::signal::Signal::SIGKILL as i32),
-        "the teardown must kill what it reports"
+    let foreign_cwd = Orphan::spawn(orch, "mcp", &other.root(), &other.home());
+    let foreign_binary = Orphan::spawn("/bin/sleep", "300", &fx.root(), &fx.home());
+    // The same binary in our folder, but still this test's child.
+    let mut client = Client(
+        Command::new(orch)
+            .env_clear()
+            .env("HOME", fx.home())
+            .env("PATH", "/usr/bin:/bin")
+            .env("ORCHESTRY_GLOBAL_CONFIG_PATH", fx.home().join("global.yml"))
+            .current_dir(fx.root())
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn a client"),
     );
+
+    let report = catch_unwind(AssertUnwindSafe(|| daemon.shutdown()))
+        .expect_err("a survivor must fail the teardown");
+
+    let report = report.downcast_ref::<String>().expect("a panic message");
+    let only_the_escaped = format!("(pids [{}], ", escaped.pid);
+    assert!(report.contains(&only_the_escaped), "{report}");
+    // SIGKILL takes effect asynchronously.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while escaped.running() {
+        assert!(Instant::now() < deadline, "the teardown must kill it");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(foreign_cwd.running(), "another folder's orch is not ours");
     assert!(foreign_binary.running(), "another binary is not ours");
+    assert!(
+        client.0.try_wait().expect("poll the client").is_none(),
+        "the test's own client is not the daemon's"
+    );
 }

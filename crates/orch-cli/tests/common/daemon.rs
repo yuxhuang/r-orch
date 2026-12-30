@@ -28,8 +28,10 @@
 //! process groups only, never a command line): nothing in the daemon's group
 //! may survive, and no escaped descendant, known by this build's `orch` as its
 //! executable *and* a working directory inside the fixture's private folders
-//! (Linux only). A survivor is killed and the teardown panics (unless the test
-//! is already unwinding).
+//! (Linux only). The test's own clients (`orch web`, `orch mcp`, what they
+//! start) are not the daemon's: they still descend from the test process, which
+//! nothing the dead daemon started can. A survivor is killed and the teardown
+//! panics (unless the test is already unwinding).
 //!
 //! # Using it from a fixture
 //!
@@ -314,11 +316,17 @@ impl TestDaemon {
             canonical(self.short.path()),
         ];
         let leader = self.pgid;
+        let test = i32::try_from(std::process::id()).expect("pid fits i32");
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let found: Vec<i32> = process_table()
-                .into_iter()
-                .filter(|p| p.pgid == leader || is_escaped_descendant(p.pid, &private))
+            let table = process_table();
+            let found: Vec<i32> = table
+                .iter()
+                .filter(|p| {
+                    p.pgid == leader
+                        || (!descends_from(&table, p.pid, test)
+                            && is_escaped_descendant(p.pid, &private))
+                })
                 .map(|p| p.pid)
                 .collect();
             // Group members may still be mid-exit right after SIGKILL: give the
@@ -619,6 +627,21 @@ fn output_within(mut command: Command, within: Duration) -> Result<std::process:
     })
 }
 
+/// Whether `ancestor` is a parent of `pid`, at any depth, in this snapshot.
+fn descends_from(table: &[Proc], mut pid: i32, ancestor: i32) -> bool {
+    // Bounded: a snapshot taken while pids are reused could hold a cycle.
+    for _ in 0..table.len() {
+        let Some(process) = table.iter().find(|p| p.pid == pid) else {
+            return false;
+        };
+        if process.ppid == ancestor {
+            return true;
+        }
+        pid = process.ppid;
+    }
+    false
+}
+
 /// Whether `pid` left the daemon's group but is still the fixture's: it runs
 /// this build's `orch` **and** its working directory is inside one of the
 /// `private` folders (canonical paths). A link that cannot be read, or that
@@ -639,10 +662,11 @@ fn is_escaped_descendant(_pid: i32, _private: &[PathBuf]) -> bool {
     false
 }
 
-/// One row of `ps -axo pid=,pgid=`.
+/// One row of `ps -axo pid=,ppid=,pgid=`.
 #[derive(Debug, Clone)]
 pub struct Proc {
     pub pid: i32,
+    pub ppid: i32,
     pub pgid: i32,
 }
 
@@ -656,7 +680,7 @@ pub fn process_table() -> Vec<Proc> {
     let out = loop {
         attempt += 1;
         let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,pgid="])
+            .args(["-axo", "pid=,ppid=,pgid="])
             .output()
             .expect("ps runs");
         if out.status.success() || attempt == 3 {
@@ -675,8 +699,9 @@ pub fn process_table() -> Vec<Proc> {
         .filter_map(|line| {
             let mut numbers = line.split_whitespace().map(|field| field.parse().ok());
             let pid = numbers.next()??;
+            let ppid = numbers.next()??;
             let pgid = numbers.next()??;
-            Some(Proc { pid, pgid })
+            Some(Proc { pid, ppid, pgid })
         })
         .collect()
 }
