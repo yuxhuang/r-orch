@@ -10,7 +10,8 @@ use orch_proto::frame::{
     WRITE_TIMEOUT, limits,
 };
 use orch_proto::handshake::{
-    Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, SessionMode, Welcome,
+    Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, STOP_COMPLETION_TIMEOUT,
+    SessionMode, Welcome,
 };
 use orch_proto::ndjson::{FrameReader, write_frame};
 use orch_proto::ops::{Request, args};
@@ -27,9 +28,14 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::future::poll_fn;
 use std::os::unix::fs::DirBuilderExt;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader, DuplexStream, ReadBuf, ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, Sleep};
 
 type ServerRead = FrameReader<BufReader<ReadHalf<DuplexStream>>>;
 type ServerWrite = WriteHalf<DuplexStream>;
@@ -81,8 +87,23 @@ where
     F: FnOnce(ServerRead, ServerWrite) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    session_over(capacity, |client| client, script).await
+}
+
+/// [`session`] with the client end of the transport passed through `wrap`.
+async fn session_over<T, F, Fut>(
+    capacity: usize,
+    wrap: impl FnOnce(DuplexStream) -> T,
+    script: F,
+) -> (tempfile::TempDir, Session, JoinHandle<()>)
+where
+    T: Transport + 'static,
+    F: FnOnce(ServerRead, ServerWrite) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let (dir, project) = fixture_project();
     let (client, server) = tokio::io::duplex(capacity);
+    let client = wrap(client);
     let task = tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(server);
         let mut read = FrameReader::new(BufReader::new(read));
@@ -2641,7 +2662,7 @@ async fn observation_bounds_a_blocked_cancel_write_and_retains_original_ok() {
     let (closed, wait_for_close) = tokio::sync::oneshot::channel();
     let (_dir, mut client, peer) =
         session_with_capacity(capacity, move |mut read, mut write| async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(4)).await;
             send(&mut write, &ok_applied(id, &Value::Null, 61)).await;
             wait_for_close.await.expect("client retired the lane");
             assert_eq!(recv_v3(&mut read).await.id, id);
@@ -2660,7 +2681,7 @@ async fn observation_bounds_a_blocked_cancel_write_and_retains_original_ok() {
     let start = Instant::now();
     let result = call.observe(std::future::ready(()), |_| {}).await;
     drop(call);
-    assert_eq!(start.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+    assert_eq!(start.elapsed(), WRITE_TIMEOUT);
     assert!(
         matches!(result, Err(CancelError::Client { original: OriginalOutcome::Ok(ok), .. })
         if ok.commit_seq == 61)
@@ -2801,7 +2822,8 @@ async fn observation_rejects_malformed_truncated_and_oversized_lines() {
 }
 
 /// Blocks only the cancellation flush, after allowing the complete cancel
-/// frame to reach the peer. Give its write a separate, shorter stall.
+/// frame to reach the peer. Its write has a separate stall inside the write
+/// bound.
 struct StalledCancelFlush {
     stream: DuplexStream,
     release_write: Option<Pin<Box<tokio::time::Sleep>>>,
@@ -2830,7 +2852,7 @@ impl tokio::io::AsyncWrite for StalledCancelFlush {
         {
             let delay = self
                 .release_write
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_secs(11))));
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_secs(4))));
             if delay.as_mut().poll(cx).is_pending() {
                 return std::task::Poll::Pending;
             }
@@ -2910,7 +2932,7 @@ async fn observation_bounds_a_stalled_flush_from_the_original_signal() {
         .expect("original write and flush completed");
     let start = Instant::now();
     let result = call.observe(std::future::ready(()), |_| {}).await;
-    assert_eq!(start.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+    assert_eq!(start.elapsed(), WRITE_TIMEOUT);
     assert!(
         matches!(result, Err(CancelError::Client { original: OriginalOutcome::Ok(ok), .. })
         if ok.commit_seq == 44)
@@ -2919,4 +2941,265 @@ async fn observation_bounds_a_stalled_flush_from_the_original_signal() {
     assert_lane_poisoned(&mut client).await;
     drop(client);
     peer.await.expect("no resend");
+}
+
+// -- the cancel write bound --------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Write,
+    Flush,
+}
+
+/// A transport which, once armed, holds the next write or flush for `delay`.
+struct Delayed {
+    inner: DuplexStream,
+    armed: Arc<AtomicBool>,
+    held: Held,
+    delay: Duration,
+    timer: Option<Pin<Box<Sleep>>>,
+}
+
+impl Delayed {
+    fn poll_held(&mut self, half: Held, cx: &mut Context<'_>) -> Poll<()> {
+        if self.held != half || !self.armed.load(Ordering::SeqCst) {
+            return Poll::Ready(());
+        }
+        let delay = self.delay;
+        let timer = self
+            .timer
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+        ready!(timer.as_mut().poll(cx));
+        self.armed.store(false, Ordering::SeqCst);
+        Poll::Ready(())
+    }
+}
+
+impl AsyncRead for Delayed {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Delayed {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        ready!(self.poll_held(Held::Write, cx));
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        ready!(self.poll_held(Held::Flush, cx));
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn delayed_session<F, Fut>(
+    held: Held,
+    delay: Duration,
+    script: F,
+) -> (tempfile::TempDir, Session, JoinHandle<()>, Arc<AtomicBool>)
+where
+    F: FnOnce(ServerRead, ServerWrite) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let armed = Arc::new(AtomicBool::new(false));
+    let switch = Arc::clone(&armed);
+    let (dir, client, task) = session_over(
+        4 * 1024 * 1024,
+        move |inner| Delayed {
+            inner,
+            armed: switch,
+            held,
+            delay,
+            timer: None,
+        },
+        script,
+    )
+    .await;
+    (dir, client, task, armed)
+}
+
+fn follow_logs() -> Request {
+    Request::LogsFollow(args::LogsFollowArgs {
+        run_id: None,
+        task_id: None,
+        agent_id: None,
+    })
+}
+
+async fn assert_closed(read: &mut ServerRead) {
+    assert!(
+        matches!(read.read_line(MAX_FRAME_BYTES).await, Ok(None)),
+        "nothing more is sent on a retired lane"
+    );
+}
+
+/// A write which completes inside the ordinary bound still spends the one
+/// completion deadline: unanswered, the cancel ends at 30 s and not 34 s.
+#[tokio::test(start_paused = true)]
+async fn a_delayed_cancel_write_stays_inside_the_single_completion_deadline() {
+    for original_answered in [false, true] {
+        let (_dir, mut client, task, armed) = delayed_session(
+            Held::Write,
+            Duration::from_secs(4),
+            move |mut read, mut write| async move {
+                let follow = recv_v3(&mut read).await;
+                let cancel = recv_v3(&mut read).await;
+                assert_eq!(cancel.req.name(), "request.cancel");
+                if original_answered {
+                    send(&mut write, &ok_applied(follow.id, &Value::Null, 21)).await;
+                }
+                assert_closed(&mut read).await;
+            },
+        )
+        .await;
+        let call = client.begin(follow_logs().into()).await.expect("begin");
+        armed.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let error = call.cancel().await.expect_err("an unanswered cancel");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= STOP_COMPLETION_TIMEOUT
+                && elapsed < STOP_COMPLETION_TIMEOUT + Duration::from_secs(1),
+            "{elapsed:?}"
+        );
+        match error {
+            CancelError::Client { original, .. } if original_answered => {
+                assert!(matches!(original, OriginalOutcome::Ok(_)));
+            }
+            CancelError::Client { original, .. } => {
+                assert!(matches!(original, OriginalOutcome::Unknown));
+            }
+            other => panic!("unexpected error {other:?}"),
+        }
+        assert!(client.begin(follow_logs().into()).await.is_err());
+        drop(client);
+        task.await.expect("peer");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_delayed_cancel_write_settles_with_both_replies_in_either_order() {
+    for original_first in [true, false] {
+        let (_dir, mut client, task, armed) = delayed_session(
+            Held::Write,
+            Duration::from_secs(4),
+            move |mut read, mut write| async move {
+                let follow = recv_v3(&mut read).await;
+                let cancel = recv_v3(&mut read).await;
+                let original = ok_applied(follow.id, &Value::Null, 21);
+                let ack = ok_applied(cancel.id, &Value::Null, 21);
+                if original_first {
+                    send(&mut write, &original).await;
+                    send(&mut write, &ack).await;
+                } else {
+                    send(&mut write, &ack).await;
+                    send(&mut write, &original).await;
+                }
+                let next = recv_v3(&mut read).await;
+                assert_eq!(next.id.0.get(), 3);
+            },
+        )
+        .await;
+        let call = client.begin(follow_logs().into()).await.expect("begin");
+        armed.store(true, Ordering::SeqCst);
+        call.cancel().await.expect("both replies settle the cancel");
+        let _next = client
+            .begin(follow_logs().into())
+            .await
+            .expect("a free lane");
+        task.await.expect("peer");
+    }
+}
+
+/// Neither the write nor the flush may outlast the ordinary 5 s bound. A read
+/// stays "not executed", a plain cancel stays "unknown".
+#[tokio::test(start_paused = true)]
+async fn a_stalled_cancel_write_or_flush_fails_at_the_write_bound() {
+    for held in [Held::Write, Held::Flush] {
+        for observe in [false, true] {
+            let (_dir, mut client, task, armed) = delayed_session(
+                held,
+                Duration::from_secs(10),
+                move |mut read, _write| async move {
+                    let _follow = recv_v3(&mut read).await;
+                    // Only a held flush lets the cancel frame reach the peer.
+                    if held == Held::Flush {
+                        let cancel = recv_v3(&mut read).await;
+                        assert_eq!(cancel.req.name(), "request.cancel");
+                    }
+                    assert_closed(&mut read).await;
+                },
+            )
+            .await;
+            // The call is scoped: it holds the lane until it is dropped.
+            let (result, elapsed) = {
+                let mut call = client.begin(follow_logs().into()).await.expect("begin");
+                armed.store(true, Ordering::SeqCst);
+                let started = Instant::now();
+                let result = if observe {
+                    call.observe(std::future::ready(()), |_| {}).await
+                } else {
+                    call.cancel().await
+                };
+                (result, started.elapsed())
+            };
+            assert!(
+                elapsed >= WRITE_TIMEOUT && elapsed < WRITE_TIMEOUT + Duration::from_secs(1),
+                "{held:?}: {elapsed:?}"
+            );
+            let Err(CancelError::Client { original, .. }) = result else {
+                panic!("{held:?}: {result:?}");
+            };
+            if observe {
+                assert!(matches!(original, OriginalOutcome::NotExecuted));
+            } else {
+                assert!(matches!(original, OriginalOutcome::Unknown));
+            }
+            assert!(client.begin(follow_logs().into()).await.is_err());
+            drop(client);
+            task.await.expect("peer");
+        }
+    }
+}
+
+/// The original reply, read while the cancel write is stalled, is kept.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_cancel_write_keeps_an_original_reply_already_read() {
+    let (_dir, mut client, task, armed) = delayed_session(
+        Held::Write,
+        Duration::from_secs(10),
+        |mut read, mut write| async move {
+            let follow = recv_v3(&mut read).await;
+            send(&mut write, &ok_applied(follow.id, &Value::Null, 21)).await;
+            assert_closed(&mut read).await;
+        },
+    )
+    .await;
+    let call = client.begin(follow_logs().into()).await.expect("begin");
+    armed.store(true, Ordering::SeqCst);
+    let started = Instant::now();
+    let error = call.cancel().await.expect_err("the cancel was not written");
+    assert!(started.elapsed() < WRITE_TIMEOUT + Duration::from_secs(1));
+    assert!(matches!(
+        error,
+        CancelError::Client {
+            original: OriginalOutcome::Ok(_),
+            ..
+        }
+    ));
+    drop(client);
+    task.await.expect("peer");
 }
