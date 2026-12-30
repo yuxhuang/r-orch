@@ -915,7 +915,8 @@ async fn event_stream_orders_parts_allows_dropped_oversized_gap_and_rejects_back
         task.await.expect("server task finishes cleanly");
     }
 
-    // Ordering violations on EventStream: duplicate n, backwards n, u64::MAX repeat, ResultChunk.
+    // Ordering violations on EventStream: duplicate n, backwards n, u64::MAX repeat,
+    // and a result chunk that does not number after the last event.
     for (label, first_n, second) in [
         (
             "duplicate n",
@@ -948,8 +949,8 @@ async fn event_stream_orders_parts_allows_dropped_oversized_gap_and_rejects_back
             ),
         ),
         (
-            "result_chunk on event stream",
-            0u64,
+            "result_chunk reusing the event number",
+            1u64,
             part(
                 RequestId(NonZeroU64::MIN),
                 1,
@@ -3202,4 +3203,372 @@ async fn a_stalled_cancel_write_keeps_an_original_reply_already_read() {
     ));
     drop(client);
     task.await.expect("peer");
+}
+
+// -- chunked terminal results after stream events (#1649) --------------------
+
+fn stream_requests() -> [Request; 5] {
+    [
+        Request::LogsFollow(args::LogsFollowArgs {
+            run_id: None,
+            task_id: None,
+            agent_id: None,
+        }),
+        Request::DispatchTick(args::DispatchTickArgs {}),
+        Request::DispatchRunTask(args::DispatchRunTaskArgs {
+            task_id: Id::new("tsk_1").expect("valid id"),
+        }),
+        Request::DispatchRunAll(args::DispatchRunAllArgs {}),
+        Request::DispatchUntilTerminal(args::DispatchUntilTerminalArgs {}),
+    ]
+}
+
+fn large_result() -> Vec<u8> {
+    let raw = serde_json::to_vec(&json!({"tasks": "é\"\\\n\u{1}".repeat(120_000)}))
+        .expect("serialize large result");
+    assert!(raw.len() > MAX_FRAME_BYTES);
+    raw
+}
+
+/// The daemon's `send_ok` above the frame bound: contiguous chunks from
+/// `first`, then the summary.
+async fn send_chunked(
+    write: &mut ServerWrite,
+    id: RequestId,
+    first: u64,
+    raw: &[u8],
+    commit_seq: u64,
+) {
+    for (n, chunk) in (first..).zip(raw.chunks(limits::MAX_CHUNK_BYTES)) {
+        send_line(write, &chunk_part(id, n, chunk)).await;
+    }
+    send_line(write, &streamed_summary(id, raw, commit_seq)).await;
+}
+
+#[tokio::test]
+async fn event_streams_reassemble_a_chunked_result_after_their_events() {
+    // Event numbers sent before the chunks, and the first chunk's number. A
+    // dropped oversized event leaves a gap, also when every event was dropped.
+    let shapes: [(&[u64], u64); 4] = [(&[0], 1), (&[0, 2], 4), (&[], 0), (&[], 3)];
+    for req in stream_requests() {
+        for (events, first) in shapes {
+            let op = req.name();
+            let raw = large_result();
+            let expected = raw.clone();
+            let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+                let request = recv_v3(&mut read).await;
+                for n in events {
+                    send(
+                        &mut write,
+                        &part(request.id, *n, PartKind::Event, &assigned("tsk_1")),
+                    )
+                    .await;
+                }
+                send_chunked(&mut write, request.id, first, &raw, 61).await;
+                let next = recv_v3(&mut read).await;
+                send(&mut write, &ok_applied(next.id, &Value::Null, 62)).await;
+            })
+            .await;
+
+            let mut call = client
+                .begin(CallRequest::new(req.clone()))
+                .await
+                .expect("begin stream");
+            let mut seen = 0;
+            let done = loop {
+                match call.next().await.expect(op) {
+                    Progress::Event(event) => {
+                        assert_eq!(*event, assigned("tsk_1"));
+                        seen += 1;
+                    }
+                    Progress::Done(ok) => break ok,
+                }
+            };
+            drop(call);
+            assert_eq!(seen, events.len(), "{op}");
+            assert_eq!(done.ok.get().as_bytes(), expected.as_slice(), "{op}");
+            assert_eq!(done.commit_seq, 61);
+            assert_eq!(client.last_commit_seq(), Some(61));
+            client
+                .call(task_get("tsk_next"))
+                .await
+                .expect("lane free after reassembly");
+            task.await.expect("server task finishes cleanly");
+        }
+    }
+}
+
+#[tokio::test]
+async fn session_call_drains_events_and_chunks_to_the_final_result() {
+    let raw = large_result();
+    let expected = raw.clone();
+    let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+        let request = recv_v3(&mut read).await;
+        send(
+            &mut write,
+            &part(request.id, 0, PartKind::Event, &assigned("tsk_1")),
+        )
+        .await;
+        send(&mut write, &part(request.id, 1, PartKind::Log, &"ignored")).await;
+        send_chunked(&mut write, request.id, 2, &raw, 8).await;
+    })
+    .await;
+
+    let ok = client
+        .call(CallRequest::new(Request::DispatchRunAll(
+            args::DispatchRunAllArgs {},
+        )))
+        .await
+        .expect("drain to the result");
+    assert_eq!(ok.ok.get().as_bytes(), expected.as_slice());
+    assert_eq!(client.last_commit_seq(), Some(8));
+    task.await.expect("server task finishes cleanly");
+}
+
+#[tokio::test]
+async fn bad_sequence_summary_or_event_around_stream_chunks_poisons_the_lane() {
+    let id = RequestId(NonZeroU64::MIN);
+    let raw: &[u8] = br#"{"tasks":[],"exit_code":0}"#;
+    let event = json!({"id": 1, "part": {"n": 0, "kind": "event", "data": assigned("t")}});
+    let first = chunk_part(id, 1, &raw[..8]);
+    let second = chunk_part(id, 2, &raw[8..]);
+    let summary = streamed_summary(id, raw, 9);
+    let altered = |field: &str, value: Value| {
+        let mut frame = summary.clone();
+        frame["ok"][field] = value;
+        frame
+    };
+    let mut replayed = summary.clone();
+    replayed["replayed"] = json!(true);
+    let mut keyless_ok = summary.clone();
+    keyless_ok["ok"] = json!({"tasks": []});
+    let oversized = vec![b'a'; limits::MAX_CHUNK_BYTES + 1];
+    let whole = |line: Value| vec![event.clone(), first.clone(), second.clone(), line];
+    let after_first = |line: Value| vec![event.clone(), first.clone(), line, summary.clone()];
+    // Every chunk arrived, so only the trailing part can spoil the reply.
+    let before_summary = |kind: &str, data: Value| {
+        let trailing = json!({"id": 1, "part": {"n": 3, "kind": kind, "data": data}});
+        vec![
+            event.clone(),
+            first.clone(),
+            second.clone(),
+            trailing,
+            summary.clone(),
+        ]
+    };
+
+    let cases: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "chunk reusing the event number",
+            vec![event.clone(), chunk_part(id, 0, raw), summary.clone()],
+        ),
+        (
+            "gap between chunks",
+            after_first(chunk_part(id, 3, &raw[8..])),
+        ),
+        ("repeated chunk", after_first(first.clone())),
+        (
+            "chunk going backwards",
+            after_first(chunk_part(id, 0, &raw[8..])),
+        ),
+        (
+            "event after the chunks",
+            before_summary("event", json!(assigned("t"))),
+        ),
+        ("log after the chunks", before_summary("log", json!("line"))),
+        (
+            "invalid base64",
+            vec![
+                json!({"id": 1, "part": {"n": 0, "kind": "result_chunk", "data": "****"}}),
+                summary.clone(),
+            ],
+        ),
+        ("empty chunk", vec![chunk_part(id, 0, b""), summary.clone()]),
+        (
+            "oversized chunk",
+            vec![
+                chunk_part(id, 0, &oversized),
+                streamed_summary(id, &oversized, 9),
+            ],
+        ),
+        (
+            "chunk numbered u64::MAX",
+            vec![chunk_part(id, u64::MAX, raw), summary.clone()],
+        ),
+        (
+            "wrong digest",
+            whole(altered("sha256", json!(hex_sha256(b"other")))),
+        ),
+        (
+            "wrong length",
+            whole(altered("bytes", json!(raw.len() - 1))),
+        ),
+        ("not streamed", whole(altered("streamed", json!(false)))),
+        ("unknown summary field", whole(altered("extra", json!(1)))),
+        ("inline ok after chunks", whole(keyless_ok)),
+        ("replayed summary", whole(replayed)),
+        (
+            "summary after events only",
+            vec![event.clone(), summary.clone()],
+        ),
+        ("eof before the summary", vec![event.clone(), first.clone()]),
+        (
+            "event data is not an object",
+            vec![json!({"id": 1, "part": {"n": 0, "kind": "event", "data": "text"}})],
+        ),
+        (
+            "event object of no known kind",
+            vec![json!({"id": 1, "part": {"n": 0, "kind": "event", "data": {"type": "nothing"}}})],
+        ),
+    ];
+
+    for (label, lines) in cases {
+        let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+            let _request = recv_v3(&mut read).await;
+            for line in lines {
+                let mut bytes = serde_json::to_vec(&line).expect("serialize script line");
+                bytes.push(b'\n');
+                if write.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+            let _ = write.shutdown().await;
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for eof")
+                    .is_none(),
+                "{label}: poisoned lane must not write again"
+            );
+        })
+        .await;
+
+        let error = client
+            .call(CallRequest::new(Request::DispatchRunAll(
+                args::DispatchRunAllArgs {},
+            )))
+            .await
+            .expect_err(label);
+        assert_unknown(&error);
+        assert_lane_poisoned(&mut client).await;
+        drop(client);
+        task.await.expect("server task finishes cleanly");
+    }
+}
+
+#[tokio::test]
+async fn refusal_after_stream_chunks_discards_them_and_frees_the_lane() {
+    let (_dir, mut client, task) = session(|mut read, mut write| async move {
+        let request = recv_v3(&mut read).await;
+        send_line(&mut write, &chunk_part(request.id, 0, b"{")).await;
+        send(
+            &mut write,
+            &ErrFrame3 {
+                id: request.id,
+                err: ErrorBody::new(ErrorCode::Conflict, "refused", Execution::NotExecuted),
+            },
+        )
+        .await;
+        let next = recv_v3(&mut read).await;
+        send(&mut write, &ok_applied(next.id, &Value::Null, 3)).await;
+    })
+    .await;
+
+    let error = client
+        .call(follow_request())
+        .await
+        .expect_err("the daemon refused");
+    assert!(
+        matches!(&error, ClientError::Remote(body) if body.execution == Execution::NotExecuted),
+        "{error:?}"
+    );
+    client
+        .call(task_get("tsk_next"))
+        .await
+        .expect("lane free after refusal");
+    task.await.expect("server task finishes cleanly");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancel_drains_a_chunked_result_in_both_terminal_orders() {
+    for (ack_first, corrupt) in [(true, false), (false, false), (true, true), (false, true)] {
+        let raw: &[u8] = br#"{"tasks":[],"exit_code":0}"#;
+        let (_dir, mut client, task) = session(move |mut read, mut write| async move {
+            let request = recv_v3(&mut read).await;
+            send(
+                &mut write,
+                &part(request.id, 0, PartKind::Event, &assigned("tsk_1")),
+            )
+            .await;
+            send_line(&mut write, &chunk_part(request.id, 1, &raw[..8])).await;
+            let cancel = read_cancel(&mut read, request.id).await;
+            let ack = ok_applied(cancel, &Value::Null, 20);
+            if ack_first {
+                send(&mut write, &ack).await;
+            }
+            let n = if corrupt { 3 } else { 2 };
+            send_line(&mut write, &chunk_part(request.id, n, &raw[8..])).await;
+            send_line(&mut write, &streamed_summary(request.id, raw, 21)).await;
+            if !ack_first {
+                send(&mut write, &ack).await;
+            }
+            if !corrupt {
+                let next = recv_v3(&mut read).await;
+                send(&mut write, &ok_applied(next.id, &Value::Null, 22)).await;
+            }
+        })
+        .await;
+
+        let mut call = client.begin(follow_request()).await.expect("begin follow");
+        assert!(matches!(
+            call.next().await.expect("the event"),
+            Progress::Event(_)
+        ));
+        let result = call.cancel().await;
+        if corrupt {
+            assert!(
+                matches!(
+                    &result,
+                    Err(CancelError::Client {
+                        original: OriginalOutcome::Unknown,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+            assert_lane_poisoned(&mut client).await;
+        } else {
+            let ok = result.expect("both terminals validate");
+            assert_eq!(ok.ok.get().as_bytes(), raw);
+            assert_eq!(client.last_commit_seq(), Some(21));
+            client
+                .call(task_get("tsk_next"))
+                .await
+                .expect("lane free after cancel");
+        }
+        task.await.expect("server task finishes cleanly");
+    }
+}
+
+#[tokio::test]
+async fn a_bad_chunked_stream_leaves_an_unrelated_lane_working() {
+    let raw: &[u8] = br#"{"tasks":[],"exit_code":0}"#;
+    let (_bad_dir, mut bad, bad_task) = session(|mut read, mut write| async move {
+        let request = recv_v3(&mut read).await;
+        send_line(&mut write, &chunk_part(request.id, 0, b"{")).await;
+        send_line(&mut write, &chunk_part(request.id, 0, b"}")).await;
+    })
+    .await;
+    let (_dir, mut good, good_task) = session(move |mut read, mut write| async move {
+        let request = recv_v3(&mut read).await;
+        send_chunked(&mut write, request.id, 0, raw, 4).await;
+    })
+    .await;
+
+    let (refused, ok) = tokio::join!(bad.call(follow_request()), good.call(follow_request()));
+    assert_unknown(&refused.expect_err("repeated chunk"));
+    assert_eq!(ok.expect("unrelated lane").ok.get().as_bytes(), raw);
+    assert_lane_poisoned(&mut bad).await;
+    bad_task.await.expect("server task finishes cleanly");
+    good_task.await.expect("server task finishes cleanly");
 }
