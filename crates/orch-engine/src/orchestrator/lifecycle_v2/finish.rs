@@ -13,7 +13,7 @@ use orch_core::store::{
     UnitOfWork,
     attention::{DeadlineGate, RetryDeletionRoute, RetryOperation},
     finish::*,
-    intents::{IntentPayload, MAX_ROWS},
+    intents::{self, Intent, IntentPayload},
     retries::Retry,
 };
 use orch_domain::{
@@ -56,7 +56,7 @@ async fn finish_attempt_guarded(
     record: FinishRecord,
     runtime_policy: bool,
 ) -> Result<Attempt> {
-    match finish_unit(storage, caller, record, runtime_policy).await? {
+    match finish_unit(storage, caller, record, runtime_policy, None).await? {
         Submission::Settled(attempt) => Ok(*attempt),
         Submission::DependentRefused(error) => Err(error),
     }
@@ -76,6 +76,7 @@ async fn finish_unit(
     caller: Caller,
     record: FinishRecord,
     runtime_policy: bool,
+    start_intent: Option<Intent>,
 ) -> Result<Submission> {
     if caller.project != record.project || !record.valid_decision() {
         return Err(StoreError::Unrepresentable);
@@ -143,9 +144,11 @@ async fn finish_unit(
                         unit.record_event_gap(&record.run, after, dropped)?;
                     }
                 }
-                if !matches!(outcome, FinishOutcome::Refused(_)) {
-                    complete_start_intent(unit, &record.run, record.policy.now_ms)?;
-                }
+                let completed = if matches!(outcome, FinishOutcome::Refused(_)) {
+                    None
+                } else {
+                    complete_start_intent(unit, &record, start_intent)?
+                };
                 // After the root's own writes, so its errors are answered first.
                 let mut events = Vec::new();
                 if running
@@ -183,6 +186,7 @@ async fn finish_unit(
                     } => Staged::Released(released.clone()),
                     _ => run_evidence(unit, &record.run)?,
                 };
+                let proof = proof.with_start_completion(completed);
                 *staged
                     .staged
                     .lock()
@@ -258,30 +262,49 @@ fn historical_auto(unit: &dyn UnitOfWork, r: &FinishRecord, finish: &mut RunFini
     Ok(())
 }
 
-/// A run that is over has no start in progress. A confirmed start completed its
-/// own `process.start` intent; a failed one leaves that to its finish. An
-/// unfinished run keeps it, which is how restart recovery finds the run.
-fn complete_start_intent(unit: &mut dyn UnitOfWork, run: &str, now_ms: i64) -> Result<()> {
-    let over = unit
-        .get(EntityKind::Run, run)?
-        .is_some_and(|row| matches!(row.entity, Entity::Run(stored) if !unfinished(stored.status)));
-    if !over {
-        return Ok(());
+/// A failed start hands over the intent it acquired with its claim. Finishes
+/// without that live identity leave any pending start to startup recovery.
+fn complete_start_intent(
+    unit: &mut dyn UnitOfWork,
+    record: &FinishRecord,
+    claimed: Option<Intent>,
+) -> Result<Option<Intent>> {
+    let Some(mut expected) = claimed else {
+        return Ok(None);
+    };
+    let Some(row) = unit.get(EntityKind::Run, &record.run)? else {
+        return Ok(None);
+    };
+    let Entity::Run(run) = row.entity else {
+        return Err(invalid());
+    };
+    if unfinished(run.status) {
+        return Ok(None);
     }
-    let mut after = 0;
-    loop {
-        let page = unit.list_pending_intents(after, MAX_ROWS)?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        after = last.id;
-        if let Some(intent) = page.iter().find(|intent| {
-            matches!(&intent.payload, IntentPayload::ProcessStart { run: started } if started == run)
-        }) {
-            unit.finish_intent(intent.id, now_ms)?;
-            return Ok(());
-        }
+    let mismatch =
+        || StoreError::InvalidIntent("start intent disagrees with the owned claim".into());
+    if run.task_id != record.task
+        || run.agent_id != record.agent
+        || run.attempt != record.policy.attempt
+        || !matches!(&expected.payload, IntentPayload::ProcessStart { run } if run == &record.run)
+        || expected.done_at.is_some()
+    {
+        return Err(mismatch());
     }
+    let actual = unit.get_intent(expected.id)?.ok_or_else(mismatch)?;
+    expected.done_at = actual.done_at;
+    if actual != expected {
+        return Err(mismatch());
+    }
+    if actual.done_at.is_some() {
+        return Ok(None);
+    }
+    let now_ms = record.policy.now_ms;
+    if unit.finish_intent(expected.id, now_ms)? != intents::FinishOutcome::Finished {
+        return Err(mismatch());
+    }
+    expected.done_at = Some(now_ms);
+    Ok(Some(expected))
 }
 
 /// Only the assignee's own completion may be approved. After a reassignment the
@@ -540,7 +563,17 @@ pub(super) mod tests;
 
 /// Shared R41 judgement for a process confirmed ended by its supervisor or
 /// startup recovery. Never call for EarlierLineage or an unreaped process.
+#[cfg(test)]
 async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord) -> Result<()> {
+    close_ended_with_start(storage, caller, record, None).await
+}
+
+async fn close_ended_with_start(
+    storage: &dyn Storage,
+    caller: Caller,
+    record: FinishRecord,
+    start_intent: Option<Intent>,
+) -> Result<()> {
     if caller.project != record.project || !matches!(caller.principal, Principal::Owner { .. }) {
         return Err(StoreError::Unrepresentable);
     }
@@ -564,7 +597,8 @@ async fn close_ended(storage: &dyn Storage, caller: Caller, record: FinishRecord
                         now_ms: record.policy.now_ms,
                     },
                 )?;
-                complete_start_intent(u, &record.run, record.policy.now_ms)?;
+                let completed = complete_start_intent(u, &record, start_intent)?;
+                let proof = proof.with_start_completion(completed);
                 *staged
                     .staged
                     .lock()
@@ -1241,7 +1275,7 @@ mod reassignment_tests {
 
     /// The store's own unit, listing one lease more than it holds.
     #[cfg(target_os = "linux")]
-    mod second_lease {
+    mod forwarded_unit {
         use orch_core::RunUsage;
         use orch_core::store::{
             Caller, Entity, EntityKind, Filter, Page, PageRequest, Record, Revision, UnitOfWork,
@@ -1262,7 +1296,8 @@ mod reassignment_tests {
 
         pub(super) struct Unit<'a> {
             pub(super) unit: &'a mut dyn UnitOfWork,
-            pub(super) second: Lease,
+            pub(super) second: Option<Lease>,
+            pub(super) deny_pending_page: bool,
         }
 
         impl UnitOfWork for Unit<'_> {
@@ -1370,6 +1405,9 @@ mod reassignment_tests {
                 self.unit.get_intent(id)
             }
             fn list_pending_intents(&self, after: u64, limit: usize) -> Result<Vec<Intent>> {
+                if self.deny_pending_page {
+                    return Err(super::unrelated_page_error());
+                }
                 self.unit.list_pending_intents(after, limit)
             }
         }
@@ -1405,7 +1443,7 @@ mod reassignment_tests {
             }
             fn list_leases(&self) -> Result<Vec<Lease>> {
                 let mut leases = self.unit.list_leases()?;
-                leases.push(self.second.clone());
+                leases.extend(self.second.clone());
                 leases.sort_by(|a, b| a.task.cmp(&b.task));
                 Ok(leases)
             }
@@ -1461,6 +1499,221 @@ mod reassignment_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn unrelated_page_error() -> StoreError {
+        StoreError::Backend(orch_core::Error::other(
+            "unrelated pending row is unreadable",
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    struct IsolatedIntentWriter {
+        storage: Arc<dyn Storage>,
+        intent: orch_core::store::intents::Intent,
+        roll_back: bool,
+        reached_end: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl Storage for IsolatedIntentWriter {
+        async fn read(&self, caller: Caller) -> Result<Box<dyn orch_core::store::ReadSnapshot>> {
+            self.storage.read(caller).await
+        }
+
+        async fn write(&self, _: Caller, _: Lane, _: orch_core::store::WriteWork) -> Result<()> {
+            panic!("settlement must use the owned writer")
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: orch_core::store::WriteWork,
+            evidence: Arc<dyn orch_core::store::CommitEvidence>,
+        ) -> Result<()> {
+            let intent = self.intent.clone();
+            let roll_back = self.roll_back;
+            let reached_end = self.reached_end.clone();
+            self.storage
+                .write_daemon_owned(
+                    caller,
+                    lane,
+                    Box::new(move |unit| {
+                        work(&mut forwarded_unit::Unit {
+                            unit,
+                            second: None,
+                            deny_pending_page: true,
+                        })?;
+                        assert!(matches!(
+                            unit.get(EntityKind::Run, "run")?.expect("settled run").entity,
+                            Entity::Run(run) if !unfinished(run.status)
+                        ));
+                        let stored = unit.get_intent(intent.id)?.expect("owned start intent");
+                        assert_eq!(stored.done_at, intent.done_at.or(Some(1000)));
+                        reached_end.store(true, std::sync::atomic::Ordering::SeqCst);
+                        if roll_back {
+                            return Err(StoreError::Backend(orch_core::Error::other(
+                                "injected after finish and intent completion",
+                            )));
+                        }
+                        Ok(())
+                    }),
+                    evidence,
+                )
+                .await
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn seed_intents(
+        storage: &dyn Storage,
+        confirmed: bool,
+    ) -> (
+        orch_core::store::intents::Intent,
+        orch_core::store::intents::Intent,
+    ) {
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let unrelated = unit.add_intent(
+                    &IntentPayload::WorkspaceRemove {
+                        task: "unrelated".into(),
+                    },
+                    1,
+                )?;
+                let mut start =
+                    unit.add_intent(&IntentPayload::ProcessStart { run: "run".into() }, 2)?;
+                if confirmed {
+                    unit.finish_intent(start.id, 3)?;
+                    start.done_at = Some(3);
+                }
+                Ok((start, unrelated))
+            })
+            .await
+            .expect("seed separate intents")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finish_uses_only_its_own_start_intent() {
+        for (confirmed, carry_start) in [(false, true), (true, false), (true, true)] {
+            let f = Fixture::new("sqlite").await;
+            let record = tests::seed(f.storage.as_ref()).await;
+            let (intent, unrelated) = seed_intents(f.storage.as_ref(), confirmed).await;
+            let writer = IsolatedIntentWriter {
+                storage: f.storage.clone(),
+                intent: intent.clone(),
+                roll_back: false,
+                reached_end: Default::default(),
+            };
+            let claimed = carry_start.then(|| Intent {
+                done_at: None,
+                ..intent.clone()
+            });
+            finish_unit(&writer, caller(), record, false, claimed)
+                .await
+                .expect("finish isolated from pending pages");
+            let view = f.storage.read(caller()).await.expect("read settled state");
+            assert_eq!(
+                view.read_intent(unrelated.id)
+                    .await
+                    .expect("unrelated intent"),
+                Some(unrelated)
+            );
+            let mut done = intent;
+            done.done_at = done.done_at.or(Some(1000));
+            assert_eq!(
+                view.read_intent(done.id).await.expect("own intent"),
+                Some(done)
+            );
+            drop(view);
+            f.sqlite
+                .expect("SQLite fixture")
+                .close()
+                .await
+                .expect("close SQLite");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finish_and_start_intent_rollback_together_without_reading_pending_pages() {
+        for closure in [false, true] {
+            let f = Fixture::new("sqlite").await;
+            let record = tests::seed(f.storage.as_ref()).await;
+            let (intent, unrelated) = seed_intents(f.storage.as_ref(), false).await;
+            let before = rows(f.storage.as_ref()).await;
+            let mut writer = IsolatedIntentWriter {
+                storage: f.storage.clone(),
+                intent: intent.clone(),
+                roll_back: true,
+                reached_end: Default::default(),
+            };
+            for roll_back in [true, false] {
+                writer.roll_back = roll_back;
+                let result = if closure {
+                    close_ended_with_start(&writer, caller(), record.clone(), Some(intent.clone()))
+                        .await
+                } else {
+                    finish_unit(
+                        &writer,
+                        caller(),
+                        record.clone(),
+                        false,
+                        Some(intent.clone()),
+                    )
+                    .await
+                    .map(|_| ())
+                };
+                assert_eq!(result.is_err(), roll_back);
+                assert!(
+                    writer
+                        .reached_end
+                        .swap(false, std::sync::atomic::Ordering::SeqCst),
+                    "the writer must stage both mutations before the injected rollback"
+                );
+                let view = f
+                    .storage
+                    .read(caller())
+                    .await
+                    .expect("read finish footprint");
+                let mut expected = intent.clone();
+                if roll_back {
+                    assert_eq!(rows(f.storage.as_ref()).await, before);
+                    assert!(
+                        view.read_lease(&record.task)
+                            .await
+                            .expect("read lease")
+                            .is_some()
+                    );
+                } else {
+                    expected.done_at = Some(1000);
+                    assert!(
+                        view.read_lease(&record.task)
+                            .await
+                            .expect("read lease")
+                            .is_none()
+                    );
+                }
+                assert_eq!(
+                    view.read_intent(expected.id).await.expect("own intent"),
+                    Some(expected)
+                );
+                assert_eq!(
+                    view.read_intent(unrelated.id)
+                        .await
+                        .expect("unrelated intent"),
+                    Some(unrelated.clone())
+                );
+            }
+            f.sqlite
+                .expect("SQLite fixture")
+                .close()
+                .await
+                .expect("close SQLite");
+        }
+    }
+
     /// A store grants one lease to an agent, so a second one can only be in a
     /// damaged snapshot. It is a newer claim whichever side of the closed
     /// lease the store lists it.
@@ -1510,7 +1763,11 @@ mod reassignment_tests {
                             };
                             let lease = unit.get_lease("task")?;
                             close_recovered(
-                                &mut second_lease::Unit { unit, second },
+                                &mut forwarded_unit::Unit {
+                                    unit,
+                                    second: Some(second),
+                                    deny_pending_page: false,
+                                },
                                 &run,
                                 lease.as_ref(),
                                 "2026-01-01T00:00:02.000Z",

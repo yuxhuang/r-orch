@@ -1,16 +1,27 @@
-use orch_core::store::leases::Lease;
 use orch_core::store::{
     Caller, CommitEvidence, EntityKind, ReadSnapshot, Result, Revision, StoreError,
 };
+use orch_core::store::{intents::Intent, leases::Lease};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub(super) enum Staged {
     Run { id: String, revision: Revision },
     Released(Lease),
+    StartCompleted(Intent),
     NoEffect,
     Undecidable,
 }
+impl Staged {
+    pub(super) fn with_start_completion(self, start: Option<Intent>) -> Self {
+        // A run revision or released lease already witnesses the whole unit.
+        match (self, start) {
+            (Self::NoEffect, Some(done)) => Self::StartCompleted(done),
+            (proof, _) => proof,
+        }
+    }
+}
+
 pub(super) struct Evidence {
     pub(super) caller: Caller,
     pub(super) staged: Mutex<Option<Staged>>,
@@ -37,6 +48,10 @@ impl CommitEvidence for Evidence {
         match staged {
             None => Ok(false),
             Some(Staged::NoEffect) => Ok(true),
+            Some(Staged::StartCompleted(done)) => {
+                Ok(snapshot.read_intent(done.id).await?.as_ref() == Some(&done))
+            }
+
             Some(Staged::Undecidable) => Err(StoreError::Unrepresentable),
             Some(Staged::Run { id, revision }) => {
                 let row = snapshot
