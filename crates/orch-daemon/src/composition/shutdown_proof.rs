@@ -7,11 +7,20 @@
 use super::*;
 use crate::start_locks::tests::lifetime::{contend, witness};
 use crate::start_locks::tests::{Entry, tree};
-use orch_core::store::{Caller, Principal};
+use orch_core::process::{
+    ExitOutcome, ExitSignal, ProcessIdentity, ProcessManager, ProcessStart, Signal, SpawnOptions,
+};
+use orch_core::store::{
+    Caller, Entity, EntityKind, Lane, Principal, Storage, StorageExt,
+    intents::IntentPayload,
+    leases::{ClaimOutcome, NewLease, restart::ExecutionIdentity},
+};
+use orch_domain::{AgentStatus, RunStatus, TaskStatus};
 use orch_engine::container::{EngineSeams, NativeEvents};
 use orch_infra::{
     data_dir::{DataDirError, Holder, LockKind},
-    process::EnvSnapshot,
+    process::{EnvSnapshot, SystemProcessManager},
+    sqlite::{SqliteStorage, StorageOptions},
     storage::paths::Paths,
 };
 use orch_proto::handshake::ProjectId;
@@ -737,4 +746,280 @@ async fn a_watched_directory_owner_after_settlement_leaves_both_locks_free() {
     assert_eq!(watched.strong_count(), 0, "no owner outlives the stop");
     assert!(!fixture.status_published());
     fixture.assert_both_locks_free(&legacy_before).await;
+}
+
+// ── E761: an earlier generation's lease at the composer's stop ──────────────
+
+/// The data directory once nothing holds it, as a start would take it.
+async fn released_data(fixture: &Invented) -> Arc<DataDir> {
+    within(async {
+        loop {
+            match DataDir::acquire(&fixture.data(), &fixture.holder) {
+                Ok(data) => break Arc::new(data),
+                Err(DataDirError::Held(_)) => sleep(POLL).await,
+                Err(error) => panic!("fixture data lock probe: {error}"),
+            }
+        }
+    })
+    .await
+}
+
+/// The rows an earlier daemon leaves under a run on `identity`, written as its
+/// claim wrote them: task `t1` in progress on agent `a1`, run `r1` running with
+/// that identity under a lease whose `local` binding records the same process,
+/// and a pending start intent. Through a connection of the test's own, while
+/// nothing serves the directory.
+async fn leave_running(fixture: &Invented, identity: &ProcessIdentity) {
+    let identity = identity.clone();
+    let data = released_data(fixture).await;
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+        .expect("open the invented data directory");
+    storage
+        .transaction(caller(), Lane::Maintenance, move |unit| {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: "t1".into(),
+                    agent: "a1".into(),
+                    run: "r1".into(),
+                },
+                0,
+            )?
+            else {
+                panic!("the seeded lease must be granted");
+            };
+            // A live run keeps its lease across a restart, so discovery needs
+            // the original owner's verified local binding.
+            let session = unit.begin_restart_session()?;
+            let evidence = orch_infra::clock::observe_local_process(identity.pid)
+                .expect("observe the invented process");
+            unit.reserve_restart_binding(&session, &lease, &evidence)?;
+            let mut task = orch_core::test_support::make_task();
+            task.id = "t1".into();
+            task.status = TaskStatus::InProgress;
+            task.assignee = Some("a1".into());
+            task.attempts = 1;
+            task.max_attempts = 3;
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = "a1".into();
+            agent.status = AgentStatus::Running;
+            agent.current_task = Some("t1".into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = "r1".into();
+            run.task_id = "t1".into();
+            run.agent_id = "a1".into();
+            run.attempt = 1;
+            run.status = RunStatus::Running;
+            run.pid = Some(identity.pid);
+            run.process_start = Some(identity.start.as_str().to_owned());
+            unit.create(Entity::Run(Box::new(run)))?;
+            unit.add_intent(&IntentPayload::ProcessStart { run: "r1".into() }, 0)?;
+            Ok(())
+        })
+        .await
+        .expect("the seeding unit committed");
+    storage.close().await.expect("close the seeding connection");
+    drop(storage);
+    drop(data);
+}
+
+/// What the store holds for the seeded run, read through a connection of the
+/// test's own while nothing serves: the run's status, its task's, its agent's,
+/// and how many leases stand.
+async fn stored_rows(fixture: &Invented) -> (RunStatus, TaskStatus, AgentStatus, usize) {
+    let data = released_data(fixture).await;
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+        .expect("open the invented data directory");
+    let view = storage.read(caller()).await.expect("read the fixture data");
+    let run = view.get(EntityKind::Run, "r1").await.unwrap().unwrap();
+    let task = view.get(EntityKind::Task, "t1").await.unwrap().unwrap();
+    let agent = view.get(EntityKind::Agent, "a1").await.unwrap().unwrap();
+    let leases = view.read_leases().await.unwrap().len();
+    let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) =
+        (&run.entity, &task.entity, &agent.entity)
+    else {
+        panic!("the seeded rows")
+    };
+    let rows = (run.status, task.status, agent.status, leases);
+    drop(view);
+    storage.close().await.expect("close the reading connection");
+    drop((storage, data));
+    rows
+}
+
+/// A stand-in for an agent an earlier daemon left running, spawned through the
+/// process port in a process group of its own, so that the stop's signal to
+/// the group reaches it alone. A test that ends before the stop ends it kills
+/// it here, so no stand-in outlives its test.
+struct StandIn {
+    pid: u32,
+    exit: ExitSignal,
+    armed: bool,
+}
+
+impl StandIn {
+    fn spawn() -> Self {
+        let child = SystemProcessManager
+            .spawn("/bin/sleep", &["600".to_owned()], SpawnOptions::default())
+            .expect("spawn the stand-in");
+        Self {
+            pid: child.pid,
+            exit: child.exit,
+            armed: true,
+        }
+    }
+
+    /// How the stand-in ended, once the stop has been asked to end it.
+    async fn ended(mut self) -> ExitOutcome {
+        self.armed = false;
+        within(self.exit.wait()).await
+    }
+}
+
+impl Drop for StandIn {
+    fn drop(&mut self) {
+        if self.armed {
+            SystemProcessManager.kill(self.pid, Signal::Term);
+        }
+    }
+}
+
+/// The kernel identity of `pid`, as a run records it.
+fn identity_of(pid: u32) -> ProcessIdentity {
+    let ExecutionIdentity::Local {
+        boot_id,
+        start_ticks,
+        ..
+    } = orch_infra::clock::observe_local_process(pid).expect("observe the process")
+    else {
+        panic!("not a local identity")
+    };
+    ProcessIdentity {
+        pid,
+        start: ProcessStart::from_recorded(&format!("linux:{boot_id}:{start_ticks}")).unwrap(),
+    }
+}
+
+/// The composer's own start over the invented directory and its stop. Answers
+/// what the owner's stop reported, and the ledger's settled word.
+async fn composed_stop(fixture: &Invented) -> (Option<NativeShutdown>, Option<Settled>) {
+    let project = fixture.project.clone();
+    let mut startup = begin(
+        fixture.locks(),
+        fixture.listener(),
+        fixture.front(),
+        move |data| async move { build(project, data).await },
+    );
+    within(startup.wait_ready())
+        .await
+        .expect("the composed start");
+    fixture.listener_published().await;
+    startup.request_stop(Instant::now());
+    let report = within(startup.wait_stopped())
+        .await
+        .as_ref()
+        .ok()
+        .and_then(|report| report.clone());
+    let settled = settled_stop_reply(&startup.control.ledger);
+    (report, settled)
+}
+
+/// The directory is free and both locks admit a fresh process.
+async fn assert_released(fixture: &Invented, legacy_before: &[Entry]) {
+    fixture.directory_released().await;
+    assert!(!fixture.status_published());
+    fixture.assert_both_locks_free(legacy_before).await;
+}
+
+/// E761 through the composer, with the real process manager: a recorded `sleep`
+/// of its own process group is an identified survivor. The start keeps it; the
+/// composer's stop ends it under the shared grace, and the stop is clean. The
+/// stored run is then cancelled, its lease gone and the task retried.
+#[tokio::test]
+async fn an_identified_survivor_is_ended_by_the_composers_stop_and_the_stop_is_clean() {
+    let fixture = Invented::new();
+    let legacy_before = fixture.legacy_lock();
+    let stand_in = StandIn::spawn();
+    let identity = identity_of(stand_in.pid);
+    let (first, _) = composed_stop(&fixture).await;
+    assert_eq!(
+        first.map(|report| (report.failed, report.restart_remaining)),
+        Some((0, 0))
+    );
+    leave_running(&fixture, &identity).await;
+
+    let (report, settled) = composed_stop(&fixture).await;
+    let report = report.expect("the owner's stop reported");
+    assert_eq!(
+        (report.failed, report.restart_remaining),
+        (0, 0),
+        "{report:?}"
+    );
+    assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+    assert_eq!(
+        settled,
+        Some(Settled::default()),
+        "the ledger names a line the stop did not finish cleanly"
+    );
+    let ended = stand_in.ended().await;
+    assert_eq!(ended.signal, Some(15), "the stand-in was not asked to end");
+    assert_released(&fixture, &legacy_before).await;
+    assert_eq!(
+        stored_rows(&fixture).await,
+        (
+            RunStatus::Cancelled,
+            TaskStatus::Retrying,
+            AgentStatus::Idle,
+            0
+        )
+    );
+}
+
+/// E761 through the composer, the case a stop cannot end: the recorded process
+/// is pid 1 with its true identity, alive, so the start keeps the claim, and
+/// one no stop may signal. The stop leaves the rows and the lease as they are,
+/// and the ledger answers with the seats, runs and collectors lines failed,
+/// which makes `daemon.stop` refuse and the process exit 1.
+#[tokio::test]
+async fn an_earlier_lease_the_stop_cannot_end_keeps_the_stop_unclean() {
+    let fixture = Invented::new();
+    let legacy_before = fixture.legacy_lock();
+    let init = identity_of(1);
+    let (first, _) = composed_stop(&fixture).await;
+    assert_eq!(
+        first.map(|report| (report.failed, report.restart_remaining)),
+        Some((0, 0))
+    );
+    leave_running(&fixture, &init).await;
+
+    let (report, settled) = composed_stop(&fixture).await;
+    let report = report.expect("the owner's stop reported");
+    assert_eq!(
+        (report.restart_remaining, report.failed),
+        (1, 0),
+        "{report:?}"
+    );
+    assert_eq!(
+        settled,
+        Some(Settled {
+            failed: vec![
+                Line::Seats.name(),
+                Line::Runs.name(),
+                Line::Collectors.name(),
+            ],
+            missed: vec![],
+        }),
+        "the stop must not answer clean"
+    );
+    assert_released(&fixture, &legacy_before).await;
+    assert_eq!(
+        stored_rows(&fixture).await,
+        (
+            RunStatus::Running,
+            TaskStatus::InProgress,
+            AgentStatus::Running,
+            1
+        )
+    );
 }

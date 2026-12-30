@@ -153,16 +153,17 @@ async fn joined_startup_signals_no_leased_run_and_stops_it_once_after_release() 
         close_store(store).await;
         drop((storage, authority, holder));
 
+        let process = Arc::new(OneSurvivor::new());
         let mut closed = None;
-        for (time, signalled, dead_done) in [
-            (100, &[PID + 3][..], None),
-            (200, &[PID + 2][..], Some(200)),
-            (300, &[][..], Some(200)),
+        let mut settled_r1 = None;
+        for (time, startup_signalled, shutdown_signalled, alive_done, dead_done) in [
+            (100, &[PID + 3][..], &[PID + 1][..], None, None),
+            (200, &[PID + 1, PID + 2][..], &[][..], Some(200), Some(200)),
+            (300, &[][..], &[][..], Some(200), Some(200)),
         ] {
             let holder = real::data(&path);
             let (authority, store) = open_recovery_store(&holder, sqlite).await;
-            let storage = authority.storage(&caller()).unwrap();
-            let process = Arc::new(OneSurvivor::default());
+            let storage = authority.storage(&caller()).expect("open recovery storage");
             let started = runtime(
                 &fixture,
                 diagnostic_fixture::native_runtime_ports(fixture.root.path()).await,
@@ -171,16 +172,28 @@ async fn joined_startup_signals_no_leased_run_and_stops_it_once_after_release() 
                 Arc::new(FixedClock::at(time)),
             )
             .await;
+            let startup_stopped = process.take_stopped();
+            let startup_outcomes = process.take_outcomes();
             let first = intent_row(storage.as_ref(), alive.id).await;
             let second = intent_row(storage.as_ref(), dead.id).await;
             let third = intent_row(storage.as_ref(), later.id).await;
             let kept = linked_rows(storage.as_ref(), 1).await;
             let ended = linked_rows(storage.as_ref(), 2).await;
-            started.shutdown().await;
-            close_store(store).await;
 
-            assert_eq!(process.stopped.lock().unwrap().as_slice(), signalled);
-            assert_eq!(first, alive, "a leased run's stop stays pending");
+            assert_eq!(startup_stopped.as_slice(), startup_signalled);
+            let expected_startup_outcomes: Vec<_> = startup_signalled
+                .iter()
+                .map(|&pid| (pid, IdentifiedStop::NotRunning))
+                .collect();
+            assert_eq!(startup_outcomes, expected_startup_outcomes);
+            assert_eq!(
+                first,
+                Intent {
+                    done_at: alive_done,
+                    ..alive.clone()
+                },
+                "a leased run's stop stays pending until shutdown releases its lease"
+            );
             assert_eq!(
                 second,
                 Intent {
@@ -195,8 +208,17 @@ async fn joined_startup_signals_no_leased_run_and_stops_it_once_after_release() 
                     ..later.clone()
                 }
             );
-            // The whole lease, so its epoch and expiry are unchanged.
-            assert_eq!(kept, survivor);
+            if time == 100 {
+                // Before first shutdown, r1 keeps its whole lease (epoch and expiry unchanged).
+                assert_eq!(kept, survivor);
+            } else {
+                assert_eq!(
+                    &kept,
+                    settled_r1
+                        .as_ref()
+                        .expect("first shutdown settled r1 before later restart")
+                );
+            }
             let Entity::Run(run) = &ended.0[0].entity else {
                 unreachable!();
             };
@@ -204,14 +226,107 @@ async fn joined_startup_signals_no_leased_run_and_stops_it_once_after_release() 
             assert_eq!(run.finished_at, Some(iso_from_epoch_ms(100)));
             assert_eq!(ended.1, None);
             assert_eq!(closed.get_or_insert_with(|| ended.clone()), &ended);
+
+            let report = started.shutdown().await;
+            let shutdown_stopped = process.take_stopped();
+            let shutdown_outcomes = process.take_outcomes();
+            let post_first = intent_row(storage.as_ref(), alive.id).await;
+            let post_r1 = linked_rows(storage.as_ref(), 1).await;
+            let post_r2 = linked_rows(storage.as_ref(), 2).await;
+            let retry_t1 = storage
+                .read(caller())
+                .await
+                .expect("read storage after shutdown")
+                .read_retry("t1")
+                .await
+                .expect("read t1 retry after shutdown");
+            close_store(store).await;
+
+            assert_eq!(report.failed, 0);
+            assert_eq!(report.restart_remaining, 0);
+            assert!(report.survivors.open.is_empty());
+            assert!(!report.survivors.inventory_failed);
+            assert_eq!(shutdown_stopped.as_slice(), shutdown_signalled);
+            if time == 100 {
+                assert_eq!(shutdown_outcomes, vec![(PID + 1, IdentifiedStop::Stopped)]);
+                assert_eq!(report.survivors.settled.len(), 1);
+                assert_eq!(report.survivors.settled[0].run, "r1");
+                assert_eq!(report.survivors.settled[0].task, "t1");
+                assert_eq!(post_first, alive);
+                let Entity::Run(r1) = &post_r1.0[0].entity else {
+                    unreachable!();
+                };
+                assert_eq!(r1.status, RunStatus::Cancelled);
+                assert_eq!(r1.finished_at, Some(iso_from_epoch_ms(100)));
+                let Entity::Task(t1) = &post_r1.0[1].entity else {
+                    unreachable!();
+                };
+                assert_eq!(t1.status, TaskStatus::Retrying);
+                let Entity::Agent(a1) = &post_r1.0[2].entity else {
+                    unreachable!();
+                };
+                assert_eq!(a1.status, AgentStatus::Idle);
+                assert_eq!(a1.current_task, None);
+                assert_eq!(post_r1.1, None);
+                assert_eq!(
+                    retry_t1
+                        .expect("first shutdown schedules retry for t1")
+                        .attempt,
+                    2
+                );
+                settled_r1 = Some(post_r1);
+            } else {
+                assert!(shutdown_outcomes.is_empty());
+                assert!(report.survivors.settled.is_empty());
+                assert_eq!(
+                    post_first,
+                    Intent {
+                        done_at: Some(200),
+                        ..alive.clone()
+                    }
+                );
+                assert_eq!(
+                    &post_r1,
+                    settled_r1
+                        .as_ref()
+                        .expect("first shutdown settled r1 before later shutdown")
+                );
+                assert_eq!(
+                    retry_t1
+                        .expect("t1 retry stays intact after later shutdown")
+                        .attempt,
+                    2
+                );
+            }
+            assert_eq!(closed.as_ref().expect("first startup closed r2"), &post_r2);
         }
     }
 }
 
-/// Run `r1` is alive with its recorded identity and every other PID is gone.
-#[derive(Default)]
+/// Run `r1` starts alive with its recorded identity and ends once shutdown
+/// stops it; every other PID is gone.
 struct OneSurvivor {
+    r1_alive: AtomicBool,
     stopped: Mutex<Vec<u32>>,
+    outcomes: Mutex<Vec<(u32, IdentifiedStop)>>,
+}
+
+impl OneSurvivor {
+    fn new() -> Self {
+        Self {
+            r1_alive: AtomicBool::new(true),
+            stopped: Mutex::new(Vec::new()),
+            outcomes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_stopped(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.stopped.lock().expect("OneSurvivor stopped lock"))
+    }
+
+    fn take_outcomes(&self) -> Vec<(u32, IdentifiedStop)> {
+        std::mem::take(&mut *self.outcomes.lock().expect("OneSurvivor outcomes lock"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -225,7 +340,8 @@ impl HeldProcessManager for OneSurvivor {
     }
 
     fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
-        Ok((pid == PID + 1).then(|| ProcessStart::from_recorded(IDENTITY).unwrap()))
+        Ok((pid == PID + 1 && self.r1_alive.load(Ordering::SeqCst))
+            .then(|| ProcessStart::from_recorded(IDENTITY).expect("valid synthetic identity")))
     }
 
     async fn stop_identified(
@@ -234,8 +350,20 @@ impl HeldProcessManager for OneSurvivor {
         _: Duration,
     ) -> orch_core::Result<IdentifiedStop> {
         assert_eq!(identity.start.as_str(), IDENTITY);
-        self.stopped.lock().unwrap().push(identity.pid);
-        Ok(IdentifiedStop::Stopped)
+        self.stopped
+            .lock()
+            .expect("OneSurvivor stopped lock")
+            .push(identity.pid);
+        let outcome = if identity.pid == PID + 1 && self.r1_alive.swap(false, Ordering::SeqCst) {
+            IdentifiedStop::Stopped
+        } else {
+            IdentifiedStop::NotRunning
+        };
+        self.outcomes
+            .lock()
+            .expect("OneSurvivor outcomes lock")
+            .push((identity.pid, outcome));
+        Ok(outcome)
     }
 }
 

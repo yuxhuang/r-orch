@@ -22,6 +22,7 @@ use orch_core::store::finish::{ProjectTotals, RunResult};
 use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::restart::RestartSession;
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
+use orch_core::store::retries::Retry;
 use orch_core::store::{
     Caller, Entity, EntityKind, Lane, Principal, Record, Storage, StorageExt, StoreError,
 };
@@ -1647,36 +1648,106 @@ async fn claim_answer(owner: &NativeRuntime, request: NewLease) -> ClaimOutcome 
     answer.try_recv().expect("the claim answer")
 }
 
+/// Stored as a stop ends an identified survivor (E761): the run is cancelled
+/// as a run whose process is gone, its lease is released, and an owned task
+/// takes 1.0's shutdown result, a retry, instead of a cancellation.
+fn assert_ended_by_the_stop(stored: &Stored) {
+    let run = run_of(stored.run.as_ref().expect("the run stays recorded"));
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(run.finished_at.is_some());
+    assert_eq!(
+        run.error.as_deref(),
+        Some("supervised process ended; finish requires recovery")
+    );
+    let ended = task_of(&stored.task);
+    assert_eq!(ended.status, TaskStatus::Retrying);
+    assert_eq!(ended.attempts, 0, "a stop spends no attempt");
+    let agent = agent_of(&stored.agent);
+    assert_eq!(agent.status, AgentStatus::Idle);
+    assert_eq!(agent.current_task, None);
+}
+
+/// The retry row stored for `task`, if any.
+async fn retry_of(inspection: &Inspection, task: &str) -> Option<Retry> {
+    let view = within("snapshot", inspection.0.read(caller()))
+        .await
+        .expect("read the fixture data");
+    within("retry read", view.read_retry(task))
+        .await
+        .expect("read the retry row")
+}
+
 #[tokio::test]
-async fn run_with_a_live_process_is_kept_unsignalled_across_two_restarts() {
+async fn run_with_a_live_process_is_kept_by_a_start_and_ended_by_the_stop() {
     let root = tempfile::tempdir().expect("private fixture root");
     let (project, mut sleeper) = project_with_a_live_run(root.path(), &[FIRST]).await;
     let inspection = project.inspect().await;
     let before = inspection.stored(FIRST).await;
-    let leases = inspection.leases().await;
     inspection.close().await;
 
-    for restart in 1..=2 {
-        assert_eq!(
-            project.start().await.stop().await,
-            clean_stop(1),
-            "restart {restart}"
-        );
-        let inspection = project.inspect().await;
-        assert_eq!(inspection.stored(FIRST).await, before, "restart {restart}");
-        assert_eq!(inspection.leases().await, leases, "restart {restart}");
-        inspection.close().await;
-        assert!(
-            sleeper.0.try_wait().expect("check the worker").is_none(),
-            "restart {restart} ended the kept process"
-        );
-    }
+    // A start signals nothing (R41): the live survivor keeps its run and its
+    // process, and its lease still refuses its own task and agent.
+    let whole = project.start().await;
+    assert_eq!(
+        served_record(&whole.owner, EntityKind::Run, FIRST.run).await,
+        before.run.clone(),
+        "the start wrote the kept run"
+    );
+    let answer = claim_answer(
+        &whole.owner,
+        NewLease {
+            task: FIRST.task.into(),
+            agent: FIRST.agent.into(),
+            run: "run_kept_question".into(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&answer, ClaimOutcome::Held(lease) if lease.run == FIRST.run),
+        "{answer:?}"
+    );
+    assert!(
+        sleeper.0.try_wait().expect("check the worker").is_none(),
+        "the start ended the kept process"
+    );
+
+    // The stop of the daemon that owns the directory ends it (E761).
+    assert_eq!(whole.stop().await, clean_stop(0));
+    assert_eq!(
+        sleeper
+            .0
+            .try_wait()
+            .expect("check the worker")
+            .expect("the stop ended the worker")
+            .signal(),
+        Some(15),
+        "the stop did not ask the worker to end"
+    );
+    let inspection = project.inspect().await;
+    assert_ended_by_the_stop(&inspection.stored(FIRST).await);
+    assert_eq!(inspection.leases().await, []);
+    let retry = retry_of(&inspection, FIRST.task)
+        .await
+        .expect("the owned task is retried");
+    assert_eq!((retry.task.as_str(), retry.attempt), (FIRST.task, 1));
+    inspection.close().await;
+
+    // A later start finds nothing left to settle, and its stop changes nothing.
+    let inspection = project.inspect().await;
+    let after = inspection.stored(FIRST).await;
+    inspection.close().await;
+    assert_eq!(project.start().await.stop().await, clean_stop(0));
+    let inspection = project.inspect().await;
+    assert_eq!(inspection.stored(FIRST).await, after);
+    assert_eq!(inspection.leases().await, []);
+    assert_eq!(retry_of(&inspection, FIRST.task).await, Some(retry));
+    inspection.close().await;
 }
 
 #[tokio::test]
 async fn kept_run_blocks_claims_on_its_own_task_and_agent_only() {
     let root = tempfile::tempdir().expect("private fixture root");
-    let (project, _sleeper) = project_with_a_live_run(root.path(), &[FIRST, SECOND]).await;
+    let (project, mut sleeper) = project_with_a_live_run(root.path(), &[FIRST, SECOND]).await;
     let whole = project.start().await;
     let request = |task: &str, agent: &str| NewLease {
         task: task.into(),
@@ -1697,15 +1768,27 @@ async fn kept_run_blocks_claims_on_its_own_task_and_agent_only() {
         "the other pair: {answer:?}"
     );
 
-    assert_eq!(whole.stop().await, clean_stop(1));
+    // The stop ends the survivor it can identify, so nothing is left to report.
+    assert_eq!(whole.stop().await, clean_stop(0));
+    assert_eq!(
+        sleeper
+            .0
+            .try_wait()
+            .expect("check the worker")
+            .expect("the stop ended the worker")
+            .signal(),
+        Some(15),
+        "the stop did not ask the worker to end"
+    );
 }
 
 #[tokio::test]
 async fn kept_run_is_closed_by_the_first_start_after_its_process_ends() {
     let root = tempfile::tempdir().expect("private fixture root");
     let (project, sleeper) = project_with_a_live_run(root.path(), &[FIRST]).await;
-    assert_eq!(project.start().await.stop().await, clean_stop(1));
 
+    // The process ends before any stop: the next start is what closes the run,
+    // by R41's own judgement, and nothing is left for that start's stop.
     drop(sleeper);
     assert_eq!(project.start().await.stop().await, clean_stop(0));
 

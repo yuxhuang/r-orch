@@ -336,15 +336,19 @@ impl<'a> PendingStarts<'a> {
     }
 }
 
-struct Candidate {
-    run: Box<Run>,
-    revision: Revision,
-    task_lease: Option<Lease>,
-    binding: Option<RestartBinding>,
-    uncertain_peer: bool,
+/// The stored facts R41 judges, read by [`inspect`]. The shutdown's survivor
+/// settlement (`coordinator::shutdown`) judges the same facts and keeps a copy
+/// to recheck before its write.
+#[derive(Clone)]
+pub(super) struct Candidate {
+    pub(super) run: Box<Run>,
+    pub(super) revision: Revision,
+    pub(super) task_lease: Option<Lease>,
+    pub(super) binding: Option<RestartBinding>,
+    pub(super) uncertain_peer: bool,
 }
 impl Candidate {
-    fn exact_lease(&self) -> Option<&Lease> {
+    pub(super) fn exact_lease(&self) -> Option<&Lease> {
         self.task_lease
             .as_ref()
             .filter(|lease| lease.run == self.run.id)
@@ -356,7 +360,7 @@ impl Candidate {
 
     /// The local binding of a running run names another pid or start identity
     /// than the run records. A field the run never recorded contradicts nothing.
-    fn contradicted(&self) -> bool {
+    pub(super) fn contradicted(&self) -> bool {
         let Some(ExecutionIdentity::Local {
             boot_id,
             pid,
@@ -378,7 +382,7 @@ impl Candidate {
     }
 
     /// Before a write: the same run revision, task lease and peer disposition.
-    fn recheck(&self, seen: &Self) -> orch_core::store::Result<()> {
+    pub(super) fn recheck(&self, seen: &Self) -> orch_core::store::Result<()> {
         if self.revision != seen.revision
             || self.task_lease != seen.task_lease
             || self.uncertain_peer != seen.uncertain_peer
@@ -396,7 +400,9 @@ impl Candidate {
         Ok(())
     }
 
-    fn process(&self) -> Option<(u32, &str)> {
+    /// The recorded pid and start identity, where the exact lease stands and the
+    /// run is `running`: the only pair a signal may rest on.
+    pub(super) fn process(&self) -> Option<(u32, &str)> {
         // Check the lease and state first. In particular, an unleased import
         // may retain arbitrary historical pid and start fields.
         if self.exact_lease().is_none() || self.run.status != RunStatus::Running {
@@ -411,7 +417,7 @@ fn unfinished(status: RunStatus) -> bool {
     matches!(status, RunStatus::Preparing | RunStatus::Running)
 }
 
-fn same_session(
+pub(super) fn same_session(
     unit: &mut dyn UnitOfWork,
     session: &RestartSession,
 ) -> orch_core::store::Result<()> {
@@ -444,7 +450,7 @@ fn select(
 
 /// The stored facts R41 judges. A lease or restart binding that contradicts
 /// this generation or this run is refused; an absent binding is not.
-fn inspect(
+pub(super) fn inspect(
     unit: &mut dyn UnitOfWork,
     session: &RestartSession,
     id: &str,

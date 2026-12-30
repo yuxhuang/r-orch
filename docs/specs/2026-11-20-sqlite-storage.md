@@ -8288,8 +8288,39 @@ row names. No other path signals a process.
 | R96 | The pair is committed before the release | Not applicable: the held start commits both or neither |
 | R100, restore | The runs that the replaced state records in this data directory, by `stop_identified`; a backup's records are never signalled | Not counted as alive and not signalled; `--assume-stopped` is unchanged |
 | `process.stop` | The intent for the run (written in the transaction that released its lease, R37 and R38, so there is no lease when it runs), and the run's detail and `local` in agreement | Nothing is signalled; the intent ends as "never this run's" |
+| Daemon shutdown (E761, E773 and E777, 2026-12-30) | After claims are closed, a lease of an earlier generation in this data directory's current lineage, held by a local run whose detail and `local` agree: the daemon that owns the directory stops each such run's recorded process by `stop_identified` with 10 seconds of grace, all of them side by side under that one grace, and only when `observe(pid)` returns the recorded identity; each confirmed exit is settled immediately without waiting for slower siblings | Never signalled: a pid alone, a replacement, a remote run, an imported or backup pid, and a run in protected custody. Where the process cannot be observed, the records disagree, the restart authority is lost, an exit stays unconfirmed, or the exit is not confirmed before the T0 + 10 s writer cutoff (whether used up by its own grace or by own workers before it), the rows and the lease stay as they were, the stop names the run, task and pid of each still-open case once before its 19 s bound and before returning (independently of pending reads, a late writer or a pending process manager, excluding settled siblings), stating that restart rechecks identity under unchanged R41 (a matching live survivor remains leased; when the process is gone, R41 closes the run and cancels the still-owned task with operator retry only), and the stop exits 1. An entered settlement write whose outcome is unknown is reported as uncertain (neither open nor settled). Coverage begins when startup hands inventory to the stop: a parked startup without inventory explicitly reports `inventory unavailable`, is unclean and exits 1 without implying all cases were identified |
 | R105 and R119, import | The values as data. 1.0 sources have none, R119 stays an existence test, `--assume-stopped` is unchanged | A 1.0 directory's runs import with the member absent; an export file's value is stored as exported if it is valid |
 | The wire | `run.get` and the other run operations carry the domain `Run`, so the member appears only when it is present | A run without it is serialised as before |
+
+*Shutdown of an identified survivor.* Added 2026-12-30 (E761, signed by the supervisor with its three clarifications), amended 2026-12-30 (E773, signed option 1) and clarified 2026-12-30 (E777, signed six points). R41 speaks of a start;
+this is what a stop does with a lease that the start kept, and it is switched off until T24: no dispatch calls it before the switch. After claims
+are closed and every own worker is joined, the daemon that owns this data directory may stop a local run that holds an earlier generation's lease in
+this directory's current lineage. It signals only through `stop_identified` with 10 seconds of grace, and only when the run's detail records the
+pid and the identity, `local` agrees with the detail, and `observe(pid)` returns that identity: no pid alone, and never a replacement. Several
+survivors are stopped side by side under that one 10-second grace, and each survivor is settled immediately as soon as its own exit is confirmed,
+never waiting behind a slower sibling. The native stop's fixed bounds are preserved unchanged: writes end at the T0 + 10 s drain cutoff and the
+stop answers no later than T0 + 19 s, which is what keeps `orch daemon stop` within its 30-second wait even when a single stop needs both grace
+and kill confirmation. The operation writes no intent
+(R28 does not change): a crash before settlement leaves the lease for R41 at the next start. The original process is confirmed gone first:
+`Stopped`, `NotRunning` and `Replaced` all establish that. Then one transaction, under the same session, run revision, lease and identity
+checks, applies R41's own judgement of a run whose process is gone, with one difference for the task: where R41's ownership test holds and no
+[proven transfer](#proven-assignment-transfer-exception) freed the task, the task gets 1.0's shutdown result, `retrying` with a retry row or
+`failed`, and is never cancelled; where R41 would write nothing of the task or its agent, nothing is written. The run is `cancelled` and its
+pending start intent is complete. **Amendment to C (E773 option 1 and E777):** a survivor whose exit is not confirmed before the T0 + 10 s writer cutoff
+is not settled in this stop, whatever used up the time (its own grace or the daemon's own workers before it). Its rows and lease remain untouched,
+the stop maintains a live inventory (removing each sibling as its settlement commits) and names the run, task and pid of every open case once in
+its log strictly before the 19 s stop bound and before returning — independently of pending reads, a late writer or a pending process manager
+(no command line, no environment) — and exits 1. A settlement write that was entered and whose outcome is unknown is reported as **uncertain**,
+neither confirmed open nor confirmed settled. Restart applies unchanged R41, which rechecks identity: a matching live survivor remains leased;
+only when the process is gone does R41 close the run and cancel the task it still owns, and then the operator retries it (no automatic retry).
+Logs and notices never promise unconditional cancellation. On an observation error, contradictory records, a lost restart authority or an
+unconfirmed exit, the same preservation, deduplicated logging before the bound and exit 1 apply. Coverage begins when startup hands its
+earlier-survivor inventory to the stop: if startup is parked (or ends at the bound) without supplying an inventory, the stop explicitly reports
+`inventory unavailable`, is unclean, exits 1 and never implies that all earlier survivors were identified.
+Remote runs, imported or backup pids and runs in protected custody are neither signalled nor settled. Startup (R41) is unchanged: R41 survivor
+judgement signals nothing (existing replay of separately authorized `process.stop` intents at startup is unchanged). Proved by the `shutdown::tests` of the lifecycle coordinator, the `survivor_cutoff_tests` native cutoff proofs in `crates/orch-engine/src/container/assembly.rs`, and the two `startup_keeps_*` cases of
+`crates/orch-engine/src/container/assembly/workspace_tests.rs`; the joined witness is
+`crates/orch-cli/tests/daemon_lifecycle.rs::crash_requires_explicit_start`, on hosted Linux CI.
 
 *Compatibility.*
 
