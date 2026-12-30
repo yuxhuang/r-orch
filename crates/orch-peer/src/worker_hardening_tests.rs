@@ -1632,3 +1632,52 @@ async fn sync_for_cancelled_failed_and_unreadable_mirrors_preserves_each_outcome
     ));
     assert!(!finished_frames.contains_key("k_unreadable"));
 }
+
+#[test]
+fn prefer_final_outcomes_never_promotes_an_outcome_past_the_frame_limit() {
+    let outcome = |len: usize| RemoteOutcome::Failed {
+        error: "x".repeat(len),
+        error_kind: None,
+    };
+    let unknown = SyncItem {
+        worker_task_id: Some("tsk_a".into()),
+        ..SyncItem::new("run_a", "unknown").with_reason("worker storage error: unreadable file")
+    };
+    let promoted = Frame::SyncState {
+        items: vec![SyncItem {
+            worker_task_id: Some("tsk_a".into()),
+            outcome: Some(outcome(0)),
+            ..SyncItem::new("run_a", "finished")
+        }],
+    };
+    let room = crate::codec::MAX_FRAME_BYTES
+        - serde_json::to_vec(&promoted)
+            .expect("encode promoted frame")
+            .len();
+
+    for (len, promotes) in [(room, true), (room + 1, false)] {
+        let finished = Frame::Finished {
+            exec_key: "run_a".into(),
+            outcome: outcome(len),
+        };
+        assert!(crate::codec::fits(&finished), "standalone frame fits");
+        let replies = prefer_final_outcomes(vec![
+            Frame::SyncState {
+                items: vec![unknown.clone()],
+            },
+            finished,
+        ]);
+        assert_eq!(replies.len(), 2);
+        // The sync marker stays even when it has nothing left to say.
+        let Frame::SyncState { items } = &replies[0] else {
+            panic!("expected SyncState");
+        };
+        assert_eq!(items.len(), usize::from(promotes));
+        assert!(items.iter().all(|item| item.state == "finished"));
+        assert!(replies.iter().all(crate::codec::fits));
+        assert!(matches!(
+            &replies[1],
+            Frame::Finished { outcome: kept, .. } if kept == &outcome(len)
+        ));
+    }
+}

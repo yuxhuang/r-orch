@@ -2484,7 +2484,14 @@ fn prefer_final_outcomes(replies: Vec<Frame>) -> Vec<Frame> {
                             item.outcome = Some(outcome.clone());
                             item.reason = None;
                             item.execution_observation = None;
-                            next_items.push(item);
+                            // The item is larger than the `finished` frame it
+                            // copies. Past the frame limit the codec would cut
+                            // the outcome, so that frame carries it alone.
+                            if crate::codec::fits(&Frame::SyncState {
+                                items: vec![item.clone()],
+                            }) {
+                                next_items.push(item);
+                            }
                         }
                         continue;
                     }

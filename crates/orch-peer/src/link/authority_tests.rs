@@ -712,7 +712,7 @@ async fn native_sync_response_preserves_terminal_identity_and_uncertainty_across
             .expect("install peer authority"),
     )
     .expect("install hub authority");
-    let _h_bound = hub
+    let mut h_bound = hub
         .rehydrate_original(binding.clone())
         .expect("rehydrate bound key");
     let mut h_cancel = hub
@@ -844,6 +844,7 @@ async fn native_sync_response_preserves_terminal_identity_and_uncertainty_across
         (true, false, false, true),
         (false, true, false, false),
         (false, false, true, false),
+        (true, true, false, false),
     ] {
         let observe_hub = hub.clone();
         let observe_transition = transition.clone();
@@ -899,6 +900,52 @@ async fn native_sync_response_preserves_terminal_identity_and_uncertainty_across
             .await
             .expect("observe_terminal deadline")
             .expect("observe_terminal join");
+        // Barrier: the whole Sync frame is handled once this Ping is answered.
+        write_frame(read.get_mut(), &Frame::Ping)
+            .await
+            .expect("write barrier ping");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_frame(&mut read).await.expect("read barrier reply") {
+                    Some(Frame::Pong) => break,
+                    Some(Frame::Ping) => {
+                        write_frame(read.get_mut(), &Frame::Pong)
+                            .await
+                            .expect("reply ping");
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("barrier deadline");
+        let mut seen = Vec::new();
+        while let Some(Some(event)) = h_bound.events.next().now_or_never() {
+            seen.push(event);
+        }
+        if expect_ok {
+            assert!(seen.is_empty(), "confirmed outcome drops unknown: {seen:?}");
+        } else {
+            assert!(
+                matches!(seen.last(), Some(RemoteRunEvent::Unknown)),
+                "a rejected identity keeps unknown: {seen:?}"
+            );
+        }
+        // The first rejection also carries the worker's diagnostic. Later
+        // ones repeat it, and a repeated phase is not reported twice.
+        if wrong_task_id && !reverse {
+            let phase = seen.iter().find_map(|event| match event {
+                RemoteRunEvent::Phase(update) => Some(update),
+                _ => None,
+            });
+            assert_eq!(
+                phase.map(|update| (update.phase, update.reason.as_deref())),
+                Some((
+                    orch_domain::RemotePhase::Unknown,
+                    Some("worker storage error: read failed")
+                ))
+            );
+        }
         if expect_ok {
             assert_eq!(
                 outcome

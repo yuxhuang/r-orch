@@ -1604,19 +1604,23 @@ async fn session(
     let _ = (&mut reader_task.0).await;
     result
 }
-/// Drop `unknown` items whose `exec_key` also carries a final outcome in the
-/// same `SyncState` frame, regardless of item order. Genuine uncertainty and
-/// unrelated execution keys remain intact.
-fn drop_superseded_unknowns(items: &mut Vec<crate::protocol::SyncItem>) {
+/// Set aside `unknown` items whose `exec_key` also carries a final outcome in
+/// the same `SyncState` frame, regardless of item order. Genuine uncertainty and
+/// unrelated execution keys remain intact. The caller puts an item back when
+/// the authority rejects every outcome offered for its key.
+fn take_superseded_unknowns(
+    items: &mut Vec<crate::protocol::SyncItem>,
+) -> Vec<crate::protocol::SyncItem> {
     let finished: BTreeSet<String> = items
         .iter()
         .filter(|item| item.state == "finished" && item.outcome.is_some())
         .map(|item| item.exec_key.clone())
         .collect();
-    if finished.is_empty() {
-        return;
-    }
-    items.retain(|item| !(item.state == "unknown" && finished.contains(&item.exec_key)));
+    let (superseded, rest) = std::mem::take(items)
+        .into_iter()
+        .partition(|item| item.state == "unknown" && finished.contains(&item.exec_key));
+    *items = rest;
+    superseded
 }
 
 /// Tracks the initial `Sync` response up to the post-`Sync` `Pong` fence.
@@ -1644,7 +1648,7 @@ impl SyncProgress {
     }
 
     fn defer_unknown(&mut self, mut item: crate::protocol::SyncItem) {
-        bound_item(&mut item);
+        bound_deferred(&mut item);
         match self.pending_unknowns.get_mut(&item.exec_key) {
             Some(existing) => {
                 if item.worker_task_id.is_some() {
@@ -1706,10 +1710,15 @@ async fn handle_frame(
         }
         Frame::SyncState { mut items } => {
             sync.synced = true;
-            drop_superseded_unknowns(&mut items);
+            let superseded = take_superseded_unknowns(&mut items);
             if !sync.fenced {
                 for item in &items {
-                    if item.state == "finished" && item.outcome.is_some() {
+                    // No challenge is out before the fence, so an observed
+                    // outcome cannot be confirmed here and settles nothing.
+                    if item.state == "finished"
+                        && item.outcome.is_some()
+                        && item.execution_observation.is_none()
+                    {
                         sync.record_final(hub, &config.alias, &item.exec_key);
                     }
                 }
@@ -1728,15 +1737,41 @@ async fn handle_frame(
                 }
                 items = immediate;
             }
-            items.retain_mut(|item| {
-                let confirmed_terminal = hub
-                    .authority
+            let admit = |item: &crate::protocol::SyncItem| {
+                hub.authority
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .admit_response(&config.alias, authority_generation, item);
+                    .admit_response(&config.alias, authority_generation, item)
+            };
+            let mut settled = BTreeSet::new();
+            let mut rejected = BTreeSet::new();
+            items.retain_mut(|item| {
+                let confirmed_terminal = admit(item);
+                if item.state == "finished" && item.outcome.is_some() {
+                    if confirmed_terminal || item.execution_observation.is_none() {
+                        settled.insert(item.exec_key.clone());
+                    } else {
+                        rejected.insert(item.exec_key.clone());
+                    }
+                }
                 bound_item(item);
                 !confirmed_terminal
             });
+            // A rejected identity leaves its key as uncertain as before.
+            for mut item in superseded {
+                if settled.contains(&item.exec_key) || !rejected.contains(&item.exec_key) {
+                    continue;
+                }
+                if !sync.fenced && hub.attempted(&config.alias, &item.exec_key) {
+                    if !sync.is_finalized(&item.exec_key) {
+                        sync.defer_unknown(item);
+                    }
+                    continue;
+                }
+                admit(&item);
+                bound_item(&mut item);
+                items.push(item);
+            }
             if let Some(q) = hub.queues().get(&config.alias) {
                 q.wake.notify_one();
             }
@@ -1917,6 +1952,22 @@ async fn handle_frame(
 fn bound_item(item: &mut crate::protocol::SyncItem) {
     item.reason = crate::protocol::text(item.reason.take(), MAX_REASON_BYTES);
     item.worker_task_id = crate::protocol::text(item.worker_task_id.take(), MAX_TASK_ID_BYTES);
+}
+
+/// What the fence needs of an `unknown` item, and nothing else a peer could
+/// make large while it waits. A malformed observation field is emptied, not
+/// removed: the authority must still see an observation that matches nothing.
+fn bound_deferred(item: &mut crate::protocol::SyncItem) {
+    bound_item(item);
+    item.outcome = None;
+    if let Some(observation) = &mut item.execution_observation {
+        if !crate::protocol::valid_session(&observation.session) {
+            observation.session = String::new();
+        }
+        if !crate::protocol::valid_nonce(&observation.nonce) {
+            observation.nonce = String::new();
+        }
+    }
 }
 
 /// Log a worker's explanation for a state. The phase carries the same reason
@@ -2200,7 +2251,7 @@ mod tests {
     use super::*;
     use crate::codec::write_frame;
     use crate::protocol::SyncItem;
-    use futures::StreamExt;
+    use futures::{FutureExt, StreamExt};
     use orch_core::test_support::FakeMessageStore;
     fn request() -> RemoteSubmit {
         RemoteSubmit {
@@ -3976,6 +4027,33 @@ mod tests {
         )
         .await
         .expect("write untracked finished");
+        // Barrier: the controller answers this Ping only after it has handled
+        // every frame above, and the fence has not been sent yet.
+        write_frame(read.get_mut(), &Frame::Ping)
+            .await
+            .expect("write pre-fence ping");
+        let mut acked = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_frame(&mut read).await.expect("read barrier reply") {
+                    Some(Frame::FinishedAck { exec_key }) => acked.push(exec_key),
+                    Some(Frame::Pong) => break,
+                    Some(Frame::Ping) => {
+                        write_frame(read.get_mut(), &Frame::Pong)
+                            .await
+                            .expect("reply ping");
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("barrier deadline");
+        assert!(
+            h_unknown.events.next().now_or_never().is_none(),
+            "an unmatched unknown must wait for the fence"
+        );
+        assert!(hub.active("w1").contains(&"run_unknown".to_owned()));
         write_frame(read.get_mut(), &Frame::Pong)
             .await
             .expect("write fence pong");
@@ -3983,7 +4061,6 @@ mod tests {
             .await
             .expect("write probe ping");
 
-        let mut acked = Vec::new();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 match read_frame(&mut read).await.expect("read probe reply") {
@@ -4048,6 +4125,88 @@ mod tests {
         let mut remaining = hub.active("w1");
         remaining.sort();
         assert_eq!(remaining, ["run_cancel", "run_fail"]);
+
+        // Past the fence the unknown stands: a later outcome for that key
+        // finds nothing tracked and is only acknowledged.
+        write_frame(
+            read.get_mut(),
+            &Frame::Finished {
+                exec_key: "run_unknown".into(),
+                outcome: RemoteOutcome::Cancelled {
+                    reason: "late".into(),
+                },
+            },
+        )
+        .await
+        .expect("write late finished");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_frame(&mut read).await.expect("read late ack") {
+                    Some(Frame::FinishedAck { exec_key }) if exec_key == "run_unknown" => break,
+                    Some(Frame::Ping) => {
+                        write_frame(read.get_mut(), &Frame::Pong)
+                            .await
+                            .expect("reply ping");
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("late ack deadline");
+    }
+
+    #[test]
+    fn deferred_unknowns_keep_a_bounded_projection() {
+        let wide = "x".repeat(crate::codec::MAX_FRAME_BYTES / 2);
+        let valid = crate::protocol::ExecutionObservation {
+            session: format!("worker-a:{}", "a".repeat(32)),
+            nonce: "n".repeat(32),
+        };
+        let item = |key: &str, observation| SyncItem {
+            outcome: Some(RemoteOutcome::Failed {
+                error: wide.clone(),
+                error_kind: None,
+            }),
+            worker_task_id: Some(wide.clone()),
+            execution_observation: Some(observation),
+            ..SyncItem::new(key, "unknown").with_reason(wide.clone())
+        };
+        let mut sync = SyncProgress::default();
+        sync.defer_unknown(item(
+            "run1",
+            crate::protocol::ExecutionObservation {
+                session: wide.clone(),
+                nonce: wide.clone(),
+            },
+        ));
+        sync.defer_unknown(item("run2", valid.clone()));
+
+        assert_eq!(sync.pending_unknowns.len(), 2);
+        for held in sync.pending_unknowns.values() {
+            assert!(held.outcome.is_none());
+            assert_eq!(
+                held.reason.as_ref().map(String::len),
+                Some(MAX_REASON_BYTES)
+            );
+            assert_eq!(
+                held.worker_task_id.as_ref().map(String::len),
+                Some(MAX_TASK_ID_BYTES)
+            );
+        }
+        // Malformed stays an observation, so the authority does not treat it
+        // as a plain unknown; a well-formed one is kept exactly.
+        assert_eq!(
+            sync.pending_unknowns["run1"].execution_observation,
+            Some(crate::protocol::ExecutionObservation {
+                session: String::new(),
+                nonce: String::new(),
+            })
+        );
+        assert_eq!(
+            sync.pending_unknowns["run2"].execution_observation,
+            Some(valid)
+        );
     }
 
     #[tokio::test]
