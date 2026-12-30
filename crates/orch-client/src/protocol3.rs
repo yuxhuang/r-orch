@@ -341,7 +341,7 @@ pub(super) enum ServerFrame3 {
     Ok(OkFrame3),
     Err(ErrFrame3),
     Part(PartFrame),
-    Event,
+    Event(Event),
 }
 
 /// Decode one protocol-3 server frame from a bounded line (without its LF).
@@ -408,8 +408,9 @@ pub(super) fn decode_server_frame(line: &[u8]) -> Option<ServerFrame3> {
             if !wire.ev.get().trim_ascii_start().starts_with('{') {
                 return None;
             }
-            let _: Event = serde_json::from_str(wire.ev.get()).ok()?;
-            Some(ServerFrame3::Event)
+            serde_json::from_str(wire.ev.get())
+                .ok()
+                .map(ServerFrame3::Event)
         }
         _ => None,
     }

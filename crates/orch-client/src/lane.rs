@@ -1,8 +1,8 @@
 //! The one place that decides which protocol a frontend speaks. **Frontends
 //! open a [`Connection`] and never choose between protocol 2 and 3 themselves.**
 //!
-//! **Inactive until the switch (plan T24).** No frontend calls this module, and
-//! [`ClientConfig::project`] selects no project by its pointer yet, so
+//! [`ClientConfig::project`] selects no project by its pointer until the switch
+//! (plan T24), so
 //! [`Connection::connect`] opens protocol 2 for every project.
 //!
 //! # The decision
@@ -20,7 +20,8 @@
 //!   argument types and returns the same [`Op::Output`] on both protocols.
 //!   [`Connection::call_json`] is its untyped form and [`Connection::status`]
 //!   replaces [`Client::status`].
-//! - Everything else (events, transfers, subscriptions, dispatch): borrow the
+//! - Dispatch switch and observed launches: use the selected lane.
+//! - Other protocol-2-only operations: borrow the
 //!   protocol-2 lane with [`Connection::v2`] or take it with
 //!   [`Connection::into_v2`]. On a SQLite project both refuse before any byte
 //!   is written. Do not branch on [`Connection::protocol`] to get around that.
@@ -29,6 +30,10 @@
 //! and no `expected_revision` is sent, so a change is applied as protocol 2
 //! applies it. An operation that protocol 3 does not carry yet is refused
 //! before any byte is written.
+//!
+//! A protocol-3 read that fails is `NotExecuted`, never of unknown outcome.
+//! When no reply could be had the error carries exit 7 and the session is
+//! spent ([`Connection::is_poisoned`]).
 //!
 //! The nine lists are read page by page to their end ([`paging`]) and answered
 //! whole or not at all. `agent.list` then reads `remote.status` once and adds the
@@ -47,8 +52,8 @@ use crate::protocol3::ordinary::{
 use crate::{Client, ClientConfig, ClientError, Project, Transport, protocol3};
 use orch_domain::{DomainError, PromptModeSource};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail};
-use orch_proto::handshake::{Caller, SessionMode};
-use orch_proto::ops::{Op, Request, args, results};
+use orch_proto::handshake::{Caller, SessionMode, Welcome};
+use orch_proto::ops::{Op, OpClass, Request, args, results};
 use orch_proto::v3::bootstrap::LaunchContext3;
 use orch_proto::v3::config_definition::DefinitionDocument3;
 use orch_proto::v3::daemon_status::{DaemonStatus3, Dispatch3};
@@ -84,21 +89,99 @@ pub struct Connection(Lane);
 
 enum Lane {
     V2(Box<Client>),
-    V3(Box<OrdinarySession>),
+    V3(Box<SqliteLane>),
+}
+
+struct SqliteLane {
+    ordinary: OrdinarySession,
+    config: Option<ClientConfig>,
+    dispatch: Option<dispatch::DispatchSession>,
+}
+
+impl SqliteLane {
+    async fn dispatch(&mut self) -> Result<&mut dispatch::DispatchSession, ClientError> {
+        if self.ordinary.is_poisoned() {
+            return Err(unknown(&self.ordinary));
+        }
+        if self.dispatch.is_none() {
+            let config = self
+                .config
+                .as_ref()
+                .ok_or_else(|| unavailable("dispatch"))?;
+            let session = dispatch::DispatchSession::connect(config).await?;
+            self.bind_dispatch(session)?;
+        }
+        Ok(self.dispatch.as_mut().expect("a bound dispatch session"))
+    }
+
+    fn bind_dispatch(&mut self, session: dispatch::DispatchSession) -> Result<(), ClientError> {
+        check_project_binding(
+            self.ordinary.project(),
+            session.project(),
+            session.welcome(),
+        )?;
+        check_session_binding(
+            session.welcome(),
+            self.ordinary.welcome(),
+            self.ordinary.project(),
+        )?;
+        self.dispatch = Some(session);
+        Ok(())
+    }
+}
+
+fn check_project_binding(
+    expected: &Project,
+    actual: &Project,
+    welcome: &Welcome,
+) -> Result<(), ClientError> {
+    if expected.id != actual.id
+        || expected.root != actual.root
+        || Protocol::of(expected) != Protocol::of(actual)
+    {
+        return Err(expected.wrong_project(&welcome.project_root).into());
+    }
+    Ok(())
+}
+
+fn check_session_binding(
+    actual: &Welcome,
+    expected: &Welcome,
+    project: &Project,
+) -> Result<(), ClientError> {
+    if actual.project_id != expected.project_id || actual.project_root != expected.project_root {
+        return Err(project.wrong_project(&actual.project_root).into());
+    }
+    if actual.instance != expected.instance
+        || actual.pid != expected.pid
+        || actual.protocol != expected.protocol
+    {
+        return Err(project.failure(NoDaemonDetail::ConnectionLost).into());
+    }
+    Ok(())
 }
 
 impl Connection {
     /// Discover the project and open its session. Both protocols retry only a
     /// busy daemon, within [`crate::BUSY_WAIT`].
     pub async fn connect(config: &ClientConfig) -> Result<Self, ClientError> {
-        Ok(Self(match Protocol::of(&config.project()?) {
+        let project = config.project()?;
+        let protocol = Protocol::of(&project);
+        let selected = Self(match protocol {
             Protocol::V2 => Lane::V2(Box::new(Client::connect(config).await?)),
-            Protocol::V3 => Lane::V3(Box::new(OrdinarySession::connect(config).await?)),
-        }))
+            Protocol::V3 => Lane::V3(Box::new(SqliteLane {
+                ordinary: OrdinarySession::connect(config).await?,
+                config: Some(config.clone()),
+                dispatch: None,
+            })),
+        });
+        check_project_binding(&project, selected.project(), selected.welcome())?;
+        Ok(selected)
     }
 
     /// Harness seam, as [`Client::from_stream`]: the same decision over a
-    /// stream the caller has authenticated.
+    /// stream the caller has authenticated. A protocol-3 dispatch session
+    /// requires a separately authenticated transport.
     pub async fn from_stream(
         project: Project,
         stream: impl Transport + 'static,
@@ -109,9 +192,11 @@ impl Connection {
             Protocol::V2 => Lane::V2(Box::new(
                 Client::from_stream(project, stream, caller, mode).await?,
             )),
-            Protocol::V3 => Lane::V3(Box::new(
-                OrdinarySession::from_stream(project, stream, caller, mode).await?,
-            )),
+            Protocol::V3 => Lane::V3(Box::new(SqliteLane {
+                ordinary: OrdinarySession::from_stream(project, stream, caller, mode).await?,
+                config: None,
+                dispatch: None,
+            })),
         }))
     }
 
@@ -126,7 +211,7 @@ impl Connection {
     pub fn project(&self) -> &Project {
         match &self.0 {
             Lane::V2(client) => client.project(),
-            Lane::V3(session) => session.project(),
+            Lane::V3(lane) => lane.ordinary.project(),
         }
     }
 
@@ -134,7 +219,8 @@ impl Connection {
     pub async fn request<A: Op>(&mut self, args: A) -> Result<A::Output, ClientError> {
         match &mut self.0 {
             Lane::V2(client) => client.request(args).await,
-            Lane::V3(session) => {
+            Lane::V3(lane) => {
+                let session = &mut lane.ordinary;
                 let (output, bad_projection): (Output, _) = match args.into_request() {
                     Request::AgentGet(args) if args.id.contains('@') => (
                         Box::new(qualified_agent_on_v3(session, args).await?),
@@ -148,6 +234,10 @@ impl Connection {
                             Some("the daemon's list has an unexpected type"),
                         )
                     }
+                    request if request.class() == OpClass::Read => (
+                        on_v3(session, request).await.map_err(failed_read)?,
+                        Some("the daemon's result has an unexpected type"),
+                    ),
                     request => (on_v3(session, request).await?, None),
                 };
                 match output.downcast::<A::Output>() {
@@ -176,6 +266,167 @@ impl Connection {
             // The protocol-3 session bounds this operation itself.
             Lane::V3(_) => self.request(args::DaemonStatusArgs {}).await,
         }
+    }
+
+    /// Whether the ordinary request lane can carry nothing more, so that a
+    /// long-lived frontend has to open a new session. Protocol 2 reports the
+    /// loss on the request that meets it and has nothing to ask here.
+    pub fn is_poisoned(&self) -> bool {
+        match &self.0 {
+            Lane::V2(_) => false,
+            Lane::V3(lane) => lane.ordinary.is_poisoned(),
+        }
+    }
+
+    /// The authenticated daemon identity for this lane.
+    pub fn welcome(&self) -> &Welcome {
+        match &self.0 {
+            Lane::V2(client) => &client.welcome,
+            Lane::V3(lane) => lane.ordinary.welcome(),
+        }
+    }
+
+    /// Require a fresh lane to belong to the same daemon lifetime as an existing one.
+    pub fn require_daemon(&self, expected: &Welcome) -> Result<(), ClientError> {
+        check_session_binding(self.welcome(), expected, self.project())
+    }
+
+    /// The last successful ordinary request on this lane.
+    pub fn last_commit_seq(&self) -> Option<u64> {
+        match &self.0 {
+            Lane::V2(client) => client.last_commit_seq(),
+            Lane::V3(lane) => lane.ordinary.last_commit_seq(),
+        }
+    }
+
+    /// Transfer for an existing protocol-2 caller, on its own request lane.
+    pub async fn upload(
+        &mut self,
+        purpose: args::TransferPurpose,
+        bytes: &[u8],
+    ) -> Result<args::TransferToken, ClientError> {
+        self.v2()?.upload(purpose, bytes).await
+    }
+
+    /// Dispatch switch on the selected project, with one submission.
+    pub async fn dispatch(
+        &mut self,
+        switch: args::DispatchSwitch,
+    ) -> Result<results::DispatchState, ClientError> {
+        match &mut self.0 {
+            Lane::V2(client) => client.dispatch(switch).await,
+            Lane::V3(lane) => {
+                lane.dispatch()
+                    .await?
+                    .dispatch_set(args::DispatchSetArgs { dispatch: switch })
+                    .await
+            }
+        }
+    }
+
+    /// Admit the dedicated SQLite dispatch session without submitting an operation.
+    /// Callers can stop waiting here and still know no request was written.
+    pub async fn admit_dispatch(&mut self) -> Result<(), ClientError> {
+        if let Lane::V3(lane) = &mut self.0 {
+            lane.dispatch().await?;
+        }
+        Ok(())
+    }
+
+    /// Observe a tick on the selected project.
+    pub async fn dispatch_tick(
+        &mut self,
+    ) -> Result<dispatch::SelectedCall<'_, results::TickResult>, ClientError> {
+        match &mut self.0 {
+            Lane::V2(client) => client
+                .start(args::DispatchTickArgs {})
+                .await
+                .map(dispatch::SelectedCall::File),
+            Lane::V3(lane) => lane
+                .dispatch()
+                .await?
+                .dispatch_tick(args::DispatchTickArgs {})
+                .await
+                .map(dispatch::SelectedCall::Sqlite),
+        }
+    }
+
+    /// Observe one task on the selected project.
+    pub async fn dispatch_run_task(
+        &mut self,
+        args: args::DispatchRunTaskArgs,
+    ) -> Result<dispatch::SelectedCall<'_, results::RunOutcome>, ClientError> {
+        match &mut self.0 {
+            Lane::V2(client) => client.start(args).await.map(dispatch::SelectedCall::File),
+            Lane::V3(lane) => lane
+                .dispatch()
+                .await?
+                .dispatch_run_task(args)
+                .await
+                .map(dispatch::SelectedCall::Sqlite),
+        }
+    }
+
+    /// Observe run-all on the selected project.
+    pub async fn dispatch_run_all(
+        &mut self,
+    ) -> Result<dispatch::SelectedCall<'_, results::RunOutcome>, ClientError> {
+        match &mut self.0 {
+            Lane::V2(client) => client
+                .start(args::DispatchRunAllArgs {})
+                .await
+                .map(dispatch::SelectedCall::File),
+            Lane::V3(lane) => lane
+                .dispatch()
+                .await?
+                .dispatch_run_all()
+                .await
+                .map(dispatch::SelectedCall::Sqlite),
+        }
+    }
+
+    /// Observe a batch until terminal on the selected project.
+    pub async fn dispatch_until_terminal(
+        &mut self,
+    ) -> Result<dispatch::SelectedCall<'_, results::BatchResult>, ClientError> {
+        match &mut self.0 {
+            Lane::V2(client) => client
+                .start(args::DispatchUntilTerminalArgs {})
+                .await
+                .map(dispatch::SelectedCall::File),
+            Lane::V3(lane) => lane
+                .dispatch()
+                .await?
+                .dispatch_until_terminal()
+                .await
+                .map(dispatch::SelectedCall::Sqlite),
+        }
+    }
+
+    /// Turn a freshly opened selected session into a dedicated observation.
+    pub async fn into_subscription(
+        self,
+        args: args::SubscribeArgs,
+    ) -> Result<crate::Subscription, ClientError> {
+        match self.0 {
+            Lane::V2(client) => client.into_subscription(args).await,
+            Lane::V3(lane) => lane.ordinary.into_subscription(args).await,
+        }
+    }
+
+    /// Wrap a protocol-2 client on its existing lane.
+    pub fn from_v2(client: Client) -> Self {
+        Self(Lane::V2(Box::new(client)))
+    }
+
+    /// Wrap a protocol-3 session on its existing lane, as
+    /// [`Connection::from_v2`]. It has no settings to open a dispatch session.
+    pub fn from_v3(session: OrdinarySession) -> Self {
+        Self(Lane::V3(Box::new(SqliteLane {
+            ordinary: session,
+            config: None,
+            dispatch: None,
+        })))
     }
 
     /// The protocol-2 lane, for what has no protocol-3 path yet.
@@ -221,6 +472,29 @@ fn read_error(error: ClientError, connection_failure: &str) -> ClientError {
             &message,
             Execution::NotExecuted,
         )),
+    }
+}
+
+/// A failed ordinary read ran nothing, whatever stopped its answer. A daemon
+/// refusal keeps its code, message and exit. A reply that could not be had
+/// keeps exit 7, by which a frontend knows that the session is gone.
+fn failed_read(error: ClientError) -> ClientError {
+    match error {
+        ClientError::Connection(_) => {
+            let mut body = ErrorBody::new(
+                ErrorCode::General,
+                "the daemon connection failed or its reply could not be read",
+                Execution::NotExecuted,
+            );
+            body.exit_code = 7;
+            ClientError::Remote(body)
+        }
+        ClientError::Remote(mut body) => {
+            body.execution = Execution::NotExecuted;
+            ClientError::Remote(body)
+        }
+        // Refused before it was written.
+        other => other,
     }
 }
 

@@ -2799,3 +2799,124 @@ async fn observation_rejects_malformed_truncated_and_oversized_lines() {
         peer.await.expect("peer finished");
     }
 }
+
+/// Blocks only the cancellation flush, after allowing the complete cancel
+/// frame to reach the peer. Give its write a separate, shorter stall.
+struct StalledCancelFlush {
+    stream: DuplexStream,
+    release_write: Option<Pin<Box<tokio::time::Sleep>>>,
+    flush_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for StalledCancelFlush {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(Pin::new(&mut self.stream), cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for StalledCancelFlush {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if bytes
+            .windows(b"request.cancel".len())
+            .any(|part| part == b"request.cancel")
+        {
+            let delay = self
+                .release_write
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(Duration::from_secs(11))));
+            if delay.as_mut().poll(cx).is_pending() {
+                return std::task::Poll::Pending;
+            }
+        }
+        tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.stream), cx, bytes)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.release_write.is_some() {
+            self.flush_started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return std::task::Poll::Pending;
+        }
+        tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.stream), cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_bounds_a_stalled_flush_from_the_original_signal() {
+    use std::sync::atomic::Ordering;
+    let (_dir, project) = fixture_project();
+    let (client, peer) = tokio::io::duplex(4096);
+    let flush_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let saw_cancel_flush = flush_started.clone();
+    let peer = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = FrameReader::new(BufReader::new(read));
+        let hello = read
+            .read(MAX_HANDSHAKE_BYTES)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        write_frame(
+            &mut write,
+            &HandshakeReply::welcome(welcome_v3(&hello)),
+            MAX_HANDSHAKE_BYTES,
+        )
+        .await
+        .expect("write welcome");
+        let original = recv_v3(&mut read).await;
+        let cancel = read_cancel(&mut read, original.id).await;
+        assert!(
+            saw_cancel_flush.load(Ordering::SeqCst),
+            "complete cancel reached the peer while flush was pending"
+        );
+        send(&mut write, &ok_applied(cancel, &Value::Null, 43)).await;
+        send(&mut write, &ok_applied(original.id, &Value::Null, 44)).await;
+        assert!(
+            read.read_line(MAX_FRAME_BYTES)
+                .await
+                .expect("await EOF")
+                .is_none()
+        );
+    });
+    let transport = StalledCancelFlush {
+        stream: client,
+        release_write: None,
+        flush_started,
+    };
+    let mut client =
+        Session::from_stream(project, transport, fixture_caller(), SessionMode::Normal)
+            .await
+            .expect("session opens");
+    let mut call = client
+        .begin(Request::DispatchTick(args::DispatchTickArgs {}).into())
+        .await
+        .expect("original write and flush completed");
+    let start = Instant::now();
+    let result = call.observe(std::future::ready(()), |_| {}).await;
+    assert_eq!(start.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+    assert!(
+        matches!(result, Err(CancelError::Client { original: OriginalOutcome::Ok(ok), .. })
+        if ok.commit_seq == 44)
+    );
+    drop(call);
+    assert_lane_poisoned(&mut client).await;
+    drop(client);
+    peer.await.expect("no resend");
+}

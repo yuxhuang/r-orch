@@ -26,7 +26,11 @@
 //!    behind the user's back and nothing is started.
 //! 4. **Bounded waits.** Every request carries a deadline, so a daemon that
 //!    stops answering cannot freeze the draw thread; an expired deadline is a
-//!    lost session with an unknown outcome, never a silent success.
+//!    lost session with an unknown outcome, never a silent success. A read on
+//!    a SQLite project is the exception: it ran nothing. If it spent the draw
+//!    session, that session is discarded and a new one opened to the same
+//!    daemon; the read is not sent again, and only a daemon that cannot be
+//!    reached again ends the dashboard.
 //! 5. **Push, then read.** One observation session (every store plus the
 //!    bus) is subscribed *before* the first read, so nothing committed in
 //!    between is missed (brief D3). Its pump only fills memory: store
@@ -47,8 +51,13 @@ use crate::clipboard::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use orch_client::lane::{
+    Connection, Protocol,
+    dispatch::{DispatchCall, SelectedCall},
+};
+use orch_client::protocol3::call::{CancelError, OriginalOutcome};
 use orch_client::{
-    Client, ClientError, NoDaemon, Progress, Subscription, SubscriptionError, SubscriptionEvent,
+    ClientError, NoDaemon, Progress, Subscription, SubscriptionError, SubscriptionEvent,
 };
 use orch_domain::{
     Agent, CreateGoalInput, CreateTeamInput, Goal, GoalStatus, NotificationPreferences,
@@ -57,9 +66,10 @@ use orch_domain::{
 use orch_proto::bounded::{BoundedString, BoundedVec, Id};
 use orch_proto::error::NoDaemonDetail;
 use orch_proto::frame::Store;
-use orch_proto::ops::Op;
+use orch_proto::handshake::Welcome;
 use orch_proto::ops::args::{self, DispatchSwitch, FieldPatch, ImageFormat, TransferPurpose};
 use orch_proto::ops::results;
+use orch_proto::ops::{Op, OpClass};
 use orch_proto::path::WirePath;
 use orch_tui::backend::{
     AgentFields, AgentOpts, BackendResult, ClipboardPaste, CopyOutcome, CopyResult, CopyTarget,
@@ -192,12 +202,18 @@ impl ObservationQueue {
 }
 
 /// The session-loss latch shared by the backend, its background sessions and
-/// `tui::command`: the first failure wins, raises `stop`, and is what the
-/// no-daemon screen shows.
+/// `tui::command`: the first failure raises `stop` and is what the no-daemon
+/// screen shows. An unconfirmed launch can still settle while the UI exits.
 #[derive(Debug)]
 pub struct SessionLoss {
     stop: Arc<AtomicBool>,
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<SessionFailure>>,
+}
+
+#[derive(Debug)]
+enum SessionFailure {
+    Other(String),
+    LaunchUnconfirmed(String),
 }
 
 impl SessionLoss {
@@ -210,15 +226,32 @@ impl SessionLoss {
 
     /// Record a session failure (rendered, frozen text) and stop the draw loop.
     pub fn record(&self, rendered: String) {
+        self.set_failure(SessionFailure::Other(rendered), false);
+    }
+
+    fn record_unconfirmed_launch(&self, rendered: String) {
+        self.set_failure(SessionFailure::LaunchUnconfirmed(rendered), false);
+    }
+
+    fn record_late_launch(&self, rendered: String) {
+        if !self.set_failure(SessionFailure::Other(rendered.clone()), true) {
+            eprintln!("  {rendered}");
+        }
+    }
+
+    fn set_failure(&self, next: SessionFailure, resolves_launch: bool) -> bool {
         let mut failure = self
             .failure
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if failure.is_none() {
-            *failure = Some(rendered);
+        let recorded = failure.is_none()
+            || (resolves_launch && matches!(*failure, Some(SessionFailure::LaunchUnconfirmed(_))));
+        if recorded {
+            *failure = Some(next);
         }
         drop(failure);
         self.stop.store(true, Ordering::SeqCst);
+        recorded
     }
 
     /// The recorded failure, if the session was lost.
@@ -226,7 +259,12 @@ impl SessionLoss {
         self.failure
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .as_ref()
+            .map(|failure| match failure {
+                SessionFailure::Other(text) | SessionFailure::LaunchUnconfirmed(text) => {
+                    text.clone()
+                }
+            })
     }
 }
 
@@ -239,7 +277,8 @@ pub struct DaemonBackend {
     connector: Connector,
     /// The request lane the draw thread drives. Background work never uses
     /// it: each job opens its own session, so a slow probe cannot hold a frame.
-    client: Client,
+    client: Option<Connection>,
+    welcome: Welcome,
     handle: Handle,
     /// The caller's working directory: relative attachment paths are made
     /// absolute against it before they travel (spec R34).
@@ -258,9 +297,11 @@ pub struct DaemonBackend {
     /// `update_agent` wrote, handed out once by `take_agent_diagnostics`.
     authored_diagnostics: Vec<String>,
     loss: Arc<SessionLoss>,
-    /// The observation pump and any observed launches; aborted on drop so
-    /// no session outlives the dashboard.
+    /// The observation pump and background work.
     tasks: Vec<JoinHandle<()>>,
+    /// Dropping the sender lets protocol 3 observers cancel and drain on exit.
+    closing: tokio::sync::watch::Sender<bool>,
+    launches: Vec<JoinHandle<()>>,
 }
 
 /// The lifecycle of one asynchronous project prompt-mode write.
@@ -286,6 +327,18 @@ impl Drop for DaemonBackend {
         for task in &self.tasks {
             task.abort();
         }
+        if !self.launches.is_empty() {
+            // This backend is driven and dropped on the blocking draw thread.
+            // Finish the observers before that thread returns to the frontend.
+            self.closing.send_replace(true);
+            self.handle.block_on(async {
+                for task in self.launches.drain(..) {
+                    if let Err(error) = task.await {
+                        eprintln!("  Launch observation ended: {error}");
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -308,8 +361,7 @@ impl DaemonBackend {
         cwd: PathBuf,
         stop: Arc<AtomicBool>,
     ) -> Result<DaemonBackend, ClientError> {
-        let subscription = subscribe(&connector).await?;
-        let instance = subscription.instance().clone();
+        let (subscription, welcome) = subscribe(&connector, None).await?;
         let loss = SessionLoss::new(stop);
         let queue = Arc::new(EventQueue::default());
         let observations = Arc::new(ObservationQueue::default());
@@ -321,6 +373,7 @@ impl DaemonBackend {
         let (ready, launched) = tokio::sync::oneshot::channel();
         let pump = AbortOnDrop(Some(handle.spawn(pump_observations(
             subscription,
+            welcome.clone(),
             connector.clone(),
             Arc::clone(&queue),
             Arc::clone(&observations),
@@ -328,16 +381,10 @@ impl DaemonBackend {
             launched,
         ))));
 
-        let mut client = connector.connect().await?;
-        if client.welcome.instance != instance {
-            // The daemon restarted between the two connects: this launch
-            // would mix two lifetimes. Report it like any lost session.
-            return Err(lost(connector.project_root()));
-        }
-        let boot = within_owned(REQUEST_TIMEOUT, &mut client, |c| {
-            c.ui_bootstrap(args::UiBootstrapArgs {})
-        })
-        .await?;
+        let mut client = connector.connect_selected().await?;
+        // A daemon restart between these connects would mix two lifetimes.
+        client.require_daemon(&welcome)?;
+        let boot = within_owned(REQUEST_TIMEOUT, &mut client, args::UiBootstrapArgs {}).await?;
         let pump = pump.release();
         let _ = ready.send(());
 
@@ -361,7 +408,8 @@ impl DaemonBackend {
 
         let backend = DaemonBackend {
             connector,
-            client,
+            client: Some(client),
+            welcome,
             handle,
             cwd,
             context,
@@ -376,6 +424,8 @@ impl DaemonBackend {
             authored_diagnostics: Vec::new(),
             loss,
             tasks: vec![pump],
+            closing: tokio::sync::watch::channel(false).0,
+            launches: Vec::new(),
         };
         // History is loaded eagerly because the activity view wants it on
         // the first frame; the model catalogue waits for the first poll.
@@ -398,7 +448,7 @@ impl DaemonBackend {
     /// Turn a client error into the dashboard's message, recording a session
     /// failure on the way.
     fn fail(&self, error: ClientError) -> String {
-        let error = normalize(error, &self.client.project().root);
+        let error = normalize(error, self.connector.project_root());
         if session_lost(&error) {
             self.loss.record(self.render(&error));
             return "the orch daemon is no longer reachable".to_owned();
@@ -418,16 +468,47 @@ impl DaemonBackend {
             return Err("the orch daemon is no longer reachable".to_owned());
         }
         let handle = self.handle.clone();
-        let client = &mut self.client;
-        let root = client.project().root.clone();
-        let outcome =
-            handle.block_on(async { tokio::time::timeout(limit, client.request(args)).await });
-        match outcome {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(self.fail(error)),
-            // The request may have reached the daemon: its outcome is
-            // unknown and the lane is poisoned.
-            Err(_) => Err(self.fail(unknown_outcome(&root))),
+        let client = self.draw_session()?;
+        let reply = handle.block_on(within_owned(limit, client, args));
+        reply.map_err(|error| {
+            // Only a read leaves the latch to the replacement: a change
+            // that spent the session has an unknown outcome to report.
+            if A::CLASS == OpClass::Read
+                && self.client.as_ref().is_some_and(Connection::is_poisoned)
+            {
+                self.replace_session(error)
+            } else {
+                self.fail(error)
+            }
+        })
+    }
+
+    fn draw_session(&mut self) -> BackendResult<&mut Connection> {
+        self.client
+            .as_mut()
+            .ok_or_else(|| "the orch daemon is no longer reachable".to_owned())
+    }
+
+    /// Discard the draw session a failed read spent and open another on the
+    /// same daemon. Returns the read's message, or the lost-session one.
+    fn replace_session(&mut self, read: ClientError) -> String {
+        // Return the poisoned connection's admission slot before opening
+        // another. The dashboard may already be at the daemon's session cap.
+        drop(self.client.take());
+        let opened = self.handle.block_on(async {
+            let client = self.connector.connect_selected().await?;
+            client.require_daemon(&self.welcome)?;
+            Ok::<_, ClientError>(client)
+        });
+        match opened {
+            Ok(client) => {
+                self.client = Some(client);
+                read.to_string()
+            }
+            Err(error) => {
+                record_loss(&self.loss, &self.connector, error);
+                "the orch daemon is no longer reachable".to_owned()
+            }
         }
     }
 
@@ -462,14 +543,12 @@ impl DaemonBackend {
     /// finished runs, then the next seven), delivered in order.
     fn spawn_history_load(&mut self) {
         let connector = self.connector.clone();
+        let expected = self.welcome.clone();
         let history = Arc::clone(&self.history);
         let loss = Arc::clone(&self.loss);
         let task = self.handle.spawn(async move {
-            let result = background(&connector, |mut client| async move {
-                within_owned(REQUEST_TIMEOUT, &mut client, |c| {
-                    c.run_history(args::RunHistoryArgs {})
-                })
-                .await
+            let result = background(&connector, &expected, |mut client| async move {
+                within_owned(REQUEST_TIMEOUT, &mut client, args::RunHistoryArgs {}).await
             })
             .await;
             match result {
@@ -492,12 +571,15 @@ impl DaemonBackend {
     /// Ask the daemon's bounded catalogue worker for every adapter's models.
     fn spawn_catalog_load(&mut self) {
         let connector = self.connector.clone();
+        let expected = self.welcome.clone();
         let catalog = Arc::clone(&self.catalog);
         let task = self.handle.spawn(async move {
-            let result = background(&connector, |mut client| async move {
-                within_owned(CONTROL_TIMEOUT, &mut client, |c| {
-                    c.models_catalog(args::ModelsCatalogArgs { adapters: None })
-                })
+            let result = background(&connector, &expected, |mut client| async move {
+                within_owned(
+                    CONTROL_TIMEOUT,
+                    &mut client,
+                    args::ModelsCatalogArgs { adapters: None },
+                )
                 .await
             })
             .await;
@@ -544,44 +626,60 @@ impl DaemonBackend {
         let (confirm, confirmed) = tokio::sync::oneshot::channel();
         let connector = self.connector.clone();
         let loss = Arc::clone(&self.loss);
+        let expected = self.welcome.clone();
+        let sqlite = self
+            .client
+            .as_ref()
+            .is_some_and(|client| client.protocol() == Protocol::V3);
+        let mut closing = self.closing.subscribe();
         let task = self.handle.spawn(async move {
             let mut confirm = Some(confirm);
-            let result = observe_launch(&connector, request, &mut confirm).await;
-            match (confirm, result) {
-                // Not confirmed yet: the caller reports it.
-                (Some(confirm), Err(error)) => {
+            let result = observe_launch(
+                &connector,
+                &expected,
+                request,
+                &mut confirm,
+                &mut closing,
+                &loss,
+            )
+            .await;
+            if let Err(error) = result {
+                if let Some(confirm) = confirm {
                     let _ = confirm.send(Err(error));
-                }
-                // Confirmed, then the session went away under the observer.
-                (None, Err(error)) if session_lost(&error) => {
+                } else if session_lost(&error) {
                     record_loss(&loss, &connector, error);
                 }
-                _ => {}
             }
         });
-        self.tasks.push(task);
+        if sqlite {
+            self.launches.retain(|task| !task.is_finished());
+            self.launches.push(task);
+        } else {
+            self.tasks.push(task);
+        }
         let handle = self.handle.clone();
         let root = self.connector.project_root().to_path_buf();
-        match handle
-            .block_on(async { tokio::time::timeout(LAUNCH_CONFIRM_TIMEOUT, confirmed).await })
-        {
-            Ok(Ok(Ok(()))) => Ok(()),
-            Ok(Ok(Err(error))) => Err(self.fail(error)),
-            // The observer ended without a word: treat as unknown.
-            Ok(Err(_)) => Err(self.fail(unknown_outcome(&root))),
-            // Still preparing: the launch was accepted and is in progress;
-            // its events arrive through the feed like any other run's.
-            Err(_) => Ok(()),
+        match handle.block_on(wait_launch_confirmation(confirmed)) {
+            LaunchConfirmation::Received(Ok(())) => Ok(()),
+            LaunchConfirmation::Received(Err(error)) => Err(self.fail(error)),
+            LaunchConfirmation::Closed | LaunchConfirmation::TimedOut if sqlite => {
+                self.loss
+                    .record_unconfirmed_launch(self.render(&unknown_outcome(&root)));
+                Err("the orch daemon is no longer reachable".to_owned())
+            }
+            LaunchConfirmation::Closed => Err(self.fail(unknown_outcome(&root))),
+            // Protocol 2 keeps displaying preparations via the event feed.
+            LaunchConfirmation::TimedOut => Ok(()),
         }
     }
 
     fn set_dispatch(&mut self, switch: DispatchSwitch) -> BackendResult<()> {
         let handle = self.handle.clone();
-        let client = &mut self.client;
-        let root = client.project().root.clone();
         if self.loss.failure().is_some() {
             return Err("the orch daemon is no longer reachable".to_owned());
         }
+        let client = self.draw_session()?;
+        let root = client.project().root.clone();
         let outcome = handle.block_on(async {
             tokio::time::timeout(CONTROL_TIMEOUT, client.dispatch(switch)).await
         });
@@ -607,6 +705,30 @@ impl DaemonBackend {
     }
 }
 
+enum LaunchConfirmation {
+    Received(Result<(), ClientError>),
+    Closed,
+    TimedOut,
+}
+
+async fn wait_launch_confirmation(
+    mut confirmed: tokio::sync::oneshot::Receiver<Result<(), ClientError>>,
+) -> LaunchConfirmation {
+    match tokio::time::timeout(LAUNCH_CONFIRM_TIMEOUT, &mut confirmed).await {
+        Ok(Ok(result)) => LaunchConfirmation::Received(result),
+        Ok(Err(_)) => LaunchConfirmation::Closed,
+        Err(_) => {
+            // A send can win between the last poll and the deadline firing.
+            // Close first so every other send returns the answer to the observer.
+            confirmed.close();
+            match confirmed.try_recv() {
+                Ok(result) => LaunchConfirmation::Received(result),
+                Err(_) => LaunchConfirmation::TimedOut,
+            }
+        }
+    }
+}
+
 /// Which observed launch to start.
 #[derive(Debug, Clone)]
 enum LaunchRequest {
@@ -618,23 +740,138 @@ enum LaunchRequest {
 /// `confirm`, then drain the rest.
 async fn observe_launch(
     connector: &Connector,
+    expected: &Welcome,
     request: LaunchRequest,
     confirm: &mut Option<tokio::sync::oneshot::Sender<Result<(), ClientError>>>,
+    closing: &mut tokio::sync::watch::Receiver<bool>,
+    loss: &SessionLoss,
 ) -> Result<(), ClientError> {
-    let mut client = connector.connect().await?;
+    let admission = async {
+        let mut client = connector.connect_selected().await?;
+        client.require_daemon(expected)?;
+        client.admit_dispatch().await?;
+        Ok::<_, ClientError>(client)
+    };
+    let mut client = if expected.protocol == orch_proto::v3::PROTOCOL {
+        let sender = confirm.as_mut().expect("admission precedes confirmation");
+        let admitted = tokio::select! {
+            biased;
+            _ = closing.wait_for(|closed| *closed) => return Ok(()),
+            () = sender.closed() => return Ok(()),
+            result = admission => result?,
+        };
+        if sender.is_closed() || *closing.borrow() {
+            return Ok(());
+        }
+        admitted
+    } else {
+        let client = admission.await?;
+        if *closing.borrow() {
+            return Ok(());
+        }
+        client
+    };
     let call = match request {
         LaunchRequest::Task(task_id) => {
-            drain_launch(
-                client.start(args::DispatchRunTaskArgs { task_id }).await?,
-                confirm,
-            )
-            .await
+            client
+                .dispatch_run_task(args::DispatchRunTaskArgs { task_id })
+                .await?
         }
-        LaunchRequest::All => {
-            drain_launch(client.start(args::DispatchRunAllArgs {}).await?, confirm).await
-        }
+        LaunchRequest::All => client.dispatch_run_all().await?,
     };
-    call.map(|_| ())
+    match call {
+        SelectedCall::File(call) => drain_launch(call, confirm).await.map(|_| ()),
+        SelectedCall::Sqlite(call) => {
+            drain_sqlite_launch(call, connector, confirm, closing, loss).await
+        }
+    }
+}
+
+async fn drain_sqlite_launch(
+    mut call: DispatchCall<'_, results::RunOutcome>,
+    connector: &Connector,
+    confirm: &mut Option<tokio::sync::oneshot::Sender<Result<(), ClientError>>>,
+    closing: &mut tokio::sync::watch::Receiver<bool>,
+    loss: &SessionLoss,
+) -> Result<(), ClientError> {
+    let mut abandoned = false;
+    let result = call
+        .observe(
+            async {
+                let _ = closing.wait_for(|closed| *closed).await;
+            },
+            |_| abandoned |= confirm_launch(confirm),
+        )
+        .await;
+    match result {
+        Ok(outcome) => {
+            abandoned |= confirm_launch(confirm);
+            if abandoned || *closing.borrow() {
+                let report = crate::commands::rpc::original_report(&OriginalOutcome::Ok(&outcome));
+                if abandoned {
+                    loss.record_late_launch(report);
+                } else {
+                    eprintln!("  {report}");
+                }
+            }
+            Ok(())
+        }
+        Err(failure) => {
+            let original_refusal = match &failure {
+                CancelError::OriginalRemote(body) => Some(crate::commands::rpc::original_report::<
+                    results::RunOutcome,
+                >(
+                    &OriginalOutcome::Remote(body.clone())
+                )),
+                _ => None,
+            };
+            let known = match &failure {
+                CancelError::OriginalRemote(_) => true,
+                CancelError::Client { original, .. }
+                | CancelError::CancelRefused { original, .. } => !original.is_unknown(),
+            };
+            let (error, report) =
+                crate::commands::rpc::observation_failure(connector.project_root(), failure);
+            // An original refusal can be the first confirmation. Check the
+            // send itself, which also covers a receiver closing concurrently.
+            let error = if let Some(sender) = confirm.take() {
+                match sender.send(Err(error)) {
+                    Ok(()) => return Ok(()),
+                    Err(Err(error)) => {
+                        abandoned = true;
+                        error
+                    }
+                    Err(Ok(())) => unreachable!("sent a refusal"),
+                }
+            } else {
+                error
+            };
+            if abandoned && known {
+                loss.record_late_launch(report.or(original_refusal).expect("known original"));
+                return Ok(());
+            }
+            if let Some(original) = report {
+                let failure = format!("{original}\n{}", error.render(connector.agent_context()));
+                // An exiting dashboard has already left the draw loop.
+                if *closing.borrow() || loss.stop.load(Ordering::SeqCst) {
+                    eprintln!("  {failure}");
+                }
+                loss.record(failure);
+            } else if *closing.borrow() {
+                eprintln!("{}", error.render(connector.agent_context()));
+            }
+            Err(error)
+        }
+    }
+}
+
+// A failed send means the observer still owes the dashboard its terminal result.
+fn confirm_launch(
+    confirm: &mut Option<tokio::sync::oneshot::Sender<Result<(), ClientError>>>,
+) -> bool {
+    confirm
+        .take()
+        .is_some_and(|sender| sender.send(Ok(())).is_err())
 }
 
 async fn drain_launch(
@@ -644,14 +881,10 @@ async fn drain_launch(
     loop {
         match call.next().await? {
             Progress::Event(_) => {
-                if let Some(confirm) = confirm.take() {
-                    let _ = confirm.send(Ok(()));
-                }
+                confirm_launch(confirm);
             }
             Progress::Done(outcome) => {
-                if let Some(confirm) = confirm.take() {
-                    let _ = confirm.send(Ok(()));
-                }
+                confirm_launch(confirm);
                 return Ok(outcome);
             }
         }
@@ -676,17 +909,25 @@ const OBSERVED: [Store; 10] = [
 
 /// Open a fresh session and turn it into the dashboard's observation: every
 /// store, unfiltered, with the bus.
-async fn subscribe(connector: &Connector) -> Result<Subscription, ClientError> {
-    let client = connector.connect().await?;
+async fn subscribe(
+    connector: &Connector,
+    expected: Option<&Welcome>,
+) -> Result<(Subscription, Welcome), ClientError> {
+    let client = connector.connect_selected().await?;
+    if let Some(expected) = expected {
+        client.require_daemon(expected)?;
+    }
+    let welcome = client.welcome().clone();
     let stores = BoundedVec::new(OBSERVED.to_vec())
         .map_err(|_| ClientError::InvalidArguments("too many observed stores".into()))?;
-    client
+    let subscription = client
         .into_subscription(args::SubscribeArgs {
             stores,
             filter: None,
             bus: true,
         })
-        .await
+        .await?;
+    Ok((subscription, welcome))
 }
 
 fn observed_store(store: Store) -> ObservedStore {
@@ -712,6 +953,7 @@ fn observed_store(store: Store) -> ObservedStore {
 /// that reaches a different daemon instance — is a lost session.
 async fn pump_observations(
     mut subscription: Subscription,
+    welcome: Welcome,
     connector: Connector,
     events: Arc<EventQueue>,
     observations: Arc<ObservationQueue>,
@@ -719,7 +961,6 @@ async fn pump_observations(
     launched: tokio::sync::oneshot::Receiver<()>,
 ) {
     let root = connector.project_root().to_path_buf();
-    let instance = subscription.instance().clone();
     let error = loop {
         match subscription.next().await {
             Ok(SubscriptionEvent::Change {
@@ -735,11 +976,8 @@ async fn pump_observations(
             Ok(SubscriptionEvent::Bus { event, .. }) => events.push(*event),
             Ok(SubscriptionEvent::ResyncRequired { reason }) => {
                 tracing::debug!(?reason, "TUI observation resync; subscribing again");
-                subscription = match subscribe(&connector).await {
-                    Ok(next) if *next.instance() == instance => next,
-                    // A new daemon lifetime: the request lane and every
-                    // cached view belong to the old one (brief D7).
-                    Ok(_) => break lost(&root),
+                subscription = match subscribe(&connector, Some(&welcome)).await {
+                    Ok((next, _)) => next,
                     Err(error) => break normalize(error, &root),
                 };
                 observations.resynced();
@@ -792,30 +1030,42 @@ impl Drop for AbortOnDrop {
 }
 
 /// Open a background session and run `job` on it.
-async fn background<T, F, Fut>(connector: &Connector, job: F) -> Result<T, ClientError>
-where
-    F: FnOnce(Client) -> Fut,
-    Fut: std::future::Future<Output = Result<T, ClientError>>,
-{
-    let client = connector.connect().await?;
-    job(client).await
-}
-
-/// `job` on `client` with `limit`; an expired deadline is an unknown outcome
-/// (the request may have reached the daemon).
-async fn within_owned<'c, T, F, Fut>(
-    limit: Duration,
-    client: &'c mut Client,
+async fn background<T, F, Fut>(
+    connector: &Connector,
+    expected: &Welcome,
     job: F,
 ) -> Result<T, ClientError>
 where
-    F: FnOnce(&'c mut Client) -> Fut,
-    Fut: std::future::Future<Output = Result<T, ClientError>> + 'c,
+    F: FnOnce(Connection) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ClientError>>,
 {
+    let client = connector.connect_selected().await?;
+    client.require_daemon(expected)?;
+    job(client).await
+}
+
+/// An ordinary request with the dashboard deadline. Unconfirmed protocol-3
+/// reads have no execution side effects.
+async fn within_owned<A: Op>(
+    limit: Duration,
+    client: &mut Connection,
+    args: A,
+) -> Result<A::Output, ClientError> {
     let root = client.project().root.clone();
-    tokio::time::timeout(limit, job(client))
-        .await
-        .unwrap_or_else(|_| Err(unknown_outcome(&root)))
+    let read = client.protocol() == Protocol::V3 && A::CLASS == OpClass::Read;
+    match tokio::time::timeout(limit, client.request(args)).await {
+        Ok(result) => result,
+        Err(_) if read => Err(read_timeout()),
+        Err(_) => Err(unknown_outcome(&root)),
+    }
+}
+
+fn read_timeout() -> ClientError {
+    ClientError::Remote(orch_proto::error::ErrorBody::new(
+        orch_proto::error::ErrorCode::General,
+        "the daemon read timed out",
+        orch_proto::error::Execution::NotExecuted,
+    ))
 }
 
 fn unknown_outcome(root: &Path) -> ClientError {
@@ -929,7 +1179,7 @@ impl TuiBackend for DaemonBackend {
     /// The request lane's last terminal `commit_seq`: what the read just
     /// made observed (the daemon holds the operation boundary across it).
     fn last_read_seq(&self) -> Option<u64> {
-        self.client.last_commit_seq()
+        self.client.as_ref().and_then(Connection::last_commit_seq)
     }
 
     /// `daemon.status`: the switch lives in daemon memory, not a store.
@@ -1417,23 +1667,29 @@ impl TuiBackend for DaemonBackend {
             *write = PromptModeWrite::Writing;
         }
         let connector = self.connector.clone();
+        let expected = self.welcome.clone();
         let slot = Arc::clone(&self.prompt_mode);
         let loss = Arc::clone(&self.loss);
         let task = self.handle.spawn(async move {
-            let result = background(&connector, |mut client| async move {
-                within_owned(REQUEST_TIMEOUT, &mut client, |c| async move {
-                    match target {
-                        Some(mode) => {
-                            c.config_prompt_mode_set(args::ConfigPromptModeSetArgs { mode })
-                                .await
-                        }
-                        None => {
-                            c.config_prompt_mode_toggle(args::ConfigPromptModeToggleArgs {})
-                                .await
-                        }
+            let result = background(&connector, &expected, |mut client| async move {
+                match target {
+                    Some(mode) => {
+                        within_owned(
+                            REQUEST_TIMEOUT,
+                            &mut client,
+                            args::ConfigPromptModeSetArgs { mode },
+                        )
+                        .await
                     }
-                })
-                .await
+                    None => {
+                        within_owned(
+                            REQUEST_TIMEOUT,
+                            &mut client,
+                            args::ConfigPromptModeToggleArgs {},
+                        )
+                        .await
+                    }
+                }
             })
             .await;
             let result = result.map_err(|error| {
@@ -1572,13 +1828,13 @@ impl DaemonBackend {
             return Err("the orch daemon is no longer reachable".to_owned());
         }
         let handle = self.handle.clone();
-        let client = &mut self.client;
+        let client = self.draw_session()?;
         let root = client.project().root.clone();
         let outcome = handle.block_on(async {
             tokio::time::timeout(CONTROL_TIMEOUT, async {
                 let token = client.upload(TransferPurpose::ClipboardImage, png).await?;
                 client
-                    .attachment_stage_image(args::AttachmentStageImageArgs {
+                    .request(args::AttachmentStageImageArgs {
                         input_transfer: token,
                         format: ImageFormat::Png,
                     })
@@ -2252,6 +2508,683 @@ mod tests {
     }
 
     // ── C1: tickets, routing and the native worker ──────────────────────────
+
+    #[tokio::test(start_paused = true)]
+    async fn dashboard_resubscribes_after_a_gap_and_stops_on_a_replacement() {
+        use orch_client::testing::fake_transport;
+        use orch_client::{Client, Project};
+        use orch_proto::frame::{ChangeKind, Event, EventBody, EventFrame};
+        use orch_proto::handshake::{Caller, CallerKind, SessionMode};
+        use orch_proto::ops::Request;
+        use serde_json::json;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let fixture = tempfile::tempdir().expect("invented project");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(fixture.path().join(".orchestry"))
+            .expect("invented state directory");
+        let (first, mut first_peer) = fake_transport();
+        let (second, mut second_peer) = fake_transport();
+        let (replacement, mut replacement_peer) = fake_transport();
+        let streams = Mutex::new(VecDeque::from([first, second, replacement]));
+        let root = fixture.path().to_path_buf();
+        let connector = Connector::new(root.clone(), false, move || {
+            let stream = streams
+                .lock()
+                .expect("stream queue")
+                .pop_front()
+                .expect("no extra dial");
+            let project = Project::discover(&root, None).expect("invented project");
+            Box::pin(async move {
+                Client::from_stream(
+                    project,
+                    stream,
+                    Caller {
+                        kind: CallerKind::Tui,
+                        agent_id: None,
+                        pid: None,
+                    },
+                    SessionMode::Normal,
+                )
+                .await
+            })
+        });
+
+        let peer = tokio::spawn(async move {
+            let instance = Id::new("fixture-dashboard").expect("instance");
+            let bus = OrchestratorEvent::TaskAssigned {
+                task_id: "tsk_fixture".into(),
+                agent_id: "agt_fixture".into(),
+            };
+            for (index, peer) in [&mut first_peer, &mut second_peer].into_iter().enumerate() {
+                assert_eq!(
+                    peer.accept(instance.clone())
+                        .await
+                        .expect("handshake")
+                        .hello
+                        .protocol,
+                    orch_proto::LOCAL_PROTOCOL
+                );
+                let subscribe = peer.recv().await.expect("read request").expect("subscribe");
+                let Request::Subscribe(args) = subscribe.req else {
+                    panic!("expected subscribe");
+                };
+                assert_eq!(&args.stores[..], &OBSERVED);
+                assert!(args.bus);
+                assert!(args.filter.is_none());
+                let subscription = 10 + index as u64;
+                peer.send(&json!({"id":subscribe.id,"ok":{"subscription":subscription,"instance":instance,"seq":0},"commit_seq":80})).await.expect("ack");
+                let first = if index == 0 {
+                    EventBody::Bus(Box::new(bus.clone()))
+                } else {
+                    EventBody::Change {
+                        store: Store::Tasks,
+                        id: None,
+                        kind: ChangeKind::Updated,
+                        commit_seq: 91,
+                    }
+                };
+                for (seq, body) in [(1, first), (3, EventBody::Bus(Box::new(bus.clone())))] {
+                    peer.send(&EventFrame {
+                        ev: Event {
+                            subscription,
+                            instance: instance.clone(),
+                            seq,
+                            body,
+                        },
+                    })
+                    .await
+                    .expect("push event");
+                }
+                assert!(peer.recv().await.expect("retire on gap").is_none());
+            }
+            replacement_peer
+                .accept(Id::new("different-dashboard").expect("instance"))
+                .await
+                .expect("handshake");
+            assert!(
+                replacement_peer
+                    .recv()
+                    .await
+                    .expect("retire replacement")
+                    .is_none()
+            );
+            bus
+        });
+
+        let (subscription, welcome) = subscribe(&connector, None).await.expect("first subscribe");
+        let events = Arc::new(EventQueue::default());
+        let observations = Arc::new(ObservationQueue::default());
+        let stop = Arc::new(AtomicBool::new(false));
+        let loss = SessionLoss::new(Arc::clone(&stop));
+        let (ready, launched) = tokio::sync::oneshot::channel();
+        ready.send(()).expect("dashboard ready");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            pump_observations(
+                subscription,
+                welcome,
+                connector,
+                Arc::clone(&events),
+                Arc::clone(&observations),
+                loss,
+                launched,
+            ),
+        )
+        .await
+        .expect("the replacement stops the dashboard");
+        assert!(stop.load(Ordering::SeqCst));
+        assert_eq!(
+            events.drain(),
+            vec![
+                tokio::time::timeout(Duration::from_secs(2), peer)
+                    .await
+                    .expect("the old subscriptions close")
+                    .expect("peer finished")
+            ]
+        );
+        assert_eq!(
+            observations.drain(),
+            vec![
+                Observation::Resynced,
+                Observation::Changed {
+                    store: ObservedStore::Tasks,
+                    id: None,
+                    commit_seq: 91
+                },
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selected_launch_confirms_from_a_part_and_surfaces_the_original_after_lost_cancel() {
+        use orch_client::lane::dispatch::DispatchSession;
+        use orch_proto::frame::MAX_FRAME_BYTES;
+        use orch_proto::handshake::{
+            Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, SessionMode,
+        };
+        use orch_proto::ndjson::{FrameReader, write_frame};
+        use serde_json::{Value, json};
+        use std::os::unix::fs::DirBuilderExt;
+        use tokio::io::{AsyncWriteExt as _, BufReader};
+
+        let fixture = tempfile::tempdir().expect("invented project");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(fixture.path().join(".orchestry"))
+            .expect("invented state directory");
+        let project =
+            orch_client::Project::discover(fixture.path(), None).expect("invented project");
+        let connector = Connector::new(project.root.clone(), false, || {
+            panic!("the observer must not reconnect")
+        });
+        let (io, peer) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut read = FrameReader::new(BufReader::new(read));
+            let hello: HelloFrame = read
+                .read(MAX_HANDSHAKE_BYTES)
+                .await
+                .expect("read hello")
+                .expect("hello");
+            write_frame(
+                &mut write,
+                &HandshakeReply::welcome(Welcome {
+                    protocol: hello.hello.protocol,
+                    binary: hello.hello.binary,
+                    project_id: hello.hello.project_id,
+                    project_root: hello.hello.project_root,
+                    instance: Id::new("fixture-observer").expect("instance"),
+                    pid: 42,
+                    compatible: true,
+                    stop_state: None,
+                }),
+                MAX_HANDSHAKE_BYTES,
+            )
+            .await
+            .expect("write welcome");
+            let launch: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read launch")
+                .expect("launch");
+            assert_eq!(
+                launch,
+                json!({"id":1,"req":{"op":"dispatch.run_task","args":{"task_id":"tsk_invented"}}})
+            );
+            write_frame(
+                &mut write,
+                &json!({"id":1,"part":{"n":1,"kind":"event",
+                    "data":{"type":"task:assigned","taskId":"tsk_invented","agentId":"agt_invented"}
+                }}),
+                MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("write confirmation");
+            let cancel: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read cancel")
+                .expect("cancel");
+            assert_eq!(
+                cancel,
+                json!({"id":2,"req":{"op":"request.cancel","args":{"id":1}}})
+            );
+            write_frame(&mut write, &json!({"id":1,"ok":{"tasks":[{
+                "id":"tsk_invented","title":"Fixture","description":"Fixture","status":"done",
+                "priority":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
+                "attempts":1,"max_attempts":2
+            }],"exit_code":0},"commit_seq":53}), MAX_FRAME_BYTES).await.expect("write original");
+            write.shutdown().await.expect("close before cancel reply");
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for EOF")
+                    .is_none()
+            );
+        });
+        let mut lane = DispatchSession::from_stream(
+            project,
+            io,
+            Caller {
+                kind: CallerKind::Tui,
+                agent_id: None,
+                pid: None,
+            },
+            SessionMode::Normal,
+        )
+        .await
+        .expect("fake selected session");
+        let call = lane
+            .dispatch_run_task(args::DispatchRunTaskArgs {
+                task_id: Id::new("tsk_invented").expect("task id"),
+            })
+            .await
+            .expect("start once");
+        let (confirm, confirmed) = tokio::sync::oneshot::channel();
+        let mut confirm = Some(confirm);
+        let (close, mut closing) = tokio::sync::watch::channel(false);
+        let loss = SessionLoss::new(Arc::new(AtomicBool::new(false)));
+        let (result, ()) = tokio::join!(
+            drain_sqlite_launch(call, &connector, &mut confirm, &mut closing, &loss),
+            async {
+                confirmed
+                    .await
+                    .expect("confirmation sent")
+                    .expect("first event confirms");
+                close.send_replace(true);
+            }
+        );
+        assert!(result.is_err());
+        let shown = loss
+            .failure()
+            .expect("dashboard receives the retained result");
+        assert!(shown.contains(r#""id":"tsk_invented""#));
+        assert!(shown.contains(r#""exit_code":0"#));
+        assert!(!shown.contains("request outcome unknown"));
+        drop(lane);
+        peer.await.expect("no resend");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn selected_launch_reports_late_success_and_refusal_after_confirmation_times_out() {
+        use orch_client::lane::dispatch::DispatchSession;
+        use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+        use orch_proto::frame::MAX_FRAME_BYTES;
+        use orch_proto::handshake::{
+            Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, SessionMode,
+        };
+        use orch_proto::ndjson::{FrameReader, write_frame};
+        use serde_json::{Value, json};
+        use tokio::io::BufReader;
+
+        for refusal in [false, true] {
+            let fixture = tempfile::tempdir().expect("invented project");
+            std::fs::create_dir(fixture.path().join(".orchestry"))
+                .expect("invented state directory");
+            let project =
+                orch_client::Project::discover(fixture.path(), None).expect("invented project");
+            let connector = Connector::new(project.root.clone(), false, || {
+                panic!("the observer must not reconnect")
+            });
+            let (io, peer) = tokio::io::duplex(4096);
+            let (release, released) = tokio::sync::oneshot::channel();
+            let peer = tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(peer);
+                let mut read = FrameReader::new(BufReader::new(read));
+                let hello: HelloFrame = read
+                    .read(MAX_HANDSHAKE_BYTES)
+                    .await
+                    .expect("read hello")
+                    .expect("hello");
+                write_frame(
+                    &mut write,
+                    &HandshakeReply::welcome(Welcome {
+                        protocol: hello.hello.protocol,
+                        binary: hello.hello.binary,
+                        project_id: hello.hello.project_id,
+                        project_root: hello.hello.project_root,
+                        instance: Id::new("fixture-late-launch").expect("instance"),
+                        pid: 42,
+                        compatible: true,
+                        stop_state: None,
+                    }),
+                    MAX_HANDSHAKE_BYTES,
+                )
+                .await
+                .expect("write welcome");
+                let launch: Value = read
+                    .read(MAX_FRAME_BYTES)
+                    .await
+                    .expect("read launch")
+                    .expect("one launch");
+                assert_eq!(
+                    launch,
+                    json!({"id":1,"req":{"op":"dispatch.run_all","args":{}}})
+                );
+                released.await.expect("release after confirmation expires");
+                let terminal = if refusal {
+                    let body = ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "invented launch refusal",
+                        Execution::NotExecuted,
+                    );
+                    json!({"id":1,"err":body})
+                } else {
+                    // A part after the deadline cannot consume the obligation to report
+                    // a later terminal.
+                    write_frame(&mut write, &json!({"id":1,"part":{"n":1,"kind":"event",
+                        "data":{"type":"task:assigned","taskId":"tsk_invented","agentId":"agt_invented"}
+                    }}), MAX_FRAME_BYTES).await.expect("write late part");
+                    json!({"id":1,"ok":{"tasks":[],"exit_code":0},"commit_seq":53})
+                };
+                write_frame(&mut write, &terminal, MAX_FRAME_BYTES)
+                    .await
+                    .expect("write late terminal");
+                assert!(
+                    read.read_line(MAX_FRAME_BYTES)
+                        .await
+                        .expect("EOF")
+                        .is_none()
+                );
+            });
+
+            let mut lane = DispatchSession::from_stream(
+                project,
+                io,
+                Caller {
+                    kind: CallerKind::Tui,
+                    agent_id: None,
+                    pid: None,
+                },
+                SessionMode::Normal,
+            )
+            .await
+            .expect("fake SQLite session");
+            let call = lane.dispatch_run_all().await.expect("start once");
+            let (confirm, confirmed) = tokio::sync::oneshot::channel();
+            let mut confirm = Some(confirm);
+            let (close, mut closing) = tokio::sync::watch::channel(false);
+            let loss = SessionLoss::new(Arc::new(AtomicBool::new(false)));
+            let unknown = unknown_outcome(connector.project_root()).render(false);
+            let (result, ()) = tokio::join!(
+                drain_sqlite_launch(call, &connector, &mut confirm, &mut closing, &loss),
+                async {
+                    assert!(matches!(
+                        wait_launch_confirmation(confirmed).await,
+                        LaunchConfirmation::TimedOut
+                    ));
+                    if refusal {
+                        loss.record_unconfirmed_launch(unknown.clone());
+                        assert_eq!(loss.failure().as_deref(), Some(unknown.as_str()));
+                    }
+                    release.send(()).expect("release late reply before closing");
+                },
+            );
+            result.expect("late terminal was reported");
+            assert!(!*close.borrow());
+            // Success also covers the observer winning the race to record a report.
+            loss.record_unconfirmed_launch(unknown);
+            let shown = loss
+                .failure()
+                .expect("late result is visible to the dashboard");
+            if refusal {
+                assert!(
+                    shown.contains("invented launch refusal (NotExecuted)"),
+                    "{shown}"
+                );
+            } else {
+                assert!(shown.contains(r#""exit_code":0"#), "{shown}");
+            }
+            assert!(!shown.contains("request outcome unknown"), "{shown}");
+            drop(lane);
+            peer.await.expect("no resend or unsolicited cancel");
+        }
+    }
+
+    /// What the fake daemon does with the one request of its first session.
+    #[derive(Clone, Copy)]
+    enum FirstReply {
+        Never,
+        Close,
+    }
+
+    /// A dashboard on selected sessions. Session `n` is served by a fake daemon
+    /// of instance `instances[n]`; once they are used up nothing answers. The
+    /// first session meets `first`, a later one answers `null`. Each peer
+    /// returns every request line it was sent.
+    struct SelectedDashboard {
+        backend: DaemonBackend,
+        peers: Arc<Mutex<Vec<JoinHandle<Vec<serde_json::Value>>>>>,
+        runtime: tokio::runtime::Runtime,
+        _project: tempfile::TempDir,
+    }
+
+    impl SelectedDashboard {
+        fn new(first: FirstReply, instances: &'static [&'static str]) -> SelectedDashboard {
+            use orch_client::protocol3::ordinary::OrdinarySession;
+            use orch_proto::handshake::{Caller, CallerKind, SessionMode};
+            use std::os::unix::fs::DirBuilderExt;
+
+            let fixture = tempfile::tempdir().expect("invented project");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(fixture.path().join(".orchestry"))
+                .expect("invented state directory");
+            let project =
+                orch_client::Project::discover(fixture.path(), None).expect("invented project");
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            let peers = Arc::new(Mutex::new(Vec::new()));
+            let served = Arc::clone(&peers);
+            let slot_released = Arc::new(tokio::sync::Notify::new());
+            let root = project.root.clone();
+            let discover = root.clone();
+            let connector = Connector::selected(root.clone(), move || {
+                let project = orch_client::Project::discover(&discover, None);
+                let served = Arc::clone(&served);
+                let slot_released = Arc::clone(&slot_released);
+                Box::pin(async move {
+                    let project = project.expect("invented project");
+                    let n = served.lock().expect("peers").len();
+                    let Some(&instance) = instances.get(n) else {
+                        return Err(lost(&project.root));
+                    };
+                    if n > 0 {
+                        // Model a daemon with only one draw-session slot free.
+                        tokio::time::timeout(WAIT, slot_released.notified())
+                            .await
+                            .expect("the old transport must close before the replacement opens");
+                    }
+                    let (io, peer) = tokio::io::duplex(4096);
+                    served.lock().expect("peers").push(tokio::spawn(async move {
+                        let requests = fake_daemon(peer, instance, (n == 0).then_some(first)).await;
+                        slot_released.notify_one();
+                        requests
+                    }));
+                    let caller = Caller {
+                        kind: CallerKind::Tui,
+                        agent_id: None,
+                        pid: None,
+                    };
+                    OrdinarySession::from_stream(project, io, caller, SessionMode::Normal)
+                        .await
+                        .map(Connection::from_v3)
+                })
+            });
+            let client = runtime
+                .block_on(connector.connect_selected())
+                .expect("first session");
+            let backend = DaemonBackend {
+                connector,
+                welcome: client.welcome().clone(),
+                client: Some(client),
+                handle: runtime.handle().clone(),
+                cwd: root,
+                context: LaunchContext::default(),
+                queue: Arc::default(),
+                observations: Arc::default(),
+                history: Arc::default(),
+                catalog: Arc::new(Mutex::new(CatalogState::NotStarted)),
+                copy: CopyTransport::system(),
+                prompt_mode: Arc::default(),
+                authored_diagnostics: Vec::new(),
+                loss: SessionLoss::new(Arc::new(AtomicBool::new(false))),
+                tasks: Vec::new(),
+                closing: tokio::sync::watch::channel(false).0,
+                launches: Vec::new(),
+            };
+            SelectedDashboard {
+                backend,
+                peers,
+                runtime,
+                _project: fixture,
+            }
+        }
+
+        fn read(&mut self, limit: Duration) -> BackendResult<Option<String>> {
+            self.backend.request_within(
+                limit,
+                args::GoalProgressArgs {
+                    id: Id::new("gol_invented").expect("goal id"),
+                },
+            )
+        }
+
+        /// Close the dashboard and return what each session was sent.
+        fn sent(self) -> Vec<Vec<serde_json::Value>> {
+            let SelectedDashboard {
+                backend,
+                peers,
+                runtime,
+                ..
+            } = self;
+            drop(backend);
+            let peers = std::mem::take(&mut *peers.lock().expect("peers"));
+            peers
+                .into_iter()
+                .map(|peer| runtime.block_on(peer).expect("fake daemon"))
+                .collect()
+        }
+    }
+
+    async fn fake_daemon(
+        stream: tokio::io::DuplexStream,
+        instance: &'static str,
+        first: Option<FirstReply>,
+    ) -> Vec<serde_json::Value> {
+        use orch_proto::frame::MAX_FRAME_BYTES;
+        use orch_proto::handshake::{HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES};
+        use orch_proto::ndjson::{FrameReader, write_frame};
+
+        let (read, mut write) = tokio::io::split(stream);
+        let mut read = FrameReader::new(tokio::io::BufReader::new(read));
+        let hello: HelloFrame = read
+            .read(MAX_HANDSHAKE_BYTES)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        write_frame(
+            &mut write,
+            &HandshakeReply::welcome(Welcome {
+                protocol: hello.hello.protocol,
+                binary: hello.hello.binary,
+                project_id: hello.hello.project_id,
+                project_root: hello.hello.project_root,
+                instance: Id::new(instance).expect("instance"),
+                pid: 42,
+                compatible: true,
+                stop_state: None,
+            }),
+            MAX_HANDSHAKE_BYTES,
+        )
+        .await
+        .expect("write welcome");
+        let mut sent = Vec::new();
+        while let Ok(Some(request)) = read.read::<serde_json::Value>(MAX_FRAME_BYTES).await {
+            let id = request["id"].clone();
+            sent.push(request);
+            match first {
+                None => write_frame(
+                    &mut write,
+                    &serde_json::json!({"id":id,"ok":null,"commit_seq":5}),
+                    MAX_FRAME_BYTES,
+                )
+                .await
+                .expect("write reply"),
+                Some(FirstReply::Never) => {}
+                Some(FirstReply::Close) => break,
+            }
+        }
+        sent
+    }
+
+    /// Short enough to wait out; a peer that never replies cannot beat it.
+    const SHORT: Duration = Duration::from_millis(200);
+
+    fn progress_read() -> serde_json::Value {
+        serde_json::json!({"id":1,"req":{"op":"goal.progress","args":{"id":"gol_invented"}}})
+    }
+
+    #[test]
+    fn a_read_timeout_discards_the_draw_session_and_resends_nothing() {
+        let mut dashboard = SelectedDashboard::new(FirstReply::Never, &["fixture-a", "fixture-a"]);
+        assert_eq!(
+            dashboard.read(SHORT),
+            Err("the daemon read timed out".to_owned())
+        );
+        assert_eq!(dashboard.backend.loss.failure(), None);
+        assert_eq!(dashboard.read(WAIT), Ok(None));
+        assert_eq!(
+            dashboard.sent(),
+            [vec![progress_read()], vec![progress_read()]],
+            "one request on each session; the second is the caller's own"
+        );
+    }
+
+    #[test]
+    fn a_lost_read_reply_is_answered_on_a_fresh_draw_session() {
+        let mut dashboard = SelectedDashboard::new(FirstReply::Close, &["fixture-a", "fixture-a"]);
+        assert_eq!(
+            dashboard.read(WAIT),
+            Err("the daemon connection failed or its reply could not be read".to_owned())
+        );
+        assert_eq!(dashboard.backend.loss.failure(), None);
+        assert_eq!(dashboard.read(WAIT), Ok(None));
+        assert_eq!(dashboard.sent().len(), 2);
+    }
+
+    #[test]
+    fn a_list_read_timeout_discards_the_draw_session_too() {
+        let mut dashboard = SelectedDashboard::new(FirstReply::Never, &["fixture-a", "fixture-a"]);
+        assert!(
+            dashboard
+                .backend
+                .request_within(SHORT, args::TeamListArgs {})
+                .is_err()
+        );
+        assert_eq!(dashboard.read(WAIT), Ok(None));
+        let sent = dashboard.sent();
+        assert_eq!((sent.len(), sent[0].len(), sent[1].len()), (2, 1, 1));
+    }
+
+    #[test]
+    fn a_draw_session_that_cannot_be_replaced_ends_the_dashboard() {
+        for instances in [
+            &["fixture-a", "fixture-b"] as &'static [&'static str],
+            &["fixture-a"],
+        ] {
+            let mut dashboard = SelectedDashboard::new(FirstReply::Never, instances);
+            assert_eq!(
+                dashboard.read(SHORT),
+                Err("the orch daemon is no longer reachable".to_owned())
+            );
+            assert!(dashboard.backend.loss.failure().is_some());
+            assert!(dashboard.read(WAIT).is_err());
+            let sent = dashboard.sent();
+            assert_eq!(sent[0], [progress_read()]);
+            assert!(sent[1..].iter().all(Vec::is_empty), "nothing resent");
+        }
+    }
+
+    #[test]
+    fn a_write_timeout_is_still_a_lost_session_of_unknown_outcome() {
+        let mut dashboard = SelectedDashboard::new(FirstReply::Never, &["fixture-a", "fixture-a"]);
+        let written: BackendResult<()> = dashboard
+            .backend
+            .request_within(SHORT, args::StateCompleteOnboardingArgs {});
+        assert_eq!(
+            written,
+            Err("the orch daemon is no longer reachable".to_owned())
+        );
+        let shown = dashboard.backend.loss.failure().expect("latched");
+        assert!(shown.contains("request outcome unknown"), "{shown}");
+        assert_eq!(dashboard.sent().len(), 1, "no fresh session, no resend");
+    }
 
     #[test]
     fn nothing_is_opened_or_spawned_until_a_native_request() {

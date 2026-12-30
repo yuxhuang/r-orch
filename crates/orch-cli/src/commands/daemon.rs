@@ -1,6 +1,6 @@
 //! Explicit owner lifecycle and socket-only control commands (PR 1).
 use clap::{Args, Subcommand, ValueEnum};
-use orch_client::{Client, ClientConfig};
+use orch_client::ClientConfig;
 use orch_proto::ops::args::DispatchSwitch;
 use std::process::ExitCode;
 
@@ -195,7 +195,10 @@ async fn control(
             render(cli, &outcome, "Daemon stopped cleanly")?;
         }
         DaemonSub::Status => {
-            let status = Client::connect(config).await?.status().await?;
+            let status = orch_client::lane::Connection::connect(config)
+                .await?
+                .status()
+                .await?;
             let text = format!(
                 "orch daemon PID {} · dispatch {}\n  executable: {}\n  started: {}\n  version: orch {} protocol {}\n  sessions: {}/{}\n  ownership: {}\n  socket: {}\n  instance: {}\n  running tasks: {}",
                 status.pid,
@@ -222,7 +225,7 @@ async fn control(
             render(cli, &status, &text)?;
         }
         DaemonSub::Dispatch { mode } => {
-            let state = Client::connect(config)
+            let state = orch_client::lane::dispatch::DispatchConnection::connect(config)
                 .await?
                 .dispatch(match mode {
                     Switch::On => DispatchSwitch::On,

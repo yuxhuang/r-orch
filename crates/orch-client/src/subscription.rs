@@ -1,12 +1,13 @@
 //! A dedicated, bounded observation lane. Ordinary request lanes never enter it.
-use crate::{Client, ClientError};
+use crate::protocol3::{ServerFrame3, decode_server_frame};
+use crate::{Client, ClientError, Project, Reader, Writer};
 use orch_proto::bounded::Id;
 use orch_proto::error::{ErrorBody, NoDaemonDetail};
 use orch_proto::frame::{
-    ChangeKind, Event, EventBody, MAX_FRAME_BYTES, RequestFrame, RequestId, ResyncReason,
-    ServerFrame, Store, limits,
+    ChangeKind, ErrFrame, Event, EventBody, EventFrame, MAX_FRAME_BYTES, OkFrame, RequestFrame,
+    RequestId, ResyncReason, ServerFrame, Store, limits,
 };
-use orch_proto::handshake;
+use orch_proto::handshake::{self, Welcome};
 use orch_proto::ndjson;
 use orch_proto::ops::{
     Request,
@@ -18,7 +19,6 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::io::WriteHalf;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
@@ -69,7 +69,7 @@ pub enum SubscriptionEvent {
     },
 }
 
-type SharedWriter = Arc<Mutex<Option<WriteHalf<Box<dyn crate::Transport>>>>>;
+type SharedWriter = Arc<Mutex<Option<Writer>>>;
 
 struct QueuedFrame {
     frame: ServerFrame,
@@ -100,18 +100,39 @@ impl Client {
         if self.request_may_have_been_sent {
             return Err(self.unknown());
         }
-        let mut client = self;
+        Subscription::open(
+            self.io,
+            self.writer,
+            self.project,
+            self.welcome,
+            self.next_id,
+            args,
+        )
+        .await
+    }
+}
+
+impl Subscription {
+    pub(crate) async fn open(
+        mut io: Reader,
+        mut writer: Writer,
+        project: Project,
+        welcome: Welcome,
+        next_id: u64,
+        args: SubscribeArgs,
+    ) -> Result<Self, ClientError> {
+        let protocol3 = welcome.protocol == orch_proto::v3::PROTOCOL;
         let id = RequestId(
-            NonZeroU64::new(client.next_id)
-                .ok_or_else(|| client.project.failure(NoDaemonDetail::HandshakeFailed))?,
+            NonZeroU64::new(next_id)
+                .ok_or_else(|| project.failure(NoDaemonDetail::HandshakeFailed))?,
         );
         let unsubscribe_id = RequestId(
             id.0.checked_add(1)
-                .ok_or_else(|| client.project.failure(NoDaemonDetail::HandshakeFailed))?,
+                .ok_or_else(|| project.failure(NoDaemonDetail::HandshakeFailed))?,
         );
         let (ack, baseline) = tokio::time::timeout(handshake::STOP_COMPLETION_TIMEOUT, async {
             ndjson::write_frame(
-                &mut client.writer,
+                &mut writer,
                 &RequestFrame {
                     id,
                     req: Request::Subscribe(args),
@@ -120,8 +141,11 @@ impl Client {
             )
             .await
             .map_err(codec_error)?;
-            match read_frame(&mut client.io).await? {
+            match decode_frame(&read_line(&mut io).await?, protocol3)? {
                 ServerFrame::Ok(frame) if frame.id == id => {
+                    if protocol3 && !frame.ok.get().trim_ascii_start().starts_with('{') {
+                        return Err(SubscriptionError::InvalidAck);
+                    }
                     let ack: SubscribeAck = ndjson::decode(frame.ok.get().as_bytes())
                         .map_err(|_| SubscriptionError::InvalidAck)?;
                     Ok((ack, frame.commit_seq))
@@ -133,23 +157,20 @@ impl Client {
             }
         })
         .await
-        .map_err(|_| client.project.failure(NoDaemonDetail::Timeout))?
-        .map_err(|error| error.connect_error(&client.project))?;
-        let instance = Id::new(ack.instance)
-            .map_err(|_| client.project.failure(NoDaemonDetail::HandshakeFailed))?;
-        if ack.seq != 0 || ack.subscription == 0 || instance != client.welcome.instance {
-            return Err(client
-                .project
-                .failure(NoDaemonDetail::HandshakeFailed)
-                .into());
+        .map_err(|_| project.failure(NoDaemonDetail::Timeout))?
+        .map_err(|error| error.connect_error(&project))?;
+        let instance =
+            Id::new(ack.instance).map_err(|_| project.failure(NoDaemonDetail::HandshakeFailed))?;
+        if ack.seq != 0 || ack.subscription == 0 || instance != welcome.instance {
+            return Err(project.failure(NoDaemonDetail::HandshakeFailed).into());
         }
         let (send, frames) = mpsc::channel(limits::MAX_QUEUED_EVENTS_PER_SUBSCRIPTION);
         let overflow = Arc::new(AtomicBool::new(false));
         let over = overflow.clone();
-        let writer = Arc::new(Mutex::new(Some(client.writer)));
+        let writer = Arc::new(Mutex::new(Some(writer)));
         let reader_writer = writer.clone();
         let reader = tokio::spawn(async move {
-            let result = receive_frames(client.io, send, over).await;
+            let result = receive_frames(io, send, over, protocol3).await;
             // Both generic split halves must be dropped: dropping only the read
             // half leaves the shared transport alive and retains the daemon slot.
             reader_writer.lock().await.take();
@@ -168,9 +189,7 @@ impl Client {
             ended: false,
         })
     }
-}
 
-impl Subscription {
     pub fn subscription(&self) -> u64 {
         self.subscription
     }
@@ -340,28 +359,47 @@ fn codec_error(error: ndjson::CodecError) -> SubscriptionError {
     }
 }
 
-async fn read_frame(io: &mut crate::Reader) -> Result<ServerFrame, SubscriptionError> {
-    let bytes = io
-        .read_line(MAX_FRAME_BYTES)
+async fn read_line(io: &mut Reader) -> Result<Vec<u8>, SubscriptionError> {
+    io.read_line(MAX_FRAME_BYTES)
         .await
         .map_err(codec_error)?
-        .ok_or(SubscriptionError::TransportClosed)?;
-    ndjson::check_depth(&bytes, orch_proto::frame::MAX_DEPTH).map_err(codec_error)?;
-    ServerFrame::decode(&bytes).map_err(|_| SubscriptionError::InvalidFrame)
+        .ok_or(SubscriptionError::TransportClosed)
+}
+
+fn decode_frame(bytes: &[u8], protocol3: bool) -> Result<ServerFrame, SubscriptionError> {
+    if !protocol3 {
+        ndjson::check_depth(bytes, orch_proto::frame::MAX_DEPTH).map_err(codec_error)?;
+        return ServerFrame::decode(bytes).map_err(|_| SubscriptionError::InvalidFrame);
+    }
+
+    // Both protocols use the same observation data. A session control is
+    // never keyed, so replay terminals are invalid on this connection.
+    match decode_server_frame(bytes) {
+        Some(ServerFrame3::Ok(frame)) if !frame.replayed && !frame.result_truncated => {
+            Ok(ServerFrame::Ok(OkFrame {
+                id: frame.id,
+                ok: frame.ok,
+                commit_seq: frame.commit_seq,
+            }))
+        }
+        Some(ServerFrame3::Err(frame)) => Ok(ServerFrame::Err(ErrFrame {
+            id: frame.id,
+            err: frame.err,
+        })),
+        Some(ServerFrame3::Event(ev)) => Ok(ServerFrame::Event(EventFrame { ev })),
+        _ => Err(SubscriptionError::InvalidFrame),
+    }
 }
 
 async fn receive_frames(
-    mut io: crate::Reader,
+    mut io: Reader,
     send: mpsc::Sender<QueuedFrame>,
     overflow: Arc<AtomicBool>,
+    protocol3: bool,
 ) -> Result<(), SubscriptionError> {
     let budget = Arc::new(Semaphore::new(limits::MAX_QUEUED_OUTPUT_BYTES_PER_SESSION));
     loop {
-        let bytes = io
-            .read_line(MAX_FRAME_BYTES)
-            .await
-            .map_err(codec_error)?
-            .ok_or(SubscriptionError::TransportClosed)?;
+        let bytes = read_line(&mut io).await?;
         let permit = match budget
             .clone()
             .try_acquire_many_owned((bytes.len() + 1) as u32)
@@ -372,8 +410,7 @@ async fn receive_frames(
                 return Err(SubscriptionError::BufferOverflow);
             }
         };
-        ndjson::check_depth(&bytes, orch_proto::frame::MAX_DEPTH).map_err(codec_error)?;
-        let frame = ServerFrame::decode(&bytes).map_err(|_| SubscriptionError::InvalidFrame)?;
+        let frame = decode_frame(&bytes, protocol3)?;
         match send.try_send(QueuedFrame {
             frame,
             _bytes: permit,

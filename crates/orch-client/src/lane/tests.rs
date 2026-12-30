@@ -1,5 +1,6 @@
 use super::paging::tests::{agent, body, empty, nine, page_args, plain, two_pages};
 use super::*;
+use crate::NoDaemon;
 use orch_proto::frame::MAX_FRAME_BYTES;
 use orch_proto::handshake::{CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, Welcome};
 use orch_proto::ndjson::{FrameReader, write_frame};
@@ -955,4 +956,459 @@ fn a_list_through_a_connection_can_cross_threads(connection: &mut Connection) {
     fn assert_send<T: Send>(_: T) {}
     assert_send(connection.request(args::AgentListArgs {}));
     assert_send(connection.call_json(args::ContextListArgs {}));
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_sqlite_dispatch_checks_daemon_binding_and_does_not_fall_back_on_timeout() {
+    use dispatch::DispatchSession;
+    let (_dir, config) = invented(true);
+    let (mut selected, ordinary_peer) = open(Project::pointed_by(&config), vec![]).await;
+    let expected = selected.welcome().clone();
+    let mut replaced = expected.clone();
+    replaced.instance = id("replacement-instance");
+    assert!(matches!(
+        selected.require_daemon(&replaced),
+        Err(ClientError::Connection(_))
+    ));
+    selected.require_daemon(&expected).expect("same daemon");
+
+    let (client, peer) = tokio::io::duplex(4096);
+    let peer = tokio::spawn(serve(peer, None, vec![STALL.to_owned()], Duration::ZERO));
+    let dispatch = DispatchSession::from_stream(
+        Project::pointed_by(&config),
+        client,
+        config.caller,
+        config.mode,
+    )
+    .await
+    .expect("open a second lane on the same fake daemon");
+    let Lane::V3(lane) = &mut selected.0 else {
+        panic!("pointed project selects v3");
+    };
+    lane.bind_dispatch(dispatch)
+        .expect("bind to the ordinary lane's daemon");
+
+    let start = tokio::time::Instant::now();
+    let error = selected
+        .dispatch(args::DispatchSwitch::On)
+        .await
+        .expect_err("switch times out");
+    assert_eq!(
+        start.elapsed(),
+        orch_proto::handshake::STOP_COMPLETION_TIMEOUT
+    );
+    assert!(matches!(error, ClientError::Connection(_)));
+    let error = selected
+        .dispatch(args::DispatchSwitch::Off)
+        .await
+        .expect_err("switch lane is retired");
+    assert!(matches!(error, ClientError::Connection(_)));
+    drop(selected);
+
+    assert_eq!(
+        ordinary_peer
+            .await
+            .expect("ordinary transport finishes")
+            .len(),
+        1
+    );
+    let frames = peer.await.expect("dispatch transport finishes");
+    assert_eq!(frames.len(), 2);
+    assert_eq!(hello_protocol(&frames), PROTOCOL);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frames[1]).expect("switch request"),
+        json!({"id":1,"req":{"op":"dispatch.set","args":{"dispatch":"on"}}})
+    );
+}
+
+/// A read the lane could not finish: not executed, and the session is gone.
+fn lost_read<T: std::fmt::Debug>(result: Result<T, ClientError>, context: &str) {
+    let body = not_executed_body(result, context);
+    assert_eq!(body.exit_code, 7, "{context}: {body:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_ordinary_read_is_not_executed_and_loses_the_lane() {
+    let (_dir, config) = invented(true);
+    let project = || Project::pointed_by(&config);
+
+    for (what, replies) in [
+        ("the peer closes before its reply", Vec::new()),
+        ("an unusable reply", vec!["\"ok\":".to_owned()]),
+        (
+            "a replayed read",
+            vec![format!("{},\"replayed\":true", ok(&versioned_task_json()))],
+        ),
+    ] {
+        let (mut connection, peer) = open(project(), replies).await;
+        let get = || args::TaskGetArgs { id: id("tsk_lane") };
+        lost_read(connection.request(get()).await, what);
+        lost_read(connection.request(get()).await, what);
+        lost_read(connection.call_json(get()).await, what);
+        let lines = received(connection, peer).await;
+        assert_eq!(lines.len(), 2, "{what}: one read written, none resent");
+    }
+
+    // `daemon.status` has a deadline of its own.
+    let (mut connection, peer) = open(project(), vec![STALL.to_owned()]).await;
+    lost_read(connection.status().await, "a status that never arrives");
+    assert_eq!(received(connection, peer).await.len(), 2, "never resent");
+
+    // A caller that gives up drops the exchange; the next read says so too.
+    let (mut connection, peer) = open(project(), vec![STALL.to_owned()]).await;
+    let read = connection.request(args::StateGetArgs {});
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .is_err()
+    );
+    lost_read(
+        connection.request(args::StateGetArgs {}).await,
+        "a retired lane",
+    );
+    assert_eq!(received(connection, peer).await.len(), 2, "never resent");
+}
+
+#[tokio::test]
+async fn a_failed_ordinary_write_stays_unknown() {
+    let (_dir, config) = invented(true);
+    let (mut connection, peer) = open(Project::pointed_by(&config), Vec::new()).await;
+    let error = connection
+        .request(args::TaskCancelArgs { id: id("tsk_lane") })
+        .await
+        .expect_err("no reply");
+    assert!(
+        matches!(
+            &error,
+            ClientError::Connection(NoDaemon::NoDaemon {
+                detail: NoDaemonDetail::RequestOutcomeUnknown,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(received(connection, peer).await.len(), 2, "never resent");
+}
+
+#[tokio::test]
+async fn an_ordinary_read_refusal_is_not_executed_and_keeps_the_lane() {
+    let (_dir, config) = invented(true);
+    for sent in unsure_refusals() {
+        let context = format!("{:?}", sent.code);
+        let replies = vec![err_reply(&sent), ok(&versioned_task_json())];
+        let (mut connection, peer) = open(Project::pointed_by(&config), replies).await;
+        let get = || args::TaskGetArgs { id: id("tsk_lane") };
+        let refused = connection.request(get()).await;
+        assert_eq!(not_executed_body(refused, &context), as_a_read(sent));
+        connection
+            .request(get())
+            .await
+            .expect("the lane is healthy");
+        assert_eq!(received(connection, peer).await.len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn selected_run_all_and_until_terminal_preserve_both_wire_routes() {
+    for sqlite in [false, true] {
+        let (_dir, config) = invented(sqlite);
+        let project = if sqlite {
+            Project::pointed_by(&config)
+        } else {
+            config.project().expect("the invented file project")
+        };
+        let mut task = task_json();
+        task["status"] = json!("done");
+        let replies = vec![
+            ok(&json!({"tasks": [task], "exit_code": 0})),
+            ok(&json!("all_done")),
+            ok(&json!("has_failed")),
+            ok(&json!("interrupted")),
+        ];
+        let (mut selected, ordinary_peer, dispatch_peer) = if sqlite {
+            let (mut selected, ordinary_peer) = open(Project::pointed_by(&config), vec![]).await;
+            let (client, peer) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(serve(peer, None, replies, Duration::ZERO));
+            let dispatch =
+                dispatch::DispatchSession::from_stream(project, client, config.caller, config.mode)
+                    .await
+                    .expect("open fake dispatch lane");
+            let Lane::V3(lane) = &mut selected.0 else {
+                panic!("pointed project selects v3");
+            };
+            lane.bind_dispatch(dispatch).expect("same fake daemon");
+            (selected, ordinary_peer, Some(peer))
+        } else {
+            let (selected, peer) = open(project, replies).await;
+            (selected, peer, None)
+        };
+
+        let outcome = match selected.dispatch_run_all().await.expect("send run-all") {
+            dispatch::SelectedCall::File(call) => call.finish().await,
+            dispatch::SelectedCall::Sqlite(call) => call.finish().await,
+        }
+        .expect("typed run-all result");
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.tasks.len(), 1);
+        assert_eq!(outcome.tasks[0].id, "tsk_lane");
+        assert_eq!(outcome.tasks[0].status, orch_domain::TaskStatus::Done);
+
+        for expected in [
+            results::BatchResult::AllDone,
+            results::BatchResult::HasFailed,
+            results::BatchResult::Interrupted,
+        ] {
+            let result = match selected
+                .dispatch_until_terminal()
+                .await
+                .expect("send batch")
+            {
+                dispatch::SelectedCall::File(call) => call.finish().await,
+                dispatch::SelectedCall::Sqlite(call) => call.finish().await,
+            }
+            .expect("typed batch result");
+            assert_eq!(result, expected);
+        }
+
+        let ordinary = received(selected, ordinary_peer).await;
+        let frames = if let Some(peer) = dispatch_peer {
+            assert_eq!(ordinary.len(), 1, "no requests on the ordinary lane");
+            peer.await.expect("dispatch transport finishes")
+        } else {
+            ordinary
+        };
+        assert_eq!(
+            hello_protocol(&frames),
+            if sqlite {
+                PROTOCOL
+            } else {
+                orch_proto::LOCAL_PROTOCOL
+            }
+        );
+        assert_eq!(frames.len(), 5);
+        for (index, op) in [
+            "dispatch.run_all",
+            "dispatch.until_terminal",
+            "dispatch.until_terminal",
+            "dispatch.until_terminal",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&frames[index + 1]).expect("request frame"),
+                json!({"id": index + 1, "req": { "op": op, "args": {} }})
+            );
+        }
+    }
+}
+
+fn subscription_args() -> args::SubscribeArgs {
+    args::SubscribeArgs {
+        stores: orch_proto::bounded::BoundedVec::new(vec![orch_proto::frame::Store::Tasks])
+            .expect("one store"),
+        filter: None,
+        bus: true,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_sqlite_subscription_delivers_store_bus_and_resync_then_closes() {
+    use crate::{SubscriptionEvent, SubscriptionResyncReason};
+    use orch_proto::frame::{ChangeKind, Event, EventBody, EventFrame, Store};
+
+    let (_dir, config) = invented(true);
+    let (client, peer) = tokio::io::duplex(4096);
+    let peer = tokio::spawn(async move {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = FrameReader::new(BufReader::new(read));
+        let hello: HelloFrame = read
+            .read(MAX_HANDSHAKE_BYTES)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        assert_eq!(hello.hello.protocol, PROTOCOL);
+        let instance = id("subscription-instance");
+        write_frame(
+            &mut write,
+            &HandshakeReply::welcome(Welcome {
+                protocol: PROTOCOL,
+                binary: hello.hello.binary,
+                project_id: hello.hello.project_id,
+                project_root: hello.hello.project_root,
+                instance: instance.clone(),
+                pid: 42,
+                compatible: true,
+                stop_state: None,
+            }),
+            MAX_HANDSHAKE_BYTES,
+        )
+        .await
+        .expect("write welcome");
+        let request: Value = read
+            .read(MAX_FRAME_BYTES)
+            .await
+            .expect("read subscribe")
+            .expect("subscribe");
+        assert_eq!(
+            request,
+            json!({"id":1,"req":{"op":"subscribe","args":{"stores":["tasks"],"filter":null,"bus":true}}})
+        );
+        let ack =
+            json!({"id":1,"ok":{"subscription":7,"instance":instance,"seq":0},"commit_seq":80});
+        write_frame(&mut write, &ack, MAX_FRAME_BYTES)
+            .await
+            .expect("write ack");
+        let bodies = [
+            (
+                1,
+                EventBody::Change {
+                    store: Store::Tasks,
+                    id: Some(id("tsk_invented")),
+                    kind: ChangeKind::Updated,
+                    commit_seq: 81,
+                },
+            ),
+            (
+                2,
+                EventBody::Bus(Box::new(orch_domain::OrchestratorEvent::TaskAssigned {
+                    task_id: "tsk_invented".into(),
+                    agent_id: "agt_invented".into(),
+                })),
+            ),
+            (
+                4,
+                EventBody::Change {
+                    store: Store::Tasks,
+                    id: None,
+                    kind: ChangeKind::Updated,
+                    commit_seq: 83,
+                },
+            ),
+        ];
+        for (seq, body) in bodies {
+            write_frame(
+                &mut write,
+                &EventFrame {
+                    ev: Event {
+                        subscription: 7,
+                        instance: instance.clone(),
+                        seq,
+                        body,
+                    },
+                },
+                MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("write live event");
+        }
+        assert!(
+            read.read_line(MAX_FRAME_BYTES)
+                .await
+                .expect("peer closes after gap")
+                .is_none()
+        );
+    });
+    let connection = Connection::from_stream(
+        Project::pointed_by(&config),
+        client,
+        config.caller,
+        config.mode,
+    )
+    .await
+    .expect("select v3");
+    let mut subscription = connection
+        .into_subscription(subscription_args())
+        .await
+        .expect("subscribe");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        assert_eq!(subscription.baseline_commit_seq(), 80);
+        assert_eq!(
+            subscription.next().await.expect("store change"),
+            SubscriptionEvent::Change {
+                seq: 1,
+                store: Store::Tasks,
+                id: Some(id("tsk_invented")),
+                kind: ChangeKind::Updated,
+                commit_seq: 81,
+            }
+        );
+        assert_eq!(
+            subscription.next().await.expect("bus event"),
+            SubscriptionEvent::Bus {
+                seq: 2,
+                event: Box::new(orch_domain::OrchestratorEvent::TaskAssigned {
+                    task_id: "tsk_invented".into(),
+                    agent_id: "agt_invented".into(),
+                }),
+            }
+        );
+        assert_eq!(
+            subscription.next().await.expect("sequence gap"),
+            SubscriptionEvent::ResyncRequired {
+                reason: SubscriptionResyncReason::SequenceGap {
+                    expected: 3,
+                    received: 4
+                },
+            }
+        );
+        assert_eq!(
+            subscription.next().await,
+            Err(crate::SubscriptionError::Ended)
+        );
+        peer.await.expect("the transport closed without replay");
+    })
+    .await
+    .expect("all frames and EOF arrive");
+}
+
+#[tokio::test(start_paused = true)]
+async fn selected_sqlite_subscription_refusal_timeout_and_unsubscribe_stay_on_one_session() {
+    let (_dir, config) = invented(true);
+    let project = || Project::pointed_by(&config);
+    let refusal = ErrorBody::new(
+        ErrorCode::ShuttingDown,
+        "invented shutdown",
+        Execution::NotExecuted,
+    );
+    let (connection, peer) = open(project(), vec![err_reply(&refusal)]).await;
+    assert!(matches!(
+        connection.into_subscription(subscription_args()).await,
+        Err(ClientError::Remote(body)) if body == refusal
+    ));
+    assert_eq!(peer.await.expect("the refused peer closes").len(), 2);
+
+    let (connection, peer) = open(project(), vec![STALL.into()]).await;
+    let start = Instant::now();
+    assert!(matches!(
+        connection.into_subscription(subscription_args()).await,
+        Err(ClientError::Connection(_))
+    ));
+    assert_eq!(
+        start.elapsed(),
+        orch_proto::handshake::STOP_COMPLETION_TIMEOUT
+    );
+    assert_eq!(peer.await.expect("the timed-out peer closes").len(), 2);
+
+    let (connection, peer) = open(
+        project(),
+        vec![
+            ok(&json!({"subscription":9,"instance":"fixture-instance","seq":0})),
+            ok(&Value::Null),
+        ],
+    )
+    .await;
+    connection
+        .into_subscription(subscription_args())
+        .await
+        .expect("subscribe")
+        .unsubscribe()
+        .await
+        .expect("unsubscribe");
+    let frames = peer.await.expect("the unsubscribed peer closes");
+    assert_eq!(frames.len(), 3);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&frames[2]).expect("unsubscribe frame"),
+        json!({"id":2,"req":{"op":"unsubscribe","args":{"subscription":9}}})
+    );
 }

@@ -1,8 +1,8 @@
 //! Typed protocol-3 client for the dispatch switch, tick barrier, and
-//! observed single-task launch. This adapter does not change project
+//! observed launches. This adapter does not change project
 //! discovery, daemon startup, or the default protocol.
 
-use super::Protocol;
+use super::{Protocol, check_project_binding};
 use crate::protocol3::call::{Call as RawCall, CallRequest, CancelError, OriginalOutcome, Session};
 use crate::{BUSY_WAIT, Client, ClientConfig, ClientError, NoDaemon, Progress, Project, Transport};
 use orch_domain::{ReviewCriterion, ReviewResult, Task, TaskProof, TaskStatus, WorkspaceMode};
@@ -12,7 +12,7 @@ use orch_proto::handshake::{self, Caller, SessionMode, Welcome};
 use orch_proto::ndjson;
 use orch_proto::ops::Request;
 use orch_proto::ops::args;
-use orch_proto::ops::results::{DispatchState, RunOutcome, TickResult};
+use orch_proto::ops::results::{BatchResult, DispatchState, RunOutcome, TickResult};
 use orch_proto::v3::response::OkFrame3;
 use serde::Deserialize;
 use serde::de::{self, DeserializeOwned, Deserializer, MapAccess, SeqAccess, Visitor};
@@ -123,9 +123,18 @@ enum SwitchLane {
 impl DispatchConnection {
     /// Open the switch lane for the selected project.
     pub async fn connect(config: &ClientConfig) -> Result<Self, ClientError> {
-        let lane = match Protocol::of(&config.project()?) {
-            Protocol::V2 => SwitchLane::File(Box::new(Client::connect(config).await?)),
-            Protocol::V3 => SwitchLane::Sqlite(Box::new(DispatchSession::connect(config).await?)),
+        let project = config.project()?;
+        let lane = match Protocol::of(&project) {
+            Protocol::V2 => {
+                let client = Client::connect(config).await?;
+                check_project_binding(&project, client.project(), &client.welcome)?;
+                SwitchLane::File(Box::new(client))
+            }
+            Protocol::V3 => {
+                let session = DispatchSession::connect(config).await?;
+                check_project_binding(&project, session.project(), session.welcome())?;
+                SwitchLane::Sqlite(Box::new(session))
+            }
         };
         Ok(Self(lane))
     }
@@ -250,6 +259,10 @@ impl DispatchSession {
         Self { session, state }
     }
 
+    pub(super) fn project(&self) -> &Project {
+        self.session.project()
+    }
+
     /// The daemon instance and protocol negotiated on this session.
     pub fn welcome(&self) -> &Welcome {
         self.session.welcome()
@@ -322,6 +335,30 @@ impl DispatchSession {
             .await
     }
 
+    /// Observe the run-all operation until its terminal run outcome.
+    pub async fn dispatch_run_all(&mut self) -> Result<DispatchCall<'_, RunOutcome>, ClientError> {
+        self.begin_stream(
+            Request::DispatchRunAll(args::DispatchRunAllArgs {}),
+            decode_run_outcome,
+        )
+        .await
+    }
+
+    /// Observe the batch operation until its terminal batch result.
+    pub async fn dispatch_until_terminal(
+        &mut self,
+    ) -> Result<DispatchCall<'_, BatchResult>, ClientError> {
+        self.begin_stream(
+            Request::DispatchUntilTerminal(args::DispatchUntilTerminalArgs {}),
+            |frame| {
+                serde_json::from_str::<StringEnum<BatchResult>>(check_unreplayed(frame)?)
+                    .map(|StringEnum(result)| result)
+                    .map_err(|_| InvalidReply)
+            },
+        )
+        .await
+    }
+
     async fn begin_stream<T>(
         &mut self,
         req: Request,
@@ -350,6 +387,12 @@ impl DispatchSession {
             Err(error) => Err(error),
         }
     }
+}
+
+/// An observed operation on the protocol selected for the project.
+pub enum SelectedCall<'s, T> {
+    File(crate::Call<'s, T>),
+    Sqlite(DispatchCall<'s, T>),
 }
 
 /// An in-flight launch. Drain `next` to the terminal reply or call `finish`.
