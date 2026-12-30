@@ -208,6 +208,8 @@ impl ObservationQueue {
 pub struct SessionLoss {
     stop: Arc<AtomicBool>,
     failure: Mutex<Option<SessionFailure>>,
+    #[cfg(test)]
+    late_launch_fallbacks: Mutex<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -221,6 +223,8 @@ impl SessionLoss {
         Arc::new(SessionLoss {
             stop,
             failure: Mutex::new(None),
+            #[cfg(test)]
+            late_launch_fallbacks: Mutex::new(Vec::new()),
         })
     }
 
@@ -235,6 +239,16 @@ impl SessionLoss {
 
     fn record_late_launch(&self, rendered: String) {
         if !self.set_failure(SessionFailure::Other(rendered.clone()), true) {
+            #[cfg(test)]
+            {
+                let fallback = format_args!("  {rendered}");
+                self.late_launch_fallbacks
+                    .lock()
+                    .expect("late launch fallbacks")
+                    .push(fallback.to_string());
+                eprintln!("{fallback}");
+            }
+            #[cfg(not(test))]
             eprintln!("  {rendered}");
         }
     }
@@ -2825,6 +2839,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn late_launch_replaces_a_latched_unconfirmed_outcome() {
+        let loss = SessionLoss::new(Arc::new(AtomicBool::new(false)));
+        loss.record_unconfirmed_launch("request outcome unknown".into());
+        assert!(loss.stop.load(Ordering::SeqCst));
+        assert_eq!(loss.failure().as_deref(), Some("request outcome unknown"));
+
+        let completed = r#"Original operation completed: {"tasks":[],"exit_code":0}"#;
+        loss.record_late_launch(completed.into());
+
+        assert_eq!(loss.failure().as_deref(), Some(completed));
+        assert!(loss.stop.load(Ordering::SeqCst));
+        assert!(
+            loss.late_launch_fallbacks
+                .lock()
+                .expect("late launch fallbacks")
+                .is_empty()
+        );
+    }
+
     #[derive(Clone, Copy)]
     enum LaunchReply {
         Success,
@@ -2974,11 +3008,22 @@ mod tests {
             },
         );
         assert!(!*close.borrow());
+        let fallbacks = loss
+            .late_launch_fallbacks
+            .lock()
+            .expect("late launch fallbacks")
+            .clone();
         match reply {
             LaunchReply::Success | LaunchReply::Refusal => {
                 result.expect("late terminal was reported");
                 assert_eq!(loss.failure(), None);
                 assert!(!loss.stop.load(Ordering::SeqCst));
+                let expected = if matches!(reply, LaunchReply::Success) {
+                    r#"  Original operation completed: {"tasks":[],"exit_code":0}"#
+                } else {
+                    "  Original operation: invented launch refusal (NotExecuted)"
+                };
+                assert_eq!(fallbacks.as_slice(), [expected]);
             }
             LaunchReply::EarlyLoss | LaunchReply::LateLoss => {
                 if matches!(reply, LaunchReply::EarlyLoss) {
@@ -2989,6 +3034,7 @@ mod tests {
                 let shown = loss.failure().expect("session loss is visible");
                 assert!(shown.contains("request outcome unknown"), "{shown}");
                 assert!(loss.stop.load(Ordering::SeqCst));
+                assert!(fallbacks.is_empty());
             }
         }
         drop(lane);
