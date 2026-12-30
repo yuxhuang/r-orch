@@ -1273,56 +1273,7 @@ pub(super) async fn prepare(
         None
     };
     let retry_context = if task.attempts > 1 {
-        let mut failed = rows(
-            view.as_ref(),
-            Filter::Runs {
-                task: Some(task.id.clone()),
-                agent: None,
-                finished_since: None,
-            },
-        )
-        .await?
-        .into_iter()
-        .filter_map(|r| {
-            if let Entity::Run(run) = r.entity {
-                (run.status == RunStatus::Failed).then_some(*run)
-            } else {
-                None
-            }
-        })
-        .collect::<Vec<_>>();
-        failed.sort_by(|a, b| {
-            b.finished_at
-                .as_deref()
-                .unwrap_or("")
-                .cmp(a.finished_at.as_deref().unwrap_or(""))
-        });
-        if let Some(run) = failed.first() {
-            let output = view
-                .read_events_tail(&run.id, 50)
-                .await?
-                .into_iter()
-                .filter(|e| {
-                    matches!(
-                        e.event.event_type,
-                        orch_domain::RunEventType::AgentOutput | orch_domain::RunEventType::Error
-                    )
-                })
-                .map(|e| match e.event.data {
-                    serde_json::Value::String(s) => s,
-                    value => value.to_string(),
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            // No original collector custody is proven by a terminal row alone.
-            Some(RetryContext {
-                previous_error: run.error.clone().unwrap_or_else(|| "Unknown error".into()),
-                previous_output: output,
-                source_run_id: None,
-            })
-        } else {
-            None
-        }
+        retry_context(view.as_ref(), &task.id).await?
     } else {
         None
     };
@@ -1357,6 +1308,259 @@ pub(super) async fn prepare(
         config: effective,
         mail,
     })
+}
+
+async fn retry_context(
+    view: &dyn ReadSnapshot,
+    task: &str,
+) -> orch_core::store::Result<Option<RetryContext>> {
+    let mut failed = rows(
+        view,
+        Filter::Runs {
+            task: Some(task.to_owned()),
+            agent: None,
+            finished_since: None,
+        },
+    )
+    .await?
+    .into_iter()
+    .filter_map(|record| match record.entity {
+        Entity::Run(run) if run.status == RunStatus::Failed => Some(run),
+        _ => None,
+    })
+    .collect::<Vec<_>>();
+    failed.sort_by(|a, b| {
+        b.finished_at
+            .as_deref()
+            .unwrap_or("")
+            .cmp(a.finished_at.as_deref().unwrap_or(""))
+    });
+    let Some(run) = failed.into_iter().next() else {
+        return Ok(None);
+    };
+
+    let output = view
+        .read_events_tail(&run.id, 50)
+        .await?
+        .into_iter()
+        .filter(|row| {
+            matches!(
+                row.event.event_type,
+                orch_domain::RunEventType::AgentOutput | orch_domain::RunEventType::Error
+            )
+        })
+        .map(|row| match row.event.data {
+            serde_json::Value::String(text) => text,
+            value => value.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // Even a draining collector needs a lease naming this run to append. Read
+    // the fence and the tail in the same snapshot, so a release cannot vouch
+    // for a tail read before the last append. New claims allocate new run IDs.
+    let stable = view
+        .read_leases()
+        .await
+        .is_ok_and(|leases| leases.iter().all(|lease| lease.run != run.id));
+    Ok(Some(RetryContext {
+        previous_error: run.error.unwrap_or_else(|| "Unknown error".into()),
+        previous_output: output,
+        source_run_id: stable.then_some(run.id),
+    }))
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use crate::orchestrator::lifecycle_v2::finish::synthetic_sqlite;
+    use orch_core::store::{
+        Principal, StorageExt, events::SequencedEvent, leases::ClaimedRunOutcome,
+    };
+    use orch_domain::{RunEvent, RunEventType};
+    use orch_infra::template::eco::retry_preview;
+
+    const TASK: &str = "tsk_test1";
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    fn event(seq: u64, event_type: RunEventType, data: serde_json::Value) -> SequencedEvent {
+        SequencedEvent {
+            seq,
+            event: RunEvent {
+                timestamp: "2026-01-01T00:00:00.000Z".into(),
+                event_type,
+                data,
+            },
+        }
+    }
+
+    async fn failed_run(
+        sql: &SqliteStorage,
+        id: &'static str,
+        finished_at: &'static str,
+        events: Vec<SequencedEvent>,
+        release: bool,
+    ) -> Lease {
+        sql.transaction(caller(), Lane::Claims, move |unit| {
+            let mut run = orch_core::test_support::make_run();
+            run.id = id.into();
+            run.status = RunStatus::Failed;
+            run.finished_at = Some(finished_at.into());
+            run.error = Some(format!("failure from {id}"));
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+            else {
+                panic!("synthetic run should get its lease");
+            };
+            unit.append_events(&lease.run, &lease.lineage, lease.epoch, &events)?;
+            if release {
+                unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+            }
+            Ok(lease)
+        })
+        .await
+        .expect("seed failed run and output")
+    }
+
+    async fn read_retry(sql: &SqliteStorage) -> Option<RetryContext> {
+        let view = sql.read(caller()).await.expect("read synthetic snapshot");
+        retry_context(view.as_ref(), TASK)
+            .await
+            .expect("read retry evidence")
+    }
+
+    async fn append_late(
+        sql: &SqliteStorage,
+        lease: Lease,
+        seq: u64,
+    ) -> orch_core::store::Result<()> {
+        sql.transaction(caller(), Lane::Events, move |unit| {
+            let event = event(seq, RunEventType::AgentOutput, "late output".into());
+            unit.append_events(&lease.run, &lease.lineage, lease.epoch, &[event])?;
+            Ok(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn stable_retry_names_the_run_that_supplied_the_last_fifty_events() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let line = "stable output ".repeat(16);
+        let mut events = (1..=50)
+            .map(|seq| {
+                event(
+                    seq,
+                    RunEventType::AgentOutput,
+                    format!("{seq}: {line}").into(),
+                )
+            })
+            .collect::<Vec<_>>();
+        events.push(event(51, RunEventType::ToolCall, "excluded tool".into()));
+        events.push(event(
+            52,
+            RunEventType::Error,
+            serde_json::json!({"code": 1}),
+        ));
+        let lease = failed_run(&sql, "run_stable", "2026-01-01T00:01:00.000Z", events, true).await;
+
+        assert!(matches!(
+            append_late(&sql, lease, 53).await,
+            Err(StoreError::StaleEpoch)
+        ));
+        let retry = read_retry(&sql).await.expect("failed run exists");
+        let expected = (3..=50)
+            .map(|seq| format!("{seq}: {line}"))
+            .chain([r#"{"code":1}"#.to_owned()])
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(retry.previous_output, expected);
+        assert_eq!(retry.previous_error, "failure from run_stable");
+        let preview = retry_preview(&retry);
+        assert!(preview.clipped);
+        assert_eq!(preview.source_run_id.as_deref(), Some("run_stable"));
+        sql.close().await.expect("close synthetic storage");
+    }
+
+    #[tokio::test]
+    async fn failed_run_with_a_live_lease_keeps_full_output() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        let output = "draining output ".repeat(1024);
+        let lease = failed_run(
+            &sql,
+            "run_draining",
+            "2026-01-01T00:01:00.000Z",
+            vec![event(1, RunEventType::AgentOutput, output.clone().into())],
+            false,
+        )
+        .await;
+
+        let retry = read_retry(&sql).await.expect("failed run exists");
+        append_late(&sql, lease, 2)
+            .await
+            .expect("collector can still append");
+        let preview = retry_preview(&retry);
+        assert_eq!(preview.source_run_id, None);
+        assert!(!preview.clipped);
+        assert_eq!(preview.output, output);
+        assert_eq!(
+            read_retry(&sql)
+                .await
+                .expect("failed run exists")
+                .previous_output,
+            format!("{output}\nlate output")
+        );
+        sql.close().await.expect("close synthetic storage");
+    }
+
+    #[tokio::test]
+    async fn retry_source_and_output_both_come_from_the_latest_failure() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        for (id, at, output) in [
+            ("run_latest", "2026-01-01T00:02:00.000Z", "latest output"),
+            ("run_older", "2026-01-01T00:01:00.000Z", "older output"),
+        ] {
+            failed_run(
+                &sql,
+                id,
+                at,
+                vec![event(1, RunEventType::AgentOutput, output.into())],
+                true,
+            )
+            .await;
+        }
+
+        sql.transaction(caller(), Lane::Claims, |unit| {
+            let mut run = orch_core::test_support::make_run();
+            run.id = "run_preparing_retry".into();
+            assert!(matches!(
+                unit.allocate_claimed_run(run, 0)?,
+                ClaimedRunOutcome::Granted { .. }
+            ));
+            Ok(())
+        })
+        .await
+        .expect("claim a fresh run for the same task");
+
+        let retry = read_retry(&sql).await.expect("failed run exists");
+        assert_eq!(retry.source_run_id.as_deref(), Some("run_latest"));
+        assert_eq!(retry.previous_output, "latest output");
+        assert_eq!(retry.previous_error, "failure from run_latest");
+        sql.close().await.expect("close synthetic storage");
+    }
+
+    #[tokio::test]
+    async fn retry_without_a_failed_run_has_no_source() {
+        let (_root, _data, sql, _) = synthetic_sqlite();
+        assert!(read_retry(&sql).await.is_none());
+        sql.close().await.expect("close synthetic storage");
+    }
 }
 
 /// Invocation-only defaults; definitions and stored agent configuration stay intact.
