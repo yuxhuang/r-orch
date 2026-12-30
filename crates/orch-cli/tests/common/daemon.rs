@@ -24,10 +24,12 @@
 //! [`TestDaemon::shutdown`] (also run by `Drop`) sends SIGTERM (the daemon's
 //! documented clean exit, ~0.1 s; `orch daemon stop` polls for ~1 s, which adds
 //! minutes to fixtures that start hundreds of daemons), falls back to SIGKILL
-//! of the process group, and then takes a **process-table** snapshot: nothing
-//! in the daemon's group and nothing whose command line names the unique
-//! socket directory may survive. A survivor is killed and the teardown panics
-//! (unless the test is already unwinding).
+//! of the process group, and then takes a **process-table** snapshot (pids and
+//! process groups only, never a command line): nothing in the daemon's group
+//! may survive, and no escaped descendant, known by this build's `orch` as its
+//! executable *and* a working directory inside the fixture's private folders
+//! (Linux only). A survivor is killed and the teardown panics (unless the test
+//! is already unwinding).
 //!
 //! # Using it from a fixture
 //!
@@ -302,19 +304,21 @@ impl TestDaemon {
         let _ = killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
     }
 
-    /// Pids of every process still in the daemon's group, or whose command line
-    /// names the unique socket directory. The leader is reaped, so a surviving
-    /// pgid member is a real leak, not the daemon itself.
+    /// Pids of every process still in the daemon's group, and of every
+    /// [escaped descendant](is_escaped_descendant). The leader is reaped, so a
+    /// surviving pgid member is a real leak, not the daemon itself.
     fn survivors(&self) -> Vec<i32> {
-        let marker = self.short.path().to_string_lossy().into_owned();
+        let private = [
+            self.root.clone(),
+            self.home.clone(),
+            canonical(self.short.path()),
+        ];
         let leader = self.pgid;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let found: Vec<i32> = process_table()
                 .into_iter()
-                .filter(|p| p.pgid == leader || p.command.contains(&marker))
-                // Never count the `ps` that took this very snapshot.
-                .filter(|p| !p.command.starts_with("/bin/ps") && !p.command.starts_with("ps "))
+                .filter(|p| p.pgid == leader || is_escaped_descendant(p.pid, &private))
                 .map(|p| p.pid)
                 .collect();
             // Group members may still be mid-exit right after SIGKILL: give the
@@ -615,12 +619,31 @@ fn output_within(mut command: Command, within: Duration) -> Result<std::process:
     })
 }
 
-/// One row of `ps -axo pid=,ppid=,pgid=,command=`.
+/// Whether `pid` left the daemon's group but is still the fixture's: it runs
+/// this build's `orch` **and** its working directory is inside one of the
+/// `private` folders (canonical paths). A link that cannot be read, or that
+/// does not match exactly (a replaced binary or removed directory reads as
+/// `... (deleted)`), means the process is not ours and is left alone.
+#[cfg(target_os = "linux")]
+fn is_escaped_descendant(pid: i32, private: &[PathBuf]) -> bool {
+    let binary = canonical(Path::new(env!("CARGO_BIN_EXE_orch")));
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == binary)
+        && fs::read_link(format!("/proc/{pid}/cwd"))
+            .is_ok_and(|cwd| private.iter().any(|dir| cwd.starts_with(dir)))
+}
+
+/// Without `/proc` ownership cannot be established, so only the daemon's
+/// process group is checked.
+#[cfg(not(target_os = "linux"))]
+fn is_escaped_descendant(_pid: i32, _private: &[PathBuf]) -> bool {
+    false
+}
+
+/// One row of `ps -axo pid=,pgid=`.
 #[derive(Debug, Clone)]
 pub struct Proc {
     pub pid: i32,
     pub pgid: i32,
-    pub command: String,
 }
 
 /// The whole process table (`ps` is the portable macOS/Linux reader).
@@ -633,7 +656,7 @@ pub fn process_table() -> Vec<Proc> {
     let out = loop {
         attempt += 1;
         let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,pgid=,command="])
+            .args(["-axo", "pid=,pgid="])
             .output()
             .expect("ps runs");
         if out.status.success() || attempt == 3 {
@@ -650,20 +673,10 @@ pub fn process_table() -> Vec<Proc> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
-            let mut rest = line.trim_start();
-            let mut number = || {
-                let end = rest.find(char::is_whitespace)?;
-                let (head, tail) = rest.split_at(end);
-                rest = tail.trim_start();
-                head.parse::<i32>().ok()
-            };
-            let pid = number()?;
-            let pgid = number()?;
-            Some(Proc {
-                pid,
-                pgid,
-                command: rest.to_owned(),
-            })
+            let mut numbers = line.split_whitespace().map(|field| field.parse().ok());
+            let pid = numbers.next()??;
+            let pgid = numbers.next()??;
+            Some(Proc { pid, pgid })
         })
         .collect()
 }

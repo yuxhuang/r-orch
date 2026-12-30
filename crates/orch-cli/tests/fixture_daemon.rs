@@ -198,12 +198,12 @@ fn shutdown_stops_the_daemon_and_leaves_no_process_behind() {
     let fx = Fixture::new();
     let daemon = fx.start();
     let pid = daemon.pid();
-    let marker = daemon.socket_dir().to_string_lossy().into_owned();
+    let group = i32::try_from(pid).unwrap();
     daemon.shutdown();
     assert!(!alive(pid), "daemon pid {pid} still alive");
     assert!(
-        !process_table().iter().any(|p| p.command.contains(&marker)),
-        "a process still names {marker}"
+        !process_table().iter().any(|p| p.pgid == group),
+        "a process is still in the daemon's group {group}"
     );
 }
 
@@ -229,36 +229,80 @@ fn teardown_of_an_already_crashed_daemon_is_clean() {
     daemon.shutdown();
 }
 
+/// A long-lived child in its own process group, outside the daemon's: this
+/// build's `orch mcp` blocks on its open stdin. Killed and reaped on drop, so
+/// a failing assertion leaves nothing behind.
+#[cfg(target_os = "linux")]
+struct Escaped(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Escaped {
+    fn spawn(program: &str, args: &[&str], cwd: &std::path::Path, home: &std::path::Path) -> Self {
+        let child = Command::new(program)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("ORCHESTRY_GLOBAL_CONFIG_PATH", home.join("global.yml"))
+            .current_dir(cwd)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn escaped child");
+        Escaped(child)
+    }
+
+    fn running(&mut self) -> bool {
+        self.0.try_wait().expect("poll escaped child").is_none()
+    }
+
+    /// The signal that ended the child within a bounded window, if one did.
+    /// SIGKILL takes effect asynchronously.
+    fn ended_by(&mut self) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.0.try_wait().expect("poll escaped child") {
+                return std::os::unix::process::ExitStatusExt::signal(&status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Escaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn teardown_fails_loudly_when_a_process_naming_the_socket_dir_survives() {
+fn teardown_kills_an_escaped_child_and_leaves_lookalikes_alone() {
     let fx = Fixture::new();
+    let other = Fixture::new();
     let daemon = fx.start();
-    let marker = daemon.socket_dir().to_string_lossy().into_owned();
-    // A leak: its own process group, so only the command-line check can see it.
-    let mut leak = Command::new("/bin/sh")
-        .args(["-c", &format!("sleep 300; : {marker}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .expect("spawn leak");
+    let orch = env!("CARGO_BIN_EXE_orch");
+    let mut escaped = Escaped::spawn(orch, &["mcp"], &fx.root(), &fx.home());
+    // The same binary in somebody else's folder, and another binary in ours.
+    let mut foreign_cwd = Escaped::spawn(orch, &["mcp"], &other.root(), &other.home());
+    let mut foreign_binary = Escaped::spawn("/bin/sleep", &["300"], &fx.root(), &fx.home());
+    assert!(escaped.running(), "the escaped child must be alive");
+
     let leaked = catch_unwind(AssertUnwindSafe(|| daemon.shutdown()));
-    // SIGKILL takes effect asynchronously. Give teardown's kill a bounded
-    // window before cleaning up ourselves, so a broken teardown still fails
-    // without blocking on the live survivor.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let killed_by_teardown = loop {
-        if leak.try_wait().expect("poll leak").is_some() {
-            break true;
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let _ = leak.kill();
-    let _ = leak.wait();
+
     assert!(leaked.is_err(), "a survivor must fail the teardown");
-    assert!(killed_by_teardown, "the teardown must kill what it reports");
+    assert_eq!(
+        escaped.ended_by(),
+        Some(nix::sys::signal::Signal::SIGKILL as i32),
+        "the teardown must kill what it reports"
+    );
+    assert!(foreign_cwd.running(), "another folder's orch is not ours");
+    assert!(foreign_binary.running(), "another binary is not ours");
 }
