@@ -3,7 +3,7 @@
 //! discovery, daemon startup, or the default protocol.
 
 use super::Protocol;
-use crate::protocol3::call::{Call as RawCall, CallRequest, Session};
+use crate::protocol3::call::{Call as RawCall, CallRequest, CancelError, OriginalOutcome, Session};
 use crate::{BUSY_WAIT, Client, ClientConfig, ClientError, NoDaemon, Progress, Project, Transport};
 use orch_domain::{ReviewCriterion, ReviewResult, Task, TaskProof, TaskStatus, WorkspaceMode};
 use orch_proto::error::{Execution, NoDaemonDetail};
@@ -403,6 +403,101 @@ impl<T> DispatchCall<'_, T> {
                 Err(ClientError::Remote(body))
             }
             Err(error) => Err(error),
+        }
+    }
+
+    /// Observe the launch and handle a cancellation signal in the same future.
+    /// Both terminal replies are drained under one cancellation deadline.
+    /// A failed cancellation can still carry a strictly decoded launch result
+    /// or the original daemon refusal. A refusal keeps the session only when
+    /// the daemon confirms it as not executed. Dropping this future poisons the
+    /// lane.
+    pub async fn observe(
+        &mut self,
+        signal: impl Future<Output = ()>,
+        on_event: impl FnMut(Box<orch_domain::OrchestratorEvent>),
+    ) -> Result<T, CancelError<T>> {
+        if self.state.poisoned || self.done {
+            let error = if self.state.poisoned {
+                self.state.unknown()
+            } else {
+                ClientError::InvalidArguments("request already finished".into())
+            };
+            return Err(CancelError::Client {
+                error: Box::new(error),
+                original: OriginalOutcome::Unknown,
+            });
+        }
+        let unknown = self.state.unknown();
+        let guard = PoisonOnDrop::arm(&mut self.state.poisoned);
+        let outcome = self.call.observe(signal, on_event).await;
+        let ordinal = &mut self.state.last_commit_seq;
+        let decode = self.decode;
+        match outcome {
+            Ok(frame) => match Self::decode_terminal(decode, ordinal, frame) {
+                Ok(value) => {
+                    self.done = true;
+                    guard.disarm();
+                    Ok(value)
+                }
+                Err(InvalidReply) => Err(CancelError::Client {
+                    error: Box::new(unknown),
+                    original: OriginalOutcome::Unknown,
+                }),
+            },
+            Err(CancelError::OriginalRemote(error)) => {
+                self.done = true;
+                if error.execution == Execution::NotExecuted {
+                    guard.disarm();
+                }
+                Err(CancelError::OriginalRemote(error))
+            }
+            Err(CancelError::Client { error, original }) => Err(CancelError::Client {
+                error,
+                original: Self::decode_original(decode, ordinal, original),
+            }),
+            Err(CancelError::CancelRefused { refusal, original }) => {
+                Err(CancelError::CancelRefused {
+                    refusal,
+                    original: Self::decode_original(decode, ordinal, original),
+                })
+            }
+        }
+    }
+
+    /// Recover the original outcome once after a pending observation was
+    /// abandoned. An invalid typed result gives no execution certainty.
+    pub fn take_abandoned_outcome(&mut self) -> Option<OriginalOutcome<T>> {
+        let original = self.call.take_abandoned_outcome()?;
+        Some(Self::decode_original(
+            self.decode,
+            &mut self.state.last_commit_seq,
+            original,
+        ))
+    }
+
+    fn decode_terminal(
+        decode: fn(&OkFrame3) -> Result<T, InvalidReply>,
+        ordinal: &mut Option<u64>,
+        frame: OkFrame3,
+    ) -> Result<T, InvalidReply> {
+        let value = decode(&frame)?;
+        *ordinal = Some(frame.commit_seq);
+        Ok(value)
+    }
+
+    fn decode_original(
+        decode: fn(&OkFrame3) -> Result<T, InvalidReply>,
+        ordinal: &mut Option<u64>,
+        original: OriginalOutcome,
+    ) -> OriginalOutcome<T> {
+        match original {
+            OriginalOutcome::Ok(frame) => Self::decode_terminal(decode, ordinal, frame)
+                .map(OriginalOutcome::Ok)
+                .unwrap_or(OriginalOutcome::Unknown),
+            OriginalOutcome::Remote(error) => OriginalOutcome::Remote(error),
+            OriginalOutcome::Unknown => OriginalOutcome::Unknown,
+            OriginalOutcome::NotExecuted => OriginalOutcome::NotExecuted,
         }
     }
 

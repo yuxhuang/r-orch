@@ -45,14 +45,77 @@ async fn switch_off(lane: &mut DispatchSession) -> Result<DispatchState, ClientE
 
 /// The session is retired: nothing more is written and the peer saw the hello
 /// and one request.
-async fn assert_retired(mut lane: DispatchSession, peer: JoinHandle<Vec<Vec<u8>>>) {
+async fn assert_retired(lane: DispatchSession, peer: JoinHandle<Vec<Vec<u8>>>) {
+    assert_retired_after(lane, peer, 2).await;
+}
+
+async fn assert_retired_after(
+    mut lane: DispatchSession,
+    peer: JoinHandle<Vec<Vec<u8>>>,
+    lines: usize,
+) {
     let error = switch_off(&mut lane).await.expect_err("a retired session");
     assert_eq!(error.exit_code(), 7);
     assert!(matches!(error, ClientError::Connection(_)));
     assert!(lane.dispatch_tick(args::DispatchTickArgs {}).await.is_err());
     assert_eq!(lane.last_commit_seq(), None);
     drop(lane);
-    assert_eq!(peer.await.expect("the peer finishes").len(), 2);
+    assert_eq!(peer.await.expect("the peer finishes").len(), lines);
+}
+
+/// The original refusal arrives before or after the cancel acknowledgement.
+#[tokio::test]
+async fn sqlite_observed_refusal_keeps_the_session_only_when_not_executed() {
+    let ack = "\"ok\":null,\"commit_seq\":7";
+    for execution in [
+        Execution::Unknown,
+        Execution::Completed,
+        Execution::NotExecuted,
+    ] {
+        for original_first in [true, false] {
+            let sent = refusal(execution);
+            let mut replies = if original_first {
+                vec![err(&sent), ack.to_owned()]
+            } else {
+                vec![String::new(), format!("{ack}}}\n{{\"id\":1,{}", err(&sent))]
+            };
+            replies.push(ok(&json!({"launched": []})));
+            let (_dir, mut lane, peer) = open(replies).await;
+            let result = lane
+                .dispatch_tick(args::DispatchTickArgs {})
+                .await
+                .expect("write the tick")
+                .observe(std::future::ready(()), |_| {})
+                .await;
+            assert!(matches!(result, Err(CancelError::OriginalRemote(body)) if *body == sent));
+            if execution == Execution::NotExecuted {
+                lane.dispatch_tick(args::DispatchTickArgs {})
+                    .await
+                    .expect("the same session")
+                    .finish()
+                    .await
+                    .expect("read the terminal barrier");
+                drop(lane);
+                assert_eq!(peer.await.expect("the peer finishes").len(), 4);
+            } else {
+                assert_retired_after(lane, peer, 3).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqlite_observed_unknown_refusal_without_a_signal_retires_the_session() {
+    let sent = refusal(Execution::Unknown);
+    let (_dir, mut lane, peer) = open(vec![err(&sent)]).await;
+    let result = lane
+        .dispatch_tick(args::DispatchTickArgs {})
+        .await
+        .expect("write the tick")
+        .observe(std::future::pending(), |_| {})
+        .await;
+    assert!(matches!(result, Err(CancelError::OriginalRemote(body)) if *body == sent));
+    assert_retired(lane, peer).await;
 }
 
 #[tokio::test]
@@ -311,7 +374,7 @@ async fn sqlite_tick_and_task_read_their_terminal_replies() {
         .dispatch_tick(args::DispatchTickArgs {})
         .await
         .expect("write the tick")
-        .finish()
+        .observe(std::future::pending(), |_| {})
         .await
         .expect("read the terminal barrier");
     assert!(tick.launched.is_empty());
@@ -369,4 +432,113 @@ async fn sqlite_malformed_switch_reply_poisons_without_resending() {
     }
     drop(lane);
     assert_eq!(peer.await.expect("the peer finishes").len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sqlite_observation_keeps_only_strictly_decoded_results_after_lost_cancel() {
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    use orch_proto::handshake::{HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES};
+    use orch_proto::ndjson::FrameReader;
+    use tokio::io::{AsyncWriteExt as _, BufReader};
+
+    for valid in [true, false] {
+        let (_dir, config) = invented(true);
+        let (client, peer) = tokio::io::duplex(4096);
+        let peer = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut read = FrameReader::new(BufReader::new(read));
+            let hello: HelloFrame = read
+                .read(MAX_HANDSHAKE_BYTES)
+                .await
+                .expect("read hello")
+                .expect("hello present");
+            ndjson::write_frame(
+                &mut write,
+                &HandshakeReply::welcome(Welcome {
+                    protocol: orch_proto::v3::PROTOCOL,
+                    binary: hello.hello.binary,
+                    project_id: hello.hello.project_id,
+                    project_root: hello.hello.project_root,
+                    instance: orch_proto::bounded::Id::new("fixture-instance").expect("valid id"),
+                    pid: 42,
+                    compatible: true,
+                    stop_state: None,
+                }),
+                MAX_HANDSHAKE_BYTES,
+            )
+            .await
+            .expect("write welcome");
+            let original: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read request")
+                .expect("request present");
+            assert_eq!(original["req"]["op"], "dispatch.tick");
+            let cancel: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read cancel")
+                .expect("cancel present");
+            assert_eq!(
+                cancel,
+                json!({"id":2,"req":{"op":"request.cancel","args":{"id":1}}})
+            );
+
+            let payload = if valid {
+                json!({"launched":[]})
+            } else {
+                json!({"launched":[], "extra":true})
+            };
+            ndjson::write_frame(
+                &mut write,
+                &json!({"id":1,"ok":payload,"commit_seq":51}),
+                MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("write terminal");
+            write
+                .shutdown()
+                .await
+                .expect("close without cancel acknowledgement");
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for EOF")
+                    .is_none()
+            );
+        });
+        let mut lane = DispatchSession::from_stream(
+            Project::pointed_by(&config),
+            client,
+            caller(),
+            SessionMode::Normal,
+        )
+        .await
+        .expect("open session");
+        let result = lane
+            .dispatch_tick(args::DispatchTickArgs {})
+            .await
+            .expect("a fake tick")
+            .observe(std::future::ready(()), |_| {})
+            .await;
+        if valid {
+            assert!(
+                matches!(result, Err(CancelError::Client { original: OriginalOutcome::Ok(tick), .. })
+                if tick.launched.is_empty())
+            );
+            assert_eq!(lane.last_commit_seq(), Some(51));
+        } else {
+            assert!(matches!(
+                result,
+                Err(CancelError::Client {
+                    original: OriginalOutcome::Unknown,
+                    ..
+                })
+            ));
+            assert_eq!(lane.last_commit_seq(), None);
+        }
+        assert!(lane.dispatch_tick(args::DispatchTickArgs {}).await.is_err());
+        drop(lane);
+        peer.await.expect("the peer saw only original and cancel");
+    }
 }
