@@ -2753,124 +2753,134 @@ async fn failed_or_replaced_conditional_retirement_never_resubmits_known_committ
 }
 
 #[tokio::test]
-async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once_on_three_adapters()
-{
-    for kind in ["memory", "file", "sqlite"] {
-        for outcome in [
-            RunStatus::Succeeded,
-            RunStatus::Failed,
-            RunStatus::TimedOut,
-            RunStatus::Cancelled,
-        ] {
-            for exhausted in [false, true] {
-                for local in [false, true] {
-                    for override_status in [
-                        None,
-                        Some(TaskStatus::Review),
-                        Some(TaskStatus::Done),
-                        Some(TaskStatus::Failed),
-                        Some(TaskStatus::Cancelled),
-                    ] {
-                        let f = Fixture::new(kind).await;
-                        let mut r = seed(f.storage.as_ref()).await;
-                        r.outcome.status = outcome;
-                        r.outcome.error = None;
-                        r.policy.max_attempts = if exhausted { 1 } else { 3 };
-                        if exhausted {
-                            r.policy.retry = None;
-                        }
-                        r.policy.local_accounting = local;
-                        r.policy.remove_workspace = true;
-                        r.policy.completion_override = override_status;
-                        // Retained records of the earlier spool format carry no
-                        // decision; only that recovery route may read them.
-                        r.policy.decision = None;
-                        let expected =
-                            override_status.unwrap_or(if outcome == RunStatus::Succeeded {
-                                TaskStatus::Review
-                            } else if outcome == RunStatus::Cancelled {
-                                TaskStatus::Cancelled
-                            } else if exhausted {
-                                TaskStatus::Failed
-                            } else {
-                                TaskStatus::Retrying
-                            });
-                        let sp = spool(&f).await;
-                        let owner =
-                            Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
-                        // Retained recovery and ordinary delivery share evaluation.
-                        sp.persist(r.clone()).await.unwrap();
-                        owner.recover().await.unwrap();
-                        assert!(owner.recover().await.unwrap().claims_allowed());
-                        let view = f.storage.read(caller()).await.unwrap();
-                        let Entity::Task(task) = view
-                            .get(EntityKind::Task, "task")
-                            .await
-                            .unwrap()
-                            .unwrap()
-                            .entity
-                        else {
-                            panic!()
-                        };
-                        assert_eq!(
-                            task.status, expected,
-                            "{kind} {outcome:?} {override_status:?}"
-                        );
-                        let Entity::Agent(agent) = view
-                            .get(EntityKind::Agent, "agent")
-                            .await
-                            .unwrap()
-                            .unwrap()
-                            .entity
-                        else {
-                            panic!()
-                        };
-                        assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
-                        assert_eq!(agent.current_task, None);
-                        assert_eq!(agent.stats.total_runs, u64::from(local));
-                        assert_eq!(agent.stats.total_runtime_ms, if local { 13 } else { 0 });
-                        assert_eq!(
-                            agent.stats.tasks_completed,
-                            u64::from(local && outcome == RunStatus::Succeeded)
-                        );
-                        assert_eq!(
-                            agent.stats.tasks_failed,
-                            u64::from(local && outcome != RunStatus::Succeeded)
-                        );
-                        assert_eq!(
-                            view.read_retry("task").await.unwrap().is_some(),
-                            expected == TaskStatus::Retrying
-                        );
-                        let intents = view.read_pending_intents(0, 100).await.unwrap();
-                        assert_eq!(intents.len(), 1);
-                        assert!(
-                            matches!(&intents[0].payload,orch_core::store::intents::IntentPayload::WorkspaceRemove {task} if task=="task")
-                        );
-                        let totals = view.read_totals().await.unwrap();
-                        assert_eq!(totals.runs, 1);
-                        assert_eq!(
-                            totals.tasks_completed,
-                            u64::from(outcome == RunStatus::Succeeded)
-                        );
-                        assert_eq!(
-                            totals.tasks_failed,
-                            u64::from(expected == TaskStatus::Failed)
-                        );
-                        assert_eq!(totals.tokens_input, Some(0));
-                        assert_eq!(totals.tokens_output, None);
-                        drop(view);
-                        // The same retained record, redelivered, settles once.
-                        sp.persist(r).await.unwrap();
-                        owner.recover().await.unwrap();
-                        assert!(owner.recover().await.unwrap().claims_allowed());
-                        let view = f.storage.read(caller()).await.unwrap();
-                        assert_eq!(view.read_totals().await.unwrap(), totals);
-                        assert_eq!(view.read_pending_intents(0, 100).await.unwrap(), intents);
-                        drop(view);
-                        owner.shutdown().await.unwrap();
-                        if let Some(sql) = &f.sqlite {
-                            sql.close().await.unwrap();
-                        }
+async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once_on_memory() {
+    check_terminal_outcomes("memory").await;
+}
+
+#[tokio::test]
+async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once_on_file() {
+    check_terminal_outcomes("file").await;
+}
+
+#[tokio::test]
+async fn terminal_outcomes_explicit_overrides_accounting_and_cleanup_replay_once_on_sqlite() {
+    check_terminal_outcomes("sqlite").await;
+}
+
+async fn check_terminal_outcomes(kind: &str) {
+    for outcome in [
+        RunStatus::Succeeded,
+        RunStatus::Failed,
+        RunStatus::TimedOut,
+        RunStatus::Cancelled,
+    ] {
+        for exhausted in [false, true] {
+            for local in [false, true] {
+                for override_status in [
+                    None,
+                    Some(TaskStatus::Review),
+                    Some(TaskStatus::Done),
+                    Some(TaskStatus::Failed),
+                    Some(TaskStatus::Cancelled),
+                ] {
+                    let f = Fixture::new(kind).await;
+                    let mut r = seed(f.storage.as_ref()).await;
+                    r.outcome.status = outcome;
+                    r.outcome.error = None;
+                    r.policy.max_attempts = if exhausted { 1 } else { 3 };
+                    if exhausted {
+                        r.policy.retry = None;
+                    }
+                    r.policy.local_accounting = local;
+                    r.policy.remove_workspace = true;
+                    r.policy.completion_override = override_status;
+                    // Retained records of the earlier spool format carry no
+                    // decision; only that recovery route may read them.
+                    r.policy.decision = None;
+                    let expected = override_status.unwrap_or(if outcome == RunStatus::Succeeded {
+                        TaskStatus::Review
+                    } else if outcome == RunStatus::Cancelled {
+                        TaskStatus::Cancelled
+                    } else if exhausted {
+                        TaskStatus::Failed
+                    } else {
+                        TaskStatus::Retrying
+                    });
+                    let sp = spool(&f).await;
+                    let owner =
+                        Owner::new(f.storage.clone(), sp.clone(), caller(), r.lineage.clone());
+                    // Retained recovery and ordinary delivery share evaluation.
+                    sp.persist(r.clone()).await.unwrap();
+                    owner.recover().await.unwrap();
+                    assert!(owner.recover().await.unwrap().claims_allowed());
+                    let view = f.storage.read(caller()).await.unwrap();
+                    let Entity::Task(task) = view
+                        .get(EntityKind::Task, "task")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .entity
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(
+                        task.status, expected,
+                        "{kind} {outcome:?} {override_status:?}"
+                    );
+                    let Entity::Agent(agent) = view
+                        .get(EntityKind::Agent, "agent")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .entity
+                    else {
+                        panic!()
+                    };
+                    assert_eq!(agent.status, orch_domain::AgentStatus::Idle);
+                    assert_eq!(agent.current_task, None);
+                    assert_eq!(agent.stats.total_runs, u64::from(local));
+                    assert_eq!(agent.stats.total_runtime_ms, if local { 13 } else { 0 });
+                    assert_eq!(
+                        agent.stats.tasks_completed,
+                        u64::from(local && outcome == RunStatus::Succeeded)
+                    );
+                    assert_eq!(
+                        agent.stats.tasks_failed,
+                        u64::from(local && outcome != RunStatus::Succeeded)
+                    );
+                    assert_eq!(
+                        view.read_retry("task").await.unwrap().is_some(),
+                        expected == TaskStatus::Retrying
+                    );
+                    let intents = view.read_pending_intents(0, 100).await.unwrap();
+                    assert_eq!(intents.len(), 1);
+                    assert!(
+                        matches!(&intents[0].payload,orch_core::store::intents::IntentPayload::WorkspaceRemove {task} if task=="task")
+                    );
+                    let totals = view.read_totals().await.unwrap();
+                    assert_eq!(totals.runs, 1);
+                    assert_eq!(
+                        totals.tasks_completed,
+                        u64::from(outcome == RunStatus::Succeeded)
+                    );
+                    assert_eq!(
+                        totals.tasks_failed,
+                        u64::from(expected == TaskStatus::Failed)
+                    );
+                    assert_eq!(totals.tokens_input, Some(0));
+                    assert_eq!(totals.tokens_output, None);
+                    drop(view);
+                    // The same retained record, redelivered, settles once.
+                    sp.persist(r).await.unwrap();
+                    owner.recover().await.unwrap();
+                    assert!(owner.recover().await.unwrap().claims_allowed());
+                    let view = f.storage.read(caller()).await.unwrap();
+                    assert_eq!(view.read_totals().await.unwrap(), totals);
+                    assert_eq!(view.read_pending_intents(0, 100).await.unwrap(), intents);
+                    drop(view);
+                    owner.shutdown().await.unwrap();
+                    if let Some(sql) = &f.sqlite {
+                        sql.close().await.unwrap();
                     }
                 }
             }
@@ -3688,8 +3698,27 @@ async fn native_reference_restore_and_reopen_preserve_both_readable_earlier_disp
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once() {
-    super::super::coordinator::tests::native_owned_runtime().await;
+async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once_on_memory()
+ {
+    check_native_adapter_start("memory").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once_on_file()
+ {
+    check_native_adapter_start("file").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once_on_sqlite()
+ {
+    check_native_adapter_start("sqlite").await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_adapter_start(kind: &str) {
     use super::super::start::{self, AdapterLifecycleOutcome, PreparedAdapterLaunch};
     use crate::container::finish_spool::port::FinishPolicy;
     use crate::container::held_launch::tests::{factory_for, params, real};
@@ -3700,235 +3729,235 @@ async fn native_adapter_start_records_the_real_child_before_release_and_finishes
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
 
-    for kind in ["memory", "file", "sqlite"] {
-        for replay in [false, true] {
-            let f = Fixture::new(kind).await;
-            f.storage
-                .transaction(caller(), Lane::Entities, |u| {
-                    let mut task = orch_core::test_support::make_task();
-                    task.id = "task".into();
-                    task.status = TaskStatus::Todo;
-                    task.assignee = None;
-                    task.attempts = 0;
-                    task.max_attempts = 3;
-                    u.create(Entity::Task(Box::new(task)))?;
-                    let mut agent = orch_core::test_support::make_agent();
-                    agent.id = "agent".into();
-                    agent.adapter = "shell".into();
-                    agent.status = orch_domain::AgentStatus::Idle;
-                    agent.current_task = None;
-                    u.create(Entity::Agent(Box::new(agent)))?;
-                    for n in 0..3 {
-                        u.put_retry(&orch_core::store::retries::Retry {
-                            task: format!("t{n}"),
-                            attempt: 1,
-                            due_at: n,
-                            error: "abc".into(),
-                        })?;
-                    }
-                    Ok(())
-                })
-                .await
-                .unwrap();
-            let root = tempfile::tempdir().unwrap();
-            let (manager, work, _seal) = real(root.path());
-            let factory = factory_for(
-                Arc::new(orch_infra::process::SystemProcessManager),
-                manager.clone(),
-                1,
-            );
-            let token = CancellationToken::new();
-            let observed = Arc::new(Mutex::new(None));
-            let held_observation = observed.clone();
-            let mut input = params(root.path());
-            input.prompt = "native prompt é".repeat(6000);
-            let prompt = input.prompt.clone();
-            input.cancel = token.clone();
-            input.config.command = Some("printf x >> marker; printf real-output".into());
-            let storage = f.storage.as_ref();
-            let path = root.path();
-            let consumed = Arc::new(AtomicUsize::new(0));
-            let count = consumed.clone();
-            let scratch = f.scratch.clone();
-            let prepared_scratch = f.scratch.clone();
-            let result = start::start_adapter_lifecycle(
-                start::StartContext {
-                owned: false,
-                    storage,
-                    caller: caller(),
-                    scratch: f.scratch.clone(),
-                    diagnostic_limit: 2,
-                    cancellation: token,
+    super::super::coordinator::tests::native_owned_runtime(kind).await;
+
+    for replay in [false, true] {
+        let f = Fixture::new(kind).await;
+        f.storage
+            .transaction(caller(), Lane::Entities, |u| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = "task".into();
+                task.status = TaskStatus::Todo;
+                task.assignee = None;
+                task.attempts = 0;
+                task.max_attempts = 3;
+                u.create(Entity::Task(Box::new(task)))?;
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = "agent".into();
+                agent.adapter = "shell".into();
+                agent.status = orch_domain::AgentStatus::Idle;
+                agent.current_task = None;
+                u.create(Entity::Agent(Box::new(agent)))?;
+                for n in 0..3 {
+                    u.put_retry(&orch_core::store::retries::Retry {
+                        task: format!("t{n}"),
+                        attempt: 1,
+                        due_at: n,
+                        error: "abc".into(),
+                    })?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (manager, work, _seal) = real(root.path());
+        let factory = factory_for(
+            Arc::new(orch_infra::process::SystemProcessManager),
+            manager.clone(),
+            1,
+        );
+        let token = CancellationToken::new();
+        let observed = Arc::new(Mutex::new(None));
+        let held_observation = observed.clone();
+        let mut input = params(root.path());
+        input.prompt = "native prompt é".repeat(6000);
+        let prompt = input.prompt.clone();
+        input.cancel = token.clone();
+        input.config.command = Some("printf x >> marker; printf real-output".into());
+        let storage = f.storage.as_ref();
+        let path = root.path();
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let count = consumed.clone();
+        let scratch = f.scratch.clone();
+        let prepared_scratch = f.scratch.clone();
+        let result = start::start_adapter_lifecycle(
+            start::StartContext {
+            owned: false,
+                storage,
+                caller: caller(),
+                scratch: f.scratch.clone(),
+                diagnostic_limit: 2,
+                cancellation: token,
+            },
+            start::StartRequest {
+                selection: crate::orchestrator::claim_v2::ClaimRequest {
+                    task_id: "task".into(), task_revision: Revision::ONE,
+                    agent_id: "agent".into(), agent_revision: Revision::ONE,
+                    run_id: "run".into(), now_ms: 1000,
                 },
-                start::StartRequest {
-                    selection: crate::orchestrator::claim_v2::ClaimRequest {
-                        task_id: "task".into(), task_revision: Revision::ONE,
-                        agent_id: "agent".into(), agent_revision: Revision::ONE,
-                        run_id: "run".into(), now_ms: 1000,
+                explicit: false, key: "synthetic-native-start-1".into(),
+                request_sha256: "a".repeat(64),
+            },
+            NoopSpawnAdmission.reserve().await,
+            move |reader| {
+                assert_eq!(crate::container::diagnostic_fixture::available(&scratch), 61);
+                let mut bytes = Vec::new();
+                reader.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes.len() % 33, 0);
+                count.fetch_add(bytes.len() / 33, Ordering::SeqCst);
+                Ok(())
+            },
+            |mut prepared| async move {
+                assert_eq!(consumed.load(Ordering::SeqCst), 3);
+                assert_eq!(crate::container::diagnostic_fixture::available(&prepared_scratch), 64);
+                let launch = factory.start("shell", input, prepared.admission.take().unwrap())?
+                    .hold(HeldEntry::SharedRoot(path)).await?;
+                *held_observation.lock().unwrap() = Some(launch.child().identity().clone());
+                assert!(!path.join("marker").exists());
+                let view = storage.read(caller()).await?;
+                let row = view.get(EntityKind::Run, "run").await?.unwrap();
+                assert!(matches!(row.entity, Entity::Run(r) if r.status == RunStatus::Preparing && r.pid.is_none() && r.process_start.is_none()));
+                Ok(PreparedAdapterLaunch {
+                    prepared, launch,
+                    publication: start::HeldPublication {
+            branch: None,
+                        prompt: "native prompt é".repeat(6000),
+                        workspace_display: path.display().to_string(), events: vec![],
                     },
-                    explicit: false, key: "synthetic-native-start-1".into(),
-                    request_sha256: "a".repeat(64),
-                },
-                NoopSpawnAdmission.reserve().await,
-                move |reader| {
-                    assert_eq!(crate::container::diagnostic_fixture::available(&scratch), 61);
-                    let mut bytes = Vec::new();
-                    reader.read_to_end(&mut bytes).unwrap();
-                    assert_eq!(bytes.len() % 33, 0);
-                    count.fetch_add(bytes.len() / 33, Ordering::SeqCst);
-                    Ok(())
-                },
-                |mut prepared| async move {
-                    assert_eq!(consumed.load(Ordering::SeqCst), 3);
-                    assert_eq!(crate::container::diagnostic_fixture::available(&prepared_scratch), 64);
-                    let launch = factory.start("shell", input, prepared.admission.take().unwrap())?
-                        .hold(HeldEntry::SharedRoot(path)).await?;
-                    *held_observation.lock().unwrap() = Some(launch.child().identity().clone());
-                    assert!(!path.join("marker").exists());
-                    let view = storage.read(caller()).await?;
-                    let row = view.get(EntityKind::Run, "run").await?.unwrap();
-                    assert!(matches!(row.entity, Entity::Run(r) if r.status == RunStatus::Preparing && r.pid.is_none() && r.process_start.is_none()));
-                    Ok(PreparedAdapterLaunch {
-                        prepared, launch,
-                        publication: start::HeldPublication {
-                branch: None,
-                            prompt: "native prompt é".repeat(6000),
-                            workspace_display: path.display().to_string(), events: vec![],
-                        },
-                    })
-                },
-                manager.clone(),
-            ).await.unwrap();
-            let AdapterLifecycleOutcome::Released(started) = result else {
-                panic!("not started")
-            };
-            let start::AdapterStart {
-                run,
-                lease,
-                mut supervised,
-                ..
-            } = *started;
-            let identity = observed.lock().unwrap().clone().unwrap();
-            let Entity::Run(running) = &run.entity else {
-                panic!("run")
-            };
-            assert_eq!(running.pid, Some(identity.pid));
+                })
+            },
+            manager.clone(),
+        ).await.unwrap();
+        let AdapterLifecycleOutcome::Released(started) = result else {
+            panic!("not started")
+        };
+        let start::AdapterStart {
+            run,
+            lease,
+            mut supervised,
+            ..
+        } = *started;
+        let identity = observed.lock().unwrap().clone().unwrap();
+        let Entity::Run(running) = &run.entity else {
+            panic!("run")
+        };
+        assert_eq!(running.pid, Some(identity.pid));
+        assert_eq!(
+            running.process_start.as_deref(),
+            Some(identity.start.as_str())
+        );
+        assert_eq!(running.prompt, prompt);
+        let view = storage.read(caller()).await.unwrap();
+        assert_eq!(
+            view.get(EntityKind::Run, "run").await.unwrap().unwrap(),
+            run
+        );
+        drop(view);
+        eprintln!(
+            "NATIVE_PROMPT_DURABLE kind={kind} replay={replay} exact_identity=true prompt_bytes={} revision={:?}",
+            prompt.len(),
+            run.revision
+        );
+        let mut collector = collector::Collector::default();
+        let mut output = String::new();
+        while let Some(event) = supervised.handle.events.next().await {
+            let event = event.unwrap();
+            output.push_str(&event.data.to_string());
+            collector
+                .push(orch_domain::RunEvent {
+                    timestamp: event.timestamp,
+                    event_type: event.kind.to_run_event_type(),
+                    data: event.data,
+                })
+                .unwrap();
+        }
+        supervised.reap().await.unwrap();
+        assert!(output.contains("real-output"));
+        assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"x");
+        assert!(manager.observe(identity.pid).unwrap().is_none());
+        assert!(work.is_idle());
+        let record = FinishRecord {
+            project: "p".into(),
+            run: "run".into(),
+            task: "task".into(),
+            agent: "agent".into(),
+            lineage: lease.lineage.clone(),
+            epoch: lease.epoch,
+            outcome: RunOutcome {
+                status: RunStatus::Succeeded,
+                finished_at: "1970-01-01T00:00:02.000Z".into(),
+                error: None,
+                error_kind: None,
+                tokens: None,
+            },
+            result: Some("native summary".into()),
+            usage: orch_core::RunUsage::default(),
+            last_event_number: None,
+            event_gaps: vec![],
+            policy: FinishPolicy {
+                decision: Some(DecisionContext::Ordinary),
+                attempt: 1,
+                max_attempts: 3,
+                task_autonomous: false,
+                remote_controlled: false,
+                approval_policy: None,
+                completion_override: None,
+                local_accounting: true,
+                runtime_ms: 1000,
+                remove_workspace: false,
+                now_ms: 2000,
+                retry: None,
+            },
+        };
+        let sp = spool(&f).await;
+        let owner = Owner::new(
+            f.storage.clone(),
+            sp.clone(),
+            caller(),
+            lease.lineage.clone(),
+        );
+        if replay {
+            let mut record = record;
+            collector.drain(storage, caller(), &mut record).await;
+            sp.persist(record).await.unwrap();
+            let report = owner.recover().await.unwrap();
+            // Retirement changes the inventory. The next pass must prove
+            // stable exhaustion before the normal caller admits work.
+            assert!(!report.claims_allowed(), "native replay {kind}: {report:?}");
+            assert_eq!(report.removed, 1);
+            assert!(owner.recover().await.unwrap().claims_allowed());
+        } else {
+            assert!(owner.recover().await.unwrap().claims_allowed());
             assert_eq!(
-                running.process_start.as_deref(),
-                Some(identity.start.as_str())
-            );
-            assert_eq!(running.prompt, prompt);
-            let view = storage.read(caller()).await.unwrap();
-            assert_eq!(
-                view.get(EntityKind::Run, "run").await.unwrap().unwrap(),
-                run
-            );
-            drop(view);
-            eprintln!(
-                "NATIVE_PROMPT_DURABLE kind={kind} replay={replay} exact_identity=true prompt_bytes={} revision={:?}",
-                prompt.len(),
-                run.revision
-            );
-            let mut collector = collector::Collector::default();
-            let mut output = String::new();
-            while let Some(event) = supervised.handle.events.next().await {
-                let event = event.unwrap();
-                output.push_str(&event.data.to_string());
-                collector
-                    .push(orch_domain::RunEvent {
-                        timestamp: event.timestamp,
-                        event_type: event.kind.to_run_event_type(),
-                        data: event.data,
-                    })
-                    .unwrap();
-            }
-            supervised.reap().await.unwrap();
-            assert!(output.contains("real-output"));
-            assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"x");
-            assert!(manager.observe(identity.pid).unwrap().is_none());
-            assert!(work.is_idle());
-            let record = FinishRecord {
-                project: "p".into(),
-                run: "run".into(),
-                task: "task".into(),
-                agent: "agent".into(),
-                lineage: lease.lineage.clone(),
-                epoch: lease.epoch,
-                outcome: RunOutcome {
-                    status: RunStatus::Succeeded,
-                    finished_at: "1970-01-01T00:00:02.000Z".into(),
-                    error: None,
-                    error_kind: None,
-                    tokens: None,
-                },
-                result: Some("native summary".into()),
-                usage: orch_core::RunUsage::default(),
-                last_event_number: None,
-                event_gaps: vec![],
-                policy: FinishPolicy {
-                    decision: Some(DecisionContext::Ordinary),
-                    attempt: 1,
-                    max_attempts: 3,
-                    task_autonomous: false,
-                    remote_controlled: false,
-                    approval_policy: None,
-                    completion_override: None,
-                    local_accounting: true,
-                    runtime_ms: 1000,
-                    remove_workspace: false,
-                    now_ms: 2000,
-                    retry: None,
-                },
-            };
-            let sp = spool(&f).await;
-            let owner = Owner::new(
-                f.storage.clone(),
-                sp.clone(),
-                caller(),
-                lease.lineage.clone(),
-            );
-            if replay {
-                let mut record = record;
-                collector.drain(storage, caller(), &mut record).await;
-                sp.persist(record).await.unwrap();
-                let report = owner.recover().await.unwrap();
-                // Retirement changes the inventory. The next pass must prove
-                // stable exhaustion before the normal caller admits work.
-                assert!(!report.claims_allowed(), "native replay {kind}: {report:?}");
-                assert_eq!(report.removed, 1);
-                assert!(owner.recover().await.unwrap().claims_allowed());
-            } else {
-                assert!(owner.recover().await.unwrap().claims_allowed());
-                assert_eq!(
-                    owner.submit_collected(record, collector).await,
-                    Ok(Disposition::Committed)
-                );
-            }
-            let view = storage.read(caller()).await.unwrap();
-            let finished = view.get(EntityKind::Run, "run").await.unwrap().unwrap();
-            assert!(matches!(finished.entity, Entity::Run(r) if r.status == RunStatus::Succeeded));
-            assert!(view.read_lease("task").await.unwrap().is_none());
-            let totals = view.read_totals().await.unwrap();
-            drop(view);
-            owner.shutdown().await.unwrap();
-            let restarted = Owner::new(f.storage.clone(), sp, caller(), lease.lineage);
-            assert!(restarted.recover().await.unwrap().claims_allowed());
-            assert_eq!(
-                storage
-                    .read(caller())
-                    .await
-                    .unwrap()
-                    .read_totals()
-                    .await
-                    .unwrap(),
-                totals
-            );
-            assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"x");
-            restarted.shutdown().await.unwrap();
-            eprintln!(
-                "NATIVE_START_FINISH kind={kind} replay={replay} marker=1 identity=true prompt=true reaped=true"
+                owner.submit_collected(record, collector).await,
+                Ok(Disposition::Committed)
             );
         }
+        let view = storage.read(caller()).await.unwrap();
+        let finished = view.get(EntityKind::Run, "run").await.unwrap().unwrap();
+        assert!(matches!(finished.entity, Entity::Run(r) if r.status == RunStatus::Succeeded));
+        assert!(view.read_lease("task").await.unwrap().is_none());
+        let totals = view.read_totals().await.unwrap();
+        drop(view);
+        owner.shutdown().await.unwrap();
+        let restarted = Owner::new(f.storage.clone(), sp, caller(), lease.lineage);
+        assert!(restarted.recover().await.unwrap().claims_allowed());
+        assert_eq!(
+            storage
+                .read(caller())
+                .await
+                .unwrap()
+                .read_totals()
+                .await
+                .unwrap(),
+            totals
+        );
+        assert_eq!(std::fs::read(path.join("marker")).unwrap(), b"x");
+        restarted.shutdown().await.unwrap();
+        eprintln!(
+            "NATIVE_START_FINISH kind={kind} replay={replay} marker=1 identity=true prompt=true reaped=true"
+        );
     }
 }
 

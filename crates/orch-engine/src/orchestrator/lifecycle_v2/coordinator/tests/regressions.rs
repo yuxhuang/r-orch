@@ -370,8 +370,8 @@ async fn expect_released(
     panic!("{case}: {reason}; shutdown={shutdown:?} close={close:?}");
 }
 
-pub(super) async fn run() {
-    mailbox_faults(None).await;
+pub(super) async fn run(kind: &str) {
+    mailbox_faults(kind, None).await;
     for case in [
         "failure_retry",
         "failure_final",
@@ -392,9 +392,10 @@ pub(super) async fn run() {
         "cancel_between_criteria",
         "merge_admitted",
     ] {
-        for kind in ["memory", "file", "sqlite"] {
-            one(case, kind).await;
-        }
+        one(case, kind).await;
+    }
+    if kind != "sqlite" {
+        return;
     }
     for case in [
         "restart_wake",
@@ -409,7 +410,7 @@ pub(super) async fn run() {
         "restart_overflow",
     ] {
         // One bound over the whole case, so it covers early exits and close.
-        criterion_within(case, Box::pin(one(case, "sqlite"))).await;
+        criterion_within(case, Box::pin(one(case, kind))).await;
     }
 }
 #[tokio::test]
@@ -2712,278 +2713,269 @@ impl Storage for MailFault {
 
 #[tokio::test]
 async fn independent_mail_write_failure_gates_admission_with_native_custody_retained() {
-    mailbox_faults(Some(false)).await;
-    mailbox_faults(Some(true)).await;
+    mailbox_faults("sqlite", Some(false)).await;
+    mailbox_faults("sqlite", Some(true)).await;
 }
 
-async fn mailbox_faults(unresolved: Option<bool>) {
-    let kinds: &[_] = if unresolved.is_some() {
-        &["sqlite"]
-    } else {
-        &["memory", "file", "sqlite"]
-    };
+async fn mailbox_faults(kind: &str, unresolved: Option<bool>) {
     let modes: &[_] = if unresolved.is_some() {
         &["before"]
     } else {
         &["before", "after", "stale", "replace", "late"]
     };
-    for &kind in kinds {
-        for &mode in modes {
-            let f = Fixture::new(kind).await;
-            let root = tempfile::tempdir().unwrap();
-            std::fs::create_dir(root.path().join(".orchestry")).unwrap();
-            let lineage = f
-                .storage
-                .transaction(caller(), Lane::Entities, move |u| {
-                    let mut task = orch_core::test_support::make_task();
-                    task.id = "tsk_mail0001".into();
-                    task.status = TaskStatus::Todo;
-                    task.assignee = None;
-                    task.attempts = 0;
-                    task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
-                    u.create(Entity::Task(Box::new(task)))?;
-                    let mut agent = orch_core::test_support::make_agent();
-                    agent.id = "mail-agent".into();
-                    agent.adapter = "shell".into();
-                    agent.status = orch_domain::AgentStatus::Idle;
-                    agent.current_task = None;
-                    agent.config.command = Some(if unresolved.is_some() {
-                        "exec /bin/sleep 30".into()
-                    } else {
-                        "printf mailbox-output".into()
-                    });
-                    u.create(Entity::Agent(Box::new(agent)))?;
-                    u.create(Entity::Message(Box::new(orch_domain::Message {
-                        id: "msg_mail_original".into(),
-                        channel: orch_domain::MessageChannel::Direct,
-                        from_agent_id: "sender".into(),
-                        to_agent_id: Some("mail-agent".into()),
-                        subject: "subject".into(),
-                        body: "original prompt body".into(),
-                        created_at: "2025-01-01T00:00:00.000Z".into(),
-                        expires_at: None,
-                        status: orch_domain::MessageStatus::Pending,
-                        delivered_at: None,
-                        team_id: None,
-                        reply_to: None,
-                    })))?;
-                    let ClaimOutcome::Granted(lease) = u.claim_lease(
-                        &NewLease {
-                            task: "probe".into(),
-                            agent: "probe".into(),
-                            run: "probe".into(),
-                        },
-                        0,
-                    )?
-                    else {
-                        panic!()
-                    };
-                    u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
-                    Ok(lease.lineage)
-                })
-                .await
-                .unwrap();
-            let storage = Arc::new(MailFault {
-                inner: f.storage.clone(),
-                mode,
-                calls: AtomicUsize::new(0),
-            });
-            let (manager, work, _seal) = crate::container::held_launch::tests::real_returning(
-                root.path(),
-                unresolved.map(|_| std::time::Duration::from_millis(350)),
-            );
-            let faults = manager.reap_faults();
-            match unresolved {
-                Some(true) => faults.lose_proof(),
-                Some(false) => faults.inject_inconclusive_wait(),
-                None => {}
-            }
-            let ports =
-                crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
-            let runtime = Runtime::new(
-                Dependencies {
-                    storage: storage.clone(),
-                    caller: caller(),
-                    scratch: f.scratch.clone(),
-                    process: manager.clone(),
-                    factory: Arc::new(factory_for(ports.process, manager, 2)),
-                    admission: Arc::new(orch_core::process::NoopSpawnAdmission),
-                    workspace: ports.workspace,
-                    config: orch_domain::default_config(),
-                    normal: Some(Arc::new(
-                        crate::orchestrator::lifecycle_v2::assembly::TrustedNormalSource {
-                            config: Arc::new(orch_infra::storage::FileConfigStore::new(
-                                orch_infra::storage::Paths::new(root.path()),
-                            )),
-                        },
-                    )),
-                    inbound: None,
-                    templates: ports.templates,
-                    skills: Arc::new(FakeSkillLoader::new()),
-                    clock: Arc::new(FixedClock::new()),
-                    ids: Arc::new(SeqIdGenerator::new()),
-                    events: Arc::new(crate::events::EventBus::new()),
-                    drop_completion_workspace: false,
-                },
-                ports.spool,
-                lineage,
-            )
+    for &mode in modes {
+        let f = Fixture::new(kind).await;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let lineage = f
+            .storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = "tsk_mail0001".into();
+                task.status = TaskStatus::Todo;
+                task.assignee = None;
+                task.attempts = 0;
+                task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+                u.create(Entity::Task(Box::new(task)))?;
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = "mail-agent".into();
+                agent.adapter = "shell".into();
+                agent.status = orch_domain::AgentStatus::Idle;
+                agent.current_task = None;
+                agent.config.command = Some(if unresolved.is_some() {
+                    "exec /bin/sleep 30".into()
+                } else {
+                    "printf mailbox-output".into()
+                });
+                u.create(Entity::Agent(Box::new(agent)))?;
+                u.create(Entity::Message(Box::new(orch_domain::Message {
+                    id: "msg_mail_original".into(),
+                    channel: orch_domain::MessageChannel::Direct,
+                    from_agent_id: "sender".into(),
+                    to_agent_id: Some("mail-agent".into()),
+                    subject: "subject".into(),
+                    body: "original prompt body".into(),
+                    created_at: "2025-01-01T00:00:00.000Z".into(),
+                    expires_at: None,
+                    status: orch_domain::MessageStatus::Pending,
+                    delivered_at: None,
+                    team_id: None,
+                    reply_to: None,
+                })))?;
+                let ClaimOutcome::Granted(lease) = u.claim_lease(
+                    &NewLease {
+                        task: "probe".into(),
+                        agent: "probe".into(),
+                        run: "probe".into(),
+                    },
+                    0,
+                )?
+                else {
+                    panic!()
+                };
+                u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                Ok(lease.lineage)
+            })
+            .await
             .unwrap();
-            let request = Dispatch {
-                task: "tsk_mail0001".into(),
-                agent: "mail-agent".into(),
-                key: "native-mail-fault".into(),
-                explicit: false,
+        let storage = Arc::new(MailFault {
+            inner: f.storage.clone(),
+            mode,
+            calls: AtomicUsize::new(0),
+        });
+        let (manager, work, _seal) = crate::container::held_launch::tests::real_returning(
+            root.path(),
+            unresolved.map(|_| std::time::Duration::from_millis(350)),
+        );
+        let faults = manager.reap_faults();
+        match unresolved {
+            Some(true) => faults.lose_proof(),
+            Some(false) => faults.inject_inconclusive_wait(),
+            None => {}
+        }
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+        let runtime = Runtime::new(
+            Dependencies {
+                storage: storage.clone(),
+                caller: caller(),
+                scratch: f.scratch.clone(),
+                process: manager.clone(),
+                factory: Arc::new(factory_for(ports.process, manager, 2)),
+                admission: Arc::new(orch_core::process::NoopSpawnAdmission),
+                workspace: ports.workspace,
+                config: orch_domain::default_config(),
+                normal: Some(Arc::new(
+                    crate::orchestrator::lifecycle_v2::assembly::TrustedNormalSource {
+                        config: Arc::new(orch_infra::storage::FileConfigStore::new(
+                            orch_infra::storage::Paths::new(root.path()),
+                        )),
+                    },
+                )),
+                inbound: None,
+                templates: ports.templates,
+                skills: Arc::new(FakeSkillLoader::new()),
+                clock: Arc::new(FixedClock::new()),
+                ids: Arc::new(SeqIdGenerator::new()),
+                events: Arc::new(crate::events::EventBus::new()),
+                drop_completion_workspace: false,
+            },
+            ports.spool,
+            lineage,
+        )
+        .unwrap();
+        let request = Dispatch {
+            task: "tsk_mail0001".into(),
+            agent: "mail-agent".into(),
+            key: "native-mail-fault".into(),
+            explicit: false,
+        };
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            runtime.dispatch(request.clone()).await.unwrap().wait(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let failed = matches!(mode, "before" | "after" | "stale");
+        if failed {
+            let Err(Error::Mail { primary, cleanup }) = response.as_ref() else {
+                panic!("{kind}/{mode}: {response:?}")
             };
-            let response = tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                runtime.dispatch(request.clone()).await.unwrap().wait(),
-            )
+            if let Some(lost) = unresolved {
+                use orch_infra::process::held::{Completion, ReapUnresolved};
+                let proof = ReapUnresolved::of(cleanup.as_ref().expect("mail cleanup retained"))
+                    .expect("mail retained the original native capability");
+                assert_eq!(
+                    proof.state,
+                    if lost {
+                        Completion::Lost
+                    } else {
+                        Completion::Pending
+                    }
+                );
+                let mut fresh = request.clone();
+                fresh.key.push_str("-unrelated");
+                fresh.task = "independent".into();
+                assert!(matches!(runtime.admit_claim().await, Err(Error::Stopped)));
+                assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
+                assert_eq!(runtime.drain().await.failed, 1);
+                assert!(
+                    runtime
+                        .take_results()
+                        .await
+                        .iter()
+                        .any(|entry| Arc::ptr_eq(entry, &response))
+                );
+                faults.resume_reap();
+                criterion_within("mail native proof drain", async {
+                    while !work.is_idle() || !faults.unproved().is_empty() {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await;
+            } else {
+                assert!(cleanup.is_none(), "{cleanup:?}");
+            }
+            if mode == "stale" {
+                assert!(matches!(primary.as_ref(), StoreError::StaleEpoch));
+            } else {
+                assert!(matches!(primary.as_ref(), StoreError::Backend(_)));
+            }
+        } else {
+            assert!(
+                matches!(
+                    response.as_ref(),
+                    Ok(Outcome::Finished(Disposition::Committed))
+                ),
+                "{response:?}"
+            );
+        }
+        assert!(work.is_idle(), "{kind}/{mode}: child definitely reaped");
+        let view = f.storage.read(caller()).await.unwrap();
+        let row = view
+            .get(EntityKind::Run, "run_0000001")
             .await
             .unwrap()
             .unwrap();
-            let failed = matches!(mode, "before" | "after" | "stale");
+        let Entity::Run(run) = &row.entity else {
+            panic!()
+        };
+        assert!(run.prompt.contains("original prompt body"));
+        assert!(!run.prompt.contains("replacement not in original prompt"));
+        assert!(orch_infra::clock::observe_local_process(run.pid.unwrap()).is_err());
+        assert_eq!(
+            run.status,
             if failed {
-                let Err(Error::Mail { primary, cleanup }) = response.as_ref() else {
-                    panic!("{kind}/{mode}: {response:?}")
-                };
-                if let Some(lost) = unresolved {
-                    use orch_infra::process::held::{Completion, ReapUnresolved};
-                    let proof =
-                        ReapUnresolved::of(cleanup.as_ref().expect("mail cleanup retained"))
-                            .expect("mail retained the original native capability");
-                    assert_eq!(
-                        proof.state,
-                        if lost {
-                            Completion::Lost
-                        } else {
-                            Completion::Pending
-                        }
-                    );
-                    let mut fresh = request.clone();
-                    fresh.key.push_str("-unrelated");
-                    fresh.task = "independent".into();
-                    assert!(matches!(runtime.admit_claim().await, Err(Error::Stopped)));
-                    assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
-                    assert_eq!(runtime.drain().await.failed, 1);
-                    assert!(
-                        runtime
-                            .take_results()
-                            .await
-                            .iter()
-                            .any(|entry| Arc::ptr_eq(entry, &response))
-                    );
-                    faults.resume_reap();
-                    criterion_within("mail native proof drain", async {
-                        while !work.is_idle() || !faults.unproved().is_empty() {
-                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                        }
-                    })
-                    .await;
-                } else {
-                    assert!(cleanup.is_none(), "{cleanup:?}");
-                }
-                if mode == "stale" {
-                    assert!(matches!(primary.as_ref(), StoreError::StaleEpoch));
-                } else {
-                    assert!(matches!(primary.as_ref(), StoreError::Backend(_)));
-                }
+                RunStatus::Running
             } else {
-                assert!(
-                    matches!(
-                        response.as_ref(),
-                        Ok(Outcome::Finished(Disposition::Committed))
-                    ),
-                    "{response:?}"
-                );
+                RunStatus::Succeeded
             }
-            assert!(work.is_idle(), "{kind}/{mode}: child definitely reaped");
-            let view = f.storage.read(caller()).await.unwrap();
-            let row = view
-                .get(EntityKind::Run, "run_0000001")
-                .await
-                .unwrap()
-                .unwrap();
-            let Entity::Run(run) = &row.entity else {
-                panic!()
-            };
-            assert!(run.prompt.contains("original prompt body"));
-            assert!(!run.prompt.contains("replacement not in original prompt"));
-            assert!(orch_infra::clock::observe_local_process(run.pid.unwrap()).is_err());
-            assert_eq!(
-                run.status,
-                if failed {
-                    RunStatus::Running
-                } else {
-                    RunStatus::Succeeded
-                }
-            );
-            assert_eq!(view.read_leases().await.unwrap().len(), usize::from(failed));
-            let mail = view
-                .get(EntityKind::Message, "msg_mail_original")
-                .await
-                .unwrap()
-                .unwrap();
-            let Entity::Message(message) = &mail.entity else {
-                panic!()
-            };
-            let delivered = mode == "after" || mode == "late";
-            assert_eq!(
-                message.status,
-                if delivered {
-                    orch_domain::MessageStatus::Delivered
-                } else {
-                    orch_domain::MessageStatus::Pending
-                }
-            );
-            assert_eq!(message.delivered_at.is_some(), delivered);
-            assert_eq!(
-                mail.revision.get(),
-                if delivered || mode == "replace" { 2 } else { 1 }
-            );
-            if mode == "late" {
-                assert!(
-                    matches!(view.get(EntityKind::Message,"msg_mail_later").await.unwrap().unwrap().entity,Entity::Message(m) if m.status==orch_domain::MessageStatus::Pending)
-                );
+        );
+        assert_eq!(view.read_leases().await.unwrap().len(), usize::from(failed));
+        let mail = view
+            .get(EntityKind::Message, "msg_mail_original")
+            .await
+            .unwrap()
+            .unwrap();
+        let Entity::Message(message) = &mail.entity else {
+            panic!()
+        };
+        let delivered = mode == "after" || mode == "late";
+        assert_eq!(
+            message.status,
+            if delivered {
+                orch_domain::MessageStatus::Delivered
+            } else {
+                orch_domain::MessageStatus::Pending
             }
-            drop(view);
-            assert!(matches!(
-                runtime
-                    .dispatch(request.clone())
-                    .await
-                    .unwrap()
-                    .wait()
-                    .await
-                    .unwrap()
-                    .as_ref(),
-                Ok(Outcome::Replay(_))
-            ));
-            let view = f.storage.read(caller()).await.unwrap();
-            assert_eq!(
-                view.get(EntityKind::Run, "run_0000001").await.unwrap(),
-                Some(row)
-            );
-            assert_eq!(
-                view.get(EntityKind::Message, "msg_mail_original")
-                    .await
-                    .unwrap(),
-                Some(mail)
-            );
-            drop(view);
-            assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
-            if failed {
-                let mut fresh = request;
-                fresh.key.push_str("-new");
-                assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
-            }
-            assert_eq!(runtime.shutdown().await.failed, usize::from(failed));
-            if let Some(sqlite) = &f.sqlite {
-                sqlite.close().await.unwrap();
-            }
-            eprintln!(
-                "NATIVE_MAIL {kind}/{mode} original_snapshot=true reaped=true one_write=true replay_unchanged=true"
+        );
+        assert_eq!(message.delivered_at.is_some(), delivered);
+        assert_eq!(
+            mail.revision.get(),
+            if delivered || mode == "replace" { 2 } else { 1 }
+        );
+        if mode == "late" {
+            assert!(
+                matches!(view.get(EntityKind::Message,"msg_mail_later").await.unwrap().unwrap().entity,Entity::Message(m) if m.status==orch_domain::MessageStatus::Pending)
             );
         }
+        drop(view);
+        assert!(matches!(
+            runtime
+                .dispatch(request.clone())
+                .await
+                .unwrap()
+                .wait()
+                .await
+                .unwrap()
+                .as_ref(),
+            Ok(Outcome::Replay(_))
+        ));
+        let view = f.storage.read(caller()).await.unwrap();
+        assert_eq!(
+            view.get(EntityKind::Run, "run_0000001").await.unwrap(),
+            Some(row)
+        );
+        assert_eq!(
+            view.get(EntityKind::Message, "msg_mail_original")
+                .await
+                .unwrap(),
+            Some(mail)
+        );
+        drop(view);
+        assert_eq!(storage.calls.load(Ordering::SeqCst), 1);
+        if failed {
+            let mut fresh = request;
+            fresh.key.push_str("-new");
+            assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
+        }
+        assert_eq!(runtime.shutdown().await.failed, usize::from(failed));
+        if let Some(sqlite) = &f.sqlite {
+            sqlite.close().await.unwrap();
+        }
+        eprintln!(
+            "NATIVE_MAIL {kind}/{mode} original_snapshot=true reaped=true one_write=true replay_unchanged=true"
+        );
     }
 }
 
