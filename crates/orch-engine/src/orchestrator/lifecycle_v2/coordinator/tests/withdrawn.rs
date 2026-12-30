@@ -1185,7 +1185,10 @@ async fn unfillable(rig: &Entries) {
 
 /// A claim already waiting for the gate still runs when another run fails with
 /// no child left, as a start whose workspace cannot be filled does (and as a
-/// shutdown's sealed custody makes one). The failure still closes admission.
+/// shutdown's sealed custody makes one). That failure is settled by its
+/// finish: one attempt and a back-off, nothing held and admission left open,
+/// so the waiting claim runs and new work is admitted. A claim waiting
+/// between the two is admitted as well.
 async fn queued_behind_a_failed_start(kind: &str) {
     let rig = entries(kind, None, Duration::from_secs(20)).await;
     unfillable(&rig).await;
@@ -1204,24 +1207,97 @@ async fn queued_behind_a_failed_start(kind: &str) {
 
     let failed = within(kind, failing.wait()).await.unwrap();
     assert!(
-        matches!(failed.as_ref(), Err(Error::Start(start))
-            if matches!(start.as_ref(), StartError::AfterClaim(_))),
+        matches!(
+            failed.as_ref(),
+            Ok(Outcome::Finished(Disposition::Committed))
+        ),
         "{kind}: {failed:?}"
     );
-    assert!(matches!(within(kind, between).await, Err(Error::Stopped)));
+    assert!(
+        within(kind, &mut between).await.unwrap().is_ok(),
+        "{kind}: nothing is latched and no finish is pending"
+    );
     let ran = within(kind, waiting.wait()).await.unwrap();
     assert!(
         matches!(ran.as_ref(), Ok(Outcome::Finished(Disposition::Committed))),
         "{kind}: {ran:?}"
     );
-    assert!(matches!(
-        rig.dispatch(THIRD, IDLE, "closed").await,
-        Err(Error::Stopped)
-    ));
+    let third = rig
+        .dispatch(THIRD, IDLE, "admitted")
+        .await
+        .expect("admission stayed open");
+    let third = within("admitted", third.wait()).await.unwrap();
+    assert!(
+        matches!(
+            third.as_ref(),
+            Ok(Outcome::Finished(Disposition::Committed))
+        ),
+        "{kind}: {third:?}"
+    );
+    let view = rig.held.storage.read(caller()).await.unwrap();
+    assert!(view.read_leases().await.unwrap().is_empty(), "{kind}");
+    let row = view.get(EntityKind::Task, TASK).await.unwrap().unwrap();
+    let Entity::Task(task) = row.entity else {
+        panic!("{kind}: task row")
+    };
+    // One attempt, and the retry waits out its back-off before a second.
+    assert_eq!(task.status, TaskStatus::Retrying, "{kind}");
+    assert_eq!(task.attempts, 1, "{kind}");
+    let runs = view
+        .list(
+            &Filter::Runs {
+                task: Some(TASK.into()),
+                agent: None,
+                finished_since: None,
+            },
+            &PageRequest::default(),
+        )
+        .await
+        .unwrap()
+        .items;
+    let [run] = runs.as_slice() else {
+        panic!("{kind}: exactly one run of the failed task: {runs:?}")
+    };
+    let Entity::Run(run) = &run.entity else {
+        panic!("{kind}: run row")
+    };
+    assert_eq!(run.status, RunStatus::Failed, "{kind}");
+    assert_eq!(run.attempt, 1, "{kind}");
+    let finished = orch_core::clock::epoch_ms_from_iso(
+        run.finished_at
+            .as_deref()
+            .expect("a failed run is finished"),
+    )
+    .expect("the finish time");
+    let retry = view
+        .read_retry(TASK)
+        .await
+        .unwrap()
+        .expect("a pending retry");
+    assert_eq!(retry.task, TASK, "{kind}");
+    assert_eq!(retry.attempt, 2, "{kind}: the next attempt is the second");
+    assert_eq!(
+        retry.due_at - finished,
+        i64::try_from(orch_domain::calculate_retry_delay(
+            1,
+            orch_domain::default_config().scheduling.retry_base_delay_ms,
+            orch_domain::default_config().scheduling.retry_max_delay_ms,
+        ))
+        .expect("a back-off in range"),
+        "{kind}: the back-off of a first failure"
+    );
+    assert_eq!(
+        retry.error,
+        run.error
+            .clone()
+            .expect("a failed run records the start's error"),
+        "{kind}: the retry carries the failure"
+    );
+    drop(view);
     let report = within(kind, rig.lifecycle.runtime().shutdown()).await;
     assert_eq!(
         (report.completed, report.failed),
-        (1, 1),
+        (3, 0),
         "{kind}: {report:?}"
     );
 }

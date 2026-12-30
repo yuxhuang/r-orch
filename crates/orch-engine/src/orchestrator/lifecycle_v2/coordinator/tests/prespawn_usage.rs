@@ -24,6 +24,7 @@ struct Landed {
     usage: Option<orch_core::RunUsage>,
     totals: orch_core::store::finish::ProjectTotals,
     leases: usize,
+    pending_intents: usize,
 }
 
 /// What the run left in storage, read from one snapshot.
@@ -34,6 +35,7 @@ struct Durable {
     usage: Option<orch_core::RunUsage>,
     totals: orch_core::store::finish::ProjectTotals,
     leases: usize,
+    pending_intents: usize,
 }
 
 async fn read_back(storage: &dyn Storage) -> Durable {
@@ -51,6 +53,7 @@ async fn read_back(storage: &dyn Storage) -> Durable {
         usage: view.read_run_usage(RUN).await.unwrap(),
         totals: view.read_totals().await.unwrap(),
         leases: view.read_leases().await.unwrap().len(),
+        pending_intents: view.read_pending_intents(0, 16).await.unwrap().len(),
     }
 }
 
@@ -80,6 +83,7 @@ async fn settle_before_spawn(
         usage: durable.usage,
         totals: durable.totals,
         leases: durable.leases,
+        pending_intents: durable.pending_intents,
     }
 }
 
@@ -158,13 +162,21 @@ fn assert_no_tokens_charged(totals: &orch_core::store::finish::ProjectTotals, ba
 async fn a_failure_before_the_spawn_records_the_requested_model_and_no_counter() {
     for backend in BACKENDS {
         let landed = settle_before_spawn(backend, Some(REQUESTED), refused).await;
+        // The failed run is settled, so the start is the worker's outcome.
         assert!(
-            matches!(&landed.result, Err(Error::Start(_))),
+            matches!(
+                &landed.result,
+                Ok(Outcome::Finished(Disposition::Committed))
+            ),
             "{backend}: {:?}",
             landed.result
         );
         assert_eq!(landed.status, Some(RunStatus::Failed), "{backend}");
         assert_eq!(landed.leases, 0, "{backend}: the claim is released");
+        assert_eq!(
+            landed.pending_intents, 0,
+            "{backend}: the settled run keeps no pending start intent"
+        );
         // Requested, not reported: nothing ran to report a model or a version.
         assert_eq!(landed.usage, Some(requested_only()), "{backend}");
         assert_no_tokens_charged(&landed.totals, backend);
@@ -182,6 +194,10 @@ async fn a_cancellation_before_the_spawn_records_the_requested_model_and_no_coun
         );
         assert_eq!(landed.status, Some(RunStatus::Cancelled), "{backend}");
         assert_eq!(landed.leases, 0, "{backend}: the claim is released");
+        assert_eq!(
+            landed.pending_intents, 0,
+            "{backend}: the settled run keeps no pending start intent"
+        );
         assert_eq!(landed.usage, Some(requested_only()), "{backend}");
         assert_no_tokens_charged(&landed.totals, backend);
     }
@@ -275,6 +291,10 @@ fn assert_ended_uncharged(
     assert_eq!(seen.status, Some(status), "{at}");
     assert!(seen.finished_at.is_some(), "{at}: no finish time");
     assert_eq!(seen.leases, 0, "{at}: the claim is released");
+    assert_eq!(
+        seen.pending_intents, 0,
+        "{at}: a start intent stays pending"
+    );
     // Present, not merely empty: a missing record is not an unknown one.
     assert_eq!(seen.usage.as_ref(), Some(usage), "{at}");
     assert_no_tokens_charged(&seen.totals, at);
@@ -289,7 +309,7 @@ async fn sqlite_prespawn_failure_preserves_model_and_unknown_version_after_reope
         let f = Fixture::new("sqlite").await;
         let (result, settled) = settle_on(&f, model, refused).await;
         assert!(
-            matches!(&result, Err(Error::Start(_))),
+            matches!(&result, Ok(Outcome::Finished(Disposition::Committed))),
             "{model:?}: {result:?}"
         );
         assert_failed_uncharged(&settled, &usage, &format!("{model:?} before close"));
@@ -326,4 +346,163 @@ async fn sqlite_prespawn_cancellation_preserves_model_and_unknown_version_after_
         assert_eq!(after, settled, "{model:?}: reopening changed a record");
         reopened.sqlite.as_ref().unwrap().close().await.unwrap();
     }
+}
+
+/// How the finish owner fails to settle a failed start's run.
+#[derive(Clone, Copy, Debug)]
+enum Unsettled {
+    /// Every finish permit is held: the finish is refused and the record kept.
+    Full,
+    /// The owner is of another generation than the claim: R36 keeps the
+    /// record, and nothing is written.
+    Kept,
+    /// The agent no longer names the task: only the R41 closure applies.
+    Closed,
+}
+
+/// Fail one claimed start before its spawn, unbound, over the SQLite
+/// storage, with the finish owner answering `how`. The worker's result, what
+/// became durable and the owner's own report.
+async fn settle_unsettled(
+    how: Unsettled,
+) -> (
+    Result<Outcome>,
+    Durable,
+    crate::orchestrator::lifecycle_v2::finish::owner::Report,
+) {
+    let f = Fixture::new("sqlite").await;
+    seed_requesting(&f, Some(REQUESTED)).await;
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+    let deps = dependencies_for(&f, root.path()).await;
+    let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&f).await;
+    let prepared = unbound_claim(&f).await;
+    let lineage = match how {
+        Unsettled::Full | Unsettled::Closed => prepared.lease.lineage.clone(),
+        Unsettled::Kept => "synthetic-another-generation".to_owned(),
+    };
+    if matches!(how, Unsettled::Closed) {
+        let agent = prepared.lease.agent.clone();
+        f.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let row = unit.get(EntityKind::Agent, &agent)?.expect("claimed agent");
+                let Entity::Agent(mut agent) = row.entity else {
+                    panic!("not an agent")
+                };
+                agent.current_task = Some("tsk_synthetic_elsewhere".into());
+                unit.update(Entity::Agent(agent), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    let runtime = Runtime::new(deps, spool, lineage).unwrap();
+    let full = if matches!(how, Unsettled::Full) {
+        Some(runtime.finish.fill_queue().await)
+    } else {
+        None
+    };
+    let Entity::Task(task) = &prepared.task.entity else {
+        panic!("not a task")
+    };
+    let Entity::Agent(agent) = &prepared.agent.entity else {
+        panic!("not an agent")
+    };
+    let failure = Box::new(start::ClaimFailure {
+        claim: start::ClaimedStart {
+            caller: caller(),
+            task: prepared.task.clone(),
+            agent_revision: prepared.agent.revision,
+            run: prepared.run.clone(),
+            lease: prepared.lease.clone(),
+            intent: prepared.intent.clone(),
+            process: None,
+        },
+        phase: StartPhase::Preparing,
+        cause: Box::new(refused()),
+        cleanup: None,
+        delivery_cleanup: None,
+    });
+    let result = settle_failed_start(
+        &runtime.deps,
+        &runtime.finish,
+        &runtime.serial,
+        &Control::new(),
+        None,
+        task,
+        agent,
+        Instant::now(),
+        failure,
+    )
+    .await;
+    let report = runtime.finish.report().await;
+    drop(full);
+    (result, read_back(f.storage.as_ref()).await, report)
+}
+
+/// A finish the owner refused is the worker's failure, typed with the start
+/// it settled nothing of: the run is still owned and its claim held, and the
+/// failure is fatal, so admission stays closed as before.
+#[tokio::test]
+async fn a_refused_finish_keeps_the_failed_start_an_error_that_holds_its_claim() {
+    let (result, durable, report) = settle_unsettled(Unsettled::Full).await;
+    let error = result.as_ref().expect_err("a refused finish is no outcome");
+    assert!(
+        matches!(
+            error,
+            Error::Finish {
+                failure: FinishFailure::Full,
+                primary: Some(primary),
+            } if matches!(primary.as_ref(), Error::Start(start)
+                if matches!(start.as_ref(), StartError::AfterClaim(_)))
+        ),
+        "{result:?}"
+    );
+    assert!(classify_worker_failure(error, false) == WorkerFailure::Fatal);
+    assert_eq!(durable.status, Some(RunStatus::Preparing));
+    assert_eq!(durable.finished_at, None);
+    assert_eq!(durable.leases, 1, "the claim stays held");
+    assert_eq!(durable.pending_intents, 1, "recovery still has its locator");
+    assert!(report.recovery_required);
+    assert_eq!(report.last_error, Some(FinishFailure::Full));
+}
+
+/// A finish the owner kept for recovery settles nothing either: the start
+/// stays the worker's error, fatal, with the run owned and its claim held.
+#[tokio::test]
+async fn a_kept_finish_keeps_the_failed_start_an_error_that_holds_its_claim() {
+    let (result, durable, report) = settle_unsettled(Unsettled::Kept).await;
+    let error = result.as_ref().expect_err("a kept finish is no outcome");
+    assert!(
+        matches!(
+            error,
+            Error::Start(start) if matches!(start.as_ref(), StartError::AfterClaim(_))
+        ),
+        "{result:?}"
+    );
+    assert!(classify_worker_failure(error, false) == WorkerFailure::Fatal);
+    assert_eq!(durable.status, Some(RunStatus::Preparing));
+    assert_eq!(durable.finished_at, None);
+    assert_eq!(durable.leases, 1, "the claim stays held");
+    assert_eq!(durable.pending_intents, 1, "recovery still has its locator");
+    assert!(report.recovery_required);
+    assert_eq!(report.last_error, None, "nothing was refused");
+}
+
+/// The R41 closure ends the run without settling a failure: the start stays
+/// the worker's error, and the ended run keeps no pending start intent.
+#[tokio::test]
+async fn a_closed_failed_start_stays_an_error_and_completes_its_start_intent() {
+    let (result, durable, _) = settle_unsettled(Unsettled::Closed).await;
+    let error = result.as_ref().expect_err("a closure is no outcome");
+    assert!(
+        matches!(
+            error,
+            Error::Start(start) if matches!(start.as_ref(), StartError::AfterClaim(_))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(durable.status, Some(RunStatus::Cancelled));
+    assert_eq!(durable.leases, 0, "the closure releases the claim");
+    assert_eq!(durable.pending_intents, 0);
 }

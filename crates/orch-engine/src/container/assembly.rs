@@ -5016,6 +5016,12 @@ defaults:
             "defaults: {agent: {prompt_mode: invalid}}\n",
         )
         .unwrap();
+        let config_error = engine
+            .source
+            .read()
+            .await
+            .expect_err("the current prompt configuration is invalid");
+        assert!(matches!(config_error, orch_core::Error::Serde { .. }));
         let result = engine
             .lifecycle
             .dispatch(request("config-refusal"))
@@ -5024,20 +5030,40 @@ defaults:
             .wait()
             .await
             .unwrap();
-        assert!(result.failed(), "{result:?}");
+        // The refusal before any child is settled by its finish (E753 O-1): a
+        // failed run, not a failed worker.
+        assert!(!result.failed() && !result.blocked(), "{result:?}");
         assert!(!root.path().join("forbidden-marker").exists());
-        assert!(
-            engine
-                .storage
-                .read(caller())
-                .await
-                .unwrap()
-                .read_leases()
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(engine.shutdown().await.failed(), 1);
+        let view = engine
+            .storage
+            .read(caller())
+            .await
+            .expect("read settled run");
+        assert!(view.read_leases().await.expect("read leases").is_empty());
+        let runs = view
+            .list(
+                &orch_core::store::Filter::Runs {
+                    task: Some("tsk_asm0001".into()),
+                    agent: None,
+                    finished_since: None,
+                },
+                &Default::default(),
+            )
+            .await
+            .expect("read the failed run");
+        let [
+            orch_core::store::Record {
+                entity: Entity::Run(run),
+                ..
+            },
+        ] = runs.items.as_slice()
+        else {
+            panic!("expected exactly one run to record the failed start");
+        };
+        assert_eq!(run.status, orch_domain::RunStatus::Failed);
+        assert_eq!(run.error, Some(config_error.to_string()));
+        drop(view);
+        assert_eq!(engine.shutdown().await.failed(), 0);
     }
     #[tokio::test]
     async fn normal_assembly_passes_default_turn_limit_to_actual_refusing_adapter() {

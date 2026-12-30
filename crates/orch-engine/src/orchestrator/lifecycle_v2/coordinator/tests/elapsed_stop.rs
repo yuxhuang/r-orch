@@ -2315,8 +2315,12 @@ async fn an_independent_confirmation_failure_with_a_current_lease_settles_nothin
 #[tokio::test]
 async fn a_confirmed_start_failure_finishes_normally() {
     let settled = settle(Case::new(StartPhase::RunningConfirmed)).await;
+    // The failed run is settled: the start is the worker's outcome.
     assert!(
-        matches!(&settled.result, Err(Error::Start(_))),
+        matches!(
+            &settled.result,
+            Ok(Outcome::Finished(Disposition::Committed))
+        ),
         "{:?}",
         settled.result
     );
@@ -2404,8 +2408,12 @@ async fn a_known_preparing_start_is_failed_after_a_latch_despite_an_accepted_can
             ..Case::new(StartPhase::Preparing)
         })
         .await;
+        // Latched or not, a Failed finish that settled is the worker's outcome.
         assert!(
-            matches!(&settled.result, Err(Error::Start(_))),
+            matches!(
+                &settled.result,
+                Ok(Outcome::Finished(Disposition::Committed))
+            ),
             "{:?}",
             settled.result
         );
@@ -2428,7 +2436,10 @@ async fn a_known_preparing_start_is_failed_after_a_latch_despite_an_accepted_can
     assert_eq!((settled.persisted, settled.leases), (1, 0));
     // And an ordinary unlatched failure is Failed, as before.
     let settled = settle(Case::new(StartPhase::Preparing)).await;
-    assert!(matches!(&settled.result, Err(Error::Start(_))));
+    assert!(matches!(
+        &settled.result,
+        Ok(Outcome::Finished(Disposition::Committed))
+    ));
     assert_eq!(settled.run, Some(orch_domain::RunStatus::Failed));
 }
 
@@ -2501,7 +2512,10 @@ async fn a_stop_that_wins_between_classification_and_admission_fails_the_start_e
             "{row}: a cancel was accepted after Failed was chosen"
         );
         assert!(
-            matches!(&settled.result, Err(Error::Start(_))),
+            matches!(
+                &settled.result,
+                Ok(Outcome::Finished(Disposition::Committed))
+            ),
             "{row}: {:?}",
             settled.result
         );
@@ -2583,7 +2597,10 @@ async fn an_admission_that_wins_the_latch_keeps_its_outcome_and_the_stop_waits_f
             assert_eq!(settled.run, Some(orch_domain::RunStatus::Cancelled));
         } else {
             assert!(
-                matches!(&settled.result, Err(Error::Start(_))),
+                matches!(
+                    &settled.result,
+                    Ok(Outcome::Finished(Disposition::Committed))
+                ),
                 "{:?}",
                 settled.result
             );
@@ -4074,7 +4091,7 @@ mod per_step {
     async fn a_confirmed_failed_start_takes_one_sample_before_its_finish_and_none_inside_it() {
         let done = finish(false, StartPhase::RunningConfirmed).await;
         assert!(
-            matches!(&done.result, Err(Error::Start(_))),
+            matches!(&done.result, Ok(Outcome::Finished(Disposition::Committed))),
             "{:?}",
             done.result
         );
@@ -4147,7 +4164,7 @@ mod per_step {
     async fn a_failed_start_before_running_finishes_with_no_sample_at_all() {
         let done = finish(false, StartPhase::Preparing).await;
         assert!(
-            matches!(&done.result, Err(Error::Start(_))),
+            matches!(&done.result, Ok(Outcome::Finished(Disposition::Committed))),
             "{:?}",
             done.result
         );

@@ -883,25 +883,26 @@ async fn c9_failed_start_after_claim_closes_without_numbering_output() {
         if let Some(sql) = &reopened.sqlite {
             sql.close().await.unwrap();
         }
-        let Err(Error::Start(error)) = answer.as_ref() else {
-            panic!("{kind}: expected post-claim start failure, got {answer:?}");
-        };
-        let StartError::AfterClaim(failure) = error.as_ref() else {
-            panic!("{kind}: expected a committed claim, got {error:?}");
-        };
-        assert!(matches!(failure.phase, StartPhase::Preparing), "{kind}");
-        assert_eq!(failure.claim.lease, lease, "{kind}");
+        // The failed start is settled by its finish: the run of its committed
+        // claim is Failed with the admission's refusal, no output numbered.
         assert!(
-            failure
-                .cause
-                .to_string()
-                .contains("held execute admission closed"),
-            "{kind}: {:?}",
-            failure.cause
+            matches!(
+                answer.as_ref(),
+                Ok(Outcome::Finished(Disposition::Committed))
+            ),
+            "{kind}: a settled failed start, got {answer:?}"
         );
         assert!(!registered, "{kind}: failed start registered a collector");
         assert!(live.is_empty(), "{kind}");
         assert_eq!(stored.status, RunStatus::Failed, "{kind}");
+        assert!(
+            stored
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("held execute admission closed")),
+            "{kind}: {:?}",
+            stored.error
+        );
         assert_eq!(stored.leases, 0, "{kind}");
         assert!(stored.events.is_empty(), "{kind}");
         assert!(stored.gaps.is_empty(), "{kind}");

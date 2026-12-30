@@ -1,0 +1,1 @@
+Keep automatic work moving when the inactive SQLite dispatcher records an ordinary failed start. Count the attempt once, respect retry backoff, and complete that run’s own start intent in the same transaction. Report a changed round-end reason once.

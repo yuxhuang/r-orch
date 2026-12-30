@@ -4061,6 +4061,10 @@ fn custody_failed(settled: &Result<Outcome>) -> bool {
 /// cleanup errors typed beside it and nothing settled. Admission, spool, finish
 /// and lease release follow only `Ok(())` from the same-session confirmation;
 /// any other answer leaves the claim for R41 with both causes typed.
+///
+/// An ordinary Failed settlement counts one attempt, leaves the task to its
+/// backoff and keeps admission open. A recovery closure can end the run and
+/// release its lease while still returning the worker's original error.
 #[allow(
     clippy::too_many_arguments,
     reason = "the worker's own state, passed by reference"
@@ -4188,18 +4192,18 @@ async fn settle_failed_start(
         .seams
         .finish_submissions
         .fetch_add(1, Ordering::Relaxed);
-    if let Err(finish_failure) = finish.submit_gap_free(record).await {
-        return Err(Error::Finish {
+    match finish.submit_failed_start(record, &failure.claim).await {
+        Err(finish_failure) => Err(Error::Finish {
             failure: finish_failure,
             primary: Some(Box::new(Error::Start(Box::new(StartError::AfterClaim(
                 failure,
             ))))),
-        });
-    }
-    if cancelled {
-        Ok(Outcome::Cancelled)
-    } else {
-        Err(Error::Start(Box::new(StartError::AfterClaim(failure))))
+        }),
+        Ok(_) if cancelled => Ok(Outcome::Cancelled),
+        Ok(true) => Ok(Outcome::Finished(Disposition::Committed)),
+        // Partial writes and recovery closures can retire the spool entry.
+        // Only a full Failed settlement permits more work.
+        Ok(false) => Err(Error::Start(Box::new(StartError::AfterClaim(failure)))),
     }
 }
 

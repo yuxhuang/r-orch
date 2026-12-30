@@ -3966,3 +3966,89 @@ mod g2_tests;
 pub(in crate::orchestrator::lifecycle_v2) use g2_tests::{
     assert_b2_writer_exclusions, check_joined_h2,
 };
+
+#[tokio::test]
+async fn uncertain_intent_only_finish_requires_the_exact_completed_row() {
+    use orch_core::store::StorageExt;
+
+    for rollback in [true, false] {
+        let (_root, _data, sql, control) = synthetic_sqlite();
+        let record = seed(&sql).await;
+        let first = record.clone();
+        let intent = sql
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let intent = unit.add_intent(
+                    &IntentPayload::ProcessStart {
+                        run: first.run.clone(),
+                    },
+                    2,
+                )?;
+                let finish = evaluate(unit, &first)?;
+                assert!(matches!(
+                    unit.finish_run(&finish, first.policy.now_ms)?,
+                    FinishOutcome::Finished(_)
+                ));
+                Ok(intent)
+            })
+            .await
+            .expect("seed terminal run with pending start intent");
+        let storage = SettlementStorage {
+            inner: sql.clone(),
+            control,
+            fault: if rollback {
+                CommitFault::RolledBackUnknown
+            } else {
+                CommitFault::CommittedUnknown
+            },
+            closure: false,
+            submissions: AtomicUsize::new(0),
+            callbacks: Arc::new(AtomicUsize::new(0)),
+            evidence: Default::default(),
+            gate: None,
+        };
+        let result = finish_unit(
+            &storage,
+            caller(),
+            record.clone(),
+            false,
+            Some(intent.clone()),
+        )
+        .await;
+        assert_eq!(
+            *storage.evidence.lock().expect("evidence log"),
+            vec![!rollback]
+        );
+        assert_eq!(result.is_ok(), !rollback);
+        let view = sql.read(caller()).await.expect("read durable state");
+        let mut expected = intent.clone();
+        if !rollback {
+            expected.done_at = Some(record.policy.now_ms);
+        }
+        assert_eq!(
+            view.read_intent(intent.id).await.expect("read intent"),
+            Some(expected)
+        );
+        drop(view);
+        if rollback {
+            let result = finish_unit(
+                &storage,
+                caller(),
+                record.clone(),
+                false,
+                Some(intent.clone()),
+            )
+            .await
+            .expect("retry without the fault");
+            assert!(matches!(result, Submission::Settled(attempt)
+                if matches!(attempt.outcome, FinishOutcome::RunOnly { wrote: RunOnlyWrite::Nothing, .. })));
+            let view = sql.read(caller()).await.expect("read retried state");
+            let mut expected = intent;
+            expected.done_at = Some(record.policy.now_ms);
+            assert_eq!(
+                view.read_intent(expected.id).await.expect("read intent"),
+                Some(expected)
+            );
+        }
+        sql.close().await.expect("close SQLite");
+    }
+}

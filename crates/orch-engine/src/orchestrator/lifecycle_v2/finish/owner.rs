@@ -27,6 +27,23 @@ pub(in crate::orchestrator::lifecycle_v2) enum Disposition {
     RecoveryRequired,
     NotSupervisor,
 }
+/// The disposition governs spool retirement. A failed start also needs the
+/// writer's proof that the ordinary Failed outcome was applied in full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settlement {
+    disposition: Disposition,
+    full_failed: bool,
+}
+
+impl From<Disposition> for Settlement {
+    fn from(disposition: Disposition) -> Self {
+        Self {
+            disposition,
+            full_failed: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::orchestrator::lifecycle_v2) enum Failure {
     Storage,
@@ -122,6 +139,9 @@ pub(in crate::orchestrator::lifecycle_v2) struct Handoff {
 }
 struct Volatile {
     record: FinishRecord,
+    // Retain live custody through retries and waiter loss. After a restart
+    // the durable pending intent itself belongs to the recovery owner.
+    start_intent: Option<Intent>,
     disposition: Option<Disposition>,
     published: bool,
     // The admitted worker owns the only strong reference, including while it
@@ -131,6 +151,9 @@ struct Volatile {
 struct Parked {
     kind: Disposition,
     next: Instant,
+    // A counter-exhausted finish may resume in this owner after publication.
+    // Keep its start identity with the exact record, apart from volatile custody.
+    start: Option<(FinishRecord, Intent)>,
 }
 struct Spent {
     record: FinishRecord,
@@ -471,15 +494,48 @@ impl Owner {
         self.capacity.clone().acquire_many_owned(32).await.unwrap()
     }
 
-    /// Failed starts have no collector. Refuse gap data before admitting them.
+    /// True only when the writer applied the complete Failed outcome and the
+    /// finish owner acknowledged it.
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit_failed_start(
+        self: &Arc<Self>,
+        record: FinishRecord,
+        start: &super::super::start::ClaimedStart,
+    ) -> OwnedResult<bool> {
+        let lease = &start.lease;
+        if start.caller != self.caller
+            || lease.run != record.run
+            || lease.task != record.task
+            || lease.agent != record.agent
+            || lease.lineage != record.lineage
+            || lease.epoch != record.epoch
+        {
+            return Err(Failure::Invalid);
+        }
+        self.submit_gap_free_inner(record, Some(start.intent.clone()))
+            .await
+            .map(|answer| answer.full_failed)
+    }
+
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn submit_gap_free(
         self: &Arc<Self>,
         record: FinishRecord,
     ) -> OwnedResult<Disposition> {
+        self.submit_gap_free_inner(record, None)
+            .await
+            .map(|answer| answer.disposition)
+    }
+
+    /// Failed starts have no collector. Refuse gap data before admitting them.
+    async fn submit_gap_free_inner(
+        self: &Arc<Self>,
+        record: FinishRecord,
+        start_intent: Option<Intent>,
+    ) -> OwnedResult<Settlement> {
         if !record.event_gaps.is_empty() {
             return Err(Failure::Invalid);
         }
-        self.submit_inner(record, None).await
+        self.submit_inner(record, None, start_intent).await
     }
 
     #[cfg(test)]
@@ -508,15 +564,17 @@ impl Owner {
         collector: super::collector::Collector,
         gate: &Arc<FinishGate>,
     ) -> OwnedResult<Disposition> {
-        self.submit_inner(record, Some((collector, gate.clone())))
+        self.submit_inner(record, Some((collector, gate.clone())), None)
             .await
+            .map(|answer| answer.disposition)
     }
 
     async fn submit_inner(
         self: &Arc<Self>,
         mut record: FinishRecord,
         collected: Option<(super::collector::Collector, Arc<FinishGate>)>,
-    ) -> OwnedResult<Disposition> {
+        start_intent: Option<Intent>,
+    ) -> OwnedResult<Settlement> {
         let (collector, gate) = match collected {
             Some((collector, gate)) => (collector, Some(gate)),
             None => (super::collector::Collector::default(), None),
@@ -544,16 +602,20 @@ impl Owner {
         // R36: never spool a new finish carrying an earlier generation token.
         if record.lineage != self.current_lineage {
             self.state.lock().await.report.recovery_required = true;
-            return Ok(Disposition::RecoveryRequired);
+            return Ok(Disposition::RecoveryRequired.into());
         }
         let permit = match self.capacity.clone().try_acquire_owned() {
             Ok(permit) => permit,
-            Err(_) => return self.retain_rejected(record, collector, Failure::Full).await,
+            Err(_) => {
+                return self
+                    .retain_rejected(record, collector, start_intent, Failure::Full)
+                    .await;
+            }
         };
         let mut workers = self.workers.lock().await;
         if workers.closed {
             return self
-                .retain_rejected(record, collector, Failure::Stopped)
+                .retain_rejected(record, collector, start_intent, Failure::Stopped)
                 .await;
         }
         while let Some(result) = workers.tasks.try_join_next() {
@@ -567,19 +629,22 @@ impl Owner {
         {
             let mut state = self.state.lock().await;
             if let Some(old) = state.volatile.get(&record.run) {
-                if old.record != record {
+                if old.record != record || old.start_intent != start_intent {
                     return Err(Failure::Spool(SpoolError::Conflict));
                 }
                 // One logical finish owns this slot. A duplicate waiter must
                 // not queue a worker that can outlive its record's retirement.
                 drop(state);
-                return self.retain_rejected(record, collector, Failure::Full).await;
+                return self
+                    .retain_rejected(record, collector, start_intent, Failure::Full)
+                    .await;
             }
             state
                 .volatile
                 .entry(record.run.clone())
                 .or_insert_with(|| Volatile {
                     record: record.clone(),
+                    start_intent,
                     disposition: None,
                     published: false,
                     submitter: Arc::downgrade(&submitter),
@@ -639,14 +704,15 @@ impl Owner {
         &self,
         mut record: FinishRecord,
         collector: super::collector::Collector,
+        start_intent: Option<Intent>,
         failure: Failure,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         collector.flushed().await;
         let owes = collector.owes_settlement();
         collector.capture_loss(&mut record);
         let mut state = self.state.lock().await;
         if let Some(old) = state.volatile.get(&record.run)
-            && old.record != record
+            && (old.record != record || old.start_intent != start_intent)
         {
             return Err(Failure::Spool(SpoolError::Conflict));
         }
@@ -655,6 +721,7 @@ impl Owner {
             .entry(record.run.clone())
             .or_insert(Volatile {
                 record,
+                start_intent,
                 disposition: None,
                 published: false,
                 submitter: Weak::new(),
@@ -757,7 +824,7 @@ impl Owner {
         &self,
         record: FinishRecord,
         gate: Option<&FinishGate>,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         let previous = self
             .state
             .lock()
@@ -772,6 +839,7 @@ impl Owner {
             .entry(record.run.clone())
             .or_insert_with(|| Volatile {
                 record: record.clone(),
+                start_intent: None,
                 disposition: previous,
                 published: false,
                 submitter: Weak::new(),
@@ -784,10 +852,11 @@ impl Owner {
         } else {
             false
         };
-        let disposition = match previous {
-            Some(d) => d, // never resubmit a known committed finish to get a token
+        let settlement = match previous {
+            Some(d) => d.into(), // never resubmit a known committed finish
             None => self.apply(&record, gate).await?,
         };
+        let disposition = settlement.disposition;
         if matches!(
             disposition,
             Disposition::Committed | Disposition::Closed | Disposition::RestoreClosed
@@ -821,7 +890,7 @@ impl Owner {
         let mut state = self.state.lock().await;
         state.report.pending = step.pending;
         state.report.unknown_names = step.unrecognized.len();
-        Ok(disposition)
+        Ok(settlement)
     }
 
     fn budget(&self) -> Duration {
@@ -906,35 +975,43 @@ impl Owner {
         &self,
         record: &FinishRecord,
         gate: Option<&FinishGate>,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         if gate.is_none() && !record.event_gaps.is_empty() {
             return Err(Failure::Invalid);
         }
         let key = budget_key(record);
-        if self.state.lock().await.refused.contains_key(&key) {
-            return Ok(Disposition::RecoveryRequired);
-        }
-        if self.state.lock().await.exhausted.contains_key(&key) {
-            return Err(Failure::RetrySpent);
-        }
-        let parked = self
-            .state
-            .lock()
-            .await
-            .parked
-            .get(&key)
-            .map(|p| (p.kind, p.next));
+        let (parked, start_intent) = {
+            let state = self.state.lock().await;
+            if state.refused.contains_key(&key) {
+                return Ok(Disposition::RecoveryRequired.into());
+            }
+            if state.exhausted.contains_key(&key) {
+                return Err(Failure::RetrySpent);
+            }
+            let parked = state.parked.get(&key);
+            let start_intent = state
+                .volatile
+                .get(&record.run)
+                .filter(|held| &held.record == record)
+                .and_then(|held| held.start_intent.as_ref())
+                .or_else(|| {
+                    let (parked_record, intent) = parked?.start.as_ref()?;
+                    (parked_record == record).then_some(intent)
+                })
+                .cloned();
+            (parked.map(|p| (p.kind, p.next)), start_intent)
+        };
         if let Some((Disposition::RecoveryRequired, _)) = parked {
             return if self.restore_footprint(&record.run).await? {
-                Ok(Disposition::RestoreClosed)
+                Ok(Disposition::RestoreClosed.into())
             } else {
-                Ok(Disposition::RecoveryRequired)
+                Ok(Disposition::RecoveryRequired.into())
             };
         }
         if let Some((Disposition::CounterExhausted, next)) = parked
             && Instant::now() < next
         {
-            return Ok(Disposition::CounterExhausted);
+            return Ok(Disposition::CounterExhausted.into());
         }
         let budget = self.budget();
         let mut deadline = None;
@@ -956,16 +1033,20 @@ impl Owner {
             let prepared = self.prepare_submission(record).await;
             let result = match prepared {
                 Err(error) => Err(error),
-                Ok(submission) if closing => {
-                    close_ended(self.storage.as_ref(), self.caller.clone(), submission)
-                        .await
-                        .map(|()| Disposition::Closed)
-                }
+                Ok(submission) if closing => close_ended_with_start(
+                    self.storage.as_ref(),
+                    self.caller.clone(),
+                    submission,
+                    start_intent.clone(),
+                )
+                .await
+                .map(|()| Disposition::Closed.into()),
                 Ok(submission) => match finish_unit(
                     self.storage.as_ref(),
                     self.caller.clone(),
                     submission,
                     self.runtime_policy,
+                    start_intent.clone(),
                 )
                 .await
                 {
@@ -976,7 +1057,7 @@ impl Owner {
                         let mut state = self.state.lock().await;
                         state.parked.remove(&key);
                         state.refused.insert(key, error);
-                        return Ok(Disposition::RecoveryRequired);
+                        return Ok(Disposition::RecoveryRequired.into());
                     }
                     Ok(Submission::Settled(attempt)) => {
                         if let Some(events) = self.events.get() {
@@ -999,7 +1080,13 @@ impl Owner {
                                 },
                             );
                         }
-                        Ok(match attempt.outcome {
+                        let full_failed = matches!(
+                            &attempt.outcome,
+                            FinishOutcome::Finished(finished)
+                                if matches!(&finished.run.entity, Entity::Run(run)
+                                    if run.status == RunStatus::Failed)
+                        );
+                        let disposition = match attempt.outcome {
                             FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
                                 if attempt.restore_closed {
                                     Disposition::RestoreClosed
@@ -1012,25 +1099,32 @@ impl Owner {
                             }
                             FinishOutcome::Refused(_) => Disposition::Closed,
                             _ => Disposition::Committed,
+                        };
+                        Ok(Settlement {
+                            disposition,
+                            full_failed,
                         })
                     }
                 },
             };
             match result {
-                Ok(Disposition::Closed) if !closing => {
+                Ok(answer) if answer.disposition == Disposition::Closed && !closing => {
                     closing = true;
                     continue;
                 }
-                Ok(Disposition::NotSupervisor) => return Err(Failure::Invalid),
-                Ok(Disposition::RecoveryRequired) => {
+                Ok(answer) if answer.disposition == Disposition::NotSupervisor => {
+                    return Err(Failure::Invalid);
+                }
+                Ok(answer) if answer.disposition == Disposition::RecoveryRequired => {
                     self.state.lock().await.parked.insert(
                         key,
                         Parked {
                             kind: Disposition::RecoveryRequired,
                             next: Instant::now(),
+                            start: None,
                         },
                     );
-                    return Ok(Disposition::RecoveryRequired);
+                    return Ok(Disposition::RecoveryRequired.into());
                 }
                 Ok(answer) => {
                     self.state.lock().await.parked.remove(&key);
@@ -1042,9 +1136,10 @@ impl Owner {
                         Parked {
                             kind: Disposition::CounterExhausted,
                             next: Instant::now() + Duration::from_secs(2),
+                            start: start_intent.map(|intent| (record.clone(), intent)),
                         },
                     );
-                    return Ok(Disposition::CounterExhausted);
+                    return Ok(Disposition::CounterExhausted.into());
                 }
                 Err(StoreError::Backend(_) | StoreError::StaleRevision { .. }) => {
                     deadline.get_or_insert_with(|| Instant::now() + budget);
@@ -1584,7 +1679,9 @@ impl Owner {
                     Ok(selected) => {
                         let answer = match selected.record() {
                             StoredFinish::V2(record) if record.project == self.caller.project => {
-                                self.apply(record, Some(gate)).await
+                                self.apply(record, Some(gate))
+                                    .await
+                                    .map(|answer| answer.disposition)
                             }
                             StoredFinish::Damaged => Ok(Disposition::Closed),
                             StoredFinish::Legacy {

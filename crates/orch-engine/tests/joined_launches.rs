@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use orch_core::clock::Clock;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, PageRequest, Principal, ReadSnapshot, Record,
-    Result as StoreResult, Storage,
+    Result as StoreResult, Storage, retries::Retry,
 };
 use orch_core::test_support::{assert_hermetic, make_agent, make_task};
-use orch_domain::{RunStatus, WorkspaceMode};
+use orch_domain::{RunStatus, TaskStatus, WorkspaceMode};
 use orch_engine::attention::inputs::DiskProbe;
 use orch_engine::container::{
     EngineSeams, JoinedRequestHandle, LaunchError, LaunchKind, LaunchTicket, NativeRuntime, Round,
@@ -34,6 +35,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 const WAIT: Duration = Duration::from_secs(30);
+const WAKE_ONLY_MS: u64 = 600_000;
 const TASK: &str = "tsk_test1";
 const SECOND_TASK: &str = "tsk_test2";
 const SECOND_AGENT: &str = "agt_test2";
@@ -131,6 +133,12 @@ struct Project {
 
 impl Project {
     async fn new() -> Self {
+        Project::with_first_workspace(WorkspaceMode::Shared).await
+    }
+
+    /// The fixture is no Git repository, so a first task that asks for a
+    /// worktree fails its start before any agent runs.
+    async fn with_first_workspace(mode: WorkspaceMode) -> Self {
         let root = tempfile::Builder::new()
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()
@@ -138,6 +146,17 @@ impl Project {
         let path = root.path();
         assert_hermetic(path);
         std::fs::create_dir(path.join(".orchestry")).expect("initialized project");
+        if mode == WorkspaceMode::Worktree {
+            // Drive both rounds by wake. The timer and first retry stay beyond
+            // the sum of the test's bounded reads, waits, and clean stop.
+            std::fs::write(
+                path.join(".orchestry/config.yml"),
+                format!(
+                    "scheduling: {{poll_interval_ms: {WAKE_ONLY_MS}, retry_base_delay_ms: {WAKE_ONLY_MS}, retry_max_delay_ms: {WAKE_ONLY_MS}}}\n"
+                ),
+            )
+            .expect("configure wake-driven dispatch and retry");
+        }
         let bash = path.join("bash");
         std::fs::write(&bash, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n").expect("fake shell");
         std::fs::set_permissions(bash, std::fs::Permissions::from_mode(0o700))
@@ -165,7 +184,7 @@ impl Project {
         .await
         .expect("invented runtime");
         let task = orch_domain::Task {
-            workspace_mode: Some(WorkspaceMode::Shared),
+            workspace_mode: Some(mode),
             assignee: Some(make_agent().id),
             ..make_task()
         };
@@ -308,6 +327,25 @@ async fn snapshot_rows(view: &dyn ReadSnapshot) -> StoreResult<Rows> {
         leases: view.read_leases().await?.len(),
         intents: view.read_pending_intents(0, 16).await?.len(),
     })
+}
+
+/// The retry row of `task`, as of one snapshot.
+async fn retry(handle: &JoinedRequestHandle, task: &'static str) -> Option<Retry> {
+    within(handle.read(caller(), |view| Box::pin(view.read_retry(task))))
+        .await
+        .expect("admit the snapshot read")
+        .expect("read the retry row")
+}
+
+/// The runs of `task` among `rows`.
+fn runs_of<'a>(rows: &'a Rows, task: &str) -> Vec<&'a orch_domain::Run> {
+    rows.records
+        .iter()
+        .filter_map(|row| match &row.entity {
+            Entity::Run(run) if run.task_id == task => Some(run.as_ref()),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn rows_after_stop(root: &Path) -> Rows {
@@ -709,4 +747,116 @@ async fn unreadable_switch_refuses_a_ticket_and_an_existing_owner_round() {
     );
     assert_eq!(rows(&handle).await, before);
     let _ = project.stop().await;
+}
+
+/// The first task's worktree cannot be filled from a fixture that is no Git
+/// repository: its run fails before any agent runs. That failure is settled
+/// as one attempt with a back-off, the round ends on it, and the loop goes on
+/// to give out the second task. Before, the loop read the failed start as a
+/// lost answer and ended for good.
+#[tokio::test]
+async fn a_failed_preparation_backs_off_and_the_loop_gives_out_the_next_task() {
+    let project = Project::with_first_workspace(WorkspaceMode::Worktree).await;
+    project.seed_second().await;
+    let disk = Probe::new(Space::Healthy);
+    project.serve(true, disk.clone()).await;
+    let handle = project.handle();
+    handle.start_automatic().expect("one automatic loop");
+    handle.wake_automatic();
+    let failed = within(async {
+        loop {
+            let seen = rows(&handle).await;
+            let runs = runs_of(&seen, TASK);
+            if let [run] = runs.as_slice()
+                && run.status == RunStatus::Failed
+            {
+                break orch_domain::Run::clone(run);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(failed.status, RunStatus::Failed);
+    assert_eq!(failed.attempt, 1);
+    assert!(
+        failed
+            .error
+            .as_deref()
+            .is_some_and(|error| !error.is_empty())
+    );
+    assert!(
+        !project.root.path().join("ready").exists(),
+        "no agent of the first task ran"
+    );
+    assert!(
+        !project.root.path().join("ready-second").exists(),
+        "the round ended at the failed start"
+    );
+    // One attempt and a pending retry: the task waits out its back-off.
+    let settled = rows(&handle).await;
+    assert_eq!(settled.leases, 0, "the failed start holds no claim");
+    let first = settled.records.iter().find_map(|row| match &row.entity {
+        Entity::Task(task) if task.id == TASK => Some(task.as_ref()),
+        _ => None,
+    });
+    let first = first.expect("the first task");
+    assert_eq!((first.status, first.attempts), (TaskStatus::Retrying, 1));
+    let pending = retry(&handle, TASK).await.expect("a pending retry");
+    assert_eq!(pending.task, TASK);
+    assert_eq!(pending.attempt, 2, "the next attempt is the second");
+    let finished = orch_core::clock::epoch_ms_from_iso(
+        failed
+            .finished_at
+            .as_deref()
+            .expect("a failed run is finished"),
+    )
+    .expect("the finish time");
+    assert_eq!(
+        pending.due_at - finished,
+        i64::try_from(WAKE_ONLY_MS).expect("back-off is in range"),
+        "the configured back-off"
+    );
+    assert!(pending.due_at > orch_infra::SystemClock::new().now_ms());
+    // The next round plans again: the second task starts while the first
+    // waits. The wake is the loop's own trigger beside its tick.
+    handle.wake_automatic();
+    within(async {
+        while !project.root.path().join("ready-second").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let active = rows(&handle).await;
+    assert_eq!(active.leases, 1);
+    assert!(active.records.iter().any(|row| matches!(
+        &row.entity,
+        Entity::Run(run) if run.task_id == SECOND_TASK
+            && run.agent_id == SECOND_AGENT
+            && run.status == RunStatus::Running
+    )));
+    assert_eq!(
+        runs_of(&active, TASK).len(),
+        1,
+        "nothing retried the first task"
+    );
+    assert_eq!(retry(&handle, TASK).await, Some(pending));
+    std::fs::write(project.root.path().join("release"), []).expect("let the second child settle");
+    within(async {
+        while rows(&handle).await.leases != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let (root, failed) = project.stop().await;
+    assert_eq!(failed, 0, "a settled failed start is no worker failure");
+    let after = rows_after_stop(root.path()).await;
+    assert_eq!(after.leases, 0);
+    assert_eq!(after.intents, 0);
+    assert_eq!(runs_of(&after, TASK).len(), 1);
+    assert_eq!(runs_of(&after, SECOND_TASK).len(), 1);
+    assert!(after.records.iter().any(|row| matches!(
+        &row.entity,
+        Entity::Run(run) if run.task_id == SECOND_TASK && run.status == RunStatus::Succeeded
+    )));
+    assert!(!root.path().join("ready").exists());
 }

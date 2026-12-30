@@ -502,7 +502,14 @@ async fn initial_release(mode: InitialRelease) {
             proceed.send(()).unwrap();
         }
         if expire {
-            assert!(job.wait().await.unwrap().failed());
+            // The refused release fails the start after its child was reaped:
+            // a failed run its finish settles, not a failed worker.
+            let refused = job.wait().await.unwrap();
+            assert!(
+                matches!(refused.typed(), Settled::Finished(_)) && !refused.failed(),
+                "{:?}",
+                refused.typed()
+            );
             assert!(faults.release_frames().is_empty());
             assert_eq!(
                 *control.seams.completed_b2_aborts.lock().unwrap(),

@@ -2,7 +2,7 @@
 //! held child does not fail the run, and nothing else is tried again.
 use super::*;
 use crate::container::held_launch::HoldGate;
-use crate::orchestrator::lifecycle_v2::assembly::typed::Settled;
+use crate::orchestrator::lifecycle_v2::assembly::typed::{Failure, Settled, Start, Store};
 use futures::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::{OnceLock, atomic::AtomicBool};
@@ -263,11 +263,15 @@ async fn a_claim_taken_over_during_the_pause_launches_nothing() {
     assert_eq!((ran.faults, ran.reads), (1, 2));
     assert_eq!((ran.children, ran.released), (0, false));
     assert_eq!(ran.runs.len(), 1);
+    // The finish can record the failed run after takeover. Its run-only
+    // write cannot accept the original claim's ordinary finish.
     assert!(
-        format!("{:?}", ran.settled).contains("StaleEpoch"),
+        matches!(&ran.settled, Settled::Failed(Failure::Start(Start::AfterClaim { cause, .. }))
+            if matches!(cause.as_ref(), Start::Store(Store::StaleEpoch))),
         "{:?}",
         ran.settled
     );
+    assert_eq!(ran.leases, 0);
 }
 
 #[tokio::test]
