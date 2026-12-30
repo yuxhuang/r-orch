@@ -16,7 +16,7 @@ use nix::fcntl::{AT_FDCWD, OFlag, OpenHow, ResolveFlag, openat, openat2};
 use nix::sys::stat::Mode;
 use nix::sys::statvfs::fstatvfs;
 use tokio::sync::oneshot;
-use tokio::time::{Instant, sleep_until};
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 /// The two independent filesystems sampled for the disk floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,11 +168,33 @@ impl BoundRoot {
 
 type Measure = dyn Fn(&File) -> io::Result<FilesystemSpace> + Send + Sync;
 type Body = Box<dyn FnOnce() + Send>;
-type Answer = oneshot::Sender<io::Result<FilesystemSpace>>;
+type Answer = oneshot::Sender<Option<FilesystemSpace>>;
+
+/// How long the callers of one measurement wait for it.
+const MEASURE_LIMIT: Duration = Duration::from_secs(5);
 
 enum Command {
-    Measure(Answer),
+    Measure,
     Stop,
+}
+
+/// One role's measurement that has not returned, and those who wait for it.
+struct Flight {
+    /// Shared by every caller, however late it joined.
+    deadline: Instant,
+    waiters: Vec<Answer>,
+}
+
+type InFlight = Mutex<Option<Flight>>;
+
+/// Ends a flight when the thread's body does, so that nobody is left waiting
+/// for a measurement that will not be answered.
+struct Closing<'a>(&'a InFlight);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
 }
 
 /// Which roles have a sampler thread that may still be measuring. A
@@ -204,7 +226,7 @@ impl Drop for Serving {
 
 struct Worker {
     path: PathBuf,
-    busy: Arc<AtomicBool>,
+    flight: Arc<InFlight>,
     stopping: Arc<AtomicBool>,
     commands: SyncSender<Command>,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -220,38 +242,71 @@ impl Worker {
         spawn: &mut dyn FnMut(&str, Body) -> io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
         let (commands, pending) = mpsc::sync_channel(1);
-        let busy = Arc::new(AtomicBool::new(false));
+        let flight = Arc::new(InFlight::default());
         let path = root.path.clone();
         let serving = Serving::claim(role)?;
-        let worker_busy = busy.clone();
+        let worker_flight = flight.clone();
         let worker_stopping = stopping.clone();
         let handle = spawn(
             name,
             Box::new(move || {
                 let _serving = serving;
-                run(pending, root, &worker_busy, &worker_stopping, &*read_space);
+                run(
+                    pending,
+                    root,
+                    &worker_flight,
+                    &worker_stopping,
+                    &*read_space,
+                );
             }),
         )
         .map_err(|_| unavailable())?;
         Ok(Self {
             path,
-            busy,
+            flight,
             stopping,
             commands,
             thread: Mutex::new(Some(handle)),
         })
     }
 
-    fn request(&self) -> io::Result<oneshot::Receiver<io::Result<FilesystemSpace>>> {
-        if self.stopping.load(Ordering::Acquire) || self.busy.swap(true, Ordering::AcqRel) {
+    /// Join the measurement in flight, or start one. Refused once a caller has
+    /// left the one in flight without its answer: it may be stuck.
+    fn request(&self) -> io::Result<(Instant, oneshot::Receiver<Option<FilesystemSpace>>)> {
+        if self.stopping.load(Ordering::Acquire) {
             return Err(unavailable());
         }
         let (answer, answered) = oneshot::channel();
-        if self.commands.try_send(Command::Measure(answer)).is_err() {
-            self.busy.store(false, Ordering::Release);
-            return Err(unavailable());
-        }
-        Ok(answered)
+        let mut flight = self.flight.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = match &mut *flight {
+            Some(current) => {
+                if current.waiters.iter().any(Answer::is_closed) {
+                    return Err(unavailable());
+                }
+                current.waiters.push(answer);
+                current.deadline
+            }
+            None => {
+                let deadline = Instant::now() + MEASURE_LIMIT;
+                self.commands
+                    .try_send(Command::Measure)
+                    .map_err(|_| unavailable())?;
+                *flight = Some(Flight {
+                    deadline,
+                    waiters: vec![answer],
+                });
+                deadline
+            }
+        };
+        Ok((deadline, answered))
+    }
+
+    #[cfg(test)]
+    fn idle(&self) -> bool {
+        self.flight
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_none()
     }
 
     fn stop(&self) {
@@ -305,19 +360,25 @@ impl Drop for Worker {
 fn run(
     pending: Receiver<Command>,
     mut root: BoundRoot,
-    busy: &AtomicBool,
+    flight: &InFlight,
     stopping: &AtomicBool,
     read_space: &Measure,
 ) {
-    while let Ok(Command::Measure(answer)) = pending.recv() {
+    let _closing = Closing(flight);
+    // Declared after it so as to drop before it: once the flight has ended,
+    // no new one can be started on this mailbox.
+    let pending = pending;
+    while let Ok(Command::Measure) = pending.recv() {
         if stopping.load(Ordering::Acquire) {
             break;
         }
-        let measured = root.measure(read_space).map_err(|_| unavailable());
-        // The fresh descriptor has closed. A dropped waiter could not have
-        // freed this claim, and a new waiter gets a different response channel.
-        busy.store(false, Ordering::Release);
-        let _ = answer.send(measured);
+        let measured = root.measure(read_space).ok();
+        // The fresh descriptor has closed. The flight ends before anyone is
+        // answered, so that a later caller gets a measurement of its own.
+        let ended = flight.lock().unwrap_or_else(PoisonError::into_inner).take();
+        for waiter in ended.into_iter().flat_map(|ended| ended.waiters) {
+            let _ = waiter.send(measured);
+        }
     }
 }
 
@@ -383,15 +444,23 @@ impl DiskSampler {
         }
     }
 
-    /// Await a fresh sample of one bound path. The caller applies its deadline.
-    /// Dropping this waiter discards its answer and leaves the call owned.
+    /// Await a sample of one bound path, shared with every caller that asks
+    /// while it is being measured. It is refused five seconds after the
+    /// measurement began; a caller may apply a shorter deadline. Dropping this
+    /// waiter discards its answer, leaves the call owned and, until the call
+    /// returns, refuses further callers of that role.
     pub async fn sample(&self, path: &Path) -> io::Result<FilesystemSpace> {
         let worker = self
             .workers
             .iter()
             .find(|worker| worker.path == path)
             .ok_or_else(unavailable)?;
-        worker.request()?.await.map_err(|_| unavailable())?
+        let (deadline, answered) = worker.request()?;
+        match timeout_at(deadline, answered).await {
+            // The answer may be ready when the timeout is polled at expiry.
+            Ok(Ok(Some(space))) if Instant::now() < deadline => Ok(space),
+            _ => Err(unavailable()),
+        }
     }
 
     /// Close admission and signal both workers without waiting for either.
@@ -467,6 +536,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     const PATIENCE: Duration = Duration::from_secs(3);
+    const TICK: Duration = Duration::from_millis(1);
     const DATA: FilesystemSpace = FilesystemSpace {
         available_bytes: 11,
         total_bytes: 100,
@@ -578,11 +648,7 @@ mod tests {
         release_workspaces.send(()).expect("unblock workspaces");
         // Synchronize with the claim release, after the old handle closes.
         timeout(PATIENCE, async {
-            while sampler
-                .workers
-                .iter()
-                .any(|worker| worker.busy.load(Ordering::Acquire))
-            {
+            while !sampler.workers.iter().all(Worker::idle) {
                 tokio::task::yield_now().await;
             }
         })
@@ -611,6 +677,259 @@ mod tests {
                 .await
                 .is_empty()
         );
+    }
+
+    type Entries = tokio::sync::mpsc::UnboundedReceiver<usize>;
+
+    /// A sampler whose every measurement reports its call number and then
+    /// waits to be released, answering with what `outcome` says of that call.
+    fn gated(
+        project: &Project,
+        outcome: impl Fn(usize) -> io::Result<FilesystemSpace> + Send + Sync + 'static,
+    ) -> (DiskSampler, Entries, mpsc::Sender<()>) {
+        let (entered, entries) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = mpsc::channel();
+        let released = Mutex::new(released);
+        let calls = AtomicUsize::new(0);
+        let sampler = project.sampler(move |_| {
+            let call = calls.fetch_add(1, Ordering::Relaxed);
+            entered.send(call).expect("observe worker entry");
+            released
+                .lock()
+                .expect("test gate")
+                .recv_timeout(PATIENCE)
+                .expect("release the call");
+            outcome(call)
+        });
+        (sampler, entries, release)
+    }
+
+    async fn entered(entries: &mut Entries) -> usize {
+        timeout(PATIENCE, entries.recv())
+            .await
+            .expect("worker reached gate")
+            .expect("worker entry")
+    }
+
+    /// Wait for a measurement that nobody is waiting on to return.
+    async fn settled(sampler: &DiskSampler) {
+        timeout(PATIENCE, async {
+            while !sampler.workers.iter().all(Worker::idle) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the abandoned call finished");
+    }
+
+    fn numbered(call: usize) -> FilesystemSpace {
+        FilesystemSpace {
+            available_bytes: call as u64,
+            total_bytes: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn simultaneous_callers_share_one_healthy_measurement() {
+        let project = Project::new();
+        let (sampler, mut entries, release) = gated(&project, |call| Ok(numbered(call)));
+        let path = &project.paths[0];
+
+        let mut first = Box::pin(sampler.sample(path));
+        assert!(poll!(first.as_mut()).is_pending());
+        assert_eq!(entered(&mut entries).await, 0);
+        let mut second = Box::pin(sampler.sample(path));
+        let mut third = Box::pin(sampler.sample(path));
+        assert!(poll!(second.as_mut()).is_pending());
+        assert!(poll!(third.as_mut()).is_pending());
+
+        release.send(()).expect("return from statvfs");
+        for waiter in [first, second, third] {
+            let shared = timeout(PATIENCE, waiter).await.expect("an answer");
+            assert_eq!(shared.expect("available"), numbered(0));
+        }
+        assert!(entries.try_recv().is_err(), "a second call was made");
+
+        // A caller after the answer gets a measurement of its own.
+        release.send(()).expect("return from the next statvfs");
+        assert_eq!(measured(&sampler, path).await, Some(numbered(1)));
+        joined(sampler).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_measurement_refuses_every_caller_that_shared_it() {
+        let project = Project::new();
+        let (sampler, mut entries, release) = gated(&project, |call| {
+            if call == 0 {
+                return Err(io::Error::other("invented statvfs failure"));
+            }
+            Ok(DATA)
+        });
+        let path = &project.paths[0];
+
+        let mut first = Box::pin(sampler.sample(path));
+        assert!(poll!(first.as_mut()).is_pending());
+        entered(&mut entries).await;
+        let mut second = Box::pin(sampler.sample(path));
+        assert!(poll!(second.as_mut()).is_pending());
+
+        release.send(()).expect("return from statvfs");
+        for waiter in [first, second] {
+            assert!(timeout(PATIENCE, waiter).await.expect("an answer").is_err());
+        }
+        release.send(()).expect("return from the next statvfs");
+        assert_eq!(measured(&sampler, path).await, Some(DATA));
+        joined(sampler).await;
+    }
+
+    #[tokio::test]
+    async fn once_a_caller_gives_up_no_other_joins_that_measurement() {
+        let project = Project::new();
+        let (sampler, mut entries, release) = gated(&project, |call| Ok(numbered(call)));
+        let path = &project.paths[0];
+
+        let mut patient = Box::pin(sampler.sample(path));
+        let mut leaver = Box::pin(sampler.sample(path));
+        assert!(poll!(patient.as_mut()).is_pending());
+        assert!(poll!(leaver.as_mut()).is_pending());
+        entered(&mut entries).await;
+        drop(leaver);
+
+        let mut late = Box::pin(sampler.sample(path));
+        assert!(matches!(
+            poll!(late.as_mut()),
+            std::task::Poll::Ready(Err(_))
+        ));
+        release.send(()).expect("return from statvfs");
+        let kept = timeout(PATIENCE, patient).await.expect("an answer");
+        assert_eq!(kept.expect("available"), numbered(0));
+        release.send(()).expect("return from the next statvfs");
+        assert_eq!(measured(&sampler, path).await, Some(numbered(1)));
+        drop(late);
+        joined(sampler).await;
+    }
+
+    #[tokio::test]
+    async fn a_stalled_measurement_refuses_its_callers_at_one_deadline_then_recovers() {
+        let project = Project::new();
+        let (sampler, mut entries, release) = gated(&project, |call| Ok(numbered(call)));
+        let path = &project.paths[0];
+
+        // Paused before the call, so that the deadline is exact.
+        tokio::time::pause();
+        let mut first = Box::pin(sampler.sample(path));
+        assert!(poll!(first.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let mut second = Box::pin(sampler.sample(path));
+        assert!(poll!(second.as_mut()).is_pending());
+        tokio::time::advance(MEASURE_LIMIT - Duration::from_secs(3) - TICK).await;
+        assert!(poll!(first.as_mut()).is_pending());
+        assert!(poll!(second.as_mut()).is_pending());
+        tokio::time::advance(TICK * 2).await;
+        for waiter in [&mut first, &mut second] {
+            assert!(matches!(
+                poll!(waiter.as_mut()),
+                std::task::Poll::Ready(Err(_))
+            ));
+        }
+        let mut late = Box::pin(sampler.sample(path));
+        assert!(matches!(
+            poll!(late.as_mut()),
+            std::task::Poll::Ready(Err(_))
+        ));
+        tokio::time::resume();
+
+        assert_eq!(entered(&mut entries).await, 0);
+        release.send(()).expect("return from statvfs");
+        settled(&sampler).await;
+        release.send(()).expect("return from the next statvfs");
+        assert_eq!(measured(&sampler, path).await, Some(numbered(1)));
+        assert_eq!(entered(&mut entries).await, 1);
+        drop((first, second, late));
+        joined(sampler).await;
+    }
+
+    async fn refuse_queued_measurement(elapsed: Duration) {
+        const GIB: u64 = 1 << 30;
+        let reading = |call| FilesystemSpace {
+            available_bytes: (10 + call as u64) * GIB,
+            total_bytes: 100 * GIB,
+        };
+        let project = Project::new();
+        let (sampler, mut entries, release) = gated(&project, move |call| Ok(reading(call)));
+        let path = &project.paths[0];
+
+        tokio::time::pause();
+        let started = Instant::now();
+        let mut waiting = Box::pin(sampler.sample(path));
+        assert!(poll!(waiting.as_mut()).is_pending());
+
+        // The worker sends in waiter order. Receiving this second answer
+        // proves the first answer has been queued without polling its future.
+        let (deadline, mut sent) = sampler.workers[0].request().expect("join the flight");
+        assert_eq!(deadline, started + MEASURE_LIMIT);
+        tokio::time::advance(elapsed).await;
+        release.send(()).expect("return from statvfs");
+        let patience = std::time::Instant::now() + PATIENCE;
+        let answer = loop {
+            match sent.try_recv() {
+                Ok(answer) => break answer,
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < patience,
+                        "worker did not answer"
+                    );
+                    // Keep the runtime runnable so its paused clock cannot jump.
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => panic!("worker dropped its answer: {error}"),
+            }
+        };
+        assert_eq!(answer, Some(reading(0)));
+        assert_eq!(Instant::now(), started + elapsed);
+        assert!(matches!(
+            poll!(waiting.as_mut()),
+            std::task::Poll::Ready(Err(_))
+        ));
+        drop(waiting);
+        tokio::time::resume();
+
+        assert_eq!(entered(&mut entries).await, 0);
+        release.send(()).expect("return from the next statvfs");
+        assert_eq!(measured(&sampler, path).await, Some(reading(1)));
+        assert_eq!(entered(&mut entries).await, 1);
+        joined(sampler).await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_measurement_is_refused_at_deadline_equality() {
+        refuse_queued_measurement(MEASURE_LIMIT).await;
+    }
+
+    #[tokio::test]
+    async fn a_queued_measurement_is_refused_after_the_deadline() {
+        refuse_queued_measurement(MEASURE_LIMIT + TICK).await;
+    }
+
+    #[tokio::test]
+    async fn a_measurement_that_panics_leaves_no_caller_waiting() {
+        let project = Project::new();
+        let (sampler, mut entries, release) = gated(&project, |_| panic!("invented probe panic"));
+        let path = &project.paths[0];
+
+        let mut first = Box::pin(sampler.sample(path));
+        assert!(poll!(first.as_mut()).is_pending());
+        entered(&mut entries).await;
+        let mut second = Box::pin(sampler.sample(path));
+        assert!(poll!(second.as_mut()).is_pending());
+
+        release.send(()).expect("return from statvfs");
+        for waiter in [first, second] {
+            // Well inside the deadline, which would refuse them anyway.
+            assert!(timeout(PATIENCE, waiter).await.expect("an answer").is_err());
+        }
+        assert_eq!(measured(&sampler, path).await, None);
+        joined(sampler).await;
     }
 
     #[tokio::test]
