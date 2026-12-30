@@ -4,8 +4,9 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -28,6 +29,7 @@ use orch_infra::sqlite::{
     ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
     PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
 };
+use orch_infra::storage::global_config::FileGlobalConfigStore;
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::Part;
@@ -310,6 +312,18 @@ fn unavailable(operation: &str, reason: &str) -> ErrorBody {
     )
 }
 
+#[derive(Clone, Copy)]
+enum FileLockTimeout {
+    General,
+    InvalidArguments,
+}
+
+fn not_executed_core(error: orch_core::Error) -> ErrorBody {
+    let mut body = crate::ops::service_error(error);
+    body.execution = Execution::NotExecuted;
+    body
+}
+
 impl LogSource for NativeEvents {
     fn next(&mut self) -> impl Future<Output = Option<Arc<OrchestratorEvent>>> + Send {
         NativeEvents::next(self)
@@ -531,6 +545,15 @@ pub(super) trait Host: Sync {
     fn global_config(
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send;
+    /// Concrete host global-configuration store, shared with
+    /// [`Self::global_config`]. Refuses once Stop seals spawn custody.
+    fn global_config_store(&self) -> Result<FileGlobalConfigStore, ErrorBody> {
+        Err(ErrorBody::new(
+            ErrorCode::General,
+            "no host preferences",
+            Execution::NotExecuted,
+        ))
+    }
     /// Trusted startup model discovery runtime; refuses once Stop seals spawn custody.
     fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody>;
     /// Spawn custody sealed by the daemon's Stop latch, when composed.
@@ -565,6 +588,146 @@ pub(super) trait Host: Sync {
     ) -> impl Future<Output = Result<bool, NativeReadError>> + Send;
     /// Live authority facts sampled before emitting each `logs.follow` part.
     fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority;
+
+    /// Test-only hook fired only after an actual `TryLockError::WouldBlock`
+    /// while awaiting a host or template file mutation lock.
+    #[cfg(test)]
+    fn on_lock_would_block(&self, _lock_path: &Path) {}
+
+    /// Test-only barrier that holds under-lock preparation before completion.
+    #[cfg(test)]
+    fn prepare_barrier(&self) -> Option<Arc<TestBarrier>> {
+        None
+    }
+
+    /// Test-only barrier that holds under lock after staging and immediately
+    /// before the final publication check and owned handoff.
+    #[cfg(test)]
+    fn pre_handoff_barrier(&self) -> Option<Arc<TestBarrier>> {
+        None
+    }
+}
+
+/// Sticky test-only signal fired when a contended file lock hits `WouldBlock`.
+#[cfg(test)]
+struct TestSignal {
+    signaled: std::sync::atomic::AtomicBool,
+    lock_path: Mutex<Option<std::path::PathBuf>>,
+    notify: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl TestSignal {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            signaled: std::sync::atomic::AtomicBool::new(false),
+            lock_path: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn signal(&self, lock_path: &Path) {
+        let mut slot = self
+            .lock_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(lock_path.to_path_buf());
+            drop(slot);
+            self.signaled.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    async fn wait(&self) -> std::path::PathBuf {
+        loop {
+            let notified = self.notify.notified();
+            if self.signaled.load(Ordering::SeqCst) {
+                return self
+                    .lock_path
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+                    .expect("lock path recorded before signal");
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Test-only two-sided barrier supporting both async and blocking-thread waits.
+#[cfg(test)]
+pub(in crate::ops::authorization) struct TestBarrier {
+    arrived: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    arrived_notify: tokio::sync::Notify,
+    released_notify: tokio::sync::Notify,
+    blocking_mu: Mutex<()>,
+    blocking_cv: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl TestBarrier {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            arrived: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            arrived_notify: tokio::sync::Notify::new(),
+            released_notify: tokio::sync::Notify::new(),
+            blocking_mu: Mutex::new(()),
+            blocking_cv: std::sync::Condvar::new(),
+        })
+    }
+
+    async fn wait_arrived(&self) {
+        loop {
+            let notified = self.arrived_notify.notified();
+            if self.arrived.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.released_notify.notify_waiters();
+        let _guard = self
+            .blocking_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.blocking_cv.notify_all();
+    }
+
+    pub(in crate::ops::authorization) async fn arrive_and_wait(&self) {
+        if !self.arrived.swap(true, Ordering::SeqCst) {
+            self.arrived_notify.notify_waiters();
+        }
+        loop {
+            let notified = self.released_notify.notified();
+            if self.released.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn arrive_and_wait_blocking(&self, stop: &std::sync::atomic::AtomicBool) {
+        if !self.arrived.swap(true, Ordering::SeqCst) {
+            self.arrived_notify.notify_waiters();
+        }
+        let mut guard = self
+            .blocking_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !self.released.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+            let (next, _) = self
+                .blocking_cv
+                .wait_timeout(guard, std::time::Duration::from_millis(5))
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard = next;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -684,6 +847,205 @@ impl<'a> Call<'a> {
 
     pub(super) fn context(&self) -> &OpContext {
         &self.context
+    }
+
+    /// Recheck cancellation/retirement and daemon Stop before starting or
+    /// handing off a locked file publication. Every refusal is `NotExecuted`.
+    pub(super) fn check_file_publication(
+        &self,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<(), ErrorBody> {
+        if self.context().cancelled.load(Ordering::SeqCst) {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "request cancelled before execution",
+                Execution::NotExecuted,
+            ));
+        }
+        if self.stopping.as_ref().is_some_and(|drain| *drain.borrow())
+            || host
+                .discovery_work()
+                .as_ref()
+                .is_some_and(|work| work.is_sealed())
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ShuttingDown,
+                "daemon is shutting down",
+                Execution::NotExecuted,
+            ));
+        }
+        runtime
+            .open_staging(&self.authenticated.caller)
+            .map_err(super::joined_reads::native_error)?;
+        Ok(())
+    }
+
+    /// Wait until request cancellation/retirement or daemon Stop is signalled,
+    /// returning the corresponding `NotExecuted` refusal.
+    pub(super) async fn wait_for_file_stop(&self, host: &impl Host) -> ErrorBody {
+        let cancelled = &self.context().cancelled;
+        let discovery_work = host.discovery_work();
+        let mut stopping = self.stopping.clone();
+        loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return ErrorBody::new(
+                    ErrorCode::Conflict,
+                    "request cancelled before execution",
+                    Execution::NotExecuted,
+                );
+            }
+            if stopping.as_ref().is_some_and(|drain| *drain.borrow())
+                || discovery_work.as_ref().is_some_and(|work| work.is_sealed())
+            {
+                return ErrorBody::new(
+                    ErrorCode::ShuttingDown,
+                    "daemon is shutting down",
+                    Execution::NotExecuted,
+                );
+            }
+            let stop_watch = async {
+                match &mut stopping {
+                    Some(drain) => crate::session::until_set(drain).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let seal_watch = async {
+                match &discovery_work {
+                    Some(work) => work.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = stop_watch => {}
+                () = seal_watch => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
+        }
+    }
+
+    /// Await pre-publication work while remaining responsive to request
+    /// cancellation/retirement and daemon Stop. Rechecks cancellation and Stop
+    /// immediately after the work finishes.
+    pub(super) async fn await_cancellable<T, F>(
+        &self,
+        work: F,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<T, ErrorBody>
+    where
+        F: Future<Output = Result<T, ErrorBody>>,
+    {
+        self.check_file_publication(runtime, host)?;
+        let value = tokio::select! {
+            biased;
+            error = self.wait_for_file_stop(host) => return Err(error),
+            outcome = work => outcome?,
+        };
+        self.check_file_publication(runtime, host)?;
+        Ok(value)
+    }
+
+    /// Acquire a host-settings file mutation lock cancellably and recheck
+    /// cancellation and Stop while holding the lock before returning it.
+    pub(super) async fn acquire_file_lock(
+        &self,
+        lock_path: &Path,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<std::fs::File, ErrorBody> {
+        self.acquire_file_lock_inner(lock_path, runtime, host, FileLockTimeout::General)
+            .await
+    }
+
+    /// Acquire `.template-init.lock` cancellably, preserving `org_templates::lock`'s
+    /// `InvalidArguments` / `NotExecuted` classification on 5 s timeout.
+    pub(super) async fn acquire_template_init_lock(
+        &self,
+        lock_path: &Path,
+        runtime: &impl Runtime,
+        host: &impl Host,
+    ) -> Result<std::fs::File, ErrorBody> {
+        self.acquire_file_lock_inner(lock_path, runtime, host, FileLockTimeout::InvalidArguments)
+            .await
+    }
+
+    async fn acquire_file_lock_inner(
+        &self,
+        lock_path: &Path,
+        runtime: &impl Runtime,
+        host: &impl Host,
+        timeout_kind: FileLockTimeout,
+    ) -> Result<std::fs::File, ErrorBody> {
+        self.await_cancellable(
+            async {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true).write(true).create(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options
+                        .mode(0o600)
+                        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+                }
+                let file = options.open(lock_path).map_err(|err| {
+                    not_executed_core(orch_core::Error::io("open mutation lock", lock_path, err))
+                })?;
+                if !file
+                    .metadata()
+                    .map_err(|err| {
+                        not_executed_core(orch_core::Error::io(
+                            "stat mutation lock",
+                            lock_path,
+                            err,
+                        ))
+                    })?
+                    .is_file()
+                {
+                    return Err(not_executed_core(orch_core::Error::invalid_arguments(
+                        "Lock is not a regular file",
+                    )));
+                }
+                loop {
+                    if tokio::time::Instant::now() >= deadline {
+                        let error = match timeout_kind {
+                            FileLockTimeout::General => orch_core::Error::io(
+                                "mutation lock timed out after 5 s; retry",
+                                lock_path,
+                                std::io::ErrorKind::TimedOut.into(),
+                            ),
+                            FileLockTimeout::InvalidArguments => {
+                                orch_core::Error::invalid_arguments(format!(
+                                    "Timed out after 5 s locking {}",
+                                    lock_path.display()
+                                ))
+                            }
+                        };
+                        return Err(not_executed_core(error));
+                    }
+                    match file.try_lock() {
+                        Ok(()) => return Ok(file),
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            #[cfg(test)]
+                            host.on_lock_would_block(lock_path);
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        Err(std::fs::TryLockError::Error(err)) => {
+                            return Err(not_executed_core(orch_core::Error::io(
+                                "acquire mutation lock",
+                                lock_path,
+                                err,
+                            )));
+                        }
+                    }
+                }
+            },
+            runtime,
+            host,
+        )
+        .await
     }
 
     pub(super) async fn run(
@@ -1081,7 +1443,7 @@ mod runtime;
 mod template_writes;
 
 #[allow(unused_imports, reason = "composition is inactive until T24")]
-pub(crate) use host::{HostFacts, ProbeRun};
+pub(crate) use host::{HostFacts, HostGlobalConfig, ProbeRun};
 #[allow(unused_imports, reason = "composition is inactive until T24")]
 pub(crate) use runtime::{Composed, joined_front};
 

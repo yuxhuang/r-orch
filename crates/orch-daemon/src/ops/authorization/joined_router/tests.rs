@@ -268,6 +268,18 @@ pub(super) struct Refusing {
     /// The answer of the next goal pause, when one is scripted; without one the
     /// pause is refused as every other seam is.
     pause: Mutex<Option<super::goal_transitions::PauseReply>>,
+    /// Concrete host global-config file for P3 host-write tests.
+    pub(super) global_config_file: Option<FileGlobalConfigStore>,
+    /// Optional spawn-work Stop seal for P3 under-lock Stop tests.
+    pub(super) discovery_work: Option<Arc<SpawnWork>>,
+    /// Simulates runtime seal arriving after an operation has entered a lock wait.
+    pub(super) sealed_staging: std::sync::atomic::AtomicBool,
+    /// Optional signal fired only after a real `TryLockError::WouldBlock`.
+    pub(super) lock_would_block: Mutex<Option<Arc<TestSignal>>>,
+    /// Optional barrier holding under-lock preparation before completion.
+    pub(super) prepare_barrier: Mutex<Option<Arc<TestBarrier>>>,
+    /// Optional barrier holding under lock after staging before handoff.
+    pub(super) pre_handoff_barrier: Mutex<Option<Arc<TestBarrier>>>,
 }
 
 impl Refusing {
@@ -531,6 +543,12 @@ impl Runtime for Refusing {
 
     fn open_staging(&self, _caller: &Caller) -> Result<Staging, NativeReadError> {
         self.note("open_staging");
+        if self
+            .sealed_staging
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(NativeReadError::Stopping);
+        }
         if let Some((scratch, _data)) = &self.scratch {
             return Ok(scratch.clone());
         }
@@ -642,10 +660,68 @@ impl Host for Refusing {
         &self,
     ) -> impl Future<Output = orch_core::Result<orch_domain::GlobalConfig>> + Send {
         self.note("global_config");
-        std::future::ready(match self.bootstrap_sample {
-            Some(_) => Ok(orch_domain::default_global_config()),
-            None => Err(orch_core::Error::other("no host preferences")),
+        let file = self.global_config_file.clone();
+        let sample = self.bootstrap_sample;
+        async move {
+            if let Some(store) = file {
+                return orch_core::storage::GlobalConfigStore::read(&store).await;
+            }
+            match sample {
+                Some(_) => Ok(orch_domain::default_global_config()),
+                None => Err(orch_core::Error::other("no host preferences")),
+            }
+        }
+    }
+
+    fn global_config_store(&self) -> Result<FileGlobalConfigStore, ErrorBody> {
+        self.note("global_config_store");
+        if self
+            .discovery_work
+            .as_ref()
+            .is_some_and(|work| work.is_sealed())
+        {
+            return Err(ErrorBody::new(
+                ErrorCode::ShuttingDown,
+                "daemon is shutting down",
+                Execution::NotExecuted,
+            ));
+        }
+        self.global_config_file.clone().ok_or_else(|| {
+            ErrorBody::new(
+                ErrorCode::General,
+                "no host preferences",
+                Execution::NotExecuted,
+            )
         })
+    }
+
+    fn discovery_work(&self) -> Option<Arc<SpawnWork>> {
+        self.discovery_work.clone()
+    }
+
+    fn on_lock_would_block(&self, lock_path: &Path) {
+        if let Some(signal) = self
+            .lock_would_block
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            signal.signal(lock_path);
+        }
+    }
+
+    fn prepare_barrier(&self) -> Option<Arc<TestBarrier>> {
+        self.prepare_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn pre_handoff_barrier(&self) -> Option<Arc<TestBarrier>> {
+        self.pre_handoff_barrier
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {

@@ -35,7 +35,7 @@ pub(super) async fn read(
 }
 
 /// The last look before a file write. One that has started is not called off.
-pub(super) fn check_live(cancelled: &AtomicBool) -> Result<(), ErrorBody> {
+pub(in crate::ops::authorization) fn check_live(cancelled: &AtomicBool) -> Result<(), ErrorBody> {
     if cancelled.load(Ordering::SeqCst) {
         return Err(ErrorBody::new(
             ErrorCode::Conflict,
@@ -47,7 +47,7 @@ pub(super) fn check_live(cancelled: &AtomicBool) -> Result<(), ErrorBody> {
 }
 
 /// A failure of the preparation, before anything could be written.
-pub(super) fn not_executed(mut error: ErrorBody) -> ErrorBody {
+pub(in crate::ops::authorization) fn not_executed(mut error: ErrorBody) -> ErrorBody {
     error.execution = Execution::NotExecuted;
     error
 }
@@ -55,7 +55,7 @@ pub(super) fn not_executed(mut error: ErrorBody) -> ErrorBody {
 /// A failure of the publication itself. Only a refused argument and a document
 /// that does not parse are sure to precede the write. An I/O failure can follow
 /// the rename, and a lost publication task says nothing, so both stay unknown.
-pub(super) fn publication_error(error: orch_core::Error) -> ErrorBody {
+pub(in crate::ops::authorization) fn publication_error(error: orch_core::Error) -> ErrorBody {
     let unwritten = matches!(
         error,
         orch_core::Error::Domain(DomainError::InvalidArguments(_)) | orch_core::Error::Serde { .. }

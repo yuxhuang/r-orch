@@ -153,7 +153,7 @@ pub(super) async fn settle_with_hint(
 /// Settle a write that changes no project state and has a lock of its own,
 /// which may be held for seconds by another project. It runs without the
 /// project gate; only the hint of a finished write passes through it.
-pub(super) async fn settle_external_with_hint(
+pub(in crate::ops::authorization) async fn settle_external_with_hint(
     operation: &str,
     cancelled: &AtomicBool,
     write: impl Future<Output = Result<Executed, ErrorBody>>,

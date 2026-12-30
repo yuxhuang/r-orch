@@ -93,7 +93,7 @@ fn facts(root: &std::path::Path, probes: Box<dyn Fn() -> ProbeRun + Send + Sync>
             ownership: OwnershipStatus::Held,
             removed_env: Vec::new(),
         },
-        global_config: Arc::new(FileGlobalConfigStore::at(root.join("global.yml"))),
+        global_config: FileGlobalConfigStore::at(root.join("global.yml")).into(),
         discovery,
         discovery_work,
         probes,
@@ -785,4 +785,73 @@ async fn joined_front_admits_local_cli_owner_logs_follow_and_refuses_other_calle
             "{kind:?} must be refused before follow_events"
         );
     }
+}
+
+#[tokio::test]
+async fn a_protocol_3_session_writes_and_reads_one_global_config_and_refuses_after_stop_seal() {
+    let root = tempfile::tempdir().expect("a new invented project");
+    let runtime = super::super::tests::with_scratch(root.path());
+    let (front, stall) = front(root.path(), runtime);
+    let daemon = serve_front(root, front, stall);
+    let mut client = session(&daemon).await;
+
+    let set = ask(
+        &mut client,
+        1,
+        "config.global.set",
+        r#"{"key":"palette","value":"ocean"}"#,
+    )
+    .await;
+    assert_eq!(set["ok"]["key"], "palette", "{set}");
+    assert_eq!(set["ok"]["value"], "ocean", "{set}");
+
+    let patch = ask(
+        &mut client,
+        2,
+        "ui.preferences.patch",
+        r#"{"notifications":{"bell":true}}"#,
+    )
+    .await;
+    assert_eq!(patch["ok"]["tui"]["palette"], "ocean", "{patch}");
+    assert_eq!(patch["ok"]["tui"]["notifications"]["bell"], true, "{patch}");
+
+    // Global reads on the same JoinedHost observe the exact same file.
+    let show = ask(&mut client, 3, "config.global.show", "{}").await;
+    assert_eq!(show["ok"], patch["ok"], "{show}");
+    assert!(!daemon.runtime.calls().contains(&"write"));
+
+    // Sealing discovery_work on Stop refuses further host writes without touching the file.
+    let before =
+        std::fs::read_to_string(daemon.root.path().join("global.yml")).expect("saved global.yml");
+    daemon
+        .host
+        .discovery_work()
+        .expect("joined host carries spawn custody")
+        .seal();
+    let stopped_set = ask(
+        &mut client,
+        4,
+        "config.global.set",
+        r#"{"key":"palette","value":"amber"}"#,
+    )
+    .await;
+    assert_eq!(stopped_set["err"]["code"], "shutting_down", "{stopped_set}");
+    assert_eq!(
+        stopped_set["err"]["execution"], "not_executed",
+        "{stopped_set}"
+    );
+    let stopped_init = ask(&mut client, 5, "org.template.init", r#"{"name":"blocked"}"#).await;
+    assert_eq!(
+        stopped_init["err"]["code"], "shutting_down",
+        "{stopped_init}"
+    );
+    assert_eq!(
+        stopped_init["err"]["execution"], "not_executed",
+        "{stopped_init}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(daemon.root.path().join("global.yml"))
+            .expect("global.yml unchanged"),
+        before
+    );
 }
