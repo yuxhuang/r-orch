@@ -50,6 +50,7 @@ enum Charge {
 #[derive(Default)]
 pub(super) struct Outstanding {
     charge: Option<Charge>,
+    through: u64,
     /// The charged fragment while the owner has not taken it. Its numbers have
     /// left the buffer and are nowhere else, so it is offered again before
     /// anything that follows it.
@@ -57,39 +58,68 @@ pub(super) struct Outstanding {
 }
 
 impl Outstanding {
-    /// Hand the buffer over in number order, one fragment at a time, each
-    /// settled before the next one leaves. After an error the fragment and its
-    /// charge are still held, and the next call goes on from there.
+    pub(super) fn has_refusal(&self) -> bool {
+        self.unsent.is_some()
+    }
+
+    pub(super) fn awaiting_receipt(&self) -> bool {
+        self.charge.is_some() && self.unsent.is_none()
+    }
+
+    /// Transfer at most one fragment. A refusal keeps the original fragment
+    /// and its charge here, ahead of everything that follows it.
+    pub(super) fn submit(
+        &mut self,
+        buffer: &mut ClaimBuffer,
+        custody: &mut dyn ClaimCustody,
+    ) -> Result<()> {
+        if self.charge.is_none() {
+            match buffer.take_handover() {
+                None => return Ok(()),
+                Some(Piece::Rows(batch)) => {
+                    let (rows, held) = batch.into_parts();
+                    self.through = rows.last().expect("a nonempty row fragment").seq;
+                    self.charge = Some(Charge::Rows { _held: held });
+                    self.unsent = Some(Handover::Rows(rows));
+                }
+                Some(Piece::Loss(loss)) => {
+                    let gap = loss.gap();
+                    self.through = gap.after_seq + gap.dropped;
+                    self.charge = Some(Charge::Loss { _held: loss });
+                    self.unsent = Some(Handover::Lost(gap));
+                }
+            }
+        }
+        if let Some(fragment) = self.unsent.take()
+            && let Err(refused) = custody.submit(fragment)
+        {
+            self.unsent = Some(refused.fragment);
+            return Err(refused.error);
+        }
+        Ok(())
+    }
+
+    /// Dropping the wait or observing an error keeps the charge with the
+    /// outstanding fragment. Only confirmed coverage releases it.
+    pub(super) async fn receipt(&mut self, custody: &mut dyn ClaimCustody) -> Result<Option<u64>> {
+        if !self.awaiting_receipt() {
+            return Ok(None);
+        }
+        custody.settled().await?;
+        self.charge = None;
+        Ok(Some(self.through))
+    }
+
+    /// Force out every fragment in order, waiting for each confirmation.
     pub(super) async fn drain(
         &mut self,
         buffer: &mut ClaimBuffer,
         custody: &mut dyn ClaimCustody,
     ) -> Result<()> {
         loop {
-            // No await may separate this from the take below: a dropped wait
-            // must find the fragment either unsent or with the owner.
-            if let Some(fragment) = self.unsent.take()
-                && let Err(refused) = custody.submit(fragment)
-            {
-                self.unsent = Some(refused.fragment);
-                return Err(refused.error);
-            }
-            if self.charge.is_some() {
-                custody.settled().await?;
-                self.charge = None;
-            }
-            match buffer.take_handover() {
-                None => return Ok(()),
-                Some(Piece::Rows(batch)) => {
-                    let (rows, held) = batch.into_parts();
-                    self.charge = Some(Charge::Rows { _held: held });
-                    self.unsent = Some(Handover::Rows(rows));
-                }
-                Some(Piece::Loss(loss)) => {
-                    let gap = loss.gap();
-                    self.charge = Some(Charge::Loss { _held: loss });
-                    self.unsent = Some(Handover::Lost(gap));
-                }
+            self.submit(buffer, custody)?;
+            if self.receipt(custody).await?.is_none() {
+                return Ok(());
             }
         }
     }

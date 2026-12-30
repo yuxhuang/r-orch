@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Principal, UnitOfWork};
 use orch_daemon::ops::OpContext;
-use orch_daemon::ops::authorization::{Authority, DaemonOperation, LeaseState, Subject, authorize};
+use orch_daemon::ops::authorization::{
+    Authority, DaemonOperation, LeaseState, Subject, authorize, validate_ordinary_attachment_client,
+};
 use orch_daemon::ops::protocol3::{
     Executed, dispatch_get, dispatch_list, dispatch_reference_change,
 };
@@ -333,6 +335,175 @@ fn not_permitted(result: Result<(), ErrorBody>, what: &str) {
         (ErrorCode::NotPermitted, Execution::NotExecuted),
         "{what}"
     );
+}
+
+const REFUSED: &str = "operation is not permitted for this session";
+const LOGS_LOCAL_OWNER: &str =
+    "logs.follow is restricted to the local owner session until live authority is wired";
+const CALLER_KINDS: [CallerKind; 5] = [
+    CallerKind::Cli,
+    CallerKind::Tui,
+    CallerKind::Web,
+    CallerKind::Mcp,
+    CallerKind::Agent,
+];
+const SESSION_MODES: [SessionMode; 3] = [
+    SessionMode::Normal,
+    SessionMode::ReadOnly,
+    SessionMode::AllowDestructive,
+];
+
+fn matrix_refusal(message: &str) -> ErrorBody {
+    ErrorBody::new(ErrorCode::NotPermitted, message, Execution::NotExecuted)
+}
+
+#[track_caller]
+fn same_decision(
+    before: Result<(), ErrorBody>,
+    after: Result<(), ErrorBody>,
+    expected_refusal: Option<&str>,
+    case: std::fmt::Arguments<'_>,
+) {
+    let expected = expected_refusal.map_or(Ok(()), |message| Err(matrix_refusal(message)));
+    assert_eq!(before, expected, "before: {case}");
+    assert_eq!(after, expected, "after: {case}");
+}
+
+fn logs_before(
+    authority: &Authority<'_>,
+    request: &Request,
+    kind: CallerKind,
+    bound: bool,
+    served: bool,
+) -> Result<(), ErrorBody> {
+    authorize(authority, Subject::Request(request))?;
+    if matches!(authority.caller.principal, Principal::Owner { .. })
+        && !bound
+        && !served
+        && kind == CallerKind::Cli
+    {
+        Ok(())
+    } else {
+        Err(matrix_refusal(LOGS_LOCAL_OWNER))
+    }
+}
+
+#[test]
+fn switched_off_authorization_preserves_effective_decisions() {
+    let current = lease();
+    let holder = held(&current);
+    let stale = LeaseState {
+        epoch: holder.epoch - 1,
+        ..holder
+    };
+    let standard = Some(REFUSED);
+    let logs = request("logs.follow", "{}");
+    let export = Subject::Daemon(DaemonOperation::ExportDatabase);
+    let attachments = [
+        ("task.create", r#""title":"invented""#),
+        ("task.update_fields", r#""id":"tsk_1""#),
+    ];
+    let callers = [
+        ("owner", owner("me", "p")),
+        ("worker", worker("w", "p")),
+        ("task", task_holder()),
+        ("foreign owner", owner("me", "other")),
+    ];
+    let leases = [
+        (false, false, None, "neither"),
+        (false, true, None, "served only"),
+        (true, true, Some(holder), "both current"),
+        (true, true, Some(stale), "stale binding"),
+    ];
+    for kind in CALLER_KINDS {
+        for mode in SESSION_MODES {
+            let connection = session(kind, mode);
+            for (principal, caller) in &callers {
+                let is_owner = *principal == "owner";
+                for (bound, served, lease, label) in leases {
+                    let authority = authority(caller, &connection, lease);
+                    let expected = if kind == CallerKind::Mcp
+                        || label == "stale binding"
+                        || !(is_owner || (*principal == "task" && lease.is_some()))
+                    {
+                        standard
+                    } else if !is_owner || kind != CallerKind::Cli || bound || served {
+                        Some(LOGS_LOCAL_OWNER)
+                    } else {
+                        None
+                    };
+                    same_decision(
+                        logs_before(&authority, &logs, kind, bound, served),
+                        authorize(
+                            &authority,
+                            Subject::JoinedLogsFollow {
+                                request: &logs,
+                                bound_lease: bound,
+                                served_lease: served,
+                            },
+                        ),
+                        expected,
+                        format_args!("logs.follow {principal} {kind:?} {mode:?} {label}"),
+                    );
+                }
+
+                let unbound = authority(caller, &connection, None);
+                let writing = mode != SessionMode::ReadOnly;
+                let before = if kind == CallerKind::Cli {
+                    authorize(&unbound, export)
+                } else {
+                    Err(matrix_refusal(REFUSED))
+                };
+                same_decision(
+                    before,
+                    authorize(&unbound, export),
+                    (!(is_owner && kind == CallerKind::Cli && writing)).then_some(REFUSED),
+                    format_args!("db.export {principal} {kind:?} {mode:?}"),
+                );
+
+                for (name, fields) in attachments {
+                    for (source, path) in [
+                        ("ordinary", "/invented/source.png"),
+                        ("staged ticket", "/invented/staged/ticket.png"),
+                    ] {
+                        let request = request(
+                            name,
+                            &format!(r#"{{{fields},"attachments":[{{"utf8":"{path}"}}]}}"#),
+                        );
+                        let subject = Subject::Request(&request);
+                        let ordinary = source == "ordinary";
+                        let lease = (*principal == "task").then_some(holder);
+                        let authority = authority(caller, &connection, lease);
+                        let before = authorize(&authority, subject).and_then(|()| {
+                            if ordinary && matches!(kind, CallerKind::Tui | CallerKind::Web) {
+                                Err(matrix_refusal(REFUSED))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        let after = authorize(&authority, subject).and_then(|()| {
+                            if ordinary {
+                                validate_ordinary_attachment_client(kind)
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        let expected = (!is_owner
+                            || !writing
+                            || (kind == CallerKind::Mcp && name == "task.update_fields")
+                            || (ordinary && matches!(kind, CallerKind::Tui | CallerKind::Web)))
+                        .then_some(REFUSED);
+                        same_decision(
+                            before,
+                            after,
+                            expected,
+                            format_args!("{name} {source} {principal} {kind:?} {mode:?}",),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 // -- the matrix ------------------------------------------------------------

@@ -12,9 +12,9 @@
 //! - Each handover of the counter goes to [`CustodyCollector::line`], refusals
 //!   at the ceiling included.
 //! - [`ClaimBuffer::take_handover`] gives the owner the next contiguous row
-//!   fragment or closed loss in sequence order. The owner asks at
-//!   [`buffer::BATCH_ROWS`] rows, when its 250 ms timer fires (R63), or under
-//!   range pressure. A row fragment reserves a range before the
+//!   fragment or closed loss in sequence order. The inventory offers at
+//!   [`buffer::BATCH_ROWS`] rows or at the oldest row's 250 ms deadline (R63).
+//!   A loss at the head goes first. A row fragment reserves a range before the
 //!   first offer. It keeps the range and byte charge through all physical
 //!   offers and until the final outcome has durable coverage.
 //! - The owner tracks physical offers per number. Open claims may retry
@@ -41,7 +41,12 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::{
+    future::Future,
+    sync::Arc,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
 use orch_core::adapter::AgentEvent;
 use orch_core::store::events::SequencedEvent;
@@ -49,6 +54,7 @@ use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, StoreError};
 use orch_core::usage::RunUsage;
 use orch_domain::RunEvent;
+use tokio::time::Instant;
 
 use self::buffer::{AGGREGATE_BYTES, Budget, Claim, ClaimBuffer, Offered, OutOfOrder};
 use self::handle::Outstanding;
@@ -157,11 +163,15 @@ impl Default for CustodyBudget {
     }
 }
 
+const BATCH_AGE: Duration = Duration::from_millis(250);
+const HANDOVER_RETRY: Duration = Duration::from_millis(25);
+
 /// One claim's bounded inventory and the handle that settles it.
 pub(in crate::orchestrator) struct CustodyInventory {
     buffer: ClaimBuffer,
     custody: Box<dyn ClaimCustody>,
     outstanding: Outstanding,
+    retry_at: Option<Instant>,
 }
 
 impl CustodyInventory {
@@ -177,6 +187,7 @@ impl CustodyInventory {
             buffer: ClaimBuffer::new(Claim::new(caller, lease), budget.0.clone(), high),
             custody,
             outstanding: Outstanding::default(),
+            retry_at: None,
         }
     }
 
@@ -195,7 +206,56 @@ impl CustodyInventory {
         self.buffer
             .offer(Ok(SequencedEvent { seq, event }))
             .map_err(|OutOfOrder| StoreError::Unrepresentable)?;
+        self.submit_due();
         Ok(seq)
+    }
+
+    /// The next open-claim action. Empty inventory has no deadline.
+    pub(in crate::orchestrator) fn handover_at(&self) -> Option<Instant> {
+        let now = Instant::now();
+        if self.outstanding.awaiting_receipt() || self.outstanding.has_refusal() {
+            return Some(self.retry_at.unwrap_or(now));
+        }
+        self.buffer.handover_at(now, BATCH_AGE)
+    }
+
+    pub(in crate::orchestrator) fn awaiting_receipt(&self) -> bool {
+        self.outstanding.awaiting_receipt()
+    }
+
+    pub(in crate::orchestrator) fn submit_due(&mut self) {
+        if !self.awaiting_receipt() && self.handover_at().is_some_and(|at| at <= Instant::now()) {
+            let result = self
+                .outstanding
+                .submit(&mut self.buffer, self.custody.as_mut());
+            self.retry_after_error(result);
+        }
+    }
+
+    /// Poll once, releasing the borrow before the next line can arrive. The
+    /// owner retains the fragment and its receipt across dropped waits.
+    pub(in crate::orchestrator) fn poll_receipt(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<u64>> {
+        let result = {
+            let receipt = self.outstanding.receipt(self.custody.as_mut());
+            ready!(std::pin::pin!(receipt).poll(cx))
+        };
+        Poll::Ready(match result {
+            Ok(through) => {
+                self.retry_at = None;
+                through
+            }
+            Err(error) => {
+                self.retry_after_error(Err(error));
+                None
+            }
+        })
+    }
+
+    fn retry_after_error(&mut self, result: orch_core::store::Result<()>) {
+        self.retry_at = result.is_err().then(|| Instant::now() + HANDOVER_RETRY);
     }
 
     /// The cut, then a row or a gap for every number up to it. After an error

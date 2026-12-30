@@ -18,10 +18,13 @@ use orch_core::store::{
 use orch_domain::RunEventType;
 use std::{
     collections::VecDeque,
+    convert::Infallible,
+    future::{Future, pending, poll_fn},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -85,8 +88,10 @@ enum Intake {
 }
 struct Claim {
     inventory: Arc<tokio::sync::Mutex<CustodyInventory>>,
+    changed: Arc<tokio::sync::Notify>,
     last: u64,
     accepts_output: bool,
+    drained: bool,
 }
 
 impl Intake {
@@ -100,6 +105,14 @@ impl Intake {
 }
 
 impl Held {
+    fn open_claim(&mut self) -> Option<&mut Claim> {
+        if matches!(self.intake, Intake::Open) {
+            self.claim.as_mut().filter(|claim| claim.accepts_output)
+        } else {
+            None
+        }
+    }
+
     fn last(&self) -> u64 {
         self.claim.as_ref().map_or(self.numbers.last(), |claim| {
             claim.last.max(self.numbers.last())
@@ -339,8 +352,10 @@ impl Collector {
             RunEventSequence::resume(high, 0, 0),
             Some(Claim {
                 inventory: Arc::new(tokio::sync::Mutex::new(inventory)),
+                changed: Arc::default(),
                 last: high,
                 accepts_output: true,
+                drained: false,
             }),
         )
     }
@@ -417,6 +432,7 @@ impl Collector {
                 .try_lock()
                 .map_err(|_| StoreError::Unrepresentable)?;
             claim.last = inventory.keep(event)?;
+            claim.changed.notify_one();
             return Ok(Some(claim.last));
         }
         let row = held
@@ -430,6 +446,91 @@ impl Collector {
         }
         Ok(Some(seq))
     }
+    /// Keep one handover driver with the collector until the coordinator
+    /// returns it for settlement, including when the adapter has reached EOF.
+    pub(in crate::orchestrator::lifecycle_v2) async fn while_collecting<T>(
+        &self,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::select! {
+            biased;
+            never = self.run_handovers() => match never {},
+            completed = work => completed,
+        }
+    }
+
+    /// An inactive timer is woken by the next retained line.
+    pub(in crate::orchestrator::lifecycle_v2) async fn run_handovers(&self) -> Infallible {
+        let changed = self
+            .held()
+            .claim
+            .as_ref()
+            .map(|claim| claim.changed.clone());
+        let Some(changed) = changed else {
+            return pending().await;
+        };
+        loop {
+            tokio::select! {
+                _ = self.drive_handover() => {},
+                _ = changed.notified() => {},
+            }
+        }
+    }
+
+    /// Drive one open-claim handover or observe its receipt alongside the
+    /// stream. Neither the clock nor the receipt wait holds the intake lock.
+    pub(in crate::orchestrator::lifecycle_v2) async fn drive_handover(&self) {
+        let next = self
+            .with_open_claim(|inventory| {
+                inventory
+                    .handover_at()
+                    .map(|at| (at, inventory.awaiting_receipt()))
+            })
+            .flatten();
+        let Some((at, receipt)) = next else {
+            return pending().await;
+        };
+        if at > tokio::time::Instant::now() {
+            tokio::time::sleep_until(at).await;
+        }
+        if receipt {
+            poll_fn(|cx| {
+                let mut held = self.held();
+                let Some(claim) = held.open_claim() else {
+                    return Poll::Ready(());
+                };
+                let confirmed = claim
+                    .inventory
+                    .try_lock()
+                    .expect("an open claim has no final settlement")
+                    .poll_receipt(cx);
+                confirmed.map(|through| {
+                    if let Some(through) = through {
+                        held.confirm(through);
+                    }
+                })
+            })
+            .await;
+        } else {
+            self.with_open_claim(CustodyInventory::submit_due);
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::orchestrator::lifecycle_v2) fn handover_in_flight(&self) -> Option<bool> {
+        self.with_open_claim(|inventory| inventory.awaiting_receipt())
+    }
+
+    fn with_open_claim<T>(&self, f: impl FnOnce(&mut CustodyInventory) -> T) -> Option<T> {
+        let mut held = self.held();
+        let claim = held.open_claim()?;
+        let mut inventory = claim
+            .inventory
+            .try_lock()
+            .expect("an open claim has no final settlement");
+        Some(f(&mut inventory))
+    }
+
     /// Rows and loss intervals that are still in memory.
     #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) fn inventory(&self) -> usize {
@@ -598,15 +699,23 @@ impl Collector {
     async fn write_claim(&self) -> Result<()> {
         let pending = {
             let mut held = self.held();
-            let settled = held.settled;
+            let began = held.began;
             held.claim.as_mut().and_then(|claim| {
                 claim.accepts_output = false;
-                (claim.last > settled).then(|| (claim.inventory.clone(), claim.last))
+                (!claim.drained && claim.last > began)
+                    .then(|| (claim.inventory.clone(), claim.last))
             })
         };
         if let Some((inventory, last)) = pending {
             inventory.lock().await.settle().await?;
-            self.held().confirm(last);
+            let mut held = self.held();
+            held.claim
+                .as_mut()
+                .expect("the retained claim stays here")
+                .drained = true;
+            if last > held.settled {
+                held.confirm(last);
+            }
         }
         Ok(())
     }

@@ -256,16 +256,12 @@ impl Host for JoinedHost {
         stop::run(self).await
     }
 
-    fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority {
-        // Dormant P5 binds only the kernel-UID local owner with no lease.
-        // Never copy an admission-time served lease; live task lease and
-        // session authority remain held for P6 host handoff.
-        let local_owner = matches!(authenticated.caller.principal, Principal::Owner { .. })
-            && authenticated.lease.is_none()
-            && served.lease.is_none();
+    fn log_authority(&self, _authenticated: &Authenticated, _served: &Served<'_>) -> LogAuthority {
+        // The bound record is still available. Live lease lookup remains held
+        // for P6. Never copy an admission-time lease into a live sample.
         LogAuthority {
             lease: None,
-            authenticated: local_owner,
+            authenticated: true,
             now_ms: self.clock.now_ms(),
         }
     }
