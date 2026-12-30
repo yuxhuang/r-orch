@@ -291,7 +291,9 @@ fn complete_start_intent(
     {
         return Err(mismatch());
     }
-    let actual = unit.get_intent(expected.id)?.ok_or_else(mismatch)?;
+    let Some(actual) = unit.get_intent(expected.id)? else {
+        return Ok(None);
+    };
     expected.done_at = actual.done_at;
     if actual != expected {
         return Err(mismatch());
@@ -1633,6 +1635,50 @@ mod reassignment_tests {
                 .await
                 .expect("close SQLite");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn finish_settles_with_a_missing_start_intent() {
+        let f = Fixture::new("sqlite").await;
+        let record = tests::seed(f.storage.as_ref()).await;
+        let (intent, unrelated) = seed_intents(f.storage.as_ref(), true).await;
+        f.storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                assert_eq!(unit.delete_finished_intents(i64::MAX, 1)?, 1);
+                Ok(())
+            })
+            .await
+            .expect("prune the completed start intent");
+        let captured = Intent {
+            done_at: None,
+            ..intent
+        };
+        let intent_id = captured.id;
+        let result = finish_unit(f.storage.as_ref(), caller(), record, false, Some(captured))
+            .await
+            .expect("settle with no start intent left to complete");
+        assert!(matches!(result, Submission::Settled(attempt)
+            if matches!(attempt.outcome, FinishOutcome::Finished(_))));
+        assert_eq!(run_row(f.storage.as_ref()).await.status, RunStatus::Failed);
+        let view = f.storage.read(caller()).await.expect("read settled state");
+        assert_eq!(view.read_lease("task").await.expect("read lease"), None);
+        assert_eq!(
+            view.read_intent(intent_id).await.expect("read own intent"),
+            None
+        );
+        assert_eq!(
+            view.read_intent(unrelated.id)
+                .await
+                .expect("read unrelated intent"),
+            Some(unrelated)
+        );
+        drop(view);
+        f.sqlite
+            .expect("SQLite fixture")
+            .close()
+            .await
+            .expect("close SQLite");
     }
 
     #[cfg(target_os = "linux")]
