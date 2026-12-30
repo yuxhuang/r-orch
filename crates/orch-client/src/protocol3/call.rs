@@ -3,7 +3,8 @@
 //! [`crate::call`] and [`orch_proto::LOCAL_PROTOCOL`] remains 2.
 //!
 //! A [`Session`] authenticates one protocol-3 connection, assigns monotonic
-//! request ids, and keeps at most one request in flight. Reuses the parent's
+//! request ids, and keeps one ordinary request plus its correlated cancel
+//! in flight. Reuses the parent's
 //! request-key validation, bounded frame write, strict protocol-3 server frame
 //! decoder and `read_reply::Parts` chunk reassembly. Automatic keyed resend
 //! stays in [`super::invoke`]: a failed, malformed, cancelled-mid-await or
@@ -191,8 +192,8 @@ impl From<Request> for CallRequest {
 }
 
 /// One serialized protocol-3 request lane. Exclusive `&mut self` calls keep at
-/// most one request outstanding; a failed or early-dropped [`Call`] closes the
-/// lane permanently and never replays.
+/// most one ordinary request outstanding, plus its correlated cancel. A failed
+/// or early-dropped [`Call`] closes the lane permanently and never replays.
 pub struct Session {
     io: Reader,
     writer: Writer,
@@ -272,6 +273,29 @@ impl Session {
     /// reply on this session.
     pub fn last_commit_seq(&self) -> Option<u64> {
         self.last_commit_seq
+    }
+
+    pub(crate) async fn into_subscription(
+        self,
+        args: args::SubscribeArgs,
+    ) -> Result<crate::Subscription, ClientError> {
+        if self.failed || self.request_may_have_been_sent {
+            return Err(self.unknown());
+        }
+        if self.next_id != 1 {
+            return Err(ClientError::InvalidArguments(
+                "a subscription needs a fresh session".into(),
+            ));
+        }
+        crate::Subscription::open(
+            self.io,
+            self.writer,
+            self.project,
+            self.welcome,
+            self.next_id,
+            args,
+        )
+        .await
     }
 
     /// Send one protocol-3 request and return its in-flight call handle.
@@ -361,7 +385,7 @@ impl Session {
         let guard = FailOnDrop::arm(&mut self.failed);
         let frame = loop {
             match read_frame(&mut self.io).await {
-                Some(ServerFrame3::Event) => continue,
+                Some(ServerFrame3::Event(_)) => continue,
                 frame => break frame,
             }
         };
@@ -646,7 +670,7 @@ impl Call<'_> {
                 break false;
             };
             match incoming {
-                ServerFrame3::Event => {}
+                ServerFrame3::Event(_) => {}
                 ServerFrame3::Part(frame) if frame.id == self.id && !original_done => {
                     match self.mode.handle_part(frame.part, project) {
                         Ok(Some(event)) if cancel.is_none() => on_event(event),

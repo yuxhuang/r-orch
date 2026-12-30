@@ -446,6 +446,16 @@ impl OrdinarySession {
         }
     }
 
+    pub(crate) async fn into_subscription(
+        self,
+        args: args::SubscribeArgs,
+    ) -> Result<crate::Subscription, ClientError> {
+        if self.is_poisoned() {
+            return Err(self.unknown());
+        }
+        self.session.into_subscription(args).await
+    }
+
     /// The project this session is bound to.
     pub fn project(&self) -> &Project {
         self.session.project()

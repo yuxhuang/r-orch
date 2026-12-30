@@ -2,19 +2,22 @@
 //! leaves its runs owned by the daemon; task cancel is the only kill command.
 pub mod logs;
 
-use super::rpc::{Rpc, client_error};
+use super::rpc::{Rpc, client_error, observation_failure, original_report};
 use super::status::is_refusal;
 use crate::context::CliContext;
 use crate::doctor::ProjectLine;
 use crate::doctor::health::Diagnosed;
 use crate::output::{Color, Icon, StructuredFormat, Styles, print_error, print_success};
-use orch_client::Progress;
+use orch_client::lane::dispatch::SelectedCall;
+use orch_client::protocol3::call::OriginalOutcome;
+use orch_client::{ClientError, Progress};
 use orch_core::error::{Error, Result};
 use orch_domain::OrchestratorEvent;
 use orch_proto::ops::results::StatusSummary;
 use orch_proto::ops::{Op, args};
 use orch_proto::v3::storage_health::StorageHealth;
 use std::future::Future;
+use std::pin::Pin;
 use std::process::ExitCode;
 
 pub async fn report_startup_diagnostics(engine: &Rpc, styles: &Styles) -> Result<()> {
@@ -38,7 +41,10 @@ pub async fn single(engine: &Rpc, styles: &Styles, task_id: &str) -> Result<Exit
         super::rpc::arguments::<args::DispatchRunTaskArgs>(serde_json::json!({"task_id":task_id}))?;
     let mut target_run = None;
     let mut failed = false;
-    let (outcome, signal) = stream(engine, args, |event| {
+    let mut signals = std::pin::pin!(observer_signal()?);
+    let mut lane = admit_selected(engine, signals.as_mut()).await?;
+    let call = lane.dispatch_run_task(args).await.map_err(client_error)?;
+    let (outcome, signal) = stream_selected(&engine.project_root, call, signals, |event| {
         handle_single(styles, event, task_id, &mut target_run, &mut failed);
     })
     .await?;
@@ -50,12 +56,18 @@ pub async fn all(engine: &Rpc, styles: &Styles) -> Result<ExitCode> {
         "\n  {} · running all todo tasks\n",
         styles.paint(Color::Amber, "orch")
     );
-    let (outcome, signal) = stream(engine, args::DispatchRunAllArgs {}, |_| {}).await?;
+    let mut signals = std::pin::pin!(observer_signal()?);
+    let mut lane = admit_selected(engine, signals.as_mut()).await?;
+    let call = lane.dispatch_run_all().await.map_err(client_error)?;
+    let (outcome, signal) = stream_selected(&engine.project_root, call, signals, |_| {}).await?;
     Ok(code(outcome.exit_code, signal))
 }
 
 pub async fn once(engine: &Rpc, ctx: &CliContext, styles: &Styles) -> Result<ExitCode> {
-    let (outcome, signal) = stream(engine, args::DispatchTickArgs {}, |event| {
+    let mut signals = std::pin::pin!(observer_signal()?);
+    let mut lane = admit_selected(engine, signals.as_mut()).await?;
+    let call = lane.dispatch_tick().await.map_err(client_error)?;
+    let (outcome, signal) = stream_selected(&engine.project_root, call, signals, |event| {
         if ctx.output.is_none() && !ctx.quiet {
             print_event(styles, event);
         }
@@ -86,7 +98,10 @@ pub async fn serve_once(engine: &Rpc, flags: &crate::tree::ServeCmd) -> Result<E
         vec![("mode", serde_json::json!("once"))],
     );
     log_startup_diagnostics(engine, &logger).await;
-    let (result, signal) = stream(engine, args::DispatchUntilTerminalArgs {}, |event| {
+    let mut signals = std::pin::pin!(observer_signal()?);
+    let mut lane = admit_selected(engine, signals.as_mut()).await?;
+    let call = lane.dispatch_until_terminal().await.map_err(client_error)?;
+    let (result, signal) = stream_selected(&engine.project_root, call, signals, |event| {
         logger.handle(event)
     })
     .await?;
@@ -177,12 +192,8 @@ fn print_event(styles: &Styles, event: &OrchestratorEvent) {
 }
 
 /// Install all observer signal handlers before dispatch. Cancellation is a
-/// protocol request and bounded by orch-client; it never kills an agent.
-async fn stream<A: Op>(
-    engine: &Rpc,
-    args: A,
-    mut render: impl FnMut(&OrchestratorEvent),
-) -> Result<(A::Output, Option<u8>)> {
+/// protocol request and bounded by orch-client.
+fn observer_signal() -> Result<impl Future<Output = u8>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())
         .map_err(|e| Error::other(format!("cannot listen for SIGINT: {e}")))?;
@@ -190,26 +201,119 @@ async fn stream<A: Op>(
         .map_err(|e| Error::other(format!("cannot listen for SIGTERM: {e}")))?;
     let mut hangup = signal(SignalKind::hangup())
         .map_err(|e| Error::other(format!("cannot listen for SIGHUP: {e}")))?;
-    let mut lane = engine.lane().await;
-    let mut call = lane.start(args).await.map_err(client_error)?;
-    loop {
-        let signal = tokio::select! {
-            result = call.next() => {
-                match result.map_err(client_error)? {
-                    Progress::Event(event) => render(&event),
-                    Progress::Done(value) => return Ok((value,None)),
-                }
-                continue;
-            }
+    Ok(async move {
+        tokio::select! {
             _ = interrupt.recv() => 130,
             _ = terminate.recv() => 143,
             _ = hangup.recv() => 129,
+        }
+    })
+}
+
+async fn admit_selected<'a>(
+    engine: &'a Rpc,
+    signal: Pin<&mut impl Future<Output = u8>>,
+) -> Result<tokio::sync::MutexGuard<'a, orch_client::lane::Connection>> {
+    admit_or_interrupt(signal, async {
+        let mut lane = engine.lane().await;
+        lane.admit_dispatch().await?;
+        Ok(lane)
+    })
+    .await
+}
+
+/// The admission future must stop at the point where a request can first be
+/// sent. After that point the observation owns cancellation and certainty.
+async fn admit_or_interrupt<T>(
+    mut signal: Pin<&mut impl Future<Output = u8>>,
+    admission: impl Future<Output = std::result::Result<T, ClientError>>,
+) -> Result<T> {
+    let interrupted = || Error::other("dispatch interrupted before submission");
+    let admitted = tokio::select! {
+        biased;
+        _ = &mut signal => return Err(interrupted()),
+        result = admission => result.map_err(client_error)?,
+    };
+    // The final admission poll can itself make a signal ready.
+    tokio::select! {
+        biased;
+        _ = signal => Err(interrupted()),
+        () = std::future::ready(()) => Ok(admitted),
+    }
+}
+
+async fn stream<A: Op>(
+    engine: &Rpc,
+    args: A,
+    render: impl FnMut(&OrchestratorEvent),
+) -> Result<(A::Output, Option<u8>)> {
+    let signal = observer_signal()?;
+    let mut lane = engine.lane().await;
+    let call = lane
+        .v2()
+        .map_err(client_error)?
+        .start(args)
+        .await
+        .map_err(client_error)?;
+    stream_file(call, signal, render)
+        .await
+        .map_err(client_error)
+}
+
+async fn stream_file<T: serde::de::DeserializeOwned>(
+    mut call: orch_client::Call<'_, T>,
+    signal: impl Future<Output = u8>,
+    mut render: impl FnMut(&OrchestratorEvent),
+) -> std::result::Result<(T, Option<u8>), ClientError> {
+    let mut signal = std::pin::pin!(signal);
+    loop {
+        let status = tokio::select! {
+            result = call.next() => {
+                match result? {
+                    Progress::Event(event) => render(&event),
+                    Progress::Done(value) => return Ok((value, None)),
+                }
+                continue;
+            }
+            status = &mut signal => status,
         };
-        return call
-            .cancel()
+        return call.cancel().await.map(|value| (value, Some(status)));
+    }
+}
+
+async fn stream_selected<T: serde::Serialize + serde::de::DeserializeOwned>(
+    root: &std::path::Path,
+    call: SelectedCall<'_, T>,
+    signal: impl Future<Output = u8>,
+    mut render: impl FnMut(&OrchestratorEvent),
+) -> Result<(T, Option<u8>)> {
+    match call {
+        SelectedCall::File(call) => stream_file(call, signal, render)
             .await
-            .map(|value| (value, Some(signal)))
-            .map_err(client_error);
+            .map_err(client_error),
+        SelectedCall::Sqlite(mut call) => {
+            let mut status = None;
+            let result = call
+                .observe(async { status = Some(signal.await) }, |event| {
+                    render(&event)
+                })
+                .await;
+            match result {
+                Ok(value) => {
+                    if status.is_some() {
+                        eprintln!("  {}", original_report(&OriginalOutcome::Ok(&value)));
+                    }
+                    Ok((value, status))
+                }
+                Err(failure) => {
+                    let (error, original) = observation_failure(root, failure);
+                    if let Some(original) = original {
+                        eprintln!("  {original}");
+                    }
+                    Err(client_error(error))
+                }
+            }
+        }
     }
 }
 
@@ -371,6 +475,202 @@ mod tests {
     use orch_daemon::testing::DaemonHarness;
     use orch_proto::handshake::{Caller, CallerKind, SessionMode};
     use serde_json::Value;
+
+    use orch_client::lane::dispatch::DispatchSession;
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    use orch_proto::handshake::{HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, Welcome};
+    use orch_proto::ndjson::{FrameReader, write_frame};
+    use serde_json::json;
+    use std::task::Poll;
+    use tokio::io::{AsyncWriteExt as _, BufReader, DuplexStream};
+
+    fn invented_dispatch_project() -> (tempfile::TempDir, orch_client::Project) {
+        let dir = tempfile::tempdir().expect("invented project");
+        std::fs::create_dir(dir.path().join(".orchestry")).expect("invented state directory");
+        let project = orch_client::Project::discover(dir.path(), None).expect("invented project");
+        (dir, project)
+    }
+
+    fn cli_caller() -> Caller {
+        Caller {
+            kind: CallerKind::Cli,
+            agent_id: None,
+            pid: None,
+        }
+    }
+
+    async fn welcome_dispatch(
+        peer: DuplexStream,
+    ) -> (
+        FrameReader<BufReader<tokio::io::ReadHalf<DuplexStream>>>,
+        tokio::io::WriteHalf<DuplexStream>,
+    ) {
+        let (read, mut write) = tokio::io::split(peer);
+        let mut read = FrameReader::new(BufReader::new(read));
+        let hello: HelloFrame = read
+            .read(MAX_HANDSHAKE_BYTES)
+            .await
+            .expect("read hello")
+            .expect("hello");
+        write_frame(
+            &mut write,
+            &HandshakeReply::welcome(Welcome {
+                protocol: hello.hello.protocol,
+                binary: hello.hello.binary,
+                project_id: hello.hello.project_id,
+                project_root: hello.hello.project_root,
+                instance: orch_proto::bounded::Id::new("fixture-dispatch").expect("instance"),
+                pid: 42,
+                compatible: true,
+                stop_state: None,
+            }),
+            MAX_HANDSHAKE_BYTES,
+        )
+        .await
+        .expect("write welcome");
+        (read, write)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signal_during_busy_retry_prevents_submission() {
+        let (_dir, project) = invented_dispatch_project();
+        let (io, peer) = tokio::io::duplex(4096);
+        let (interrupt, interrupted) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            // The retry is in admission as the signal arrives and welcome is readable.
+            let (mut read, _write) = welcome_dispatch(peer).await;
+            interrupt.send(130).expect("signal is being observed");
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("EOF")
+                    .is_none()
+            );
+        });
+        let mut attempts = 0;
+        let mut retry = Some((project, io));
+        let admission =
+            DispatchSession::connect_with_transport(cli_caller(), SessionMode::Normal, || {
+                attempts += 1;
+                let transport = if attempts == 1 { None } else { retry.take() };
+                async move {
+                    transport.ok_or_else(|| {
+                        orch_client::NoDaemon::Busy {
+                            project_root: "invented".into(),
+                            pid: None,
+                            sessions: 3,
+                            cap: 3,
+                        }
+                        .into()
+                    })
+                }
+            });
+        let mut signal = std::pin::pin!(async { interrupted.await.expect("signal") });
+        let error = match admit_or_interrupt(signal.as_mut(), admission).await {
+            Ok(mut lane) => {
+                let _call = lane
+                    .dispatch_run_all()
+                    .await
+                    .expect("unexpected submission");
+                panic!("interrupted admission must not submit");
+            }
+            Err(error) => error,
+        };
+        assert_eq!(attempts, 2);
+        assert_eq!(error.exit_code(), 1);
+        assert_eq!(error.to_string(), "dispatch interrupted before submission");
+        peer.await.expect("no launch or cancel");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn signal_during_pending_sqlite_read_cancels_once_and_reports_detachment() {
+        let (_dir, project) = invented_dispatch_project();
+        let root = project.root.clone();
+        let (io, peer) = tokio::io::duplex(4096);
+        let (started, partial) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+            let (mut read, mut write) = welcome_dispatch(peer).await;
+            let sent: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read launch")
+                .expect("launch");
+            assert_eq!(
+                sent,
+                json!({"id":1,"req":{"op":"dispatch.run_all","args":{}}})
+            );
+            write
+                .write_all(br#"{"id":1,"#)
+                .await
+                .expect("write partial original");
+            started.send(()).expect("partial original is available");
+            let cancel: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read cancel")
+                .expect("one cancellation");
+            assert_eq!(
+                cancel,
+                json!({"id":2,"req":{"op":"request.cancel","args":{"id":1}}})
+            );
+            let original = ErrorBody::new(
+                ErrorCode::Conflict,
+                "observation interrupted; runs continue in the daemon",
+                Execution::Unknown,
+            );
+            let suffix = format!(
+                "\"err\":{}}}\n",
+                serde_json::to_string(&original).expect("refusal")
+            );
+            write
+                .write_all(suffix.as_bytes())
+                .await
+                .expect("finish original");
+            write_frame(
+                &mut write,
+                &json!({"id":2,"ok":null,"commit_seq":7}),
+                MAX_FRAME_BYTES,
+            )
+            .await
+            .expect("confirm cancellation");
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("EOF")
+                    .is_none()
+            );
+        });
+        let mut lane = DispatchSession::from_stream(project, io, cli_caller(), SessionMode::Normal)
+            .await
+            .expect("fake SQLite session");
+        let call = lane.dispatch_run_all().await.expect("start launch");
+        partial
+            .await
+            .expect("partial original written before polling");
+        let (interrupt, interrupted) = tokio::sync::oneshot::channel();
+        let error = {
+            let mut observation = std::pin::pin!(stream_selected(
+                &root,
+                SelectedCall::Sqlite(call),
+                async { interrupted.await.expect("signal") },
+                |_| {},
+            ));
+            std::future::poll_fn(|cx| {
+                assert!(observation.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            interrupt.send(130).expect("signal the pending read");
+            observation.await.expect_err("observation detached")
+        };
+        let error =
+            super::super::rpc::recover_client_error(&error).expect("typed original refusal");
+        assert_eq!(error.exit_code(), 1);
+        assert!(error.to_string().contains("runs continue in the daemon"));
+        drop(lane);
+        peer.await.expect("no resend or second cancel");
+    }
 
     fn agent(id: &str, name: &str) -> orch_domain::Agent {
         let mut agent = orch_core::test_support::make_agent();

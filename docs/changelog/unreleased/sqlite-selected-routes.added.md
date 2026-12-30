@@ -1,0 +1,1 @@
+Route CLI and dashboard requests, run-all, until-terminal and dashboard subscriptions through the selected SQLite client when enabled. Preserve request outcomes through cancellation and bind dashboard reconnects to the original daemon.

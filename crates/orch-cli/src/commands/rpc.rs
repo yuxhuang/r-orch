@@ -7,7 +7,9 @@ pub mod write_reconciliation;
 
 use std::path::{Path, PathBuf};
 
-use orch_client::{Client, ClientConfig, ClientError};
+use orch_client::lane::Connection;
+use orch_client::protocol3::call::{CancelError, OriginalOutcome};
+use orch_client::{ClientConfig, ClientError, NoDaemon};
 use orch_core::error::{Error, Result};
 use orch_proto::ops::Op;
 use serde::{Serialize, de::DeserializeOwned};
@@ -16,7 +18,7 @@ use tokio::sync::{Mutex, MutexGuard};
 pub struct Rpc {
     pub project_root: PathBuf,
     pub agent_id: Option<String>,
-    client: Mutex<Client>,
+    client: Mutex<Connection>,
 }
 
 impl Rpc {
@@ -29,8 +31,8 @@ impl Rpc {
             .agent_id
             .as_ref()
             .map(|id| id.as_str().to_owned());
-        let project_root = config.project().map_err(client_error)?.root;
-        let client = Client::connect(&config).await.map_err(client_error)?;
+        let client = Connection::connect(&config).await.map_err(client_error)?;
+        let project_root = client.project().root.clone();
         Ok(Self {
             project_root,
             agent_id,
@@ -53,18 +55,71 @@ impl Rpc {
         self.request::<A>(arguments(input)?).await
     }
 
-    pub(crate) async fn lane(&self) -> MutexGuard<'_, Client> {
+    pub(crate) async fn lane(&self) -> MutexGuard<'_, Connection> {
         self.client.lock().await
     }
 
     /// Wrap an already-connected client (the in-process daemon harness).
     #[cfg(test)]
-    pub(crate) fn from_client(project_root: PathBuf, client: Client) -> Self {
+    pub(crate) fn from_client(project_root: PathBuf, client: orch_client::Client) -> Self {
         Self {
             project_root,
             agent_id: None,
-            client: Mutex::new(client),
+            client: Mutex::new(Connection::from_v2(client)),
         }
+    }
+}
+
+/// Report the original operation using its typed outcome before retiring the call.
+pub(crate) fn observation_failure<T: Serialize>(
+    root: &Path,
+    failure: CancelError<T>,
+) -> (ClientError, Option<String>) {
+    use orch_proto::error::NoDaemonDetail;
+    let (mut error, original, report) = match failure {
+        CancelError::OriginalRemote(body) => return (ClientError::Remote(*body), None),
+        CancelError::Client { error, original } => (*error, original, None),
+        CancelError::CancelRefused { refusal, original } => (
+            ClientError::Connection(NoDaemon::no_daemon(
+                &root.to_string_lossy(),
+                NoDaemonDetail::RequestOutcomeUnknown,
+            )),
+            original,
+            Some(format!(
+                "Observation cancellation refused: {}",
+                ClientError::Remote(*refusal)
+            )),
+        ),
+    };
+    if !original.is_unknown()
+        && let ClientError::Connection(NoDaemon::NoDaemon { detail, .. }) = &mut error
+        && *detail == NoDaemonDetail::RequestOutcomeUnknown
+    {
+        *detail = NoDaemonDetail::ConnectionLost;
+    }
+    let original = original_report(&original);
+    (
+        error,
+        Some(match report {
+            Some(report) => format!("{report}. {original}"),
+            None => original,
+        }),
+    )
+}
+
+pub(crate) fn original_report<T: Serialize>(original: &OriginalOutcome<T>) -> String {
+    match original {
+        OriginalOutcome::Ok(value) => match serde_json::to_string(value) {
+            Ok(payload) => format!("Original operation completed: {payload}"),
+            Err(_) => "Original operation completed".to_owned(),
+        },
+        OriginalOutcome::Remote(body) => format!(
+            "Original operation: {} ({:?})",
+            orch_proto::path::escape_controls(body.message.as_str()),
+            body.execution,
+        ),
+        OriginalOutcome::Unknown => "Original operation outcome is unknown".to_owned(),
+        OriginalOutcome::NotExecuted => "Original read was not executed".to_owned(),
     }
 }
 
@@ -141,6 +196,47 @@ mod tests {
         let error = client_error(refusal);
         assert_eq!(error.to_string(), "agent \"x\" inherits project eco");
         assert_eq!(recover_client_error(&error).unwrap().exit_code(), 1);
+    }
+
+    #[test]
+    fn cancelled_observation_reports_the_original_payload_and_certainty() {
+        use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+        use orch_proto::ops::results::TickResult;
+        let refusal = ErrorBody::new(
+            ErrorCode::NotPermitted,
+            "invented denial",
+            Execution::NotExecuted,
+        );
+        let cancelled = |original| {
+            observation_failure(
+                Path::new("/invented"),
+                CancelError::CancelRefused {
+                    refusal: Box::new(refusal.clone()),
+                    original,
+                },
+            )
+        };
+        let (failure, report) = cancelled(OriginalOutcome::Ok(TickResult {
+            launched: vec!["tsk_invented".into()],
+        }));
+        assert_eq!(failure.exit_code(), 7);
+        let report = report.expect("the confirmed result is available");
+        assert!(report.contains("invented denial"));
+        assert!(report.contains(r#"{"launched":["tsk_invented"]}"#));
+        let (_, report) = cancelled(OriginalOutcome::Remote(Box::new(refusal.clone())));
+        assert!(report.expect("remote outcome").contains("NotExecuted"));
+        let (_, report) = cancelled(OriginalOutcome::Unknown);
+        assert!(
+            report
+                .expect("write outcome")
+                .contains("outcome is unknown")
+        );
+        let (_, report) = cancelled(OriginalOutcome::NotExecuted);
+        assert!(
+            report
+                .expect("read outcome")
+                .contains("read was not executed")
+        );
     }
 
     #[test]

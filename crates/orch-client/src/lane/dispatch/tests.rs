@@ -307,6 +307,7 @@ async fn check_switch(pointed: bool) {
             "\"err\":{}",
             serde_json::to_string(&refusal).expect("a refusal frame")
         ),
+        ok(&json!({"dispatch_on": true, "batch_active": false})),
         ok(&json!({"dispatch_on": false, "batch_active": true})),
     ];
     let peer = tokio::spawn(serve(peer, None, replies, Duration::ZERO));
@@ -318,6 +319,12 @@ async fn check_switch(pointed: bool) {
         .await
         .expect_err("the switch is refused");
     assert!(matches!(error, ClientError::Remote(body) if body == refusal));
+    let on = lane
+        .dispatch(args::DispatchSwitch::On)
+        .await
+        .expect("same session confirms on");
+    assert!(on.dispatch_on);
+    assert!(!on.batch_active);
     let state = lane
         .dispatch(args::DispatchSwitch::Off)
         .await
@@ -333,12 +340,12 @@ async fn check_switch(pointed: bool) {
         orch_proto::LOCAL_PROTOCOL
     };
     assert_eq!(hello_protocol(&received), protocol);
-    assert_eq!(received.len(), 3);
-    for (index, line) in received[1..].iter().enumerate() {
+    assert_eq!(received.len(), 4);
+    for (index, (line, mode)) in received[1..].iter().zip(["off", "on", "off"]).enumerate() {
         let frame: Value = serde_json::from_slice(line).expect("a request");
         assert_eq!(
             frame,
-            json!({"id": index + 1, "req": {"op": "dispatch.set", "args": {"dispatch": "off"}}})
+            json!({"id": index + 1, "req": {"op": "dispatch.set", "args": {"dispatch": mode}}})
         );
     }
 }
@@ -541,4 +548,276 @@ async fn sqlite_observation_keeps_only_strictly_decoded_results_after_lost_cance
         drop(lane);
         peer.await.expect("the peer saw only original and cancel");
     }
+}
+
+type PeerRead =
+    ndjson::FrameReader<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
+type PeerWrite = tokio::io::WriteHalf<tokio::io::DuplexStream>;
+
+async fn serve_dispatch<F, Fut>(peer: tokio::io::DuplexStream, script: F)
+where
+    F: FnOnce(PeerRead, PeerWrite) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    use orch_proto::handshake::{HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES};
+    let (read, mut write) = tokio::io::split(peer);
+    let mut read = ndjson::FrameReader::new(tokio::io::BufReader::new(read));
+    let hello: HelloFrame = read
+        .read(MAX_HANDSHAKE_BYTES)
+        .await
+        .expect("read hello")
+        .expect("hello");
+    ndjson::write_frame(
+        &mut write,
+        &HandshakeReply::welcome(Welcome {
+            protocol: orch_proto::v3::PROTOCOL,
+            binary: hello.hello.binary,
+            project_id: hello.hello.project_id,
+            project_root: hello.hello.project_root,
+            instance: orch_proto::bounded::Id::new("fixture-instance").expect("valid id"),
+            pid: 42,
+            compatible: true,
+            stop_state: None,
+        }),
+        MAX_HANDSHAKE_BYTES,
+    )
+    .await
+    .expect("write welcome");
+    script(read, write).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_observation_delivers_populated_results_and_reuses_both_terminal_orders() {
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    for cancel_first in [false, true] {
+        let (_dir, config) = invented(true);
+        let (client, peer) = tokio::io::duplex(4096);
+        let (signal, signalled) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(serve_dispatch(
+            peer,
+            move |mut read, mut write| async move {
+                let request: Value = read
+                    .read(MAX_FRAME_BYTES)
+                    .await
+                    .expect("read tick")
+                    .expect("tick");
+                assert_eq!(
+                    request,
+                    json!({"id":1,"req":{"op":"dispatch.tick","args":{}}})
+                );
+                ndjson::write_frame(&mut write, &json!({"id":1,"part":{
+                "n":1,"kind":"event","data":{"type":"task:assigned","taskId":"tsk_invented","agentId":"agt_invented"}
+            }}), MAX_FRAME_BYTES).await.expect("write populated part");
+                let cancel: Value = read
+                    .read(MAX_FRAME_BYTES)
+                    .await
+                    .expect("read cancel")
+                    .expect("cancel");
+                assert_eq!(
+                    cancel,
+                    json!({"id":2,"req":{"op":"request.cancel","args":{"id":1}}})
+                );
+                let original = json!({"id":1,"ok":{"launched":["tsk_invented"]},"commit_seq":51});
+                let cancel = json!({"id":2,"ok":null,"commit_seq":52});
+                let replies = if cancel_first {
+                    [cancel, original]
+                } else {
+                    [original, cancel]
+                };
+                for reply in replies {
+                    ndjson::write_frame(&mut write, &reply, MAX_FRAME_BYTES)
+                        .await
+                        .expect("write terminal");
+                }
+                let next: Value = read
+                    .read(MAX_FRAME_BYTES)
+                    .await
+                    .expect("read run")
+                    .expect("run");
+                assert_eq!(
+                    next,
+                    json!({"id":3,"req":{"op":"dispatch.run_task","args":{"task_id":"tsk_invented"}}})
+                );
+                ndjson::write_frame(&mut write, &json!({"id":3,"ok":{"tasks":[{
+                "id":"tsk_invented","title":"Fixture","description":"Fixture","status":"done",
+                "priority":1,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z",
+                "attempts":1,"max_attempts":2
+            }],"exit_code":0},"commit_seq":53}), MAX_FRAME_BYTES).await.expect("write populated result");
+                assert!(
+                    read.read_line(MAX_FRAME_BYTES)
+                        .await
+                        .expect("await EOF")
+                        .is_none()
+                );
+            },
+        ));
+        let mut lane = DispatchSession::from_stream(
+            Project::pointed_by(&config),
+            client,
+            caller(),
+            SessionMode::Normal,
+        )
+        .await
+        .expect("open session");
+        let mut events = Vec::new();
+        let mut signal = Some(signal);
+        let tick = lane
+            .dispatch_tick(args::DispatchTickArgs {})
+            .await
+            .expect("start tick")
+            .observe(
+                async {
+                    signalled.await.expect("event signals cancellation");
+                },
+                |event| {
+                    events.push(event);
+                    signal
+                        .take()
+                        .expect("one delivered event")
+                        .send(())
+                        .expect("observer receives signal");
+                },
+            )
+            .await
+            .expect("both terminals drained");
+        assert_eq!(tick.launched, ["tsk_invented"]);
+        assert!(
+            matches!(&*events[0], orch_domain::OrchestratorEvent::TaskAssigned { task_id, agent_id }
+            if task_id == "tsk_invented" && agent_id == "agt_invented")
+        );
+        assert_eq!(lane.last_commit_seq(), Some(51));
+        let run = lane
+            .dispatch_run_task(args::DispatchRunTaskArgs {
+                task_id: orch_proto::bounded::Id::new("tsk_invented").expect("valid task id"),
+            })
+            .await
+            .expect("reuse lane")
+            .finish()
+            .await
+            .expect("decode populated tasks");
+        assert_eq!(run.tasks.len(), 1);
+        assert_eq!(run.tasks[0].id, "tsk_invented");
+        assert_eq!(run.exit_code, 0);
+        assert_eq!(lane.last_commit_seq(), Some(53));
+        drop(lane);
+        peer.await.expect("requests sent once");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn abandoned_typed_observation_recovers_known_and_unknown_once_and_never_resends() {
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    use std::task::Poll;
+    for known in [false, true] {
+        let (_dir, config) = invented(true);
+        let (client, peer) = tokio::io::duplex(4096);
+        let (ready, take_outcome) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(serve_dispatch(
+            peer,
+            move |mut read, mut write| async move {
+                let original: Value = read
+                    .read(MAX_FRAME_BYTES)
+                    .await
+                    .expect("read tick")
+                    .expect("tick");
+                assert_eq!(original["id"], 1);
+                let cancel: Value = read
+                    .read(MAX_FRAME_BYTES)
+                    .await
+                    .expect("read cancel")
+                    .expect("cancel");
+                assert_eq!(
+                    cancel,
+                    json!({"id":2,"req":{"op":"request.cancel","args":{"id":1}}})
+                );
+                if known {
+                    ndjson::write_frame(
+                        &mut write,
+                        &json!({
+                            "id":1,"ok":{"launched":["tsk_invented"]},"commit_seq":59
+                        }),
+                        MAX_FRAME_BYTES,
+                    )
+                    .await
+                    .expect("write terminal");
+                }
+                ready.send(()).expect("caller waits for cut point");
+                assert!(
+                    read.read_line(MAX_FRAME_BYTES)
+                        .await
+                        .expect("await EOF")
+                        .is_none()
+                );
+            },
+        ));
+        let mut lane = DispatchSession::from_stream(
+            Project::pointed_by(&config),
+            client,
+            caller(),
+            SessionMode::Normal,
+        )
+        .await
+        .expect("open session");
+        let mut call = lane
+            .dispatch_tick(args::DispatchTickArgs {})
+            .await
+            .expect("start tick");
+        {
+            let mut observation = std::pin::pin!(call.observe(std::future::ready(()), |_| {}));
+            tokio::select! {
+                _ = &mut observation => panic!("cancel is still awaiting its terminal"),
+                ready = take_outcome => ready.expect("peer reached cut point"),
+            }
+            std::future::poll_fn(|cx| {
+                assert!(observation.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+        }
+        let original = call.take_abandoned_outcome().expect("recover once");
+        if known {
+            assert!(
+                matches!(original, OriginalOutcome::Ok(tick) if tick.launched == ["tsk_invented"])
+            );
+        } else {
+            assert!(matches!(original, OriginalOutcome::Unknown));
+        }
+        assert!(call.take_abandoned_outcome().is_none());
+        drop(call);
+        assert_eq!(lane.last_commit_seq(), known.then_some(59));
+        assert!(lane.dispatch_tick(args::DispatchTickArgs {}).await.is_err());
+        drop(lane);
+        peer.await.expect("no resend");
+    }
+}
+
+#[tokio::test]
+async fn malformed_batch_terminal_is_unknown_and_prevents_another_submission() {
+    let (_dir, config) = invented(true);
+    let (client, peer) = tokio::io::duplex(4096);
+    let replies = vec![ok(&json!({"all_done": null}))];
+    let peer = tokio::spawn(serve(peer, None, replies, Duration::ZERO));
+    let mut lane = DispatchSession::from_stream(
+        Project::pointed_by(&config),
+        client,
+        caller(),
+        SessionMode::Normal,
+    )
+    .await
+    .expect("a session");
+    let error = lane
+        .dispatch_until_terminal()
+        .await
+        .expect("send batch once")
+        .finish()
+        .await
+        .expect_err("a batch terminal must be a string");
+    assert!(matches!(error, ClientError::Connection(_)));
+    assert!(matches!(
+        lane.dispatch_run_all().await,
+        Err(ClientError::Connection(_))
+    ));
+    assert_eq!(lane.last_commit_seq(), None);
+    drop(lane);
+    assert_eq!(peer.await.expect("peer finishes").len(), 2);
 }
