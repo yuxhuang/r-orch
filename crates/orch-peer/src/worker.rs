@@ -15,7 +15,7 @@
 //! - native periodic reads skip overloads within the refusal budget; other errors
 //!   close the session, as do transport, handshake, and sync errors.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -1045,12 +1045,14 @@ impl Listener {
             .into_iter()
             .map(native_reply)
             .collect();
-        if syncing
-            && !replies
+        if syncing {
+            if !replies
                 .iter()
                 .any(|frame| matches!(frame, Frame::SyncState { .. }))
-        {
-            replies.insert(0, Frame::SyncState { items: vec![] });
+            {
+                replies.insert(0, Frame::SyncState { items: vec![] });
+            }
+            replies = prefer_final_outcomes(replies);
         }
         Ok(replies)
     }
@@ -2223,7 +2225,7 @@ impl Worker {
         }
         let mut replies = vec![Frame::SyncState { items }];
         replies.extend(self.updates(controller, &mut HashMap::new()).await);
-        Ok(replies)
+        Ok(prefer_final_outcomes(replies))
     }
 
     /// Cancel one mirror and record **why** on the task.
@@ -2430,6 +2432,79 @@ impl Worker {
         }
         replies
     }
+}
+
+/// Within one peer response batch, a final outcome for an execution key beats
+/// any earlier or later `unknown` item for that same key. Genuine uncertainty
+/// (an `unknown` with no final outcome for the same key in the batch) and
+/// unrelated keys stay untouched, and no identity or observation is invented.
+fn prefer_final_outcomes(replies: Vec<Frame>) -> Vec<Frame> {
+    let mut final_outcomes: BTreeMap<String, RemoteOutcome> = BTreeMap::new();
+    let mut has_finished_sync_item: BTreeSet<String> = BTreeSet::new();
+    for frame in &replies {
+        match frame {
+            Frame::Finished { exec_key, outcome } => {
+                final_outcomes.insert(exec_key.clone(), outcome.clone());
+            }
+            Frame::SyncState { items } => {
+                for item in items {
+                    if item.state == "finished"
+                        && let Some(outcome) = &item.outcome
+                    {
+                        final_outcomes.insert(item.exec_key.clone(), outcome.clone());
+                        has_finished_sync_item.insert(item.exec_key.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if final_outcomes.is_empty() {
+        return replies;
+    }
+
+    let mut first_sync_state = true;
+    let mut promoted_sync_item: BTreeSet<String> = BTreeSet::new();
+    let mut out = Vec::with_capacity(replies.len());
+    for frame in replies {
+        match frame {
+            Frame::SyncState { items } => {
+                let is_first = first_sync_state;
+                first_sync_state = false;
+                let mut next_items = Vec::with_capacity(items.len());
+                for mut item in items {
+                    if item.state == "unknown"
+                        && let Some(outcome) = final_outcomes.get(&item.exec_key)
+                    {
+                        if is_first
+                            && !has_finished_sync_item.contains(&item.exec_key)
+                            && promoted_sync_item.insert(item.exec_key.clone())
+                        {
+                            item.state = "finished".into();
+                            item.outcome = Some(outcome.clone());
+                            item.reason = None;
+                            item.execution_observation = None;
+                            // The item is larger than the `finished` frame it
+                            // copies. Past the frame limit the codec would cut
+                            // the outcome, so that frame carries it alone.
+                            if crate::codec::fits(&Frame::SyncState {
+                                items: vec![item.clone()],
+                            }) {
+                                next_items.push(item);
+                            }
+                        }
+                        continue;
+                    }
+                    next_items.push(item);
+                }
+                if is_first || !next_items.is_empty() {
+                    out.push(Frame::SyncState { items: next_items });
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// A coarse class for a storage fault, for the `reason` the controller shows

@@ -3,23 +3,24 @@ use super::{AdmittedChange, Call, ErrorBody, Executed, Host, Runtime, agent_chan
 pub(super) async fn apply_task(
     change: AdmittedChange,
     runtime: &impl Runtime,
-    _host: &impl Host,
+    host: &impl Host,
 ) -> Result<Option<Executed>, ErrorBody> {
     change
-        .run_local_task_edit(|caller, work| runtime.write(caller, work))
+        .run_task_definition_transfer(&host.staging(), |caller, work| runtime.write(caller, work))
         .await
 }
 
 pub(super) async fn apply_agent(
     call: &Call<'_>,
     runtime: &impl Runtime,
-    _host: &impl Host,
+    host: &impl Host,
 ) -> Result<Executed, ErrorBody> {
-    agent_changes::run(
+    agent_changes::run_with_staging(
         &call.served,
         call.context(),
         Some(call.authenticated),
         &call.request,
+        Some(&host.staging()),
         |caller, work| runtime.write(caller, work),
     )
     .await

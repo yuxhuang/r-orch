@@ -1377,3 +1377,307 @@ async fn failed_task_index_repair_is_declared() {
         vec![CommitChange::store_wide(CommitStore::Tasks)]
     );
 }
+
+#[test]
+fn prefer_final_outcomes_beats_unknown_in_both_orders_and_preserves_uncertainty() {
+    let cancelled = RemoteOutcome::Cancelled {
+        reason: "Worker execution collector lost; outcome unknown".into(),
+    };
+    let failed = RemoteOutcome::Failed {
+        error: "worker command failed".into(),
+        error_kind: None,
+    };
+    let unknown_a = SyncItem {
+        worker_task_id: Some("tsk_a".into()),
+        ..SyncItem::new("run_a", "unknown").with_reason("worker storage error: unreadable file")
+    };
+    let unknown_b = SyncItem {
+        worker_task_id: Some("tsk_b".into()),
+        ..SyncItem::new("run_b", "unknown").with_reason("worker storage error: unreadable file")
+    };
+
+    // Order 1: SyncState reports unknown, then updates appends Finished for the same key.
+    // Unrelated key run_b stays unknown.
+    let order1 = prefer_final_outcomes(vec![
+        Frame::SyncState {
+            items: vec![unknown_a.clone(), unknown_b.clone()],
+        },
+        Frame::Finished {
+            exec_key: "run_a".into(),
+            outcome: cancelled.clone(),
+        },
+    ]);
+    assert_eq!(order1.len(), 2);
+    let Frame::SyncState { items } = &order1[0] else {
+        panic!("expected primary SyncState");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].exec_key, "run_a");
+    assert_eq!(items[0].state, "finished");
+    assert_eq!(items[0].outcome, Some(cancelled.clone()));
+    assert!(items[0].reason.is_none());
+    assert_eq!(items[0].worker_task_id.as_deref(), Some("tsk_a"));
+    assert!(items[0].execution_observation.is_none());
+    assert_eq!(items[1].exec_key, "run_b");
+    assert_eq!(items[1].state, "unknown");
+    assert!(items[1].outcome.is_none());
+    assert_eq!(
+        items[1].reason.as_deref(),
+        Some("worker storage error: unreadable file")
+    );
+    assert!(matches!(
+        &order1[1],
+        Frame::Finished { exec_key, outcome } if exec_key == "run_a" && outcome == &cancelled
+    ));
+    // Protocol v1 wire round-trip stays unchanged (no new variants or fields).
+    for frame in &order1 {
+        let wire = serde_json::to_string(frame).expect("encode v1 frame");
+        let decoded: Frame = serde_json::from_str(&wire).expect("decode v1 frame");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("decoded value"),
+            serde_json::to_value(frame).expect("original value")
+        );
+    }
+
+    // Order 2: SyncState reports finished, then trailing updates SyncState reports unknown.
+    let finished_a = SyncItem {
+        worker_task_id: Some("tsk_a".into()),
+        outcome: Some(cancelled.clone()),
+        ..SyncItem::new("run_a", "finished")
+    };
+    let order2 = prefer_final_outcomes(vec![
+        Frame::SyncState {
+            items: vec![finished_a.clone()],
+        },
+        Frame::SyncState {
+            items: vec![unknown_a.clone()],
+        },
+    ]);
+    assert_eq!(order2.len(), 1);
+    let Frame::SyncState { items } = &order2[0] else {
+        panic!("expected primary SyncState");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].exec_key, "run_a");
+    assert_eq!(items[0].state, "finished");
+    assert_eq!(items[0].outcome, Some(cancelled.clone()));
+
+    // Single SyncState with both orders preserves execution_observation and worker_task_id.
+    let obs = crate::protocol::ExecutionObservation {
+        session: format!("worker-1:{}", "a".repeat(32)),
+        nonce: "n".repeat(32),
+    };
+    let observed_finished = SyncItem {
+        worker_task_id: Some("tsk_a".into()),
+        outcome: Some(cancelled.clone()),
+        execution_observation: Some(obs.clone()),
+        ..SyncItem::new("run_a", "finished")
+    };
+    for items_in in [
+        vec![unknown_a.clone(), observed_finished.clone()],
+        vec![observed_finished, unknown_a.clone()],
+    ] {
+        let single = prefer_final_outcomes(vec![Frame::SyncState { items: items_in }]);
+        assert_eq!(single.len(), 1);
+        let Frame::SyncState { items } = &single[0] else {
+            panic!("expected SyncState");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "finished");
+        assert_eq!(items[0].outcome, Some(cancelled.clone()));
+        assert_eq!(items[0].worker_task_id.as_deref(), Some("tsk_a"));
+        assert_eq!(items[0].execution_observation, Some(obs.clone()));
+    }
+
+    // Unknown alone remains unknown (genuine uncertainty fails closed).
+    let alone = prefer_final_outcomes(vec![Frame::SyncState {
+        items: vec![unknown_a.clone()],
+    }]);
+    assert_eq!(alone.len(), 1);
+    let Frame::SyncState { items } = &alone[0] else {
+        panic!("expected SyncState");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].state, "unknown");
+    assert!(items[0].outcome.is_none());
+    assert_eq!(
+        items[0].reason.as_deref(),
+        Some("worker storage error: unreadable file")
+    );
+
+    // Cancellation versus failure stay distinct per execution key.
+    let distinct = prefer_final_outcomes(vec![
+        Frame::SyncState {
+            items: vec![unknown_a, unknown_b],
+        },
+        Frame::Finished {
+            exec_key: "run_a".into(),
+            outcome: cancelled.clone(),
+        },
+        Frame::Finished {
+            exec_key: "run_b".into(),
+            outcome: failed.clone(),
+        },
+    ]);
+    let Frame::SyncState { items } = &distinct[0] else {
+        panic!("expected SyncState");
+    };
+    assert_eq!(items[0].outcome, Some(cancelled));
+    assert_eq!(items[1].outcome, Some(failed));
+}
+
+#[tokio::test]
+async fn sync_for_cancelled_failed_and_unreadable_mirrors_preserves_each_outcome() {
+    let listener = TestListener::start().await;
+    for key in ["k_cancel", "k_fail", "k_unreadable"] {
+        listener
+            .worker
+            .handle("sender", "controller", submit(key, &listener.agent))
+            .await
+            .expect("submit mirror");
+    }
+    let mut cancelled_task = mirror(&listener.worker, "k_cancel").await;
+    cancelled_task.status = TaskStatus::Cancelled;
+    cancelled_task.feedback =
+        Some("Worker execution collector lost; outcome unknown".into());
+    listener
+        .worker
+        .ctx
+        .engine
+        .tasks
+        .save(&cancelled_task)
+        .await
+        .expect("save cancelled mirror");
+
+    let (_, mut failed_run) = terminal(&listener.worker, "k_fail", TaskStatus::Failed).await;
+    failed_run.status = RunStatus::Failed;
+    failed_run.error = Some("synthetic failure".into());
+    listener
+        .worker
+        .ctx
+        .engine
+        .runs
+        .save(&failed_run)
+        .await
+        .expect("save failed run");
+
+    let unreadable_task = mirror(&listener.worker, "k_unreadable").await;
+    let unreadable_path = listener
+        .worker
+        .ctx
+        .engine
+        .paths
+        .task_path(&unreadable_task.id)
+        .expect("task path");
+    tokio::fs::write(&unreadable_path, b"{corrupt: [yaml")
+        .await
+        .expect("corrupt unreadable mirror");
+
+    let mut read = listener.hello("sender").await;
+    write_frame(
+        read.get_mut(),
+        &Frame::Sync {
+            active: vec![
+                "k_cancel".into(),
+                "k_fail".into(),
+                "k_unreadable".into(),
+            ],
+        },
+    )
+    .await
+    .expect("write sync");
+    write_frame(read.get_mut(), &Frame::Ping)
+        .await
+        .expect("write sync fence ping");
+
+    let mut sync_items = BTreeMap::new();
+    let mut finished_frames = BTreeMap::new();
+    loop {
+        match socket_data(&mut read).await {
+            Some(Frame::SyncState { items }) => {
+                for item in items {
+                    sync_items.insert(item.exec_key.clone(), (item.state, item.outcome, item.reason));
+                }
+            }
+            Some(Frame::Finished { exec_key, outcome }) => {
+                finished_frames.insert(exec_key, outcome);
+            }
+            Some(Frame::Pong) => break,
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    assert!(matches!(
+        sync_items.get("k_cancel"),
+        Some((state, Some(RemoteOutcome::Cancelled { reason }), None))
+            if state == "finished" && reason == "Worker execution collector lost; outcome unknown"
+    ));
+    assert!(matches!(
+        finished_frames.get("k_cancel"),
+        Some(RemoteOutcome::Cancelled { reason })
+            if reason == "Worker execution collector lost; outcome unknown"
+    ));
+    assert!(matches!(
+        sync_items.get("k_fail"),
+        Some((state, Some(RemoteOutcome::Failed { error, .. }), None))
+            if state == "finished" && error == "synthetic failure"
+    ));
+    assert!(matches!(
+        finished_frames.get("k_fail"),
+        Some(RemoteOutcome::Failed { error, .. }) if error == "synthetic failure"
+    ));
+    assert!(matches!(
+        sync_items.get("k_unreadable"),
+        Some((state, None, Some(_))) if state == "unknown"
+    ));
+    assert!(!finished_frames.contains_key("k_unreadable"));
+}
+
+#[test]
+fn prefer_final_outcomes_never_promotes_an_outcome_past_the_frame_limit() {
+    let outcome = |len: usize| RemoteOutcome::Failed {
+        error: "x".repeat(len),
+        error_kind: None,
+    };
+    let unknown = SyncItem {
+        worker_task_id: Some("tsk_a".into()),
+        ..SyncItem::new("run_a", "unknown").with_reason("worker storage error: unreadable file")
+    };
+    let promoted = Frame::SyncState {
+        items: vec![SyncItem {
+            worker_task_id: Some("tsk_a".into()),
+            outcome: Some(outcome(0)),
+            ..SyncItem::new("run_a", "finished")
+        }],
+    };
+    let room = crate::codec::MAX_FRAME_BYTES
+        - serde_json::to_vec(&promoted)
+            .expect("encode promoted frame")
+            .len();
+
+    for (len, promotes) in [(room, true), (room + 1, false)] {
+        let finished = Frame::Finished {
+            exec_key: "run_a".into(),
+            outcome: outcome(len),
+        };
+        assert!(crate::codec::fits(&finished), "standalone frame fits");
+        let replies = prefer_final_outcomes(vec![
+            Frame::SyncState {
+                items: vec![unknown.clone()],
+            },
+            finished,
+        ]);
+        assert_eq!(replies.len(), 2);
+        // The sync marker stays even when it has nothing left to say.
+        let Frame::SyncState { items } = &replies[0] else {
+            panic!("expected SyncState");
+        };
+        assert_eq!(items.len(), usize::from(promotes));
+        assert!(items.iter().all(|item| item.state == "finished"));
+        assert!(replies.iter().all(crate::codec::fits));
+        assert!(matches!(
+            &replies[1],
+            Frame::Finished { outcome: kept, .. } if kept == &outcome(len)
+        ));
+    }
+}

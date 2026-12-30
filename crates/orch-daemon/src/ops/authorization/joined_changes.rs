@@ -162,22 +162,17 @@ impl AdmittedChange {
     where
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
-        use crate::ops::authored::parse_document;
         use crate::ops::protocol3::change_key;
 
         let orch_proto::ops::Request::TaskDefinitionApply(args) = &self.request.req else {
             return Ok(None);
         };
         let input = &args.definition.input;
-        let Some(token) = &input.input_transfer else {
+        if input.input_transfer.is_none() {
             return Ok(None);
-        };
-        change_key(&self.caller, &self.request)?;
-        if input.document.is_some() {
-            return Err(refuse("supply exactly one document or input_transfer"));
         }
-        let bytes = staging.take_document(self.session, token)?;
-        let document = parse_document(input.format, &bytes).await?;
+        change_key(&self.caller, &self.request)?;
+        let document = documents::read(staging, self.session, &self.cancelled, input).await?;
         let change = LocalTaskChange::transferred_definition(
             args.id.clone(),
             args.definition.clone(),

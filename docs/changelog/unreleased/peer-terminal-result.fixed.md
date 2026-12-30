@@ -1,0 +1,1 @@
+Prefer a final outcome over an `unknown` state for the same execution key within one peer response, keeping genuine uncertainty fail-closed and preserving acknowledgements, identity checks, and cross-run isolation (#527).

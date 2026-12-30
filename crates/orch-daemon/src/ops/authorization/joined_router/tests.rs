@@ -1360,7 +1360,7 @@ pub(super) fn joined_session() -> (OpContext, joined::Channel) {
 }
 
 /// The terminal line of an answer.
-fn terminal(answer: Answer) -> Value {
+pub(super) fn terminal(answer: Answer) -> Value {
     let line = match answer {
         Answer::Change(line) => line,
         Answer::Read(Ok(reply)) => reply.lines().last().expect("a reply has a line"),
@@ -1895,7 +1895,11 @@ async fn a_retired_or_dropped_connection_leaves_no_staged_input() {
     }
 }
 
-async fn upload_call(requests: &mut impl joined::Requests, operation: &str, args: Value) -> Value {
+pub(super) async fn upload_call(
+    requests: &mut impl joined::Requests,
+    operation: &str,
+    args: Value,
+) -> Value {
     terminal(joined::Requests::accept(requests, frame(operation, &args.to_string())).await)
 }
 
@@ -1908,7 +1912,7 @@ async fn begin_document(requests: &mut impl joined::Requests, total: usize) -> V
     .await
 }
 
-async fn upload_bytes(requests: &mut impl joined::Requests, bytes: &[u8]) -> Value {
+pub(super) async fn upload_bytes(requests: &mut impl joined::Requests, bytes: &[u8]) -> Value {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use orch_proto::frame::limits::MAX_CHUNK_BYTES;
     use serde_json::json;
@@ -1943,7 +1947,7 @@ fn config_transfer(token: &Value) -> Value {
         "input": {"format": "json", "input_transfer": token}}})
 }
 
-fn assert_upload_refusal(reply: &Value, message: &str) {
+pub(super) fn assert_upload_refusal(reply: &Value, message: &str) {
     assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
     assert_eq!(reply["err"]["message"], message, "{reply}");
 }

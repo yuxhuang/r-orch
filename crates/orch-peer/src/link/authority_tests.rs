@@ -635,3 +635,357 @@ async fn authority_snapshot(
         .await
         .unwrap()
 }
+
+#[tokio::test]
+async fn native_sync_response_preserves_terminal_identity_and_uncertainty_across_orders() {
+    use orch_core::{
+        remote::RemoteExecutionAuthority,
+        store::{
+            Entity, Lane, StorageExt,
+            leases::{ClaimOutcome, NewLease, restart::*},
+        },
+    };
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+
+    let (temp, ctx) = controller().await;
+    let data = Arc::new(
+        DataDir::acquire(
+            &temp.path().join("native"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            },
+        )
+        .expect("acquire synthetic data dir"),
+    );
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+        .expect("open synthetic sqlite storage");
+    let (session_row, lease) = storage
+        .transaction(authority_caller(), Lane::Entities, |u| {
+            let session = u.begin_restart_session()?;
+            let mut task = orch_core::test_support::make_task();
+            task.id = "t".into();
+            task.status = orch_domain::TaskStatus::InProgress;
+            let mut run = orch_core::test_support::make_run();
+            run.id = "r".into();
+            run.task_id = "t".into();
+            run.agent_id = "a".into();
+            run.status = orch_domain::RunStatus::Running;
+            u.create(Entity::Task(Box::new(task)))?;
+            u.create(Entity::Run(Box::new(run)))?;
+            let ClaimOutcome::Granted(lease) = u.claim_lease(
+                &NewLease {
+                    task: "t".into(),
+                    agent: "a".into(),
+                    run: "r".into(),
+                },
+                0,
+            )?
+            else {
+                panic!("expected lease grant");
+            };
+            Ok((session, lease))
+        })
+        .await
+        .expect("seed synthetic lease");
+
+    let worker_id = "worker-native";
+    let session_token = format!("{worker_id}:{}", "a".repeat(32));
+    let binding = ExecutionIdentity::PeerV2 {
+        controller_id: ctx.instance_id.clone(),
+        alias: "w1".into(),
+        execution_key: "run_bound".into(),
+        worker_task_id: "tsk_mirror".into(),
+        session: session_token.clone(),
+    };
+
+    let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+    hub.install_peer_authority(
+        storage
+            .install_peer_authority(&data)
+            .expect("install peer authority"),
+    )
+    .expect("install hub authority");
+    let mut h_bound = hub
+        .rehydrate_original(binding.clone())
+        .expect("rehydrate bound key");
+    let mut h_cancel = hub
+        .rehydrate_uncertain("w1", "run_cancel")
+        .expect("rehydrate uncertain cancelled key");
+    let mut h_unknown = hub
+        .rehydrate_uncertain("w1", "run_unknown")
+        .expect("rehydrate uncertain unknown key");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let config = RemoteConfig {
+        alias: "w1".into(),
+        addr: listener
+            .local_addr()
+            .expect("listener local addr")
+            .to_string(),
+        added_at: "now".into(),
+    };
+    let mut session_task = spawn_session(ctx.clone(), hub.clone(), config);
+    let (socket, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("accept deadline")
+        .expect("accept connection");
+    let mut read = BufReader::new(socket);
+    assert!(matches!(
+        read_frame(&mut read).await.expect("read hello"),
+        Some(Frame::Hello {
+            execution_authority: Some(1),
+            ..
+        })
+    ));
+    write_frame(
+        read.get_mut(),
+        &Frame::Welcome {
+            proto: PROTOCOL,
+            instance_id: worker_id.into(),
+            name: "worker".into(),
+            os: "linux".into(),
+            agents: vec![],
+            version: None,
+            execution_authority: Some(1),
+        },
+    )
+    .await
+    .expect("write welcome");
+    let Some(Frame::Sync { mut active }) = read_frame(&mut read).await.expect("read sync") else {
+        panic!("expected Sync");
+    };
+    active.sort();
+    assert_eq!(active, ["run_bound", "run_cancel", "run_unknown"]);
+    assert!(matches!(
+        read_frame(&mut read).await.expect("read ping"),
+        Some(Frame::Ping)
+    ));
+    for _ in 0..3 {
+        assert!(matches!(
+            read_frame(&mut read).await.expect("read attach"),
+            Some(Frame::Attach { .. })
+        ));
+    }
+
+    // Pre-fence Sync response: run_cancel gets unknown then Finished(Cancelled),
+    // run_unknown gets unknown alone. Native custody never auto-acks either.
+    let cancelled = RemoteOutcome::Cancelled {
+        reason: "worker cancelled".into(),
+    };
+    write_frame(
+        read.get_mut(),
+        &Frame::SyncState {
+            items: vec![
+                SyncItem::new("run_cancel", "unknown")
+                    .with_reason("worker storage error: unreadable file"),
+                SyncItem::new("run_unknown", "unknown")
+                    .with_reason("worker storage error: unreadable file"),
+            ],
+        },
+    )
+    .await
+    .expect("write sync state");
+    write_frame(
+        read.get_mut(),
+        &Frame::Finished {
+            exec_key: "run_cancel".into(),
+            outcome: cancelled.clone(),
+        },
+    )
+    .await
+    .expect("write finished");
+    write_frame(read.get_mut(), &Frame::Pong)
+        .await
+        .expect("write fence pong");
+
+    // Genuine uncertainty on run_unknown fails closed and remains held.
+    let unknown_phase = phase(
+        tokio::time::timeout(Duration::from_secs(3), h_unknown.events.next())
+            .await
+            .expect("unknown phase deadline"),
+    );
+    assert_eq!(unknown_phase.phase, RemotePhase::Unknown);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), h_unknown.events.next())
+            .await
+            .expect("unknown event deadline"),
+        Some(RemoteRunEvent::Unknown)
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), h_cancel.events.next())
+            .await
+            .is_err(),
+        "run_cancel must not receive Unknown when Finished arrived in the same Sync response"
+    );
+
+    // Post-fence terminal authority challenge: both [unknown, finished] and
+    // [finished, unknown] confirm when identity matches, and fail closed when
+    // worker_task_id mismatches.
+    let transition = PeerTransition {
+        project: "p".into(),
+        current: session_row,
+        prior: None,
+        lease,
+        evidence: binding,
+        action: PeerAction::Terminal,
+    };
+
+    for (reverse, wrong_task_id, unknown_only, expect_ok) in [
+        (false, false, false, true),
+        (true, false, false, true),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, true, false, false),
+    ] {
+        let observe_hub = hub.clone();
+        let observe_transition = transition.clone();
+        let waiter = tokio::spawn(async move {
+            observe_hub.observe_terminal(observe_transition).await
+        });
+        let challenge = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_frame(&mut read).await.expect("read challenge frame") {
+                    Some(Frame::Attach {
+                        exec_key,
+                        authority_challenge: Some(challenge),
+                        ..
+                    }) if exec_key == "run_bound" => break challenge,
+                    Some(Frame::Ping) => {
+                        write_frame(read.get_mut(), &Frame::Pong)
+                            .await
+                            .expect("reply ping");
+                    }
+                    other => panic!("unexpected frame awaiting terminal challenge: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("terminal challenge deadline");
+
+        let unknown_item =
+            SyncItem::new("run_bound", "unknown").with_reason("worker storage error: read failed");
+        let items = if unknown_only {
+            vec![unknown_item]
+        } else {
+            let finished_item = SyncItem {
+                worker_task_id: Some(if wrong_task_id {
+                    "tsk_wrong".into()
+                } else {
+                    "tsk_mirror".into()
+                }),
+                outcome: Some(cancelled.clone()),
+                execution_observation: Some(challenge),
+                ..SyncItem::new("run_bound", "finished")
+            };
+            if reverse {
+                vec![finished_item, unknown_item]
+            } else {
+                vec![unknown_item, finished_item]
+            }
+        };
+        write_frame(read.get_mut(), &Frame::SyncState { items })
+            .await
+            .expect("write terminal observation sync state");
+
+        let outcome = tokio::time::timeout(Duration::from_secs(3), waiter)
+            .await
+            .expect("observe_terminal deadline")
+            .expect("observe_terminal join");
+        // Barrier: the whole Sync frame is handled once this Ping is answered.
+        write_frame(read.get_mut(), &Frame::Ping)
+            .await
+            .expect("write barrier ping");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_frame(&mut read).await.expect("read barrier reply") {
+                    Some(Frame::Pong) => break,
+                    Some(Frame::Ping) => {
+                        write_frame(read.get_mut(), &Frame::Pong)
+                            .await
+                            .expect("reply ping");
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("barrier deadline");
+        let mut seen = Vec::new();
+        while let Some(Some(event)) = h_bound.events.next().now_or_never() {
+            seen.push(event);
+        }
+        if expect_ok {
+            assert!(seen.is_empty(), "confirmed outcome drops unknown: {seen:?}");
+        } else {
+            assert!(
+                matches!(seen.last(), Some(RemoteRunEvent::Unknown)),
+                "a rejected identity keeps unknown: {seen:?}"
+            );
+        }
+        // The first rejection also carries the worker's diagnostic. Later
+        // ones repeat it, and a repeated phase is not reported twice.
+        if wrong_task_id && !reverse {
+            let phase = seen.iter().find_map(|event| match event {
+                RemoteRunEvent::Phase(update) => Some(update),
+                _ => None,
+            });
+            assert_eq!(
+                phase.map(|update| (update.phase, update.reason.as_deref())),
+                Some((
+                    orch_domain::RemotePhase::Unknown,
+                    Some("worker storage error: read failed")
+                ))
+            );
+        }
+        if expect_ok {
+            assert_eq!(
+                outcome
+                    .expect("matching terminal observation must confirm")
+                    .as_ref(),
+                &cancelled
+            );
+        } else {
+            assert!(
+                outcome.is_err(),
+                "mismatched identity or unknown alone must fail closed"
+            );
+        }
+    }
+
+    // No premature FinishedAck was sent on the wire for any native execution.
+    write_frame(read.get_mut(), &Frame::Ping)
+        .await
+        .expect("write final probe ping");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match read_frame(&mut read).await.expect("read final probe") {
+                Some(Frame::Pong) => break,
+                Some(Frame::Ping) => {
+                    write_frame(read.get_mut(), &Frame::Pong)
+                        .await
+                        .expect("reply ping");
+                }
+                other => panic!("unexpected native frame (premature ack?): {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("final probe deadline");
+
+    let mut held = hub.active("w1");
+    held.sort();
+    assert_eq!(held, ["run_bound", "run_cancel", "run_unknown"]);
+
+    session_task.0.abort();
+    let _ = (&mut session_task.0).await;
+    storage.close().await.expect("close storage");
+}
