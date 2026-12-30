@@ -33,6 +33,7 @@
 //! The nine lists are read page by page to their end ([`paging`]) and answered
 //! whole or not at all. `agent.list` then reads `remote.status` once and adds the
 //! agents of remote peers, as protocol 2 does; no caller adds them again.
+//! A qualified `agent.get` uses the same cached peer projection.
 
 pub mod dispatch;
 pub mod paging;
@@ -44,6 +45,7 @@ use crate::protocol3::ordinary::{
     OrdinaryOptions, OrdinaryReply, OrdinarySession, StatusSummary3, exclusion_reason,
 };
 use crate::{Client, ClientConfig, ClientError, Project, Transport, protocol3};
+use orch_domain::{DomainError, PromptModeSource};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail};
 use orch_proto::handshake::{Caller, SessionMode};
 use orch_proto::ops::{Op, Request, args, results};
@@ -55,7 +57,7 @@ use orch_proto::v3::revision::{ConfigValue3, Versioned};
 use serde_json::Value;
 use std::any::Any;
 use std::future::Future;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout};
 
 /// Which protocol a project is served on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,20 +135,25 @@ impl Connection {
         match &mut self.0 {
             Lane::V2(client) => client.request(args).await,
             Lane::V3(session) => {
-                let request = args.into_request();
-                let paged = exclusion_reason(request.name()) == Some(ExclusionReason::Paging);
-                let output = if paged {
-                    list_on_v3(session, request).await?
-                } else {
-                    on_v3(session, request).await?
+                let (output, bad_projection): (Output, _) = match args.into_request() {
+                    Request::AgentGet(args) if args.id.contains('@') => (
+                        Box::new(qualified_agent_on_v3(session, args).await?),
+                        Some("the qualified agent has an unexpected type"),
+                    ),
+                    request
+                        if exclusion_reason(request.name()) == Some(ExclusionReason::Paging) =>
+                    {
+                        (
+                            list_on_v3(session, request).await?,
+                            Some("the daemon's list has an unexpected type"),
+                        )
+                    }
+                    request => (on_v3(session, request).await?, None),
                 };
                 match output.downcast::<A::Output>() {
                     Ok(output) => Ok(*output),
                     // The catalogue gives one output type per request.
-                    Err(_) if paged => {
-                        Err(not_executed("the daemon's list has an unexpected type"))
-                    }
-                    Err(_) => Err(unknown(session)),
+                    Err(_) => Err(bad_projection.map_or_else(|| unknown(session), not_executed)),
                 }
             }
         }
@@ -200,6 +207,21 @@ fn not_executed(why: &str) -> ClientError {
         why,
         Execution::NotExecuted,
     ))
+}
+
+fn read_error(error: ClientError, connection_failure: &str) -> ClientError {
+    match error {
+        ClientError::Remote(mut body) => {
+            body.execution = Execution::NotExecuted;
+            ClientError::Remote(body)
+        }
+        ClientError::Connection(_) => not_executed(connection_failure),
+        ClientError::InvalidArguments(message) => ClientError::Remote(ErrorBody::new(
+            ErrorCode::InvalidArguments,
+            &message,
+            Execution::NotExecuted,
+        )),
+    }
 }
 
 fn unknown(session: &OrdinarySession) -> ClientError {
@@ -261,6 +283,59 @@ macro_rules! define_on_v3 {
 }
 
 orch_proto::for_each_op!(define_on_v3);
+
+async fn qualified_agent_on_v3(
+    session: &mut OrdinarySession,
+    args: args::AgentGetArgs,
+) -> Result<results::AgentView, ClientError> {
+    let read = async {
+        let report = session.remote_status(args::RemoteStatusArgs {}).await?;
+        // The daemon has already applied the public snapshot allowlist. Use
+        // the same projection as the list, with 1.0's ID-before-name lookup.
+        let agents = paging::append_remote_agents(Vec::new(), report.remotes);
+        let agent = agents
+            .iter()
+            .find(|agent| agent.id == args.id.as_str())
+            .or_else(|| agents.iter().find(|agent| agent.name == args.id.as_str()))
+            .cloned()
+            .ok_or_else(|| {
+                ClientError::Remote(ErrorBody::from_domain(
+                    &DomainError::AgentNotFound(args.id.to_string()),
+                    Execution::NotExecuted,
+                ))
+            })?;
+        let effective_config = if args.effective {
+            let (prompt_mode, prompt_mode_source) = match agent.config.prompt_mode {
+                Some(mode) => (mode, PromptModeSource::Agent),
+                None => (
+                    session
+                        .config_prompt_mode_get(args::ConfigPromptModeGetArgs {})
+                        .await?,
+                    PromptModeSource::Project,
+                ),
+            };
+            Some(results::EffectiveConfig {
+                prompt_mode,
+                prompt_mode_source,
+            })
+        } else {
+            None
+        };
+        Ok(results::AgentView {
+            agent,
+            effective_config,
+        })
+    };
+    timeout(orch_proto::handshake::STOP_COMPLETION_TIMEOUT, read)
+        .await
+        .map_err(|_| not_executed("the qualified agent read did not finish before its deadline"))?
+        .map_err(|error| {
+            read_error(
+                error,
+                "the daemon connection failed or its qualified agent reply could not be read",
+            )
+        })
+}
 
 /// One of the nine paged lists, whole. `agent.list` pages the stored agents
 /// only, so the remote ones are added here, once, after the walk.

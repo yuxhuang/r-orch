@@ -18,7 +18,6 @@ use crate::ClientError;
 use crate::protocol3::ordinary::OrdinarySession;
 use crate::protocol3::paging::{WALK_PAGE_LIMIT, Walk, WalkError, decode_page, order};
 use orch_domain::{Agent, AgentStatus, Goal, Message, RemoteRef, RemoteStatus, Run, Task, Team};
-use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::STOP_COMPLETION_TIMEOUT;
 use orch_proto::ops::Request;
 use orch_proto::ops::args::RunListArgs;
@@ -247,20 +246,10 @@ async fn walk<T: DeserializeOwned>(
 }
 
 pub(super) fn read_error(error: ClientError) -> ClientError {
-    match error {
-        ClientError::Remote(mut body) => {
-            body.execution = Execution::NotExecuted;
-            ClientError::Remote(body)
-        }
-        ClientError::Connection(_) => {
-            not_executed("the daemon connection failed or its list reply could not be read")
-        }
-        ClientError::InvalidArguments(message) => ClientError::Remote(ErrorBody::new(
-            ErrorCode::InvalidArguments,
-            &message,
-            Execution::NotExecuted,
-        )),
-    }
+    super::read_error(
+        error,
+        "the daemon connection failed or its list reply could not be read",
+    )
 }
 
 pub(super) fn check_deadline(deadline: Instant) -> Result<(), ClientError> {

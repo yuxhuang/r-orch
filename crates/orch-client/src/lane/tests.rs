@@ -369,6 +369,200 @@ fn frames(lines: &[Vec<u8>]) -> Vec<RequestFrame3> {
         .collect()
 }
 
+fn get_agent(agent_id: &str, effective: bool) -> args::AgentGetArgs {
+    args::AgentGetArgs {
+        id: id(agent_id),
+        effective,
+    }
+}
+
+#[tokio::test]
+async fn qualified_agent_get_matches_the_offline_list_without_selecting_a_local_collision() {
+    let (_dir, config) = invented(true);
+    let mut remotes = one_peer();
+    remotes[0]["online"] = json!(false);
+    remotes[0]["agents"][0]["id"] = json!("agt_a");
+    let cache = remote_status(remotes);
+    let mut local = serde_json::to_value(agent("agt_a")).expect("a local agent");
+    local["revision"] = json!(4);
+    let (mut connection, peer) = open(
+        Project::pointed_by(&config),
+        vec![
+            cache.clone(),
+            cache.clone(),
+            stored_agent(),
+            cache,
+            ok(&json!({"agent": local})),
+        ],
+    )
+    .await;
+    let view = connection
+        .call_json(get_agent("agt_a@peer", false))
+        .await
+        .expect("an offline peer agent");
+    assert!(view.get("effective_config").is_none());
+    let agent = &view["agent"];
+    assert_eq!(agent["id"], "agt_a@peer");
+    assert_eq!(agent["name"], "name-agt_r@peer");
+    assert_eq!(agent["status"], "offline");
+    assert_eq!(agent["autonomous"], false);
+    assert_eq!(agent["adapter"], "remote");
+    assert_eq!(agent["remote"], json!({"alias": "peer", "online": false}));
+    assert!(agent.get("revision").is_none());
+    assert!(agent["config"].get("env").is_none());
+    let named = connection
+        .call_json(get_agent("name-agt_r@peer", false))
+        .await
+        .expect("the same agent by qualified name");
+    assert_eq!(named, view);
+
+    let listed = connection
+        .call_json(args::AgentListArgs {})
+        .await
+        .expect("the local and peer agents");
+    assert_eq!(listed[0]["id"], "agt_a");
+    assert_eq!(&listed[1], agent);
+    assert_eq!(
+        connection
+            .call_json(get_agent("agt_a", false))
+            .await
+            .expect("the local agent"),
+        json!({"agent": listed[0]})
+    );
+    let frames = frames(&received(connection, peer).await);
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.req.name())
+            .collect::<Vec<_>>(),
+        [
+            "remote.status",
+            "remote.status",
+            "agent.list",
+            "remote.status",
+            "agent.get"
+        ]
+    );
+    assert_eq!(frames[4].req, Request::AgentGet(get_agent("agt_a", false)));
+    assert!(frames.iter().all(|frame| frame.key.is_none()));
+}
+
+#[tokio::test]
+async fn qualified_agent_get_preserves_effective_prompt_precedence() {
+    let (_dir, config) = invented(true);
+    let mut remotes = one_peer();
+    remotes[0]["agents"][0]["config"]["prompt_mode"] = json!("normal");
+    let (mut connection, peer) = open(
+        Project::pointed_by(&config),
+        vec![
+            remote_status(remotes),
+            remote_status(one_peer()),
+            ok(&json!("eco")),
+        ],
+    )
+    .await;
+    let found = connection
+        .call_json(get_agent("agt_r@peer", true))
+        .await
+        .expect("the agent's explicit mode");
+    assert_eq!(
+        found["effective_config"],
+        json!({"prompt_mode": "normal", "prompt_mode_source": "agent"})
+    );
+    let found = connection
+        .call_json(get_agent("agt_r@peer", true))
+        .await
+        .expect("the project's mode");
+    assert_eq!(
+        found["effective_config"],
+        json!({"prompt_mode": "eco", "prompt_mode_source": "project"})
+    );
+    let frames = frames(&received(connection, peer).await);
+    assert_eq!(
+        frames
+            .iter()
+            .map(|frame| frame.req.name())
+            .collect::<Vec<_>>(),
+        ["remote.status", "remote.status", "config.prompt_mode.get"]
+    );
+    assert!(frames.iter().all(|frame| frame.key.is_none()));
+}
+
+#[tokio::test]
+async fn qualified_agent_get_reports_missing_peer_or_agent_and_retains_mutation_refusal() {
+    let (_dir, config) = invented(true);
+    let mutation = ErrorBody::new(
+        ErrorCode::InvalidArguments,
+        "id: remote agents cannot be mutated",
+        Execution::NotExecuted,
+    );
+    let (mut connection, peer) = open(
+        Project::pointed_by(&config),
+        vec![
+            remote_status(one_peer()),
+            remote_status(one_peer()),
+            err_reply(&mutation),
+        ],
+    )
+    .await;
+    for missing in ["agt_r@unknown", "agt_missing@peer"] {
+        let result = connection.request(get_agent(missing, true)).await;
+        assert_eq!(
+            not_executed_body(result, missing),
+            ErrorBody::from_domain(
+                &DomainError::AgentNotFound(missing.into()),
+                Execution::NotExecuted
+            )
+        );
+    }
+    let args = args::AgentEnableArgs {
+        id: id("agt_r@peer"),
+    };
+    let error = connection
+        .request(args.clone())
+        .await
+        .expect_err("a refused change");
+    assert!(matches!(error, ClientError::Remote(body) if body == mutation));
+    let frames = frames(&received(connection, peer).await);
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].req.name(), "remote.status");
+    assert_eq!(frames[1].req.name(), "remote.status");
+    assert_eq!(frames[2].req, Request::AgentEnable(args));
+    assert!(frames[2].key.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_of_either_qualified_agent_read_step_are_not_executed() {
+    let (_dir, config) = invented(true);
+    for (step, successful_prefix) in [
+        ("remote.status", vec![]),
+        ("config.prompt_mode.get", vec![remote_status(one_peer())]),
+    ] {
+        for sent in unsure_refusals() {
+            let mut replies = successful_prefix.clone();
+            replies.push(err_reply(&sent));
+            let (mut connection, peer) = open(Project::pointed_by(&config), replies).await;
+            let result = connection.request(get_agent("agt_r@peer", true)).await;
+            assert_eq!(not_executed_body(result, step), as_a_read(sent));
+            assert_eq!(
+                received(connection, peer).await.len(),
+                successful_prefix.len() + 2
+            );
+        }
+
+        for bad in [None, Some(ok(&json!([]))), Some(STALL.to_owned())] {
+            let replies = successful_prefix.iter().cloned().chain(bad).collect();
+            let (mut connection, peer) = open(Project::pointed_by(&config), replies).await;
+            let read = connection.request(get_agent("agt_r@peer", true));
+            not_executed_body(in_time(read, step).await, step);
+            assert_eq!(
+                received(connection, peer).await.len(),
+                successful_prefix.len() + 2
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_connection_reads_all_nine_lists() {
     let (_dir, config) = invented(true);

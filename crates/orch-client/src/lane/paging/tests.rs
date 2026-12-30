@@ -4,7 +4,7 @@ use orch_domain::{
     TaskStatus, TeamStatus,
 };
 use orch_proto::bounded::Id;
-use orch_proto::error::{ConnectFailure, NoDaemonDetail};
+use orch_proto::error::{ConnectFailure, ErrorBody, ErrorCode, Execution, NoDaemonDetail};
 use orch_proto::frame::RequestId;
 use orch_proto::ops::args;
 use orch_proto::v3::page::{Cursor, Page, Position, Positioned, invalid_cursor_error};

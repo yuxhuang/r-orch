@@ -7275,6 +7275,8 @@ precedence still require separate decisions and evidence.
 | New operations | `db.status`, `db.verify`, `db.query`, `metrics.get`, `attention.list`, `attention.get`, `policy.get` (read); `db.backup`, `db.export`, `attention.ack`, `policy.set` (mutate); `db.prune` (destructive). |
 | Kept operations | All 111 stay. `state.get` returns the same fields as before, assembled from leases, retries and counters. |
 
+A direct protocol 3 `agent.get` for a qualified peer agent returns `not_found`.
+
 | Code | Exit | When |
 |---|---|---|
 | `stale_revision` | 1 | `expected_revision` is not the stored revision. Execution `not_executed`. The message names the entity and both revisions. |
