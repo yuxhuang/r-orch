@@ -77,12 +77,26 @@ pub(crate) struct Composed {
     pub(crate) host: HostFacts,
 }
 
+impl Composed {
+    /// Install one sink for this front's boundary without retaining the hub.
+    fn connect_publication(&self) {
+        let hub = Arc::downgrade(&self.hub);
+        self.boundary
+            .set_publisher(Some(Arc::new(move |publication| {
+                if let Some(hub) = hub.upgrade() {
+                    hub.publish(publication);
+                }
+            })));
+    }
+}
+
 /// The joined session front over a runtime's non-owning handle. A session, and
 /// so this front, never keeps the runtime or its storage alive.
 pub(crate) fn joined_front(
     handle: JoinedRequestHandle,
     mut composed: Composed,
 ) -> Arc<dyn JoinedSessions> {
+    composed.connect_publication();
     let handle = Arc::new(handle);
     composed.host.requests = Some(handle.clone());
     Arc::new(Front {
@@ -342,5 +356,170 @@ impl Runtime for HandleRuntime {
         round: Round,
     ) -> impl Future<Output = Result<RoundResult, LaunchError>> + Send + 'static {
         self.handle.launch_round(ticket, round)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::composition::StopControl;
+    use crate::hub::EventOutput;
+    use crate::ops::authorization::fixture_facts;
+    use crate::ops::authorization::joined_changes::{
+        context::change_context, controls::with_write_hints,
+    };
+    use crate::ops::authorization::session::Served;
+    use crate::ops::authorization::tests::session;
+    use crate::ops::protocol3::Executed;
+    use orch_core::store::{EntityKind, Lane, Storage};
+    use orch_infra::clock::SystemClock;
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_proto::bounded::Id;
+    use orch_proto::error::{ErrorCode, Execution};
+    use orch_proto::frame::{ChangeKind, EventBody, EventFrame, Store, limits};
+    use orch_proto::handshake::{CallerKind, SessionMode};
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn joined_publication_reaches_each_subscriber_only_after_sqlite_commit() {
+        let root = tempfile::tempdir().expect("invented project");
+        let holder = Holder {
+            pid: std::process::id(),
+            kind: LockKind::Daemon,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            binary_version: "test".into(),
+            executable: "/invented/orch".into(),
+        };
+        let data =
+            Arc::new(DataDir::acquire(&root.path().join("data"), &holder).expect("fixture lock"));
+        let storage = SqliteStorage::open(data, Default::default()).expect("fixture SQLite writer");
+        let composed = Composed {
+            project: "publication-fixture".into(),
+            instance: "daemon_fixture".into(),
+            hub: Arc::default(),
+            boundary: Arc::default(),
+            clock: Arc::new(SystemClock),
+            host: fixture_facts(
+                root.path(),
+                Box::new(|| Box::pin(async { panic!("no probes in a write proof") })),
+                Arc::new(StopControl::new()),
+            ),
+        };
+        composed.connect_publication();
+        let boundary = &composed.boundary;
+        let subscribers = [1, 2].map(|id| {
+            let output = EventOutput::new(Arc::new(Semaphore::new(
+                limits::MAX_QUEUED_OUTPUT_BYTES_PER_SESSION,
+            )));
+            assert!(composed.hub.register(
+                id,
+                Some(output.clone()),
+                id,
+                Id::new(composed.instance.as_str()).expect("fixture instance"),
+                boundary.current_commit_seq(),
+                serde_json::from_str(r#"{"stores":["context"]}"#).expect("fixture subscription"),
+            ));
+            output.activate(id);
+            output
+        });
+        let facts = Served {
+            project: &composed.project,
+            lease: None,
+            now_ms: 0,
+        };
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let readonly = session(CallerKind::Cli, SessionMode::ReadOnly);
+        let record = super::super::tests::owner(&connection, facts.project);
+        let readonly_record = super::super::tests::owner(&readonly, facts.project);
+        let request = super::super::tests::frame(
+            "context.set",
+            r#"{"key":"sample","value":"invented private value"}"#,
+        );
+
+        let refused = with_write_hints(
+            boundary,
+            change_context(
+                &facts,
+                &readonly,
+                Some(&readonly_record),
+                &request,
+                |_, _| async { panic!("a refused request must never reach SQLite") },
+            ),
+        )
+        .await;
+        let error = refused.value.expect_err("read-only session is refused");
+        assert_eq!(error.code, ErrorCode::NotPermitted);
+        assert_eq!(error.execution, Execution::NotExecuted);
+        assert_eq!(refused.commit_seq, 0);
+
+        for rollback in [true, false] {
+            let before_commit = subscribers.clone();
+            let writer_storage = &storage;
+            let settled = with_write_hints(
+                boundary,
+                change_context(
+                    &facts,
+                    &connection,
+                    Some(&record),
+                    &request,
+                    |caller, work| async move {
+                        let mut writer =
+                            writer_storage.retained_write(caller, Lane::Entities, None);
+                        writer
+                            .attempt(Box::new(move |unit| {
+                                work(unit)?;
+                                assert!(unit.get(EntityKind::Context, "sample")?.is_some());
+                                assert!(before_commit.iter().all(|output| output.pop().is_none()));
+                                if rollback {
+                                    return Err(StoreError::Backend(orch_core::Error::other(
+                                        "invented rollback",
+                                    )));
+                                }
+                                Ok(())
+                            }))
+                            .await
+                            .map_err(NativeReadError::Store)
+                    },
+                ),
+            )
+            .await;
+            let stored = storage
+                .read(record.caller.clone())
+                .await
+                .expect("open a settled snapshot")
+                .get(EntityKind::Context, "sample")
+                .await
+                .expect("read the settled SQLite transaction");
+            if rollback {
+                let error = settled.value.expect_err("the write rolled back");
+                assert_eq!(error.execution, Execution::NotExecuted);
+                assert_eq!(settled.commit_seq, 0);
+                assert!(stored.is_none());
+                assert!(subscribers.iter().all(|output| output.pop().is_none()));
+            } else {
+                assert!(matches!(settled.value, Ok(Executed::Applied(_))));
+                assert_eq!(settled.commit_seq, 1);
+                assert!(stored.is_some());
+                for (id, output) in (1..=2).zip(&subscribers) {
+                    let frame = output.pop().expect("one post-commit notice");
+                    let event = serde_json::from_slice::<EventFrame>(&frame.bytes)
+                        .expect("decode notice")
+                        .ev;
+                    assert_eq!(event.subscription, id);
+                    assert_eq!(event.seq, 1);
+                    assert!(matches!(
+                        event.body,
+                        EventBody::Change {
+                            store: Store::Context,
+                            id: None,
+                            kind: ChangeKind::Updated,
+                            commit_seq: 1,
+                        }
+                    ));
+                    assert!(output.pop().is_none(), "no duplicate notice");
+                }
+            }
+        }
+        storage.close().await.expect("close fixture SQLite writer");
     }
 }
