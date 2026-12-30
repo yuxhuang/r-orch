@@ -106,10 +106,7 @@ impl World<'_> {
 
         // (2) process table.
         let after = process_table();
-        let markers = [
-            self.root.to_string_lossy().into_owned(),
-            self.test_root.to_string_lossy().into_owned(),
-        ];
+        let private = [canonical(self.root), canonical(self.test_root)];
         let offenders: Vec<_> = after
             .iter()
             .filter(|p| !known.contains(&p.pid) && p.pid != client_pid)
@@ -117,7 +114,7 @@ impl World<'_> {
                 self.own.holds(p)
                     || p.pgid == client_pid
                     || p.ppid == client_pid
-                    || markers.iter().any(|m| p.command.contains(m.as_str()))
+                    || works_in(p.pid, &private)
             })
             .collect();
         assert!(offenders.is_empty(), "{args:?} spawned {offenders:?}");

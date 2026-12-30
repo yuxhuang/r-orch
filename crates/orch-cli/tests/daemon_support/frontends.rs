@@ -33,6 +33,7 @@ pub enum Cond {
 struct HarnessKeep {
     runtime: tokio::runtime::Runtime,
     daemon: Option<orch_daemon::testing::DaemonHarness>,
+    own: Own,
     #[cfg(target_os = "linux")]
     _watchdog: super::orphans::Watchdog,
 }
@@ -55,7 +56,7 @@ impl Scene {
     pub fn new(cond: Cond) -> Scene {
         match cond {
             Cond::NoSocket | Cond::StaleSocket => {
-                let sandbox = Sandbox::new();
+                let sandbox = Sandbox::new().with_own_binary();
                 sandbox.init_project();
                 if cond == Cond::StaleSocket {
                     drop(UnixListener::bind(sandbox.socket()).unwrap());
@@ -88,6 +89,7 @@ impl Scene {
                 let test_root = socket.parent().unwrap().to_path_buf();
                 #[cfg(target_os = "linux")]
                 let watchdog = super::orphans::Watchdog::new(&root, &test_root);
+                let own = Own::new(&root, &socket);
                 Scene {
                     root,
                     socket,
@@ -96,6 +98,7 @@ impl Scene {
                     keep: Keep::Harness(Box::new(HarnessKeep {
                         runtime,
                         daemon: Some(daemon),
+                        own,
                         #[cfg(target_os = "linux")]
                         _watchdog: watchdog,
                     })),
@@ -111,9 +114,17 @@ impl Scene {
         }
     }
 
+    /// The names and folders that make a process this scene's.
+    pub fn own(&self) -> &Own {
+        match &self.keep {
+            Keep::Sandbox(sandbox) => sandbox.own(),
+            Keep::Harness(keep) => &keep.own,
+        }
+    }
+
     /// An `orch` command aimed at this scene.
     pub fn orch(&self) -> Command {
-        orch_command(&self.root, &self.socket, &self.test_root)
+        orch_command_with(self.own().exe(), &self.root, &self.socket, &self.test_root)
     }
 
     /// The fragments every frontend's failure text must contain, whitespace
@@ -254,17 +265,6 @@ pub fn endpoint_identity(socket: &Path) -> Option<(u64, u32, u64, i64)> {
 
 // ── the no-spawn proof ─────────────────────────────────────────────────────
 
-/// The command line plus environment of a live process (`ps` can show both
-/// for the caller's own processes); `None` once it has exited.
-fn process_env_line(pid: u32) -> Option<String> {
-    let flag = if cfg!(target_os = "macos") { "-E" } else { "e" };
-    let mut cmd = std::process::Command::new("/bin/ps");
-    cmd.args([flag, "-ww", "-o", "command=", "-p", &pid.to_string()])
-        .process_group(0);
-    let out = output_with_deadline(cmd, CALL);
-    out.status.success().then(|| text(&out.stdout))
-}
-
 /// Ancestry is resolved from one snapshot, with a bound even for a malformed cycle.
 fn descends_from(process: &Proc, ancestors: &[u32], table: &[Proc]) -> bool {
     let mut parent = process.ppid;
@@ -280,58 +280,18 @@ fn descends_from(process: &Proc, ancestors: &[u32], table: &[Proc]) -> bool {
     false
 }
 
-fn scene_process(process: &Proc, scene: &Scene, clients: &[u32], table: &[Proc]) -> bool {
-    if clients.contains(&process.pid)
-        || descends_from(process, clients, table)
-        || process
-            .command
-            .contains(scene.root.to_string_lossy().as_ref())
-        || process
-            .command
-            .contains(scene.test_root.to_string_lossy().as_ref())
-    {
-        return true;
-    }
-    // Markers survive reparenting, including a daemon's double fork.
-    let markers = [
-        format!("ORCH_SOCKET={}", scene.socket.display()),
-        format!("ORCH_PROJECT_ROOT={}", scene.root.display()),
-    ];
-    if process_env_line(process.pid).is_some_and(|env| {
-        env.split_whitespace()
-            .any(|word| markers.iter().any(|m| word == m))
-    }) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        fs::read_link(format!("/proc/{}/cwd", process.pid))
-            .is_ok_and(|cwd| cwd.starts_with(&scene.root))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut cmd = Command::new("/usr/sbin/lsof");
-        cmd.args(["-a", "-p", &process.pid.to_string(), "-d", "cwd", "-Fn"])
-            .process_group(0);
-        let out = output_with_deadline(cmd, CALL);
-        text(&out.stdout)
-            .lines()
-            .filter_map(|s| s.strip_prefix('n'))
-            .any(|cwd| Path::new(cwd).starts_with(&scene.root))
-    }
-}
-
 /// The `orch` processes one test answers for, whatever else runs on the host.
 ///
 /// The test runs `orch` from a name only it uses: a hard link in a directory of
 /// its own. The product starts `orch` again only through `current_exe()`
 /// (`daemon start --detach`, `orch web` sessions), so whatever a client leaves
-/// behind runs from that same name, whatever its parent, session, arguments or
-/// environment. Another test's `orch` runs from another name.
+/// behind runs from that same name, whatever its parent, session or working
+/// directory. Another test's `orch` runs from another name. The shared binary
+/// is this test's only while it works inside this test's private folders.
 pub struct Own {
     dir: tempfile::TempDir,
     binaries: Vec<PathBuf>,
-    markers: [String; 2],
+    private: [PathBuf; 2],
 }
 
 impl Own {
@@ -346,10 +306,7 @@ impl Own {
         let mut own = Own {
             dir,
             binaries: Vec::new(),
-            markers: [
-                format!("ORCH_SOCKET={}", socket.display()),
-                format!("ORCH_PROJECT_ROOT={}", root.display()),
-            ],
+            private: [canonical(root), canonical(socket.parent().unwrap())],
         };
         own.link(Path::new(env!("CARGO_BIN_EXE_orch")), "orch");
         own
@@ -372,26 +329,15 @@ impl Own {
     }
 
     /// This test's process: it runs from one of the private names, or it is the
-    /// shared binary under test carrying this project's or socket's marker.
+    /// shared binary under test working in this test's private folders.
     pub fn holds(&self, process: &Proc) -> bool {
-        let image = fs::read_link(format!("/proc/{}/exe", process.pid)).ok();
-        let from_own_name = self.binaries.iter().any(|exe| {
-            let name = exe.to_string_lossy();
-            image.as_deref() == Some(exe.as_path())
-                || process.command == name
-                || process.command.starts_with(&format!("{name} "))
-        });
-        from_own_name
-            || (!orch_processes(std::slice::from_ref(process)).is_empty()
-                && process_env_line(process.pid).is_some_and(|env| {
-                    env.split_whitespace()
-                        .any(|word| self.markers.iter().any(|m| word == m))
-                }))
+        self.binaries.iter().any(|exe| runs(process.pid, exe))
+            || (runs(process.pid, &orch_exe()) && works_in(process.pid, &self.private))
     }
 
     /// The rows of `table` that are this test's `orch` processes.
     pub fn processes(&self, table: &[Proc]) -> Vec<Proc> {
-        table.iter().filter(|p| self.holds(p)).cloned().collect()
+        table.iter().filter(|p| self.holds(p)).copied().collect()
     }
 }
 
@@ -415,24 +361,36 @@ impl Watch {
             .collect()
     }
 
-    /// [`Watch::new_orch`] restricted to processes carrying this sandbox's
-    /// `ORCH_SOCKET` in their environment, for tests that run beside siblings
-    /// in one binary (a sibling's daemon or `init` is not this test's spawn).
+    /// [`Watch::new_orch`] restricted to this sandbox's processes (its private
+    /// names, or the shared binary working in its folders), for tests that run
+    /// beside siblings in one binary (a sibling's daemon or `init` is not this
+    /// test's spawn).
     pub fn new_orch_of(&self, sandbox: &Sandbox) -> Vec<Proc> {
-        let marker = format!("ORCH_SOCKET={}", sandbox.socket().display());
-        self.new_orch()
+        let private = [sandbox.root(), canonical(sandbox.short_dir())];
+        let exe = orch_exe();
+        process_table()
             .into_iter()
-            .filter(|p| process_env_line(p.pid).is_some_and(|env| env.contains(&marker)))
+            .filter(|p| !self.known.contains(&p.pid))
+            .filter(|p| {
+                sandbox.own.as_ref().is_some_and(|own| own.holds(p))
+                    || (runs(p.pid, &exe) && works_in(p.pid, &private))
+            })
             .collect()
     }
 
-    /// New processes of this scene, including reparented marked daemons.
+    /// New processes of this scene, including reparented daemons.
     pub fn new_orch_in_scene(&self, scene: &Scene, clients: &[u32]) -> Vec<Proc> {
         let table = process_table();
-        orch_processes(&table)
-            .into_iter()
+        let exe = orch_exe();
+        table
+            .iter()
             .filter(|p| !self.known.contains(&p.pid))
-            .filter(|p| scene_process(p, scene, clients, &table))
+            .filter(|p| {
+                scene.own().holds(p)
+                    || (runs(p.pid, &exe)
+                        && (clients.contains(&p.pid) || descends_from(p, clients, &table)))
+            })
+            .copied()
             .collect()
     }
 
@@ -470,26 +428,23 @@ impl Watch {
     }
 
     /// After every client has exited, nothing new remains: not an orch
-    /// process, and no process (other than tmux scaffolding) that mentions
-    /// the project or the socket directory.
+    /// process of this scene, and no process (other than tmux scaffolding)
+    /// working inside the project or the socket directory.
     pub fn assert_nothing_left(&self, who: &str, scene: &Scene) {
         let table = process_table();
-        let exe = env!("CARGO_BIN_EXE_orch");
-        let markers = [
-            scene.root.to_string_lossy().into_owned(),
-            scene.test_root.to_string_lossy().into_owned(),
-        ];
+        let tmux = tmux_exe();
+        let sleep = canonical(Path::new("/bin/sleep"));
+        let is_tmux = |pid| tmux.as_ref().is_some_and(|tmux| runs(pid, tmux));
         let left: Vec<_> = table
             .iter()
             .filter(|p| !self.known.contains(&p.pid))
             .filter(|p| {
-                ((p.command == exe || p.command.starts_with(&format!("{exe} ")))
-                    && scene_process(p, scene, &[], &table))
-                    || (markers.iter().any(|m| p.command.contains(m.as_str()))
-                        && !p.command.starts_with("tmux")
-                        && !p.command.contains("/tmux ")
-                        && !p.command.contains("pane.sh")
-                        && !p.command.starts_with("sleep"))
+                scene.own().holds(p)
+                    || (works_in(p.pid, &scene.own().private)
+                        // The server, its pane shell and the parked pane.
+                        && !is_tmux(p.pid)
+                        && !is_tmux(p.ppid)
+                        && !runs(p.pid, &sleep))
             })
             .collect();
         assert!(left.is_empty(), "{who} left a process behind: {left:?}");
@@ -760,6 +715,11 @@ pub fn tmux_command() -> Option<Command> {
     Some(cmd)
 }
 
+/// The tmux server's executable, as a process link spells it.
+fn tmux_exe() -> Option<PathBuf> {
+    tmux_command().map(|cmd| canonical(Path::new(cmd.get_program())))
+}
+
 pub fn tmux_available() -> bool {
     tmux_command()
         .is_some_and(|mut cmd| cmd.arg("-V").output().is_ok_and(|out| out.status.success()))
@@ -777,6 +737,10 @@ pub struct TuiPane {
     /// is not read as the orch client touching the socket directory.
     home: PathBuf,
     exit_file: PathBuf,
+    /// The binary the pane runs.
+    client: PathBuf,
+    /// The project and socket folders: ownership needs a working directory here.
+    private: [PathBuf; 2],
     // Retain the server and pane process-group leader while tmux answers.
     // Taking the record serialises RunGuard/Drop and makes cleanup idempotent.
     owned: std::sync::Mutex<Option<Vec<u32>>>,
@@ -788,7 +752,8 @@ const TMUX_HOME: &str = "tmux-home";
 
 impl TuiPane {
     pub fn launch(scene: &Scene, args: &str, extra_env: &[(&str, &str)]) -> TuiPane {
-        Self::launch_at(
+        Self::launch_exe(
+            scene.own().exe(),
             &scene.root,
             &scene.socket,
             &scene.test_root,
@@ -800,6 +765,18 @@ impl TuiPane {
     /// Like [`TuiPane::launch`] for a project that is not a [`Scene`] (a
     /// running daemon's sandbox).
     pub fn launch_at(
+        root: &Path,
+        socket: &Path,
+        test_root: &Path,
+        args: &str,
+        extra_env: &[(&str, &str)],
+    ) -> TuiPane {
+        let exe = Path::new(env!("CARGO_BIN_EXE_orch"));
+        Self::launch_exe(exe, root, socket, test_root, args, extra_env)
+    }
+
+    fn launch_exe(
+        client: &Path,
         root: &Path,
         socket: &Path,
         test_root: &Path,
@@ -835,7 +812,7 @@ impl TuiPane {
                 root = root.display(),
                 sock = socket.display(),
                 dir = dir.display(),
-                exe = env!("CARGO_BIN_EXE_orch"),
+                exe = client.display(),
                 exit = exit_file.display(),
             ),
         )
@@ -849,6 +826,8 @@ impl TuiPane {
         fs::create_dir_all(&home).unwrap();
         let pane = TuiPane {
             name,
+            private: [canonical(root), canonical(&dir)],
+            client: canonical(client),
             dir,
             home,
             exit_file,
@@ -893,7 +872,9 @@ impl TuiPane {
 
     pub(crate) fn cmd(&self) -> Command {
         let mut cmd = tmux_command().expect("tmux was available when this private pane launched");
-        cmd.env("TMUX_TMPDIR", &self.dir)
+        // The server keeps this working directory: cleanup relies on it.
+        cmd.current_dir(&self.dir)
+            .env("TMUX_TMPDIR", &self.dir)
             .env("ORCH_TEST_SOCKET_ROOT", &self.dir)
             .env("HOME", &self.home)
             .env("SHELL", "/bin/sh")
@@ -956,19 +937,45 @@ impl TuiPane {
 
     /// The pid of the client in the pane (the child of the wrapper shell).
     pub fn client_pids(&self) -> Vec<u32> {
-        let exe = env!("CARGO_BIN_EXE_orch");
         let table = process_table();
         let owned = self
             .owned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pane = owned.as_ref().and_then(|ids| ids.get(1)).copied();
-        orch_processes(&table)
-            .into_iter()
-            .filter(|p| p.command.starts_with(exe))
+        table
+            .iter()
+            .filter(|p| runs(p.pid, &self.client))
             .filter(|p| pane.is_some_and(|pid| descends_from(p, &[pid], &table)))
             .map(|p| p.pid)
             .collect()
+    }
+
+    /// The private server's pid, retained at launch.
+    pub fn server_pid(&self) -> Option<u32> {
+        let owned = self
+            .owned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        owned.as_ref().and_then(|ids| ids.first()).copied()
+    }
+
+    /// `pid` runs something this fixture starts, inside its private folders.
+    /// Necessary before a signal, on top of the pid being reached from a
+    /// process or group the fixture started.
+    pub fn holds(&self, pid: u32) -> bool {
+        let shell = canonical(Path::new("/bin/sh"));
+        let sleep = canonical(Path::new("/bin/sleep"));
+        [
+            tmux_exe(),
+            Some(shell),
+            Some(sleep),
+            Some(self.client.clone()),
+        ]
+        .iter()
+        .flatten()
+        .any(|exe| runs(pid, exe))
+            && works_in(pid, &self.private)
     }
 
     /// The client's exit status, once it has exited.
@@ -1069,6 +1076,9 @@ pub fn cleanup_output(mut cmd: Command) -> std::io::Result<std::process::Output>
 impl TuiPane {
     /// Kill only this fixture's server and pane tree, even when tmux no longer
     /// answers. At most three 1 s commands plus 100 ms reap grace per timeout.
+    /// Candidates come from the pids retained at launch or reported by the
+    /// private socket, their pane group and their children; each must also pass
+    /// [`TuiPane::holds`]. A live one that does not is reported and left alone.
     /// This is called during unwinding, so errors must never become panics.
     pub fn terminate(&self) {
         let mut owned = self
@@ -1078,68 +1088,75 @@ impl TuiPane {
         let Some(mut roots) = owned.take() else {
             return;
         };
-        let pane_group = roots.get(1).copied();
         let mut list = self.cmd();
-        list.args(["list-panes", "-a", "-F", "#{pane_pid}"]);
+        list.args(["list-panes", "-a", "-F", "#{pid} #{pane_pid}"]);
         if let Ok(out) = cleanup_output(list)
             && out.status.success()
         {
             roots.extend(
                 text(&out.stdout)
-                    .lines()
-                    .filter_map(|line| line.trim().parse::<u32>().ok()),
+                    .split_whitespace()
+                    .filter_map(|id| id.parse::<u32>().ok()),
             );
         }
-        // A bounded, non-panicking ps also covers a partially completed launch.
+        if roots.is_empty() {
+            eprintln!(
+                "tui pane cleanup: no pid retained and the private server did not list one; \
+                 nothing is signalled beyond kill-server"
+            );
+        }
+        let pane_group = roots.get(1).copied();
+        // A bounded, non-panicking ps: numbers only.
         let mut ps = Command::new("/bin/ps");
-        ps.args(["-axo", "pid=,ppid=,command="]).process_group(0);
-        let table: Vec<_> = cleanup_output(ps)
+        ps.args(TABLE).process_group(0);
+        let table = cleanup_output(ps)
             .ok()
             .filter(|out| out.status.success())
-            .map(|out| {
-                text(&out.stdout)
-                    .lines()
-                    .filter_map(|line| {
-                        let mut fields = line.split_whitespace();
-                        let pid = fields.next()?.parse::<u32>().ok()?;
-                        let parent = fields.next()?.parse::<u32>().ok()?;
-                        Some((pid, parent, fields.collect::<Vec<_>>().join(" ")))
-                    })
-                    .collect()
-            })
+            .map(|out| parse_table(&out.stdout))
             .unwrap_or_default();
-        let marker = format!("tmux -u -L {} ", self.name);
-        roots.extend(
-            table
-                .iter()
-                .filter(|(_, _, cmd)| cmd.starts_with(&marker))
-                .map(|(pid, _, _)| *pid),
-        );
-        let mut doomed = roots;
+        let mut seen = HashSet::new();
+        let mut candidates: Vec<u32> = roots
+            .into_iter()
+            .chain(
+                table
+                    .iter()
+                    .filter(|p| Some(p.pgid) == pane_group)
+                    .map(|p| p.pid),
+            )
+            .filter(|pid| seen.insert(*pid))
+            .collect();
         let mut i = 0;
-        while i < doomed.len() {
-            let parent = doomed[i];
-            let children: Vec<_> = table
-                .iter()
-                .filter(|(pid, ppid, _)| *ppid == parent && !doomed.contains(pid))
-                .map(|(pid, _, _)| *pid)
-                .collect();
-            doomed.extend(children);
+        while i < candidates.len() {
+            let parent = candidates[i];
+            candidates.extend(
+                table
+                    .iter()
+                    .filter(|p| p.ppid == parent && seen.insert(p.pid))
+                    .map(|p| p.pid),
+            );
             i += 1;
         }
+        let (doomed, unproven): (Vec<u32>, Vec<u32>) =
+            candidates.into_iter().partition(|pid| self.holds(*pid));
+        let group_owned = pane_group.filter(|pid| doomed.contains(pid));
         let mut kill = self.cmd();
         kill.arg("kill-server");
         let _ = cleanup_output(kill);
         // The wrapper's foreground TUI shares the pane's process group; keep
         // this fallback even if ps failed or kill-server reparented the TUI.
-        if let Some(pid) = pane_group.and_then(|pid| i32::try_from(pid).ok()) {
+        if let Some(pid) = group_owned.and_then(|pid| i32::try_from(pid).ok()) {
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(pid),
                 nix::sys::signal::Signal::SIGKILL,
             );
         }
         for pid in doomed.into_iter().rev() {
-            force_kill(pid);
+            if self.holds(pid) {
+                force_kill(pid);
+            }
+        }
+        for pid in unproven.into_iter().filter(|pid| is_alive(*pid)) {
+            eprintln!("tui pane cleanup: pid {pid} left running, ownership not proven");
         }
     }
 }

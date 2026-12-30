@@ -88,6 +88,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 
@@ -177,7 +178,7 @@ impl TestDaemon {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
-                    if observe(&mut self.child.0) != Leader::Running {
+                    if matches!(observe(&mut self.child.0), Leader::Exited | Leader::Lost) {
                         // A readiness line printed just before exit may still
                         // be queued; the loop above would have taken it.
                         break;
@@ -285,15 +286,24 @@ impl TestDaemon {
             self.kill_group();
         }
         let Survivors { group, escaped } = self.survivors();
-        // Without `waitid` an exit is only seen by reaping it, so `Lost` says
-        // nothing about another reaper there.
-        let lost = cfg!(target_os = "linux") && observe(&mut self.child.0) == Leader::Lost;
+        let unowned = match observe(&mut self.child.0) {
+            // Without `waitid` an exit is only seen by reaping it, so `Lost`
+            // says nothing about another reaper there.
+            Leader::Lost if cfg!(target_os = "linux") => {
+                Some("; the daemon was reaped elsewhere, so its group was not signalled".to_owned())
+            }
+            Leader::Unknown(errno) => Some(format!(
+                "; the daemon could not be observed ({errno}), so no signal was sent"
+            )),
+            _ => None,
+        };
         if !group.is_empty() {
             self.kill_group();
         }
         // Last: until here the unreaped child kept the group number ours.
-        let status = self.child.0.wait().ok();
-        if group.is_empty() && escaped.is_empty() && !lost {
+        // Bounded: nothing says an unobserved child will ever exit.
+        let status = reap(&mut self.child.0, WAIT);
+        if group.is_empty() && escaped.is_empty() && unowned.is_none() {
             return status;
         }
         // An escaped process is reported, never signalled: by now its number
@@ -303,11 +313,7 @@ impl TestDaemon {
             "processes survived the test daemon teardown (pids {survivors:?}, socket dir {}); \
              escaped and left running: {escaped:?}{}",
             self.short.path().display(),
-            if lost {
-                "; the daemon was reaped elsewhere, so its group was not signalled"
-            } else {
-                ""
-            }
+            unowned.unwrap_or_default()
         );
         if may_panic && !std::thread::panicking() {
             panic!("{report}");
@@ -319,8 +325,11 @@ impl TestDaemon {
     fn wait_exit(&mut self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         loop {
-            if observe(&mut self.child.0) != Leader::Running {
-                return true;
+            match observe(&mut self.child.0) {
+                Leader::Running => {}
+                Leader::Exited | Leader::Lost => return true,
+                // Waiting longer would not make it observable.
+                Leader::Unknown(_) => return false,
             }
             if Instant::now() >= deadline {
                 return false;
@@ -332,7 +341,7 @@ impl TestDaemon {
     /// SIGKILL the daemon's group, only while the unreaped child keeps the
     /// number its own.
     fn kill_group(&mut self) {
-        if observe(&mut self.child.0) != Leader::Lost {
+        if matches!(observe(&mut self.child.0), Leader::Running | Leader::Exited) {
             let _ = killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
         }
     }
@@ -362,12 +371,28 @@ impl Drop for TestDaemon {
 }
 
 /// The daemon child, reaped however the fixture ends, a panicking teardown
-/// included.
+/// included, unless it does not exit in time.
 struct Reaped(Child);
 
 impl Drop for Reaped {
     fn drop(&mut self) {
-        let _ = self.0.wait();
+        // Already reaped by teardown in the usual case: this answers at once.
+        if reap(&mut self.0, WAIT).is_none() {
+            eprintln!("test daemon teardown: pid {} was not reaped", self.0.id());
+        }
+    }
+}
+
+/// Reap `child` if it exits within `within`; `None` if it does not or cannot be
+/// waited for.
+pub fn reap(child: &mut Child, within: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + within;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL),
+            Ok(None) | Err(_) => return None,
+        }
     }
 }
 
@@ -379,17 +404,29 @@ pub enum Leader {
     Exited,
     /// Reaped, so the number may name someone else.
     Lost,
+    /// It could not be looked at: the number may or may not still be ours.
+    Unknown(Errno),
 }
 
 /// Look at `child` without reaping it.
 #[cfg(target_os = "linux")]
 pub fn observe(child: &mut Child) -> Leader {
-    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    use nix::sys::wait::{Id, WaitPidFlag, waitid};
     let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
-    match waitid(Id::Pid(Pid::from_raw(child.id().cast_signed())), flags) {
-        Ok(WaitStatus::StillAlive) => Leader::Running,
+    leader_of(waitid(
+        Id::Pid(Pid::from_raw(child.id().cast_signed())),
+        flags,
+    ))
+}
+
+/// What one `waitid` answer says. Only `ECHILD` confirms the child is gone.
+#[cfg(target_os = "linux")]
+pub fn leader_of(answer: Result<nix::sys::wait::WaitStatus, Errno>) -> Leader {
+    match answer {
+        Ok(nix::sys::wait::WaitStatus::StillAlive) => Leader::Running,
         Ok(_) => Leader::Exited,
-        Err(_) => Leader::Lost,
+        Err(Errno::ECHILD) => Leader::Lost,
+        Err(errno) => Leader::Unknown(errno),
     }
 }
 
@@ -399,7 +436,8 @@ pub fn observe(child: &mut Child) -> Leader {
 pub fn observe(child: &mut Child) -> Leader {
     match child.try_wait() {
         Ok(None) => Leader::Running,
-        _ => Leader::Lost,
+        Ok(Some(_)) => Leader::Lost,
+        Err(err) => Leader::Unknown(Errno::from_raw(err.raw_os_error().unwrap_or(0))),
     }
 }
 

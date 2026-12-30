@@ -1305,18 +1305,25 @@ fn wait_until_every_leg_works(
                 let (stage, since) = &*shared.tui_stage.lock().unwrap();
                 format!("{stage} {}ms ago", since.elapsed().as_millis())
             },
-            process_table()
-                .iter()
-                .filter(|p| {
-                    orch_processes(std::slice::from_ref(p)).len() == 1
-                        || (p.command.contains("tmux") && p.command.contains("-L t2a"))
-                        // A child forked by this test and not yet exec'd
-                        // shows as a copy of the test binary.
-                        || p.command.contains("stress_single_writer-")
-                })
-                .map(|p| format!("  pid {} ppid {} {}", p.pid, p.ppid, p.command))
-                .collect::<Vec<_>>()
-                .join("\n"),
+            {
+                let orch = orch_exe();
+                // A child forked by this test and not yet exec'd shows as a
+                // copy of the test binary.
+                let this_test = std::env::current_exe().unwrap();
+                process_table()
+                    .iter()
+                    .filter(|p| {
+                        runs(p.pid, &orch)
+                            || pane.is_some_and(|pane| pane.holds(p.pid))
+                            || runs(p.pid, &this_test)
+                    })
+                    .map(|p| {
+                        let exe = executable(p.pid);
+                        format!("  pid {} ppid {} {exe:?}", p.pid, p.ppid)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            },
             daemon
                 .stderr()
                 .lines()
@@ -2422,26 +2429,28 @@ fn descends_from(table: &[Proc], mut pid: u32, ancestor: u32) -> bool {
 
 #[test]
 fn private_pane_readiness_accepts_descendants_at_any_depth_only_of_its_server() {
-    let process = |pid, ppid, command: &str| Proc {
+    let process = |pid, ppid| Proc {
         pid,
         ppid,
         pgid: pid,
-        command: command.into(),
     };
+    // Two servers (10, 20), shells below the first (12, 13) and a cycle
+    // (30, 31). The sleeping panes are picked by number.
     let table = vec![
-        process(10, 1, "tmux private"),
-        process(11, 10, "sleep 600"),
-        process(12, 10, "sh -c pane.sh"),
-        process(13, 12, "sh pane.sh"),
-        process(14, 13, "sleep 600"),
-        process(20, 1, "tmux other"),
-        process(21, 20, "sleep 600"),
-        process(30, 31, "sleep 600"),
-        process(31, 30, "cycle"),
+        process(10, 1),
+        process(11, 10),
+        process(12, 10),
+        process(13, 12),
+        process(14, 13),
+        process(20, 1),
+        process(21, 20),
+        process(30, 31),
+        process(31, 30),
     ];
+    let sleepers = [11, 14, 21, 30];
     let owned: Vec<_> = table
         .iter()
-        .filter(|p| p.command == "sleep 600" && descends_from(&table, p.pid, 10))
+        .filter(|p| sleepers.contains(&p.pid) && descends_from(&table, p.pid, 10))
         .map(|p| p.pid)
         .collect();
     assert_eq!(owned, vec![11, 14]);
@@ -2470,16 +2479,13 @@ fn fail_with_private_tmux(record: &std::ffi::OsStr, stop: bool) -> ! {
     } else {
         // A stubborn pane stand-in survives server hangup. Otherwise the OS
         // may clean it up itself, proving nothing about retained ownership.
+        let server = pane.server_pid().expect("the private tmux server");
+        let sleep = canonical(Path::new("/bin/sleep"));
         wait_for(READY, "the HUP-ignoring pane", || {
             let table = process_table();
-            let server = table.iter().find(|p| {
-                p.ppid == 1
-                    && p.command
-                        .contains(&format!("-L t2a{}-", std::process::id()))
-            })?;
             table
                 .iter()
-                .any(|p| p.command == "sleep 600" && descends_from(&table, p.pid, server.pid))
+                .any(|p| runs(p.pid, &sleep) && descends_from(&table, p.pid, server))
                 .then_some(())
         });
     }
@@ -2487,23 +2493,15 @@ fn fail_with_private_tmux(record: &std::ffi::OsStr, stop: bool) -> ! {
         shared: stress_shared(),
         pane: Some(pane.clone()),
     };
+    let server = pane.server_pid().expect("the private tmux server");
+    assert!(pane.holds(server), "pid {server} is not the private server");
     let table = process_table();
-    let server = table
-        .iter()
-        .find(|p| {
-            p.command
-                .contains(&format!("-L t2a{}-", std::process::id()))
-                && p.ppid == 1
-        })
-        .expect("private tmux server");
-    let mut owned = vec![server.pid];
+    let private = [sandbox.root(), canonical(sandbox.short_dir())];
+    let mut owned = vec![server];
     owned.extend(
         table
             .iter()
-            .filter(|p| {
-                p.ppid == std::process::id()
-                    || p.command.contains(sandbox.short_dir().to_str().unwrap())
-            })
+            .filter(|p| p.ppid == std::process::id() || works_in(p.pid, &private))
             .map(|p| p.pid),
     );
     let mut i = 0;
@@ -2519,10 +2517,10 @@ fn fail_with_private_tmux(record: &std::ffi::OsStr, stop: bool) -> ! {
     }
     fs::write(record, serde_json::to_vec(&owned).unwrap()).unwrap();
     if stop {
-        signal(server.pid, nix::sys::signal::Signal::SIGSTOP);
+        signal(server, nix::sys::signal::Signal::SIGSTOP);
     } else {
-        force_kill(server.pid);
-        wait_dead(server.pid, "private tmux server");
+        force_kill(server);
+        wait_dead(server, "private tmux server");
     }
     panic!("intentional failure with an unresponsive private tmux server");
 }

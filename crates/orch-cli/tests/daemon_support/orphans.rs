@@ -24,7 +24,8 @@ impl Watchdog {
             .args(["/bin/sh", "/bin/sleep"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            // Where it reports a process it will not signal.
+            .stderr(Stdio::inherit())
             .process_group(0);
         if let Some(tmux) = tmux {
             cmd.arg(tmux);

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use daemon::{Ancestry, Proc, Survivors, TestDaemon, ancestry, find_survivors, process_table};
 #[cfg(target_os = "linux")]
-use daemon::{Leader, observe};
+use daemon::{Leader, leader_of, observe, reap};
 #[cfg(target_os = "linux")]
 use std::io::{self, BufRead, BufReader, Read};
 
@@ -437,18 +437,46 @@ fn a_read_error_is_not_taken_for_end_of_file() {
 #[cfg(target_os = "linux")]
 #[test]
 fn watching_a_child_leaves_it_unreaped_until_it_is_waited_for() {
-    let mut child = Command::new("/bin/true")
-        .env_clear()
-        .spawn()
-        .expect("spawn");
+    // Guarded: a failing assertion must not leave the child behind.
+    let mut child = Client(
+        Command::new("/bin/true")
+            .env_clear()
+            .spawn()
+            .expect("spawn"),
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
-    while observe(&mut child) == Leader::Running {
+    while observe(&mut child.0) == Leader::Running {
         assert!(Instant::now() < deadline, "the child did not end");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(observe(&mut child), Leader::Exited, "watching reaped it");
-    assert!(child.wait().expect("reap").success());
-    assert_eq!(observe(&mut child), Leader::Lost);
+    assert_eq!(observe(&mut child.0), Leader::Exited, "watching reaped it");
+    assert!(child.0.wait().expect("reap").success());
+    assert_eq!(observe(&mut child.0), Leader::Lost);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_missing_child_is_taken_for_lost() {
+    use nix::errno::Errno;
+    assert_eq!(leader_of(Err(Errno::ECHILD)), Leader::Lost);
+    assert_eq!(
+        leader_of(Err(Errno::EINVAL)),
+        Leader::Unknown(Errno::EINVAL)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reaping_a_child_that_stays_gives_up() {
+    let mut child = Client(
+        Command::new("/bin/sleep")
+            .arg("600")
+            .env_clear()
+            .spawn()
+            .expect("spawn"),
+    );
+    assert_eq!(reap(&mut child.0, Duration::from_millis(100)), None);
+    assert_eq!(observe(&mut child.0), Leader::Running);
 }
 
 /// The test process, the daemon's group, and the process that may have escaped.
