@@ -244,13 +244,18 @@ impl SessionLoss {
             .failure
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let recorded = failure.is_none()
-            || (resolves_launch && matches!(*failure, Some(SessionFailure::LaunchUnconfirmed(_))));
+        let recorded = if resolves_launch {
+            matches!(*failure, Some(SessionFailure::LaunchUnconfirmed(_)))
+        } else {
+            failure.is_none()
+        };
         if recorded {
             *failure = Some(next);
         }
         drop(failure);
-        self.stop.store(true, Ordering::SeqCst);
+        if !resolves_launch || recorded {
+            self.stop.store(true, Ordering::SeqCst);
+        }
         recorded
     }
 
@@ -614,9 +619,8 @@ impl DaemonBackend {
     /// `dispatch.run_task` / `dispatch.run_all` on a session of their own.
     ///
     /// Both stream until their runs are terminal, which a frame cannot wait
-    /// for, so the call returns as soon as the daemon confirms the launch —
-    /// its first streamed event — or refuses it; the rest of the stream is
-    /// drained in the background and discarded (the observation's bus
+    /// for, so the call waits only for confirmation, refusal or the confirmation
+    /// deadline. The stream continues in the background (the observation's bus
     /// already carries every event). Ending the dashboard closes that session,
     /// which ends the daemon's *observation* only: runs continue (design D8).
     fn launch_observed(&mut self, request: LaunchRequest) -> BackendResult<()> {
@@ -644,9 +648,16 @@ impl DaemonBackend {
             )
             .await;
             if let Err(error) = result {
-                if let Some(confirm) = confirm {
-                    let _ = confirm.send(Err(error));
-                } else if session_lost(&error) {
+                let error = if let Some(confirm) = confirm {
+                    match confirm.send(Err(error)) {
+                        Ok(()) => return,
+                        Err(Err(error)) => error,
+                        Err(Ok(())) => unreachable!("sent a launch error"),
+                    }
+                } else {
+                    error
+                };
+                if session_lost(&error) {
                     record_loss(&loss, &connector, error);
                 }
             }
@@ -657,18 +668,26 @@ impl DaemonBackend {
         } else {
             self.tasks.push(task);
         }
-        let handle = self.handle.clone();
-        let root = self.connector.project_root().to_path_buf();
-        match handle.block_on(wait_launch_confirmation(confirmed)) {
+        let confirmation = self.handle.block_on(wait_launch_confirmation(confirmed));
+        self.finish_launch_confirmation(confirmation, sqlite)
+    }
+
+    fn finish_launch_confirmation(
+        &self,
+        confirmation: LaunchConfirmation,
+        sqlite: bool,
+    ) -> BackendResult<()> {
+        let root = self.connector.project_root();
+        match confirmation {
             LaunchConfirmation::Received(Ok(())) => Ok(()),
             LaunchConfirmation::Received(Err(error)) => Err(self.fail(error)),
-            LaunchConfirmation::Closed | LaunchConfirmation::TimedOut if sqlite => {
+            LaunchConfirmation::Closed if sqlite => {
                 self.loss
-                    .record_unconfirmed_launch(self.render(&unknown_outcome(&root)));
+                    .record_unconfirmed_launch(self.render(&unknown_outcome(root)));
                 Err("the orch daemon is no longer reachable".to_owned())
             }
-            LaunchConfirmation::Closed => Err(self.fail(unknown_outcome(&root))),
-            // Protocol 2 keeps displaying preparations via the event feed.
+            LaunchConfirmation::Closed => Err(self.fail(unknown_outcome(root))),
+            // The observation continues and only the event feed shows a start.
             LaunchConfirmation::TimedOut => Ok(()),
         }
     }
@@ -2792,8 +2811,42 @@ mod tests {
         peer.await.expect("no resend");
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn selected_launch_reports_late_success_and_refusal_after_confirmation_times_out() {
+    #[test]
+    fn selected_launch_reports_late_success_and_refusal_after_confirmation_times_out() {
+        for reply in [LaunchReply::Success, LaunchReply::Refusal] {
+            check_selected_launch_reply(reply);
+        }
+    }
+
+    #[test]
+    fn selected_launch_reports_unknown_outcome_on_loss_before_or_after_timeout() {
+        for reply in [LaunchReply::EarlyLoss, LaunchReply::LateLoss] {
+            check_selected_launch_reply(reply);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum LaunchReply {
+        Success,
+        Refusal,
+        EarlyLoss,
+        LateLoss,
+    }
+
+    fn check_selected_launch_reply(reply: LaunchReply) {
+        let dashboard = SelectedDashboard::new(FirstReply::Never, &["fixture-late-launch"]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("paused clock");
+        runtime.block_on(check_selected_launch_reply_on_stream(
+            &dashboard.backend,
+            reply,
+        ));
+    }
+
+    async fn check_selected_launch_reply_on_stream(backend: &DaemonBackend, reply: LaunchReply) {
         use orch_client::lane::dispatch::DispatchSession;
         use orch_proto::error::{ErrorBody, ErrorCode, Execution};
         use orch_proto::frame::MAX_FRAME_BYTES;
@@ -2804,128 +2857,162 @@ mod tests {
         use serde_json::{Value, json};
         use tokio::io::BufReader;
 
-        for refusal in [false, true] {
-            let fixture = tempfile::tempdir().expect("invented project");
-            std::fs::create_dir(fixture.path().join(".orchestry"))
-                .expect("invented state directory");
-            let project =
-                orch_client::Project::discover(fixture.path(), None).expect("invented project");
-            let connector = Connector::new(project.root.clone(), false, || {
-                panic!("the observer must not reconnect")
-            });
-            let (io, peer) = tokio::io::duplex(4096);
-            let (release, released) = tokio::sync::oneshot::channel();
-            let peer = tokio::spawn(async move {
-                let (read, mut write) = tokio::io::split(peer);
-                let mut read = FrameReader::new(BufReader::new(read));
-                let hello: HelloFrame = read
-                    .read(MAX_HANDSHAKE_BYTES)
-                    .await
-                    .expect("read hello")
-                    .expect("hello");
-                write_frame(
-                    &mut write,
-                    &HandshakeReply::welcome(Welcome {
-                        protocol: hello.hello.protocol,
-                        binary: hello.hello.binary,
-                        project_id: hello.hello.project_id,
-                        project_root: hello.hello.project_root,
-                        instance: Id::new("fixture-late-launch").expect("instance"),
-                        pid: 42,
-                        compatible: true,
-                        stop_state: None,
-                    }),
-                    MAX_HANDSHAKE_BYTES,
-                )
+        let connector = &backend.connector;
+        let loss = &backend.loss;
+        let project = orch_client::Project::discover(connector.project_root(), None)
+            .expect("invented project");
+        let (io, peer) = tokio::io::duplex(4096);
+        let (release, released) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (read, mut write) = tokio::io::split(peer);
+            let mut read = FrameReader::new(BufReader::new(read));
+            let hello: HelloFrame = read
+                .read(MAX_HANDSHAKE_BYTES)
                 .await
-                .expect("write welcome");
-                let launch: Value = read
-                    .read(MAX_FRAME_BYTES)
-                    .await
-                    .expect("read launch")
-                    .expect("one launch");
-                assert_eq!(
-                    launch,
-                    json!({"id":1,"req":{"op":"dispatch.run_all","args":{}}})
-                );
-                released.await.expect("release after confirmation expires");
-                let terminal = if refusal {
-                    let body = ErrorBody::new(
-                        ErrorCode::Conflict,
-                        "invented launch refusal",
-                        Execution::NotExecuted,
-                    );
-                    json!({"id":1,"err":body})
-                } else {
-                    // A part after the deadline cannot consume the obligation to report
-                    // a later terminal.
-                    write_frame(&mut write, &json!({"id":1,"part":{"n":1,"kind":"event",
-                        "data":{"type":"task:assigned","taskId":"tsk_invented","agentId":"agt_invented"}
-                    }}), MAX_FRAME_BYTES).await.expect("write late part");
-                    json!({"id":1,"ok":{"tasks":[],"exit_code":0},"commit_seq":53})
-                };
-                write_frame(&mut write, &terminal, MAX_FRAME_BYTES)
-                    .await
-                    .expect("write late terminal");
-                assert!(
-                    read.read_line(MAX_FRAME_BYTES)
-                        .await
-                        .expect("EOF")
-                        .is_none()
-                );
-            });
-
-            let mut lane = DispatchSession::from_stream(
-                project,
-                io,
-                Caller {
-                    kind: CallerKind::Tui,
-                    agent_id: None,
-                    pid: None,
-                },
-                SessionMode::Normal,
+                .expect("read hello")
+                .expect("hello");
+            write_frame(
+                &mut write,
+                &HandshakeReply::welcome(Welcome {
+                    protocol: hello.hello.protocol,
+                    binary: hello.hello.binary,
+                    project_id: hello.hello.project_id,
+                    project_root: hello.hello.project_root,
+                    instance: Id::new("fixture-late-launch").expect("instance"),
+                    pid: 42,
+                    compatible: true,
+                    stop_state: None,
+                }),
+                MAX_HANDSHAKE_BYTES,
             )
             .await
-            .expect("fake SQLite session");
-            let call = lane.dispatch_run_all().await.expect("start once");
-            let (confirm, confirmed) = tokio::sync::oneshot::channel();
-            let mut confirm = Some(confirm);
-            let (close, mut closing) = tokio::sync::watch::channel(false);
-            let loss = SessionLoss::new(Arc::new(AtomicBool::new(false)));
-            let unknown = unknown_outcome(connector.project_root()).render(false);
-            let (result, ()) = tokio::join!(
-                drain_sqlite_launch(call, &connector, &mut confirm, &mut closing, &loss),
-                async {
-                    assert!(matches!(
-                        wait_launch_confirmation(confirmed).await,
-                        LaunchConfirmation::TimedOut
-                    ));
-                    if refusal {
-                        loss.record_unconfirmed_launch(unknown.clone());
-                        assert_eq!(loss.failure().as_deref(), Some(unknown.as_str()));
-                    }
-                    release.send(()).expect("release late reply before closing");
-                },
+            .expect("write welcome");
+            let launch: Value = read
+                .read(MAX_FRAME_BYTES)
+                .await
+                .expect("read launch")
+                .expect("one launch");
+            assert_eq!(
+                launch,
+                json!({"id":1,"req":{"op":"dispatch.run_all","args":{}}})
             );
-            result.expect("late terminal was reported");
-            assert!(!*close.borrow());
-            // Success also covers the observer winning the race to record a report.
-            loss.record_unconfirmed_launch(unknown);
-            let shown = loss
-                .failure()
-                .expect("late result is visible to the dashboard");
-            if refusal {
-                assert!(
-                    shown.contains("invented launch refusal (NotExecuted)"),
-                    "{shown}"
-                );
-            } else {
-                assert!(shown.contains(r#""exit_code":0"#), "{shown}");
+            if matches!(reply, LaunchReply::EarlyLoss) {
+                return;
             }
-            assert!(!shown.contains("request outcome unknown"), "{shown}");
-            drop(lane);
-            peer.await.expect("no resend or unsolicited cancel");
+            released.await.expect("release after confirmation expires");
+            if matches!(reply, LaunchReply::LateLoss) {
+                return;
+            }
+            let terminal = if matches!(reply, LaunchReply::Refusal) {
+                let body = ErrorBody::new(
+                    ErrorCode::Conflict,
+                    "invented launch refusal",
+                    Execution::NotExecuted,
+                );
+                json!({"id":1,"err":body})
+            } else {
+                // A part after the deadline cannot consume the obligation to report
+                // a later terminal.
+                write_frame(&mut write, &json!({"id":1,"part":{"n":1,"kind":"event",
+                        "data":{"type":"task:assigned","taskId":"tsk_invented","agentId":"agt_invented"}
+                    }}), MAX_FRAME_BYTES).await.expect("write late part");
+                json!({"id":1,"ok":{"tasks":[],"exit_code":0},"commit_seq":53})
+            };
+            write_frame(&mut write, &terminal, MAX_FRAME_BYTES)
+                .await
+                .expect("write late terminal");
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("EOF")
+                    .is_none()
+            );
+        });
+
+        let mut lane = DispatchSession::from_stream(
+            project,
+            io,
+            Caller {
+                kind: CallerKind::Tui,
+                agent_id: None,
+                pid: None,
+            },
+            SessionMode::Normal,
+        )
+        .await
+        .expect("fake SQLite session");
+        let call = lane.dispatch_run_all().await.expect("start once");
+        let (confirm, confirmed) = tokio::sync::oneshot::channel();
+        let mut confirm = Some(confirm);
+        let (close, mut closing) = tokio::sync::watch::channel(false);
+        let (result, answer) = tokio::join!(
+            async {
+                let result =
+                    drain_sqlite_launch(call, connector, &mut confirm, &mut closing, loss).await;
+                // Mirror the launch task: a returned session error is latched
+                // when the confirmation sender has already been consumed.
+                if let Err(error) = &result {
+                    assert!(session_lost(error));
+                    assert!(confirm.is_none());
+                    assert!(loss.failure().is_some());
+                }
+                result
+            },
+            async {
+                let confirmation = wait_launch_confirmation(confirmed).await;
+                if matches!(reply, LaunchReply::EarlyLoss) {
+                    assert!(matches!(confirmation, LaunchConfirmation::Received(Err(_))));
+                    return backend.finish_launch_confirmation(confirmation, true);
+                }
+                assert!(matches!(confirmation, LaunchConfirmation::TimedOut));
+                let answer = backend.finish_launch_confirmation(confirmation, true);
+                assert_eq!(answer, Ok(()));
+                assert!(!loss.stop.load(Ordering::SeqCst));
+                assert!(backend.queue.drain().is_empty(), "no start before an event");
+                release.send(()).expect("release late reply before closing");
+                answer
+            },
+        );
+        assert!(!*close.borrow());
+        match reply {
+            LaunchReply::Success | LaunchReply::Refusal => {
+                result.expect("late terminal was reported");
+                assert_eq!(loss.failure(), None);
+                assert!(!loss.stop.load(Ordering::SeqCst));
+            }
+            LaunchReply::EarlyLoss | LaunchReply::LateLoss => {
+                if matches!(reply, LaunchReply::EarlyLoss) {
+                    assert!(answer.is_err());
+                } else {
+                    assert!(result.is_err());
+                }
+                let shown = loss.failure().expect("session loss is visible");
+                assert!(shown.contains("request outcome unknown"), "{shown}");
+                assert!(loss.stop.load(Ordering::SeqCst));
+            }
         }
+        drop(lane);
+        peer.await.expect("no resend or unsolicited cancel");
+    }
+
+    #[test]
+    fn a_closed_launch_confirmation_remains_unknown() {
+        let dashboard = SelectedDashboard::new(FirstReply::Never, &["fixture-closed-launch"]);
+        let (confirm, confirmed) = tokio::sync::oneshot::channel();
+        drop(confirm);
+        let confirmation = dashboard
+            .runtime
+            .block_on(wait_launch_confirmation(confirmed));
+        assert!(matches!(confirmation, LaunchConfirmation::Closed));
+        let backend = &dashboard.backend;
+        assert!(
+            backend
+                .finish_launch_confirmation(confirmation, true)
+                .is_err()
+        );
+        let shown = backend.loss.failure().expect("session loss is visible");
+        assert!(shown.contains("request outcome unknown"), "{shown}");
+        assert!(backend.loss.stop.load(Ordering::SeqCst));
     }
 
     /// What the fake daemon does with the one request of its first session.
