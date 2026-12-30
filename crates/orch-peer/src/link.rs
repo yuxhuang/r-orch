@@ -1485,8 +1485,7 @@ async fn session(
             negotiated,
         )?;
     let connected = hub.connected(&config.alias);
-    let mut synced = false;
-    let mut sync_fenced = false;
+    let mut sync = SyncProgress::default();
     let mut last_frame = Instant::now();
     let mut last_ping = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
@@ -1534,8 +1533,8 @@ async fn session(
                         *remaining -= 1;
                     }
                     last_frame = Instant::now();
-                    if matches!(&frame, Frame::Pong) && !sync_fenced {
-                        sync_fenced = true;
+                    if matches!(&frame, Frame::Pong) && !sync.fenced {
+                        sync.fence(hub, config, authority_generation);
                         health.fenced_at = Some(Instant::now());
                         let mut authority = hub.authority.lock().unwrap_or_else(|e| e.into_inner());
                         if authority.generation(&config.alias) == Some(authority_generation) { authority.ready(&config.alias); }
@@ -1546,7 +1545,7 @@ async fn session(
                             pending_ack.receive(ctx, &config.alias, id, reason).await?;
                         }
                         frame => {
-                            handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut synced).await?;
+                            handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut sync).await?;
                         }
                     }
                 }
@@ -1567,7 +1566,7 @@ async fn session(
                         last_ping = Instant::now();
                     }
                     hub.flush(&config.alias);
-                    if synced && sync_fenced {
+                    if sync.synced && sync.fenced {
                         let frames = hub.commands(&config.alias).into_iter()
                             .chain(hub.closed_acks(&config.alias, authority_generation))
                             .chain(hub.submits(&config.alias));
@@ -1605,6 +1604,88 @@ async fn session(
     let _ = (&mut reader_task.0).await;
     result
 }
+/// Drop `unknown` items whose `exec_key` also carries a final outcome in the
+/// same `SyncState` frame, regardless of item order. Genuine uncertainty and
+/// unrelated execution keys remain intact.
+fn drop_superseded_unknowns(items: &mut Vec<crate::protocol::SyncItem>) {
+    let finished: BTreeSet<String> = items
+        .iter()
+        .filter(|item| item.state == "finished" && item.outcome.is_some())
+        .map(|item| item.exec_key.clone())
+        .collect();
+    if finished.is_empty() {
+        return;
+    }
+    items.retain(|item| !(item.state == "unknown" && finished.contains(&item.exec_key)));
+}
+
+/// Tracks the initial `Sync` response up to the post-`Sync` `Pong` fence.
+/// Within that response, `unknown` items for attempted keys wait for the fence
+/// so a final outcome for the same execution key anywhere in the response beats
+/// `unknown`, while genuine uncertainty still fails closed at the fence.
+#[derive(Default)]
+struct SyncProgress {
+    synced: bool,
+    fenced: bool,
+    pending_unknowns: BTreeMap<String, crate::protocol::SyncItem>,
+    finalized: BTreeSet<String>,
+}
+
+impl SyncProgress {
+    fn record_final(&mut self, hub: &LinkHub, alias: &str, exec_key: &str) {
+        self.pending_unknowns.remove(exec_key);
+        if hub.attempted(alias, exec_key) {
+            self.finalized.insert(exec_key.to_owned());
+        }
+    }
+
+    fn is_finalized(&self, exec_key: &str) -> bool {
+        self.finalized.contains(exec_key)
+    }
+
+    fn defer_unknown(&mut self, mut item: crate::protocol::SyncItem) {
+        bound_item(&mut item);
+        match self.pending_unknowns.get_mut(&item.exec_key) {
+            Some(existing) => {
+                if item.worker_task_id.is_some() {
+                    existing.worker_task_id = item.worker_task_id;
+                }
+                if item.reason.is_some() {
+                    existing.reason = item.reason;
+                }
+            }
+            None => {
+                self.pending_unknowns.insert(item.exec_key.clone(), item);
+            }
+        }
+    }
+
+    fn fence(&mut self, hub: &LinkHub, config: &RemoteConfig, authority_generation: u64) {
+        self.fenced = true;
+        self.finalized.clear();
+        for item in std::mem::take(&mut self.pending_unknowns).into_values() {
+            let _ = hub
+                .authority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .admit_response(&config.alias, authority_generation, &item);
+            if hub.attempted(&config.alias, &item.exec_key) {
+                log_reason(config, &item.exec_key, &item.state, item.reason.as_deref());
+                hub.phase(
+                    &config.alias,
+                    &item.exec_key,
+                    RemotePhaseUpdate {
+                        phase: RemotePhase::Unknown,
+                        worker_task_id: item.worker_task_id,
+                        reason: item.reason,
+                    },
+                );
+                hub.terminal(&config.alias, &item.exec_key, RemoteRunEvent::Unknown);
+            }
+        }
+    }
+}
+
 async fn handle_frame(
     ctx: &LinkContext,
     hub: &LinkHub,
@@ -1612,7 +1693,7 @@ async fn handle_frame(
     status: &mut RemoteStatus,
     frame: Frame,
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
-    synced: &mut bool,
+    sync: &mut SyncProgress,
 ) -> Result<()> {
     let (config, authority_generation) = connection;
     match frame {
@@ -1624,7 +1705,29 @@ async fn handle_frame(
             persist_status(ctx, config, status).await;
         }
         Frame::SyncState { mut items } => {
-            *synced = true;
+            sync.synced = true;
+            drop_superseded_unknowns(&mut items);
+            if !sync.fenced {
+                for item in &items {
+                    if item.state == "finished" && item.outcome.is_some() {
+                        sync.record_final(hub, &config.alias, &item.exec_key);
+                    }
+                }
+                let mut immediate = Vec::with_capacity(items.len());
+                for item in items {
+                    if item.state == "unknown" {
+                        if sync.is_finalized(&item.exec_key) {
+                            continue;
+                        }
+                        if hub.attempted(&config.alias, &item.exec_key) {
+                            sync.defer_unknown(item);
+                            continue;
+                        }
+                    }
+                    immediate.push(item);
+                }
+                items = immediate;
+            }
             items.retain_mut(|item| {
                 let confirmed_terminal = hub
                     .authority
@@ -1703,6 +1806,9 @@ async fn handle_frame(
             }
         }
         Frame::Finished { exec_key, outcome } => {
+            if !sync.fenced {
+                sync.record_final(hub, &config.alias, &exec_key);
+            }
             if hub
                 .terminal_hint(ctx, &config.alias, &exec_key, authority_generation, outcome)
                 .await
@@ -3597,5 +3703,459 @@ mod tests {
         // Native: never a stream standing in for an enqueue.
         assert!(hub.submit_request(oversized, true).is_err());
         nothing_queued(&hub);
+    }
+
+    #[tokio::test]
+    async fn sync_response_final_outcome_beats_unknown_in_both_orders_without_premature_ack() {
+        let cancelled = RemoteOutcome::Cancelled {
+            reason: "Worker execution collector lost; outcome unknown".into(),
+        };
+        let unknown_item = SyncItem {
+            worker_task_id: Some("tsk_mirror".into()),
+            ..SyncItem::new("run1", "unknown").with_reason("worker storage error: unreadable file")
+        };
+        let finished_item = SyncItem {
+            worker_task_id: Some("tsk_mirror".into()),
+            outcome: Some(cancelled.clone()),
+            ..SyncItem::new("run1", "finished")
+        };
+        let cases: [(&str, Vec<Frame>); 5] = [
+            (
+                "unknown_then_finished_frame",
+                vec![
+                    Frame::SyncState {
+                        items: vec![unknown_item.clone()],
+                    },
+                    Frame::Finished {
+                        exec_key: "run1".into(),
+                        outcome: cancelled.clone(),
+                    },
+                ],
+            ),
+            (
+                "finished_frame_then_unknown",
+                vec![
+                    Frame::Finished {
+                        exec_key: "run1".into(),
+                        outcome: cancelled.clone(),
+                    },
+                    Frame::SyncState {
+                        items: vec![unknown_item.clone()],
+                    },
+                ],
+            ),
+            (
+                "finished_sync_item_then_unknown_sync_state",
+                vec![
+                    Frame::SyncState {
+                        items: vec![finished_item.clone()],
+                    },
+                    Frame::SyncState {
+                        items: vec![unknown_item.clone()],
+                    },
+                ],
+            ),
+            (
+                "same_sync_state_unknown_then_finished",
+                vec![Frame::SyncState {
+                    items: vec![unknown_item.clone(), finished_item.clone()],
+                }],
+            ),
+            (
+                "same_sync_state_finished_then_unknown",
+                vec![Frame::SyncState {
+                    items: vec![finished_item, unknown_item],
+                }],
+            ),
+        ];
+
+        for (label, response_frames) in cases {
+            let (_temp, ctx) = controller().await;
+            let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+            let mut handle = hub
+                .rehydrate("w1", "run1")
+                .expect("rehydrate tracked execution");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let config = RemoteConfig {
+                alias: "w1".into(),
+                addr: listener
+                    .local_addr()
+                    .expect("listener local addr")
+                    .to_string(),
+                added_at: "now".into(),
+            };
+            let _session = spawn_session(ctx, hub.clone(), config);
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("accept deadline")
+                .expect("accept connection");
+            let mut read = BufReader::new(socket);
+            welcome(&mut read).await;
+            assert!(matches!(
+                read_frame(&mut read).await.expect("read sync"),
+                Some(Frame::Sync { active }) if active == vec!["run1".to_owned()]
+            ));
+            assert!(matches!(
+                read_frame(&mut read).await.expect("read sync ping"),
+                Some(Frame::Ping)
+            ));
+            assert!(matches!(
+                read_frame(&mut read).await.expect("read attach"),
+                Some(Frame::Attach { exec_key, .. }) if exec_key == "run1"
+            ));
+            for frame in &response_frames {
+                write_frame(read.get_mut(), frame)
+                    .await
+                    .expect("write response frame");
+            }
+            write_frame(read.get_mut(), &Frame::Pong)
+                .await
+                .expect("write sync fence pong");
+            // Wait for the session to finish processing the Sync response and
+            // confirm no premature FinishedAck is sent before ack_finished.
+            write_frame(read.get_mut(), &Frame::Ping)
+                .await
+                .expect("write probe ping");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match read_frame(&mut read).await.expect("read probe reply") {
+                        Some(Frame::Pong) => break,
+                        Some(Frame::Ping) => {
+                            write_frame(read.get_mut(), &Frame::Pong)
+                                .await
+                                .expect("reply ping");
+                        }
+                        other => panic!("{label}: unexpected frame before ack_finished: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("probe ping deadline");
+
+            let event = tokio::time::timeout(Duration::from_secs(3), handle.events.next())
+                .await
+                .expect("event deadline")
+                .expect("terminal event");
+            assert!(
+                matches!(
+                    event,
+                    RemoteRunEvent::Finished(RemoteOutcome::Cancelled { ref reason })
+                        if reason == "Worker execution collector lost; outcome unknown"
+                ),
+                "{label}: expected Cancelled without earlier Unknown phase/event, got {event:?}"
+            );
+            assert_eq!(
+                hub.active("w1"),
+                vec!["run1".to_owned()],
+                "{label}: execution must remain tracked until explicit ack_finished"
+            );
+
+            hub.ack_finished("w1", "run1")
+                .await
+                .expect("ack_finished after persistence");
+            assert!(hub.active("w1").is_empty());
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match read_frame(&mut read).await.expect("read finished ack") {
+                        Some(Frame::FinishedAck { exec_key }) if exec_key == "run1" => break,
+                        Some(Frame::Ping) => {
+                            write_frame(read.get_mut(), &Frame::Pong)
+                                .await
+                                .expect("reply ping");
+                        }
+                        other => panic!("{label}: unexpected frame awaiting ack: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("finished ack deadline");
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_response_unknown_alone_and_unrelated_runs_fail_closed_with_cancellation_vs_failure()
+     {
+        let (_temp, ctx) = controller().await;
+        let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+        let mut h_cancel = hub
+            .rehydrate("w1", "run_cancel")
+            .expect("rehydrate cancelled run");
+        let mut h_fail = hub
+            .rehydrate("w1", "run_fail")
+            .expect("rehydrate failed run");
+        let mut h_unknown = hub
+            .rehydrate("w1", "run_unknown")
+            .expect("rehydrate unknown run");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let config = RemoteConfig {
+            alias: "w1".into(),
+            addr: listener
+                .local_addr()
+                .expect("listener local addr")
+                .to_string(),
+            added_at: "now".into(),
+        };
+        let _session = spawn_session(ctx, hub.clone(), config);
+        let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .expect("accept deadline")
+            .expect("accept connection");
+        let mut read = BufReader::new(socket);
+        welcome(&mut read).await;
+        let Some(Frame::Sync { mut active }) = read_frame(&mut read).await.expect("read sync")
+        else {
+            panic!("expected Sync");
+        };
+        active.sort();
+        assert_eq!(active, ["run_cancel", "run_fail", "run_unknown"]);
+        assert!(matches!(
+            read_frame(&mut read).await.expect("read ping"),
+            Some(Frame::Ping)
+        ));
+        for _ in 0..3 {
+            assert!(matches!(
+                read_frame(&mut read).await.expect("read attach"),
+                Some(Frame::Attach { .. })
+            ));
+        }
+
+        write_frame(
+            read.get_mut(),
+            &Frame::SyncState {
+                items: vec![
+                    SyncItem::new("run_cancel", "unknown")
+                        .with_reason("worker storage error: unreadable file"),
+                    SyncItem::new("run_fail", "unknown")
+                        .with_reason("worker storage error: unreadable file"),
+                    SyncItem {
+                        worker_task_id: Some("tsk_u".into()),
+                        ..SyncItem::new("run_unknown", "unknown")
+                            .with_reason("worker storage error: unreadable file")
+                    },
+                ],
+            },
+        )
+        .await
+        .expect("write sync state");
+        write_frame(
+            read.get_mut(),
+            &Frame::Finished {
+                exec_key: "run_cancel".into(),
+                outcome: RemoteOutcome::Cancelled {
+                    reason: "worker cancelled".into(),
+                },
+            },
+        )
+        .await
+        .expect("write cancelled finished");
+        write_frame(
+            read.get_mut(),
+            &Frame::Finished {
+                exec_key: "run_fail".into(),
+                outcome: RemoteOutcome::Failed {
+                    error: "worker failed".into(),
+                    error_kind: None,
+                },
+            },
+        )
+        .await
+        .expect("write failed finished");
+        // Untracked run still gets its FinishedAck without affecting tracked runs.
+        write_frame(
+            read.get_mut(),
+            &Frame::Finished {
+                exec_key: "run_already_done".into(),
+                outcome: RemoteOutcome::Cancelled {
+                    reason: "stale".into(),
+                },
+            },
+        )
+        .await
+        .expect("write untracked finished");
+        write_frame(read.get_mut(), &Frame::Pong)
+            .await
+            .expect("write fence pong");
+        write_frame(read.get_mut(), &Frame::Ping)
+            .await
+            .expect("write probe ping");
+
+        let mut acked = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match read_frame(&mut read).await.expect("read probe reply") {
+                    Some(Frame::FinishedAck { exec_key }) => acked.push(exec_key),
+                    Some(Frame::Pong) => break,
+                    Some(Frame::Ping) => {
+                        write_frame(read.get_mut(), &Frame::Pong)
+                            .await
+                            .expect("reply ping");
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("probe deadline");
+        assert_eq!(
+            acked,
+            vec!["run_already_done".to_owned()],
+            "only untracked outcomes may be acknowledged automatically"
+        );
+
+        let cancel_ev = tokio::time::timeout(Duration::from_secs(3), h_cancel.events.next())
+            .await
+            .expect("cancel event deadline")
+            .expect("cancel event");
+        assert!(matches!(
+            cancel_ev,
+            RemoteRunEvent::Finished(RemoteOutcome::Cancelled { ref reason })
+                if reason == "worker cancelled"
+        ));
+
+        let fail_ev = tokio::time::timeout(Duration::from_secs(3), h_fail.events.next())
+            .await
+            .expect("fail event deadline")
+            .expect("fail event");
+        assert!(matches!(
+            fail_ev,
+            RemoteRunEvent::Finished(RemoteOutcome::Failed { ref error, .. })
+                if error == "worker failed"
+        ));
+
+        // Genuine uncertainty fails closed with phase reason followed by Unknown.
+        let unknown_phase = phase(
+            tokio::time::timeout(Duration::from_secs(3), h_unknown.events.next())
+                .await
+                .expect("unknown phase deadline"),
+        );
+        assert_eq!(unknown_phase.phase, RemotePhase::Unknown);
+        assert_eq!(unknown_phase.worker_task_id.as_deref(), Some("tsk_u"));
+        assert_eq!(
+            unknown_phase.reason.as_deref(),
+            Some("worker storage error: unreadable file")
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(3), h_unknown.events.next())
+                .await
+                .expect("unknown terminal deadline"),
+            Some(RemoteRunEvent::Unknown)
+        ));
+
+        let mut remaining = hub.active("w1");
+        remaining.sort();
+        assert_eq!(remaining, ["run_cancel", "run_fail"]);
+    }
+
+    #[tokio::test]
+    async fn post_fence_single_sync_state_prefers_final_outcome_over_unknown_in_both_orders() {
+        for reverse in [false, true] {
+            let (_temp, ctx) = controller().await;
+            let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+            let mut h_final = hub.rehydrate("w1", "run1").expect("rehydrate run1");
+            let mut h_unknown = hub.rehydrate("w1", "run2").expect("rehydrate run2");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let config = RemoteConfig {
+                alias: "w1".into(),
+                addr: listener
+                    .local_addr()
+                    .expect("listener local addr")
+                    .to_string(),
+                added_at: "now".into(),
+            };
+            let _session = spawn_session(ctx, hub.clone(), config);
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .expect("accept deadline")
+                .expect("accept connection");
+            let mut read = BufReader::new(socket);
+            welcome(&mut read).await;
+            assert!(matches!(
+                read_frame(&mut read).await.expect("read sync"),
+                Some(Frame::Sync { .. })
+            ));
+            assert!(matches!(
+                read_frame(&mut read).await.expect("read ping"),
+                Some(Frame::Ping)
+            ));
+            for _ in 0..2 {
+                assert!(matches!(
+                    read_frame(&mut read).await.expect("read attach"),
+                    Some(Frame::Attach { .. })
+                ));
+            }
+            // Clear the initial Sync fence first.
+            write_frame(read.get_mut(), &Frame::SyncState { items: vec![] })
+                .await
+                .expect("write empty sync state");
+            write_frame(read.get_mut(), &Frame::Pong)
+                .await
+                .expect("write fence pong");
+
+            let unknown_run1 =
+                SyncItem::new("run1", "unknown").with_reason("worker storage error: read failed");
+            let finished_run1 = SyncItem {
+                outcome: Some(RemoteOutcome::Cancelled {
+                    reason: "cancelled post-fence".into(),
+                }),
+                ..SyncItem::new("run1", "finished")
+            };
+            let unknown_run2 =
+                SyncItem::new("run2", "unknown").with_reason("worker storage error: read failed");
+            let items = if reverse {
+                vec![finished_run1, unknown_run1, unknown_run2]
+            } else {
+                vec![unknown_run1, finished_run1, unknown_run2]
+            };
+            write_frame(read.get_mut(), &Frame::SyncState { items })
+                .await
+                .expect("write post-fence sync state");
+            write_frame(read.get_mut(), &Frame::Ping)
+                .await
+                .expect("write probe ping");
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match read_frame(&mut read).await.expect("read probe reply") {
+                        Some(Frame::Pong) => break,
+                        Some(Frame::Ping) => {
+                            write_frame(read.get_mut(), &Frame::Pong)
+                                .await
+                                .expect("reply ping");
+                        }
+                        other => panic!("unexpected frame: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("probe deadline");
+
+            let ev1 = tokio::time::timeout(Duration::from_secs(3), h_final.events.next())
+                .await
+                .expect("run1 event deadline")
+                .expect("run1 event");
+            assert!(matches!(
+                ev1,
+                RemoteRunEvent::Finished(RemoteOutcome::Cancelled { ref reason })
+                    if reason == "cancelled post-fence"
+            ));
+            let p2 = phase(
+                tokio::time::timeout(Duration::from_secs(3), h_unknown.events.next())
+                    .await
+                    .expect("run2 phase deadline"),
+            );
+            assert_eq!(p2.phase, RemotePhase::Unknown);
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), h_unknown.events.next())
+                    .await
+                    .expect("run2 terminal deadline"),
+                Some(RemoteRunEvent::Unknown)
+            ));
+            assert_eq!(hub.active("w1"), vec!["run1".to_owned()]);
+        }
     }
 }
