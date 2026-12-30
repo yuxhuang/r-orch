@@ -1640,6 +1640,11 @@ impl TuiBackend for DaemonBackend {
     /// preserves keys r-orch does not model. The daemon's scheduler reads the
     /// new cap on its next dispatch.
     fn save_max_concurrent(&mut self, value: u32) -> BackendResult<()> {
+        // Zero is refused here, before anything is sent, so the stored cap
+        // stays. It never means "unlimited".
+        if value == 0 {
+            return Err("runtime limits and concurrency must be positive".into());
+        }
         self.request(args::ConfigSetArgs {
             key: id_of("scheduling.max_concurrent_agents")?,
             value: bounded(value.to_string(), "value")?,
@@ -3749,5 +3754,109 @@ mod tests {
             transport.copy_text_via("later", CopyTarget::Terminal),
             Ok(CopyTicket(1))
         );
+    }
+
+    #[test]
+    fn a_zero_run_cap_is_refused_before_anything_is_sent() {
+        use orch_client::testing::{FakeServer, fake_transport};
+        use orch_client::{Client, Project};
+        use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+        use orch_proto::frame::{ErrFrame, OkFrame};
+        use orch_proto::handshake::{Caller, CallerKind, SessionMode};
+        use orch_proto::ops::Request;
+        use serde_json::json;
+        use std::os::unix::fs::DirBuilderExt;
+
+        /// Answers what a launch needs, refuses the rest and records every
+        /// `config.set` value.
+        async fn serve(mut peer: FakeServer, saved: Arc<Mutex<Vec<String>>>) {
+            let instance = Id::new("inst-a").expect("an id");
+            if peer.accept(instance).await.is_err() {
+                return;
+            }
+            while let Ok(Some(frame)) = peer.recv().await {
+                let ok = match &frame.req {
+                    Request::Subscribe(_) => {
+                        json!({"subscription": 1, "instance": "inst-a", "seq": 0})
+                    }
+                    Request::UiBootstrap(_) => json!({
+                        "project_name": "invented", "version": "0", "default_adapter": "claude",
+                        "palette": "amber", "activity_filter": "all",
+                        "notifications": {"toast": true, "bell": false},
+                        "max_concurrent": 2, "dispatch_on": false,
+                        "prompt_mode": "normal", "startup_warnings": [],
+                    }),
+                    request => {
+                        if let Request::ConfigSet(args) = request {
+                            saved
+                                .lock()
+                                .expect("the record")
+                                .push(args.value.as_str().to_owned());
+                        }
+                        let err = ErrorBody::new(
+                            ErrorCode::General,
+                            "not scripted",
+                            Execution::NotExecuted,
+                        );
+                        let _ = peer.send(&ErrFrame { id: frame.id, err }).await;
+                        continue;
+                    }
+                };
+                let ok = serde_json::value::to_raw_value(&ok).expect("a reply");
+                let reply = OkFrame {
+                    id: frame.id,
+                    ok,
+                    commit_seq: 1,
+                };
+                let _ = peer.send(&reply).await;
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("an invented project");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir.path().join(".orchestry"))
+            .expect("its marker");
+        let root = dir.path().to_path_buf();
+        let saved = Arc::new(Mutex::new(Vec::new()));
+        let (record, project_root) = (Arc::clone(&saved), root.clone());
+        let connector = Connector::new(root.clone(), false, move || {
+            let (record, root) = (Arc::clone(&record), project_root.clone());
+            Box::pin(async move {
+                let (stream, peer) = fake_transport();
+                tokio::spawn(serve(peer, record));
+                let caller = Caller {
+                    kind: CallerKind::Tui,
+                    agent_id: None,
+                    pid: None,
+                };
+                let project = Project::discover(&root, None)?;
+                Client::from_stream(project, stream, caller, SessionMode::Normal).await
+            })
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let mut backend = runtime
+            .block_on(DaemonBackend::launch(
+                connector,
+                "test",
+                root,
+                Arc::new(AtomicBool::new(false)),
+            ))
+            .expect("launch");
+
+        assert_eq!(
+            backend.save_max_concurrent(0),
+            Err("runtime limits and concurrency must be positive".to_owned())
+        );
+        assert!(saved.lock().expect("the record").is_empty());
+
+        // A positive cap still goes to the daemon.
+        assert!(backend.save_max_concurrent(3).is_err());
+        assert_eq!(*saved.lock().expect("the record"), ["3"]);
+        drop(backend);
     }
 }
