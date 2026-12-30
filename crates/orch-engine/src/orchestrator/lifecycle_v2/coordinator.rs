@@ -30,6 +30,7 @@ use crate::peer_facade::inbound::controller_of;
 use crate::run_cap;
 use crate::run_events::RunEventSequence;
 mod disposal;
+mod effort;
 mod expiry;
 pub(super) mod preparing;
 mod recovery;
@@ -2632,6 +2633,13 @@ async fn execute(
                     prompt.config,
                     launch_cancel,
                 );
+                effort::report(
+                    &deps.events,
+                    &prepared.lease.run,
+                    &agent.id,
+                    &agent.adapter,
+                    &params.config,
+                )?;
                 let factory = &deps.factory;
                 #[cfg(test)]
                 let target = control.seams.ordinary_factory.lock().unwrap().take();
