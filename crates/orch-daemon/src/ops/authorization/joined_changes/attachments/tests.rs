@@ -3,6 +3,7 @@ use orch_core::store::{Lane, Principal, WriteWork};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::ids::NanoIdGenerator;
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_proto::handshake::CallerKind;
 use orch_proto::path::WirePath;
 use orch_proto::v3::request::RequestFrame3;
 use serde_json::json;

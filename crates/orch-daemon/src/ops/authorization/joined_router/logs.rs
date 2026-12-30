@@ -1,30 +1,31 @@
 use std::future::pending;
 
-use orch_core::store::Principal;
-use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::handshake::CallerKind;
+use orch_proto::error::ErrorBody;
 use orch_proto::v3::response::OkFrame3;
 
+use super::super::Subject;
 use super::super::joined_reads::logs::{admit, run_stream};
-use super::super::session::{Authenticated, Served};
-use super::{Call, Host, OpContext, ReadReply, Runtime};
+use super::super::session::{Authenticated, Served, enter};
+use super::{Call, Host, ReadReply, Runtime};
 use crate::ops::encode;
 use crate::session::until_set;
 
-/// Fixed refusal for non-local-owner callers on the dormant P5 `logs.follow`
-/// route while live task lease and session authority remain held for P6.
-pub(super) const OWNER_ONLY_REFUSAL: &str =
-    "logs.follow is restricted to the local owner session until live authority is wired";
-
-fn is_local_owner_session(
-    authenticated: &Authenticated,
+fn check_joined_stream(
+    call: &Call<'_>,
     served: &Served<'_>,
-    connection: &OpContext,
-) -> bool {
-    matches!(authenticated.caller.principal, Principal::Owner { .. })
-        && authenticated.lease.is_none()
-        && served.lease.is_none()
-        && connection.session.caller.kind == CallerKind::Cli
+    authenticated: Option<&Authenticated>,
+) -> Result<(), ErrorBody> {
+    enter(
+        served,
+        call.context(),
+        authenticated,
+        Subject::JoinedLogsFollow {
+            request: &call.request.req,
+            bound_lease: call.authenticated.lease.is_some(),
+            served_lease: served.lease.is_some(),
+        },
+        |_| (),
+    )
 }
 
 pub(super) async fn run(
@@ -32,13 +33,8 @@ pub(super) async fn run(
     runtime: &impl Runtime,
     host: &impl Host,
 ) -> Result<ReadReply, ErrorBody> {
-    if !is_local_owner_session(call.authenticated, &call.served, call.context()) {
-        return Err(ErrorBody::new(
-            ErrorCode::NotPermitted,
-            OWNER_ONLY_REFUSAL,
-            Execution::NotExecuted,
-        ));
-    }
+    // Call::run has already checked cancellation, before stream admission.
+    check_joined_stream(call, &call.served, Some(call.authenticated))?;
     let admitted = admit(
         &call.served,
         call.context(),
@@ -57,10 +53,16 @@ pub(super) async fn run(
         |caller, work| runtime.read(caller, work),
         || {
             let live = host.log_authority(call.authenticated, &call.served);
-            let local_owner = live.authenticated
-                && live.lease.is_none()
-                && is_local_owner_session(call.authenticated, &call.served, call.context());
-            (None, local_owner.then_some(call.authenticated), live.now_ms)
+            let served = Served {
+                project: call.served.project,
+                lease: live.lease.as_ref(),
+                now_ms: live.now_ms,
+            };
+            let record = live.authenticated.then_some(call.authenticated);
+            // The stream treats a failed recheck as absent authority and
+            // returns its usual NotExecuted refusal.
+            let record = record.filter(|_| check_joined_stream(call, &served, record).is_ok());
+            (live.lease, record, live.now_ms)
         },
         stopping,
     )
