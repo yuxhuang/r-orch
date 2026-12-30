@@ -33,6 +33,8 @@ use crate::ops::authored::{agent_authored, agent_candidate, definition_document,
 use crate::ops::invalid;
 use crate::ops::protocol3::{Executed, store_error_with_execution};
 
+const REMOTE_AGENT: &str = "id: remote agents cannot be mutated";
+
 /// A refusal authored by this leaf can be returned verbatim once W0 confirms
 /// rollback. Storage failures stay classified by W0 and expose no raw detail.
 enum ChangeError {
@@ -95,22 +97,25 @@ where
         Request::AgentCreate(args) => Change::Create(args),
         Request::AgentUpdateFields(args) => Change::Update(args),
         Request::AgentDefinitionApply(args) => {
-            // Parse only inline bytes. Keep any parse refusal for the unit so
-            // that W0's key check, including the transfer rule, still wins.
+            // Keep an inline parse refusal for the unit so
+            // that W0's key check, including the transfer rule, still wins. An
+            // upload takes no key, so it is checked and read before the writer.
             let input = &args.definition.input;
-            let document = match (&input.document, &input.input_transfer) {
-                (Some(text), None) => parse_document(input.format, text.as_str().as_bytes())
+            let document = match (&input.document, &input.input_transfer, staging) {
+                (Some(text), None, _) => parse_document(input.format, text.as_str().as_bytes())
                     .await
-                    .map_err(|mut error| {
-                        error.execution = Execution::NotExecuted;
-                        error
-                    }),
-                (None, Some(token)) if staging.is_some() => {
+                    .map_err(super::documents::not_executed),
+                (_, Some(_), Some(staging)) => {
                     crate::ops::protocol3::change_key(&admitted.caller, request)?;
-                    let bytes = staging
-                        .expect("staging supplied")
-                        .take_document(connection.session_id, token)?;
-                    parse_document(input.format, &bytes).await
+                    // 1.0 refuses a peer address before it reads the upload.
+                    if args.id.contains('@') {
+                        return Err(invalid(REMOTE_AGENT));
+                    }
+                    let session = connection.session_id;
+                    Ok(
+                        super::documents::read(staging, session, &admitted.cancelled, input)
+                            .await?,
+                    )
                 }
                 _ => Err(invalid("supply an inline definition document")),
             };
@@ -565,7 +570,7 @@ fn require_shell_command(adapter: &str, command: Option<&str>) -> ChangeResult<(
 
 fn reject_remote_id(id: &str) -> ChangeResult<()> {
     if id.contains('@') {
-        return Err(invalid("id: remote agents cannot be mutated").into());
+        return Err(invalid(REMOTE_AGENT).into());
     }
     Ok(())
 }
