@@ -51,6 +51,9 @@ struct Owner {
     outbox_refused: Semaphore,
     ack_refusal: AtomicBool,
     ack_refused: Semaphore,
+    ack_hold: AtomicBool,
+    ack_held: Semaphore,
+    ack_release: Semaphore,
     ack_unknown: AtomicBool,
     ack_refusal_delay: AtomicUsize,
     durable_mail: Option<Arc<dyn PeerFacade>>,
@@ -125,6 +128,10 @@ impl PeerFacade for Owner {
         Ok(if id == "uncertain" { None } else { Some(None) })
     }
     async fn acknowledge_message(&self, alias: &str, id: &str, reason: Option<&str>) -> Result<()> {
+        if self.ack_hold.load(Ordering::SeqCst) {
+            self.ack_held.add_permits(1);
+            self.ack_release.acquire().await.unwrap().forget();
+        }
         if self.ack_unknown.load(Ordering::SeqCst) {
             return Err(Error::other("overloaded"));
         }
@@ -326,6 +333,9 @@ impl Fixture {
             outbox_refused: Semaphore::new(0),
             ack_refusal: AtomicBool::new(false),
             ack_refused: Semaphore::new(0),
+            ack_hold: AtomicBool::new(false),
+            ack_held: Semaphore::new(0),
+            ack_release: Semaphore::new(0),
             ack_unknown: AtomicBool::new(false),
             ack_refusal_delay: AtomicUsize::new(0),
             durable_mail: None,
@@ -1415,6 +1425,186 @@ async fn issue_838_shutdown_ends_both_transports_with_a_refused_ack_pending() {
         assert!(recv(&mut peer).await.is_none());
         assert!(f.owner.acks.lock().unwrap().is_empty());
     }
+}
+
+/// Takes the data directory lock, waiting for a stopped owner's last holder.
+async fn data_lock(project: &std::path::Path) -> Arc<orch_infra::data_dir::DataDir> {
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "synthetic".into(),
+    };
+    tokio::time::timeout(HANG_LIMIT, async {
+        loop {
+            if let Ok(data) = DataDir::acquire(&project.join("data"), &holder) {
+                return Arc::new(data);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("data directory lock released")
+}
+
+async fn mail_owner(
+    project: &std::path::Path,
+    data: Arc<orch_infra::data_dir::DataDir>,
+    caller: orch_core::store::Caller,
+) -> orch_engine::NativeRuntime {
+    use orch_engine::{EngineSeams, NativeRuntime};
+    use orch_infra::process::EnvSnapshot;
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::create_dir_all(project.join(".orchestry")).unwrap();
+    let image = project.join("held-image");
+    std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    NativeRuntime::build(
+        project.into(),
+        data,
+        caller,
+        image,
+        EnvSnapshot {
+            base: vec![],
+            forced: vec![],
+        },
+        EngineSeams {
+            clock: Arc::new(orch_core::test_support::FixedClock::new()),
+            global_config_path: Some(project.join("global.yml")),
+            claude_prompt_directory: Some(project.join("claude-prompts")),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Status and revision of each mail row, read after its owner has stopped.
+async fn stored_mail(
+    data: Arc<orch_infra::data_dir::DataDir>,
+    caller: orch_core::store::Caller,
+    ids: [&str; 2],
+) -> Vec<(orch_domain::MessageStatus, u64)> {
+    use orch_core::store::{Entity, EntityKind, Storage};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+
+    let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    let view = storage.read(caller).await.unwrap();
+    let mut rows = Vec::new();
+    for id in ids {
+        let row = view.get(EntityKind::Message, id).await.unwrap().unwrap();
+        let Entity::Message(message) = row.entity else {
+            panic!("expected message")
+        };
+        rows.push((message.status, row.revision.get()));
+    }
+    drop(view);
+    storage.close().await.unwrap();
+    rows
+}
+
+/// A stop must wait for an acknowledgement the transport has already taken.
+/// After a restart only the unacknowledged mail goes out again.
+async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
+    use orch_core::store::{Caller, Principal};
+    use orch_domain::MessageStatus::{Delivered, Pending};
+
+    let project = tempfile::tempdir().unwrap();
+    let data = data_lock(project.path()).await;
+    let caller = Caller {
+        project: "native-owner".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let ids = ["msg_acked", "msg_unacked"];
+
+    let owner = mail_owner(project.path(), data.clone(), caller.clone()).await;
+    let mail = owner.owner();
+    for id in ids {
+        mail.enqueue_message(&refusal_message(id)).await.unwrap();
+    }
+    let mut f = Fixture::new().await;
+    Arc::get_mut(&mut f.owner).unwrap().durable_mail = Some(mail.clone());
+    let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+    for id in ids {
+        expect_mail(&mut peer, id).await;
+    }
+    f.owner.ack_hold.store(true, Ordering::SeqCst);
+    send_ack(&mut peer, ids[0], None).await;
+    tokio::time::timeout(HANG_LIMIT, f.owner.ack_held.acquire())
+        .await
+        .unwrap()
+        .unwrap()
+        .forget();
+    let mut shutdown = tokio::spawn(runtime.shutdown());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut shutdown)
+            .await
+            .is_err(),
+        "stop returned while a taken acknowledgement was still unwritten"
+    );
+    f.owner.ack_release.add_permits(1);
+    tokio::time::timeout(HANG_LIMIT, shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(owner.shutdown().await.failed, 0);
+    drop((f, mail, owner, peer));
+    assert_eq!(
+        stored_mail(data, caller.clone(), ids).await,
+        [(Delivered, 2), (Pending, 1)]
+    );
+
+    let data = data_lock(project.path()).await;
+    let owner = mail_owner(project.path(), data.clone(), caller.clone()).await;
+    let mail = owner.owner();
+    let mut f = Fixture::new().await;
+    Arc::get_mut(&mut f.owner).unwrap().durable_mail = Some(mail.clone());
+    let (runtime, mut peer) = refusal_peer(&f, outbound).await;
+    // Mail goes out oldest first, so a resent `msg_acked` would come before
+    // each copy of `msg_unacked`. Two copies cover one whole later batch.
+    for _ in 0..2 {
+        loop {
+            match recv(&mut peer).await {
+                Some(Frame::Ping) => send(&mut peer, Frame::Pong).await,
+                Some(Frame::Msg { id, body, .. }) => {
+                    assert_eq!((id.as_str(), body.as_str()), (ids[1], "body"));
+                    break;
+                }
+                frame => panic!("expected redelivered mail, got {frame:?}"),
+            }
+        }
+    }
+    send_ack(&mut peer, ids[1], None).await;
+    tokio::time::timeout(HANG_LIMIT, async {
+        while f.owner.acks.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("redelivered mail acknowledged");
+    runtime.shutdown().await;
+    assert_eq!(owner.shutdown().await.failed, 0);
+    drop((f, mail, owner));
+    assert_eq!(
+        stored_mail(data, caller, ids).await,
+        [(Delivered, 2), (Delivered, 2)]
+    );
+}
+
+#[tokio::test]
+async fn outbound_stop_stores_a_taken_ack_before_it_returns() {
+    taken_ack_is_stored_before_stop_returns(true).await;
+}
+
+#[tokio::test]
+async fn inbound_stop_stores_a_taken_ack_before_it_returns() {
+    taken_ack_is_stored_before_stop_returns(false).await;
 }
 
 #[tokio::test]
