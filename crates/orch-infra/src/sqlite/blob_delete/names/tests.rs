@@ -1041,27 +1041,43 @@ async fn a_whole_round_reaches_an_orphan_behind_a_full_window() {
     use crate::blob::DiskBlobStore;
     use crate::sqlite::{BlobRetirement, DeletionExclusion, SqliteStorage, StorageOptions};
     use orch_core::store::{Caller, Principal};
+    use std::io::Write;
 
     let (_root, data) = fixture();
     let mut db = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
         .expect("open the invented store");
     let disk = DiskBlobStore::open(data.root()).expect("open invented objects");
+    let shard = data
+        .root()
+        .open_dir("blobs")
+        .and_then(|blobs| blobs.open_dir("sha256"))
+        .and_then(|objects| objects.ensure_dir("42"))
+        .expect("open the shared fixture shard");
     let tx = db
         .transaction()
         .expect("seed invented objects in one transaction");
     let mut named = Vec::new();
     let mut next = 0_u64;
-    let mut shared_prefix_bytes = || loop {
+    let mut shared_prefix_object = || loop {
         let bytes = next.to_be_bytes();
         next += 1;
-        if BlobHash::of(&bytes).as_bytes()[0] == 0x42 {
-            break bytes;
+        let hash = BlobHash::of(&bytes);
+        if hash.as_bytes()[0] == 0x42 {
+            break (hash, bytes);
         }
     };
     for index in 0..WINDOW {
-        let bytes = shared_prefix_bytes();
-        let hash = disk.put(&bytes).expect("publish an invented object");
+        let (hash, bytes) = shared_prefix_object();
         assert_eq!(hash.as_bytes()[0], 0x42);
+        let hex = hash.to_string();
+        // These objects are already present when the sweep starts. Seed their
+        // bytes directly to avoid syncing every publication during setup.
+        shard
+            .ensure_dir(&hex[2..4])
+            .and_then(|directory| directory.create_file(&hex))
+            .expect("create a named fixture object")
+            .write_all(&bytes)
+            .expect("seed the named object's bytes");
         assert_eq!(register(&tx, "p", &bytes), index as i64 + 1);
         tx.execute(
             "INSERT INTO task_attachments VALUES ('p','task',?1,?2)",
@@ -1070,7 +1086,7 @@ async fn a_whole_round_reaches_an_orphan_behind_a_full_window() {
         .expect("name the invented object");
         named.push((hash, bytes));
     }
-    let bytes = shared_prefix_bytes();
+    let (_, bytes) = shared_prefix_object();
     let orphan = disk.put(&bytes).expect("publish the invented orphan");
     assert_eq!(register(&tx, "p", &bytes), WINDOW as i64 + 1);
     tx.commit().expect("settle the invented rows");
