@@ -130,7 +130,11 @@ impl PeerFacade for Owner {
     async fn acknowledge_message(&self, alias: &str, id: &str, reason: Option<&str>) -> Result<()> {
         if self.ack_hold.load(Ordering::SeqCst) {
             self.ack_held.add_permits(1);
-            self.ack_release.acquire().await.unwrap().forget();
+            self.ack_release
+                .acquire()
+                .await
+                .expect("ack release semaphore stays open")
+                .forget();
         }
         if self.ack_unknown.load(Ordering::SeqCst) {
             return Err(Error::other("overloaded"));
@@ -1459,10 +1463,12 @@ async fn mail_owner(
     use orch_infra::process::EnvSnapshot;
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::create_dir_all(project.join(".orchestry")).unwrap();
+    std::fs::create_dir_all(project.join(".orchestry")).expect("create state directory");
     let image = project.join("held-image");
-    std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
-    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::copy(std::env::current_exe().expect("locate test binary"), &image)
+        .expect("copy held image");
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+        .expect("make held image executable");
     NativeRuntime::build(
         project.into(),
         data,
@@ -1480,7 +1486,7 @@ async fn mail_owner(
         },
     )
     .await
-    .unwrap()
+    .expect("build mail owner")
 }
 
 /// Status and revision of each mail row, read after its owner has stopped.
@@ -1492,18 +1498,23 @@ async fn stored_mail(
     use orch_core::store::{Entity, EntityKind, Storage};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 
-    let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
-    let view = storage.read(caller).await.unwrap();
+    let storage =
+        SqliteStorage::open(data, StorageOptions::default()).expect("open stopped owner's storage");
+    let view = storage.read(caller).await.expect("open mail snapshot");
     let mut rows = Vec::new();
     for id in ids {
-        let row = view.get(EntityKind::Message, id).await.unwrap().unwrap();
+        let row = view
+            .get(EntityKind::Message, id)
+            .await
+            .expect("read mail row")
+            .expect("mail row is stored");
         let Entity::Message(message) = row.entity else {
             panic!("expected message")
         };
         rows.push((message.status, row.revision.get()));
     }
     drop(view);
-    storage.close().await.unwrap();
+    storage.close().await.expect("close mail storage");
     rows
 }
 
@@ -1513,7 +1524,7 @@ async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
     use orch_core::store::{Caller, Principal};
     use orch_domain::MessageStatus::{Delivered, Pending};
 
-    let project = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().expect("create temporary project");
     let data = data_lock(project.path()).await;
     let caller = Caller {
         project: "native-owner".into(),
@@ -1526,10 +1537,14 @@ async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
     let owner = mail_owner(project.path(), data.clone(), caller.clone()).await;
     let mail = owner.owner();
     for id in ids {
-        mail.enqueue_message(&refusal_message(id)).await.unwrap();
+        mail.enqueue_message(&refusal_message(id))
+            .await
+            .expect("queue mail");
     }
     let mut f = Fixture::new().await;
-    Arc::get_mut(&mut f.owner).unwrap().durable_mail = Some(mail.clone());
+    Arc::get_mut(&mut f.owner)
+        .expect("fixture owner is not yet shared")
+        .durable_mail = Some(mail.clone());
     let (runtime, mut peer) = refusal_peer(&f, outbound).await;
     for id in ids {
         expect_mail(&mut peer, id).await;
@@ -1538,12 +1553,19 @@ async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
     send_ack(&mut peer, ids[0], None).await;
     tokio::time::timeout(HANG_LIMIT, f.owner.ack_held.acquire())
         .await
-        .unwrap()
-        .unwrap()
+        .expect("transport takes the acknowledgement")
+        .expect("ack held semaphore stays open")
         .forget();
-    let mut shutdown = tokio::spawn(runtime.shutdown());
+    // Poll the stop once before timing it. `NativePeerRuntime::shutdown`
+    // signals every task to stop before its first await, so from here the
+    // stop is in force while the acknowledgement is still held. The bounded
+    // wait is evidence by elapsed time only: it shows the stop did not finish
+    // within it, not that every task was scheduled.
+    let mut shutdown = std::pin::pin!(runtime.shutdown());
+    let first = std::future::poll_fn(|cx| std::task::Poll::Ready(shutdown.as_mut().poll(cx))).await;
+    assert!(first.is_pending(), "stop finished on its first poll");
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut shutdown)
+        tokio::time::timeout(Duration::from_millis(200), shutdown.as_mut())
             .await
             .is_err(),
         "stop returned while a taken acknowledgement was still unwritten"
@@ -1551,8 +1573,7 @@ async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
     f.owner.ack_release.add_permits(1);
     tokio::time::timeout(HANG_LIMIT, shutdown)
         .await
-        .unwrap()
-        .unwrap();
+        .expect("stop finishes once the acknowledgement is released");
     assert_eq!(owner.shutdown().await.failed, 0);
     drop((f, mail, owner, peer));
     assert_eq!(
@@ -1564,7 +1585,9 @@ async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
     let owner = mail_owner(project.path(), data.clone(), caller.clone()).await;
     let mail = owner.owner();
     let mut f = Fixture::new().await;
-    Arc::get_mut(&mut f.owner).unwrap().durable_mail = Some(mail.clone());
+    Arc::get_mut(&mut f.owner)
+        .expect("fixture owner is not yet shared")
+        .durable_mail = Some(mail.clone());
     let (runtime, mut peer) = refusal_peer(&f, outbound).await;
     // Mail goes out oldest first, so a resent `msg_acked` would come before
     // each copy of `msg_unacked`. Two copies cover one whole later batch.
@@ -1582,7 +1605,7 @@ async fn taken_ack_is_stored_before_stop_returns(outbound: bool) {
     }
     send_ack(&mut peer, ids[1], None).await;
     tokio::time::timeout(HANG_LIMIT, async {
-        while f.owner.acks.lock().unwrap().is_empty() {
+        while f.owner.acks.lock().expect("ack log lock").is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
