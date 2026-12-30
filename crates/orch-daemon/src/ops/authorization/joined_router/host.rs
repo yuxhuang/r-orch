@@ -29,9 +29,10 @@ use orch_proto::ops::results::{
 };
 
 use super::super::joined_changes::staging::StagingChanges;
+use super::super::session::{Authenticated, Served};
 use super::requests;
 use super::runtime::HandleRuntime;
-use super::{DiskSample, Host, Runtime, unavailable};
+use super::{DiskSample, Host, LogAuthority, Runtime, unavailable};
 use crate::hub::Hub;
 use crate::ops::Observations;
 use crate::ops::state_projection::DaemonProcess;
@@ -76,15 +77,17 @@ pub(crate) struct HostFacts {
 /// The production [`Host`].
 pub(super) struct JoinedHost {
     facts: HostFacts,
+    clock: Arc<dyn Clock>,
     staging: Arc<StagingChanges>,
     sessions: AtomicU32,
     busy_rejections: AtomicU64,
 }
 
 impl JoinedHost {
-    pub(super) fn new(facts: HostFacts) -> Self {
+    pub(super) fn new(facts: HostFacts, clock: Arc<dyn Clock>) -> Self {
         Self {
             facts,
+            clock,
             staging: Arc::default(),
             sessions: AtomicU32::new(0),
             busy_rejections: AtomicU64::new(0),
@@ -185,6 +188,20 @@ impl Host for JoinedHost {
 
     async fn stop(&self) -> Result<StopOutcome, ErrorBody> {
         stop::run(self).await
+    }
+
+    fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority {
+        // Dormant P5 binds only the kernel-UID local owner with no lease.
+        // Never copy an admission-time served lease; live task lease and
+        // session authority remain held for P6 host handoff.
+        let local_owner = matches!(authenticated.caller.principal, Principal::Owner { .. })
+            && authenticated.lease.is_none()
+            && served.lease.is_none();
+        LogAuthority {
+            lease: None,
+            authenticated: local_owner,
+            now_ms: self.clock.now_ms(),
+        }
     }
 }
 

@@ -22,10 +22,10 @@ use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundR
 use super::switch_writer::SwitchWriter;
 use super::{
     ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DatabaseRecords,
-    DeletionExclusion, EventPrunePass, NativeReadError, OwnedSemaphorePermit, Page, PageRequest,
-    PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner, SnapshotWork,
-    SqliteStorage, Staging, TaskCancelled, VerifiedStatus, VerifyOptions, WriteAttempt, WriteWork,
-    write,
+    DeletionExclusion, EventPrunePass, NativeEvents, NativeReadError, OwnedSemaphorePermit, Page,
+    PageRequest, PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner,
+    SnapshotWork, SqliteStorage, Staging, TaskCancelled, VerifiedStatus, VerifyOptions,
+    WriteAttempt, WriteWork, write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -163,6 +163,11 @@ impl JoinedRequestHandle {
         )
     }
 
+    /// Subscribe to live events from now without keeping the runtime alive.
+    pub fn follow_events(&self, caller: &Caller) -> Result<NativeEvents, NativeReadError> {
+        self.owner.lend(|runtime| runtime.follow_events(caller))?
+    }
+
     pub fn read_attachment(
         &self,
         caller: Caller,
@@ -183,6 +188,19 @@ impl JoinedRequestHandle {
         caller: Caller,
     ) -> impl Future<Output = Result<Option<bool>, NativeReadError>> + Send + 'static {
         detached(self.owner.lend(|runtime| runtime.saved_dispatch(&caller)))
+    }
+
+    /// Check the served project's association before the registry takes its
+    /// file lock. If the owner has stopped or gone away, refuse the read.
+    pub fn peer_alias_in_use(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send + 'static {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.peer_alias_in_use(caller, alias)),
+        )
     }
 
     /// Admit an owner switch request while the gate lends the runtime. The

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::frame::{RequestId, limits};
+use orch_proto::frame::{Part, PartFrame, RequestId, limits};
 use orch_proto::handshake::Session;
 use orch_proto::ndjson::{CodecError, FrameReader};
 use orch_proto::ops::results::SubscribeAck;
@@ -58,6 +58,12 @@ pub(crate) trait Requests {
     /// request's cancellation flag is registered, before this returns.
     fn accept(&mut self, frame: RequestFrame3) -> Work;
 
+    /// Called in frame order for a streaming request whose parts travel over
+    /// the connection before its terminal reply.
+    fn accept_with_parts(&mut self, frame: RequestFrame3, _parts: mpsc::Sender<Part>) -> Work {
+        self.accept(frame)
+    }
+
     /// A front without the database capabilities refuses before admission.
     fn accept_db(&mut self, _frame: DbFrame) -> Work {
         Box::pin(std::future::ready(Answer::Read(Err(ErrorBody::new(
@@ -101,6 +107,16 @@ pub(crate) fn open(session: Session, peer: Peer) -> (OpContext, Channel) {
 }
 
 impl Channel {
+    #[cfg(test)]
+    pub(crate) fn output_capacity_probe(&self) -> impl Fn() -> Option<(usize, usize)> + use<> {
+        let queue = self.outbox.queue.downgrade();
+        move || {
+            queue
+                .upgrade()
+                .map(|queue| (queue.capacity(), queue.max_capacity()))
+        }
+    }
+
     /// Serve requests until the peer is gone or breaks the protocol. Once
     /// `drain` is set, admission is closed: further requests are refused as
     /// `shutting_down`, and the connection ends when nothing is left to answer
@@ -271,10 +287,17 @@ impl Channel {
                 bound = WIRE_BOUND;
             }
             // Its own task, so that a request that is lost is still answered.
-            let work = tokio::spawn(match frame {
-                Frame::Catalogue(frame) => requests.accept(frame),
-                Frame::Database(frame) => requests.accept_db(frame),
-            });
+            let (work, parts) = match frame {
+                Frame::Catalogue(frame) if matches!(frame.req, Request::LogsFollow(_)) => {
+                    let (parts_tx, parts_rx) = mpsc::channel(16);
+                    (
+                        tokio::spawn(requests.accept_with_parts(frame, parts_tx)),
+                        Some(parts_rx),
+                    )
+                }
+                Frame::Catalogue(frame) => (tokio::spawn(requests.accept(frame)), None),
+                Frame::Database(frame) => (tokio::spawn(requests.accept_db(frame)), None),
+            };
             let asked = Asked {
                 id,
                 op,
@@ -287,6 +310,7 @@ impl Channel {
                 Arc::clone(&outstanding),
                 asked,
                 work,
+                parts,
             ));
         }
         // It holds the output open.
@@ -410,6 +434,64 @@ fn refused_change(line: &[u8]) -> Option<(ErrorCode, Execution)> {
     Some((err.code, err.execution))
 }
 
+/// Forward live parts while a streaming request runs, then drain any parts
+/// queued before it finished. Closing the output drops the receiver immediately
+/// so the producer notices disconnect without waiting for a poll; an oversized
+/// part is skipped while keeping its number used.
+async fn forward_stream(
+    outbox: &Outbox,
+    id: RequestId,
+    work: JoinHandle<Answer>,
+    parts: Option<mpsc::Receiver<Part>>,
+) -> Result<Answer, tokio::task::JoinError> {
+    let Some(rx) = parts else {
+        return work.await;
+    };
+    let mut rx = Some(rx);
+    tokio::pin!(work);
+    let outcome = loop {
+        tokio::select! {
+            biased;
+            () = outbox.queue.closed(), if rx.is_some() => {
+                rx = None;
+            }
+            part = recv_part(&mut rx), if rx.is_some() => match part {
+                Some(part) => {
+                    if !outbox.frame(&PartFrame { id, part }).await {
+                        tracing::debug!(id = id.0.get(), "part not delivered");
+                        if outbox.queue.is_closed() {
+                            rx = None;
+                        }
+                    }
+                }
+                None => {
+                    rx = None;
+                }
+            },
+            outcome = &mut work => break outcome,
+        }
+    };
+    if let Some(mut rx) = rx {
+        rx.close();
+        while let Ok(part) = rx.try_recv() {
+            if !outbox.frame(&PartFrame { id, part }).await {
+                tracing::debug!(id = id.0.get(), "part not delivered");
+                if outbox.queue.is_closed() {
+                    break;
+                }
+            }
+        }
+    }
+    outcome
+}
+
+async fn recv_part(rx: &mut Option<mpsc::Receiver<Part>>) -> Option<Part> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Wait for one request and send what it is answered with. A request whose task
 /// was lost is answered too: a read ran nothing, and whether anything else did
 /// is unknown.
@@ -418,6 +500,7 @@ async fn answer(
     outstanding: Arc<Mutex<HashSet<RequestId>>>,
     asked: Asked,
     work: JoinHandle<Answer>,
+    parts: Option<mpsc::Receiver<Part>>,
 ) {
     let Asked {
         id,
@@ -426,7 +509,7 @@ async fn answer(
         reads,
         subscribes,
     } = asked;
-    let outcome = work.await;
+    let outcome = forward_stream(&outbox, id, work, parts).await;
     let refused = match &outcome {
         Ok(Answer::Change(line)) => refused_change(line),
         Ok(Answer::Read(reply)) => reply.as_ref().err().map(|e| (e.code, e.execution)),

@@ -88,6 +88,12 @@ impl SnapshotRuntime {
 }
 
 impl Runtime for SnapshotRuntime {
+    type LogStream = orch_engine::events::EventSubscription;
+
+    fn follow_events(&self, _caller: &Caller) -> Result<Self::LogStream, NativeReadError> {
+        panic!("host reads must not follow logs");
+    }
+
     fn read<T, W>(
         &self,
         caller: Caller,
@@ -523,11 +529,14 @@ async fn global_config_reads_match_legacy_formats_fallbacks_and_write_nothing() 
     let snapshot =
         crate::env::capture([(OsString::from("HOME"), root.path().as_os_str().to_owned())]);
     let discovery = bind_startup_discovery(&control, &snapshot, root.path(), None);
-    let host = JoinedHost::new(host_facts(
-        Arc::new(FileGlobalConfigStore::at(&global_path)),
-        discovery.clone(),
-        Arc::clone(discovery.spawn_work()),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            Arc::new(FileGlobalConfigStore::at(&global_path)),
+            discovery.clone(),
+            Arc::clone(discovery.spawn_work()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
 
     // Missing file -> legacy defaults, file stays absent.
     let get_palette = read_json(
@@ -692,11 +701,14 @@ async fn models_catalog_uses_trusted_startup_snapshot_preserves_order_and_empty_
         ),
     ]);
     let discovery = bind_startup_discovery(&control, &snapshot, root.path(), Some(&socket));
-    let host = JoinedHost::new(host_facts(
-        Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
-        discovery.clone(),
-        Arc::clone(discovery.spawn_work()),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
+            discovery.clone(),
+            Arc::clone(discovery.spawn_work()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let runtime = SnapshotRuntime::refusing();
 
     // Preserves explicit adapter order and reads from startup snapshot CODEX_HOME.
@@ -817,11 +829,14 @@ async fn template_reads_serve_all_five_operations_with_lazy_config_projection() 
         .expect("seed synthetic SQLite settings");
 
     let discovery = Arc::new(CountingDiscovery::new());
-    let host = JoinedHost::new(host_facts(
-        Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
-        discovery.clone(),
-        Arc::new(SpawnWork::default()),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
+            discovery.clone(),
+            Arc::new(SpawnWork::default()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let runtime = SnapshotRuntime::with_storage(Arc::clone(&storage));
     let selector = json!({"template_dir": {"utf8": sample}});
 
@@ -1028,11 +1043,14 @@ async fn each_p2_read_answers_not_executed_on_failure_and_validates_before_stora
     let failing_global = Arc::new(FailingGlobalConfig {
         reads: AtomicUsize::new(0),
     });
-    let host_failing_global = JoinedHost::new(host_facts(
-        failing_global.clone(),
-        Arc::new(CountingDiscovery::new()),
-        Arc::new(SpawnWork::default()),
-    ));
+    let host_failing_global = JoinedHost::new(
+        host_facts(
+            failing_global.clone(),
+            Arc::new(CountingDiscovery::new()),
+            Arc::new(SpawnWork::default()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let runtime_refusing = SnapshotRuntime::refusing();
     for (op, args) in [
         ("config.global.get", json!({"key": "palette"})),
@@ -1069,11 +1087,14 @@ async fn each_p2_read_answers_not_executed_on_failure_and_validates_before_stora
     assert_eq!(err.execution, Execution::NotExecuted);
 
     // Template reads fail with legacy codes and NotExecuted, validating before storage/locks.
-    let host = JoinedHost::new(host_facts(
-        Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
-        Arc::new(CountingDiscovery::new()),
-        Arc::new(SpawnWork::default()),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
+            Arc::new(CountingDiscovery::new()),
+            Arc::new(SpawnWork::default()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     for (op, args, code) in [
         (
             "org.template.list",
@@ -1294,11 +1315,14 @@ async fn stop_seals_all_eight_reads_and_aborts_in_flight_discovery_without_fallb
     let global_store = Arc::new(FailingGlobalConfig {
         reads: AtomicUsize::new(0),
     });
-    let host = JoinedHost::new(host_facts(
-        global_store.clone(),
-        discovery.clone(),
-        Arc::clone(discovery.spawn_work()),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            global_store.clone(),
+            discovery.clone(),
+            Arc::clone(discovery.spawn_work()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let runtime = SnapshotRuntime::refusing();
 
     control.admit(Instant::now());
@@ -1343,11 +1367,14 @@ async fn stop_seals_all_eight_reads_and_aborts_in_flight_discovery_without_fallb
         started: Mutex::new(Some(started_tx)),
         dropped: Arc::clone(&dropped),
     });
-    let host = JoinedHost::new(host_facts(
-        Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
-        stalled,
-        Arc::clone(&spawn_work),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
+            stalled,
+            Arc::clone(&spawn_work),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let runtime = SnapshotRuntime::refusing();
     let (reply, ()) = tokio::time::timeout(BOUND, async {
         tokio::join!(
@@ -1382,11 +1409,14 @@ async fn stop_seals_all_eight_reads_and_aborts_in_flight_discovery_without_fallb
         started: Mutex::new(Some(started_tx)),
         dropped: Arc::clone(&dropped),
     });
-    let host = JoinedHost::new(host_facts(
-        Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
-        stalled,
-        Arc::new(SpawnWork::default()),
-    ));
+    let host = JoinedHost::new(
+        host_facts(
+            Arc::new(FileGlobalConfigStore::at(root.path().join("global.yml"))),
+            stalled,
+            Arc::new(SpawnWork::default()),
+        ),
+        Arc::new(orch_infra::clock::SystemClock),
+    );
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let (reply, ()) = tokio::time::timeout(BOUND, async {
         tokio::join!(

@@ -156,6 +156,12 @@ impl StorageRuntime {
 }
 
 impl super::super::Runtime for StorageRuntime {
+    type LogStream = orch_engine::events::EventSubscription;
+
+    fn follow_events(&self, _caller: &Caller) -> Result<Self::LogStream, NativeReadError> {
+        panic!("org.deploy must not follow logs");
+    }
+
     fn read<T, W>(
         &self,
         _caller: Caller,
