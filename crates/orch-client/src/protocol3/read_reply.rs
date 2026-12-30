@@ -1,6 +1,6 @@
-//! A read too large for one frame arrives as `result_chunk` parts closed by a
-//! streamed summary, as in protocol 2. Only a read takes parts, and it returns
-//! the whole result or nothing.
+//! A result too large for one frame arrives as `result_chunk` parts closed by a
+//! streamed summary, as in protocol 2. A read and an event stream take them,
+//! and each returns the whole result or nothing.
 
 use crate::MAX_STREAMED_RESULT_BYTES;
 use crate::call::hex_sha256;
@@ -210,7 +210,7 @@ fn is_positional_summary(raw: &str) -> Result<bool, Invalid> {
         .map_err(|_| Invalid)
 }
 
-/// The chunks of one read's reply so far, at most
+/// The chunks of one reply so far, at most
 /// [`MAX_STREAMED_RESULT_BYTES`].
 #[derive(Default)]
 pub(super) struct Parts {
@@ -219,8 +219,17 @@ pub(super) struct Parts {
 }
 
 impl Parts {
-    /// Take the next part of this request: numbered from zero without a gap,
-    /// and holding one chunk that is neither empty nor over the chunk bound.
+    /// Chunks that follow other parts of their request, the first numbered `n`.
+    pub(super) fn starting_at(n: u64) -> Self {
+        Self {
+            bytes: Vec::new(),
+            next: n,
+        }
+    }
+
+    /// Take the next part of this request: numbered without a gap from the
+    /// first one (zero for a read), and holding one chunk that is neither empty
+    /// nor over the chunk bound.
     pub(super) fn push(&mut self, part: Part) -> Result<(), Invalid> {
         if part.kind != PartKind::ResultChunk || part.n != self.next {
             return Err(Invalid);
@@ -233,19 +242,20 @@ impl Parts {
         {
             return Err(Invalid);
         }
+        self.next = self.next.checked_add(1).ok_or(Invalid)?;
         self.bytes.extend_from_slice(&chunk);
-        self.next += 1;
         Ok(())
     }
 
-    /// The read's terminal `ok`: as it came when no part preceded it (provided
+    /// The request's terminal `ok`: as it came when no part preceded it (provided
     /// it is not an orphaned or malformed streamed summary), and otherwise
     /// with the reassembled bytes in place of their summary.
     pub(super) fn finish(self, mut terminal: OkFrame3) -> Result<OkFrame3, Invalid> {
         if terminal.replayed {
             return Err(Invalid);
         }
-        if self.next == 0 {
+        // Every accepted chunk holds bytes.
+        if self.bytes.is_empty() {
             reject_orphaned_summary(&terminal.ok)?;
             return Ok(terminal);
         }

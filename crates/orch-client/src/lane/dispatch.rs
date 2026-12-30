@@ -409,10 +409,11 @@ impl<T> DispatchCall<'_, T> {
     /// The next streamed [`orch_domain::OrchestratorEvent`], or the strictly
     /// decoded terminal result.
     ///
-    /// A malformed, out-of-order, disallowed (`ResultChunk`), misaddressed, or
-    /// strictly undecodable frame is an unknown outcome (exit 7) and
-    /// permanently poisons the session. Dropping a pending `next()` future also
-    /// poisons the session.
+    /// The raw call assembles valid result chunks before typed decoding.
+    /// Misplaced result chunks are rejected. A malformed, out-of-order,
+    /// disallowed, misaddressed, or strictly undecodable frame is an unknown
+    /// outcome (exit 7) and permanently poisons the session. Dropping a
+    /// pending `next()` future also poisons the session.
     pub async fn next(&mut self) -> Result<Progress<T>, ClientError> {
         if self.state.poisoned {
             return Err(self.state.unknown());

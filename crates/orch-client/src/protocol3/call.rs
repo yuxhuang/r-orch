@@ -431,8 +431,13 @@ enum PartMode {
     /// contiguous `result_chunk` parts validated by `read_reply::Parts`.
     ReadChunks(read_reply::Parts),
     /// Event-streaming operations (`logs.follow` and dispatch streaming ops):
-    /// accept strictly increasing `event` and `log` parts; refuse `result_chunk`.
-    EventStream { last_part: Option<u64> },
+    /// accept strictly increasing `event` and `log` parts, then, for a result
+    /// too large for one frame, the contiguous `result_chunk` parts that close
+    /// the stream.
+    EventStream {
+        last_part: Option<u64>,
+        result: Option<read_reply::Parts>,
+    },
     /// Changes (`Mutate` / `Destructive`) and non-streaming controls: accept no
     /// parts of any kind.
     Unary,
@@ -445,7 +450,10 @@ impl PartMode {
             | Request::DispatchTick(_)
             | Request::DispatchRunTask(_)
             | Request::DispatchRunAll(_)
-            | Request::DispatchUntilTerminal(_) => Self::EventStream { last_part: None },
+            | Request::DispatchUntilTerminal(_) => Self::EventStream {
+                last_part: None,
+                result: None,
+            },
             _ if req.class() == OpClass::Read => Self::ReadChunks(read_reply::Parts::default()),
             _ => Self::Unary,
         }
@@ -473,9 +481,9 @@ impl Call<'_> {
     }
 
     /// The next streamed event, or the terminal protocol-3 `ok` frame (with
-    /// streamed `result_chunk` reads reassembled and verified). A malformed,
-    /// out-of-order, disallowed or misaddressed frame is an unknown outcome and
-    /// leaves the lane poisoned.
+    /// a result streamed as `result_chunk` parts reassembled and verified). A
+    /// malformed, out-of-order, disallowed or misaddressed frame is an unknown
+    /// outcome and leaves the lane poisoned.
     pub async fn next(&mut self) -> Result<Progress<OkFrame3>, ClientError> {
         if self.session.failed {
             return Err(self.session.unknown());
@@ -785,7 +793,11 @@ impl PartMode {
                 parts.push(part).map_err(|_| unknown())?;
                 Ok(None)
             }
-            PartMode::EventStream { last_part } => {
+            PartMode::EventStream { last_part, result } => {
+                if let Some(parts) = result {
+                    parts.push(part).map_err(|_| unknown())?;
+                    return Ok(None);
+                }
                 if let Some(prev) = *last_part
                     && part.n <= prev
                 {
@@ -803,7 +815,14 @@ impl PartMode {
                     }
                     // No operation of this protocol revision emits log parts.
                     PartKind::Log => Ok(None),
-                    PartKind::ResultChunk => Err(unknown()),
+                    // The daemon numbers the first chunk after its last event,
+                    // counting events it had to drop.
+                    PartKind::ResultChunk => {
+                        let mut parts = read_reply::Parts::starting_at(part.n);
+                        parts.push(part).map_err(|_| unknown())?;
+                        *result = Some(parts);
+                        Ok(None)
+                    }
                 }
             }
             PartMode::Unary => Err(unknown()),
@@ -824,7 +843,11 @@ impl PartMode {
             PartMode::ReadChunks(parts) => {
                 std::mem::take(parts).finish(frame).map_err(|_| unknown())
             }
-            PartMode::EventStream { .. } | PartMode::Unary => {
+            PartMode::EventStream {
+                result: Some(parts),
+                ..
+            } => std::mem::take(parts).finish(frame).map_err(|_| unknown()),
+            PartMode::EventStream { result: None, .. } | PartMode::Unary => {
                 read_reply::reject_orphaned_summary(&frame.ok).map_err(|_| unknown())?;
                 Ok(frame)
             }

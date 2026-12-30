@@ -1,0 +1,1 @@
+The inactive protocol 3 client now accepts a result too large for one frame after the events of `logs.follow` and the dispatch operations, instead of reporting an unknown outcome. The active client still uses protocol 2.
