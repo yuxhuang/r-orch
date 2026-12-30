@@ -371,23 +371,7 @@ impl ServiceHandler {
         _ctx: &OpContext,
         args: OrgTemplateInitArgs,
     ) -> OpResult<TemplateInit> {
-        validate_id(&args.name).map_err(invalid)?;
-        let mut bundle = match &args.from {
-            Some(from) => {
-                templates::resolve(Some(from), None)
-                    .await
-                    .map_err(service_error)?
-                    .bundle
-            }
-            None => minimal(&args.name)?,
-        };
-        bundle.org.name = args.name.to_string();
-        let destination = args
-            .template_dir
-            .as_ref()
-            .map(|path| absolute(path).map(Path::to_path_buf))
-            .transpose()?
-            .unwrap_or_else(|| templates::user_root().join(args.name.as_str()));
+        let (destination, bundle) = prepare_template_init(&args).await?;
         templates::init_bundle(&destination, &bundle)
             .await
             .map_err(service_error)?;
@@ -507,6 +491,39 @@ impl ServiceHandler {
             .await
             .map_err(service_error)
     }
+}
+
+/// Validate and resolve `org.template.init` before touching the destination.
+pub(super) async fn prepare_template_init(
+    args: &OrgTemplateInitArgs,
+) -> OpResult<(PathBuf, Bundle)> {
+    validate_id(&args.name).map_err(invalid)?;
+    let mut bundle = match &args.from {
+        Some(from) => {
+            templates::resolve(Some(from), None)
+                .await
+                .map_err(service_error)?
+                .bundle
+        }
+        None => minimal(&args.name)?,
+    };
+    bundle.org.name = args.name.to_string();
+    let destination = args
+        .template_dir
+        .as_ref()
+        .map(|path| absolute(path).map(Path::to_path_buf))
+        .transpose()?
+        .unwrap_or_else(|| templates::user_root().join(args.name.as_str()));
+    Ok((destination, bundle))
+}
+
+/// Format the `org.template.init` reply after publication, matching protocol 2's
+/// publication-before-`wire_path` error order.
+pub(super) fn template_init_reply(name: String, destination: PathBuf) -> OpResult<TemplateInit> {
+    Ok(TemplateInit {
+        name,
+        path: wire_path(destination)?,
+    })
 }
 
 /// The selected writable template, locked until it is published or dropped.

@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 use tokio::time::Instant;
 
-use super::super::host::{HostFacts, JoinedHost};
+use super::super::host::{HostFacts, HostGlobalConfig, JoinedHost};
 use super::super::requests;
 use super::super::tests::{
     Refusing, daemon_over, decoded, frame, joined_session, lost_receipt, owner_of,
@@ -403,7 +403,7 @@ fn host_facts(
             ownership: OwnershipStatus::Held,
             removed_env: Vec::new(),
         },
-        global_config,
+        global_config: HostGlobalConfig::ReadOnlyDouble(global_config),
         discovery,
         discovery_work,
         probes: Box::new(|| Box::pin(std::future::pending())),

@@ -6,7 +6,7 @@ use super::{OpContext, ServiceHandler, service_error};
 use crate::coordinator::OpResult;
 use base64::Engine as _;
 use orch_core::Error;
-use orch_domain::{CreateAgentInput, GlobalConfig, PromptMode, Task};
+use orch_domain::{CreateAgentInput, GlobalConfig, PromptMode, Task, TuiPaletteName};
 use orch_engine::agent_service::{AuthoredAgent, UpdateAgentFields};
 use orch_engine::prompt_mode::DefinitionLock;
 use orch_engine::task_service::UpdateTaskFields;
@@ -338,31 +338,15 @@ impl ServiceHandler {
             .read()
             .await
             .map_err(service_error)?;
-        match args.key.as_str() {
-            "activity_filter" => {
-                validate_activity_filter(args.value.as_str())?;
-                config.tui.activity_filter = args.value.into_inner();
-            }
-            "palette" => {
-                config.tui.palette = args
-                    .value
-                    .as_str()
-                    .to_lowercase()
-                    .parse()
-                    .map_err(|_| invalid("palette: unknown palette"))?;
-            }
-            _ => return Err(invalid("unknown global config key")),
-        }
+        let (key, edit) = PreferencesEdit::global_set(args)?;
+        edit.apply(&mut config);
         self.engine
             .global_config_store
             .write(&config)
             .await
             .map_err(service_error)?;
         self.engine.refresh_config().await.map_err(service_error)?;
-        Ok(results::ConfigValue {
-            value: global_value(&config, args.key.as_str()),
-            key: args.key.into_inner(),
-        })
+        Ok(global_value_reply(&config, key))
     }
 
     pub(super) async fn config_global_show(
@@ -388,21 +372,7 @@ impl ServiceHandler {
             .read()
             .await
             .map_err(service_error)?;
-        if let Some(value) = args.palette {
-            config.tui.palette = value;
-        }
-        if let Some(value) = args.activity_filter {
-            validate_activity_filter(value.as_str())?;
-            config.tui.activity_filter = value.into_inner();
-        }
-        if let Some(patch) = args.notifications {
-            if let Some(value) = patch.toast {
-                config.tui.notifications.toast = value;
-            }
-            if let Some(value) = patch.bell {
-                config.tui.notifications.bell = value;
-            }
-        }
+        PreferencesEdit::patch(args)?.apply(&mut config);
         self.engine
             .global_config_store
             .write(&config)
@@ -916,6 +886,71 @@ pub(super) fn global_value(config: &GlobalConfig, key: &str) -> Option<Value> {
         "activity_filter" => Some(json!(config.tui.activity_filter)),
         "palette" => Some(json!(config.tui.palette.as_str())),
         _ => None,
+    }
+}
+
+pub(super) fn global_value_reply(config: &GlobalConfig, key: Id) -> results::ConfigValue {
+    results::ConfigValue {
+        value: global_value(config, key.as_str()),
+        key: key.into_inner(),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PreferencesEdit {
+    palette: Option<TuiPaletteName>,
+    activity_filter: Option<String>,
+    notifications: Option<NotificationsPatch>,
+}
+
+impl PreferencesEdit {
+    pub(super) fn global_set(args: ConfigGlobalSetArgs) -> OpResult<(Id, Self)> {
+        let mut edit = Self::default();
+        match args.key.as_str() {
+            "activity_filter" => {
+                validate_activity_filter(args.value.as_str())?;
+                edit.activity_filter = Some(args.value.into_inner());
+            }
+            "palette" => {
+                edit.palette = Some(
+                    args.value
+                        .as_str()
+                        .to_lowercase()
+                        .parse()
+                        .map_err(|_| invalid("palette: unknown palette"))?,
+                );
+            }
+            _ => return Err(invalid("unknown global config key")),
+        }
+        Ok((args.key, edit))
+    }
+
+    pub(super) fn patch(args: UiPreferencesPatchArgs) -> OpResult<Self> {
+        if let Some(value) = &args.activity_filter {
+            validate_activity_filter(value.as_str())?;
+        }
+        Ok(Self {
+            palette: args.palette,
+            activity_filter: args.activity_filter.map(Id::into_inner),
+            notifications: args.notifications,
+        })
+    }
+
+    pub(super) fn apply(self, config: &mut GlobalConfig) {
+        if let Some(value) = self.palette {
+            config.tui.palette = value;
+        }
+        if let Some(value) = self.activity_filter {
+            config.tui.activity_filter = value;
+        }
+        if let Some(patch) = self.notifications {
+            if let Some(value) = patch.toast {
+                config.tui.notifications.toast = value;
+            }
+            if let Some(value) = patch.bell {
+                config.tui.notifications.bell = value;
+            }
+        }
     }
 }
 

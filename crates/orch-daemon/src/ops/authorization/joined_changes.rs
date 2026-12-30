@@ -39,7 +39,8 @@ pub(super) mod attention;
 pub(super) mod context;
 pub(super) mod controls;
 pub(super) mod database;
-mod documents;
+pub(super) mod documents;
+pub(super) mod host_settings;
 pub(super) mod settings;
 
 #[path = "../goal_changes.rs"]

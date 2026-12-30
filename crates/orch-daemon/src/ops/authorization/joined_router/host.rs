@@ -20,6 +20,7 @@ use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::models::DiscoveryRuntime;
 use orch_infra::process::gate::SpawnWork;
+use orch_infra::storage::global_config::FileGlobalConfigStore;
 use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -56,13 +57,34 @@ pub(crate) type Associations = Arc<
         + Sync,
 >;
 
+/// Host-global preferences store. Production binds one concrete
+/// [`FileGlobalConfigStore`] so host reads and locked host writes share the
+/// exact same resolved file and adjacent sidecar lock.
+pub(crate) enum HostGlobalConfig {
+    File(FileGlobalConfigStore),
+    #[cfg(test)]
+    ReadOnlyDouble(Arc<dyn GlobalConfigStore>),
+}
+
+impl From<FileGlobalConfigStore> for HostGlobalConfig {
+    fn from(store: FileGlobalConfigStore) -> Self {
+        Self::File(store)
+    }
+}
+
+impl From<Arc<FileGlobalConfigStore>> for HostGlobalConfig {
+    fn from(store: Arc<FileGlobalConfigStore>) -> Self {
+        Self::File((*store).clone())
+    }
+}
+
 /// What composition owns and the host only asks for.
 pub(crate) struct HostFacts {
     /// Registry snapshots rooted at the project the joined front serves.
     pub(crate) remote_files: FileRemoteStore,
     /// The daemon as it was composed. The session counts are overlaid.
     pub(crate) status: DaemonStatus,
-    pub(crate) global_config: Arc<dyn GlobalConfigStore>,
+    pub(crate) global_config: HostGlobalConfig,
     /// Trusted startup discovery runtime built from the sanitized start-time
     /// environment snapshot, never derived from the live process environment.
     pub(crate) discovery: Arc<dyn DiscoveryRuntime>,
@@ -126,7 +148,30 @@ impl Host for JoinedHost {
     }
 
     async fn global_config(&self) -> orch_core::Result<orch_domain::GlobalConfig> {
-        self.facts.global_config.read().await
+        match &self.facts.global_config {
+            HostGlobalConfig::File(store) => store.read().await,
+            #[cfg(test)]
+            HostGlobalConfig::ReadOnlyDouble(store) => store.read().await,
+        }
+    }
+
+    fn global_config_store(&self) -> Result<FileGlobalConfigStore, ErrorBody> {
+        if self.facts.discovery_work.is_sealed() {
+            return Err(ErrorBody::new(
+                ErrorCode::ShuttingDown,
+                "daemon is shutting down",
+                Execution::NotExecuted,
+            ));
+        }
+        match &self.facts.global_config {
+            HostGlobalConfig::File(store) => Ok(store.clone()),
+            #[cfg(test)]
+            HostGlobalConfig::ReadOnlyDouble(_) => Err(ErrorBody::new(
+                ErrorCode::General,
+                "host global configuration store is read-only",
+                Execution::NotExecuted,
+            )),
+        }
     }
 
     fn discovery(&self) -> Result<Arc<dyn DiscoveryRuntime>, ErrorBody> {
