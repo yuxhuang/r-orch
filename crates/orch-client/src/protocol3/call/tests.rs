@@ -25,9 +25,10 @@ use orch_proto::v3::{
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::future::Future;
+use std::future::poll_fn;
 use std::os::unix::fs::DirBuilderExt;
 use std::time::Duration;
-use tokio::io::{AsyncWriteExt as _, BufReader, DuplexStream, ReadHalf, WriteHalf};
+use tokio::io::{BufReader, DuplexStream, ReadHalf, WriteHalf};
 use tokio::task::JoinHandle;
 
 type ServerRead = FrameReader<BufReader<ReadHalf<DuplexStream>>>;
@@ -69,8 +70,19 @@ where
     F: FnOnce(ServerRead, ServerWrite) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    session_with_capacity(4 * 1024 * 1024, script).await
+}
+
+async fn session_with_capacity<F, Fut>(
+    capacity: usize,
+    script: F,
+) -> (tempfile::TempDir, Session, JoinHandle<()>)
+where
+    F: FnOnce(ServerRead, ServerWrite) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let (dir, project) = fixture_project();
-    let (client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let (client, server) = tokio::io::duplex(capacity);
     let task = tokio::spawn(async move {
         let (read, mut write) = tokio::io::split(server);
         let mut read = FrameReader::new(BufReader::new(read));
@@ -1614,6 +1626,7 @@ fn assert_call_futures_are_send(session: &mut Session) {
     assert_send(&async {
         let mut call = session.begin(task_get("tsk_1")).await?;
         assert_send(&call.next());
+        assert_send(&call.observe(std::future::pending(), |_| {}));
         assert_send(&call.finish());
         Ok::<(), ClientError>(())
     });
@@ -2398,4 +2411,391 @@ async fn ordinary_inline_arrays_and_nested_streamed_fields_are_preserved() {
     );
     assert_eq!(client.last_commit_seq(), Some(14));
     task.await.expect("server task finishes cleanly");
+}
+
+fn follow_request() -> CallRequest {
+    Request::LogsFollow(args::LogsFollowArgs {
+        run_id: None,
+        task_id: None,
+        agent_id: None,
+    })
+    .into()
+}
+
+async fn read_cancel(read: &mut ServerRead, original: RequestId) -> RequestId {
+    let cancel = recv_v3(read).await;
+    assert_eq!(cancel.id.0.get(), original.0.get() + 1);
+    assert_eq!(cancel.key, None);
+    assert_eq!(
+        cancel.req,
+        Request::RequestCancel(args::RequestCancelArgs { id: original })
+    );
+    cancel.id
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_cancels_after_consuming_a_part_prefix_in_both_terminal_orders() {
+    for ack_first in [false, true] {
+        let (prefix_ready, prefix) = tokio::sync::oneshot::channel();
+        let (trigger, signal) = tokio::sync::oneshot::channel();
+        let (_dir, mut client, peer) = session(move |mut read, mut write| async move {
+            let original = recv_v3(&mut read).await;
+            send(
+                &mut write,
+                &part(original.id, 1, PartKind::Event, &assigned("before")),
+            )
+            .await;
+            let line = ndjson::encode(
+                &part(original.id, 2, PartKind::Event, &assigned("after")),
+                MAX_FRAME_BYTES,
+            )
+            .expect("encode a part");
+            write.write_all(&line[..1]).await.expect("write the prefix");
+            prefix_ready.send(()).expect("client waits for prefix");
+            let cancel = read_cancel(&mut read, original.id).await;
+            write
+                .write_all(&line[1..])
+                .await
+                .expect("write the remainder");
+
+            let original_reply = ok_applied(original.id, &Value::Null, 51);
+            let cancel_reply = ok_applied(cancel, &Value::Null, 52);
+            let replies = if ack_first {
+                [&cancel_reply, &original_reply]
+            } else {
+                [&original_reply, &cancel_reply]
+            };
+            for reply in replies {
+                send(&mut write, reply).await;
+            }
+            let next = recv_v3(&mut read).await;
+            assert_eq!(next.id.0.get(), 3);
+            assert_eq!(next.req.name(), "task.get");
+            send(&mut write, &ok_applied(next.id, &Value::Null, 53)).await;
+        })
+        .await;
+
+        let mut call = client.begin(follow_request()).await.expect("begin follow");
+        prefix
+            .await
+            .expect("peer wrote one byte of the second part");
+        let mut events = Vec::new();
+        let result = {
+            let mut observation = pin!(call.observe(
+                async { signal.await.expect("the signal arrives") },
+                |event| events.push(*event),
+            ));
+            // This poll delivers the complete first part, consumes the next
+            // line's first byte and waits for its remainder.
+            poll_fn(|cx| {
+                assert!(observation.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            trigger.send(()).expect("observe waits for signal");
+            observation.await.expect("both terminals validate")
+        };
+        drop(call);
+        assert_eq!(events, [assigned("before")]);
+        assert_eq!(result.commit_seq, 51);
+        assert_eq!(client.last_commit_seq(), Some(51));
+        client
+            .call(task_get("tsk_after"))
+            .await
+            .expect("reuse lane");
+        peer.await
+            .expect("peer saw original, cancel and next exactly once");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_drains_original_after_cancel_refusal_and_keeps_it_after_eof() {
+    for refused in [true, false] {
+        let (_dir, mut client, peer) = session(move |mut read, mut write| async move {
+            let original = recv_v3(&mut read).await;
+            let cancel = read_cancel(&mut read, original.id).await;
+            if refused {
+                send(
+                    &mut write,
+                    &ErrFrame3 {
+                        id: cancel,
+                        err: ErrorBody::new(
+                            ErrorCode::NotPermitted,
+                            "cancel refused",
+                            Execution::NotExecuted,
+                        ),
+                    },
+                )
+                .await;
+                tokio::task::yield_now().await;
+            }
+            send(
+                &mut write,
+                &ErrFrame3 {
+                    id: original.id,
+                    err: ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "original refused",
+                        Execution::NotExecuted,
+                    ),
+                },
+            )
+            .await;
+        })
+        .await;
+        let result = client
+            .begin(follow_request())
+            .await
+            .expect("begin follow")
+            .observe(std::future::ready(()), |_| {})
+            .await
+            .expect_err("cancel fails");
+        let original = match result {
+            CancelError::CancelRefused { refusal, original } if refused => {
+                assert_eq!(refusal.code, ErrorCode::NotPermitted);
+                original
+            }
+            CancelError::Client { original, .. } if !refused => original,
+            other => panic!("unexpected cancellation result: {other:?}"),
+        };
+        assert!(matches!(original, OriginalOutcome::Remote(error)
+            if error.code == ErrorCode::Conflict && error.execution == Execution::NotExecuted));
+        assert_lane_poisoned(&mut client).await;
+        peer.await.expect("peer saw one cancel");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_ack_alone_preserves_read_and_write_failure_certainty() {
+    for read_only in [false, true] {
+        let (_dir, mut client, peer) = session(|mut read, mut write| async move {
+            let original = recv_v3(&mut read).await;
+            let cancel = read_cancel(&mut read, original.id).await;
+            send(&mut write, &ok_applied(cancel, &Value::Null, 19)).await;
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for EOF")
+                    .is_none()
+            );
+        })
+        .await;
+        let request = if read_only {
+            task_get("tsk_invented")
+        } else {
+            Request::ContextSet(args::ContextSetArgs {
+                key: Id::new("fixture").expect("valid key"),
+                value: BoundedString::new("value").expect("valid value"),
+                ttl_ms: None,
+            })
+            .into()
+        };
+        let mut call = client.begin(request).await.expect("begin request");
+        let start = Instant::now();
+        let result = call.observe(std::future::ready(()), |_| {}).await;
+        drop(call);
+        assert_eq!(start.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+        match result {
+            Err(CancelError::Client {
+                error,
+                original: OriginalOutcome::NotExecuted,
+            }) if read_only => assert!(matches!(
+                *error, ClientError::Remote(error) if error.execution == Execution::NotExecuted
+            )),
+            Err(CancelError::Client {
+                original: OriginalOutcome::Unknown,
+                ..
+            }) if !read_only => {}
+            other => panic!("unexpected original outcome: {other:?}"),
+        }
+        assert_eq!(client.last_commit_seq(), None);
+        assert_lane_poisoned(&mut client).await;
+        drop(client);
+        peer.await.expect("no replay");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_bounds_a_blocked_cancel_write_and_retains_original_ok() {
+    let request = task_get("tsk_after");
+    let id = RequestId(NonZeroU64::MIN);
+    let capacity = 4096;
+    // Fill precisely the peer's entire receive buffer with the original request.
+    // A context value can make that frame larger than the welcome and hello.
+    let request_frame = |value: &str| RequestFrame3 {
+        id,
+        req: Request::ContextSet(args::ContextSetArgs {
+            key: Id::new("fixture").expect("valid key"),
+            value: BoundedString::new(value).expect("valid value"),
+            ttl_ms: None,
+        }),
+        key: None,
+        expected_revision: None,
+        page: None,
+        agent_limit: AgentLimitArgs::default(),
+    };
+    let overhead = prepare_request_frame(&mut request_frame(""), false)
+        .expect("encode empty context value")
+        .len();
+    let original = request_frame(&"x".repeat(capacity - overhead));
+    let (closed, wait_for_close) = tokio::sync::oneshot::channel();
+    let (_dir, mut client, peer) =
+        session_with_capacity(capacity, move |mut read, mut write| async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            send(&mut write, &ok_applied(id, &Value::Null, 61)).await;
+            wait_for_close.await.expect("client retired the lane");
+            assert_eq!(recv_v3(&mut read).await.id, id);
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("EOF after original")
+                    .is_none()
+            );
+        })
+        .await;
+    let mut call = client
+        .begin(original.req.into())
+        .await
+        .expect("original frame fills the buffer");
+    let start = Instant::now();
+    let result = call.observe(std::future::ready(()), |_| {}).await;
+    drop(call);
+    assert_eq!(start.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+    assert!(
+        matches!(result, Err(CancelError::Client { original: OriginalOutcome::Ok(ok), .. })
+        if ok.commit_seq == 61)
+    );
+    assert!(client.begin(request).await.is_err(), "lane retired");
+    drop(client);
+    closed.send(()).expect("peer waits for close");
+    peer.await.expect("nothing was resent");
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_deadline_does_not_extend_with_trickled_parts() {
+    let (_dir, mut client, peer) = session(|mut read, mut write| async move {
+        let original = recv_v3(&mut read).await;
+        let cancel = read_cancel(&mut read, original.id).await;
+        send(&mut write, &ok_applied(cancel, &Value::Null, 41)).await;
+        for n in 1..=5 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            send(
+                &mut write,
+                &part(original.id, n, PartKind::Event, &assigned("invented")),
+            )
+            .await;
+        }
+        write.write_all(b"{").await.expect("start a stalled line");
+        assert!(
+            read.read_line(MAX_FRAME_BYTES)
+                .await
+                .expect("wait for EOF")
+                .is_none()
+        );
+    })
+    .await;
+    let mut call = client.begin(follow_request()).await.expect("begin follow");
+    let start = Instant::now();
+    let result = call
+        .observe(std::future::ready(()), |_| panic!("events after signal"))
+        .await;
+    drop(call);
+    assert_eq!(start.elapsed(), handshake::STOP_COMPLETION_TIMEOUT);
+    assert!(matches!(
+        result,
+        Err(CancelError::Client {
+            original: OriginalOutcome::NotExecuted,
+            ..
+        })
+    ));
+    assert_lane_poisoned(&mut client).await;
+    drop(client);
+    peer.await.expect("no replay");
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_retires_the_lane_after_owner_loss() {
+    for has_original in [false, true] {
+        let (ready, ready_to_read) = tokio::sync::oneshot::channel();
+        let (_dir, mut client, peer) = session(move |mut read, mut write| async move {
+            let original = recv_v3(&mut read).await;
+            read_cancel(&mut read, original.id).await;
+            if has_original {
+                send(&mut write, &ok_applied(original.id, &Value::Null, 67)).await;
+            }
+            ready.send(()).expect("caller waits for peer");
+            assert!(
+                read.read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for EOF")
+                    .is_none()
+            );
+        })
+        .await;
+        let mut call = client
+            .begin(
+                Request::ContextSet(args::ContextSetArgs {
+                    key: Id::new("fixture").expect("valid key"),
+                    value: BoundedString::new("value").expect("valid value"),
+                    ttl_ms: None,
+                })
+                .into(),
+            )
+            .await
+            .expect("begin write");
+        {
+            let mut observation = pin!(call.observe(std::future::ready(()), |_| {}));
+            tokio::select! {
+                _ = &mut observation => panic!("peer has sent no cancel terminal"),
+                result = ready_to_read => result.expect("peer received cancel"),
+            }
+            poll_fn(|cx| {
+                assert!(observation.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        }
+        let original = call
+            .take_abandoned_outcome()
+            .expect("recover the abandoned outcome");
+        if has_original {
+            assert!(matches!(original, OriginalOutcome::Ok(ok) if ok.commit_seq == 67));
+        } else {
+            assert!(matches!(original, OriginalOutcome::Unknown));
+        }
+        assert!(call.take_abandoned_outcome().is_none());
+        drop(call);
+        assert_lane_poisoned(&mut client).await;
+        drop(client);
+        peer.await.expect("no replay");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn observation_rejects_malformed_truncated_and_oversized_lines() {
+    for bytes in [
+        b"{?}\n".to_vec(),
+        b"{".to_vec(),
+        vec![b'x'; MAX_FRAME_BYTES + 2],
+    ] {
+        let (_dir, mut client, peer) = session(move |mut read, mut write| async move {
+            let original = recv_v3(&mut read).await;
+            read_cancel(&mut read, original.id).await;
+            write.write_all(&bytes).await.expect("write the bad frame");
+            write.shutdown().await.expect("close inbound stream");
+        })
+        .await;
+        let mut call = client.begin(follow_request()).await.expect("begin follow");
+        let result = call.observe(std::future::ready(()), |_| {}).await;
+        drop(call);
+        assert!(matches!(
+            result,
+            Err(CancelError::Client {
+                original: OriginalOutcome::NotExecuted,
+                ..
+            })
+        ));
+        assert_lane_poisoned(&mut client).await;
+        peer.await.expect("peer finished");
+    }
 }

@@ -13,7 +13,7 @@ use super::{ServerFrame3, decode_server_frame, prepare_request_frame, read_reply
 use crate::{
     Client, ClientConfig, ClientError, Progress, Project, Reader, Transport, Writer, dial_project,
 };
-use orch_proto::error::{ErrorBody, NoDaemonDetail};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail};
 use orch_proto::frame::{MAX_FRAME_BYTES, Part, PartKind, RequestId};
 use orch_proto::handshake::{self, Caller, Intent, SessionMode, Welcome};
 use orch_proto::ndjson;
@@ -22,26 +22,31 @@ use orch_proto::v3::{
     PROTOCOL, config_definition::AgentLimitArgs, key::RequestKey, page::PageArgs,
     request::RequestFrame3, response::OkFrame3, revision::Revision,
 };
+use std::future::Future;
 use std::num::NonZeroU64;
+use std::pin::{Pin, pin};
+use tokio::io::AsyncWriteExt as _;
+use tokio::time::{Instant, sleep_until};
 
-/// What was already known about the original request when [`Call::cancel`] did
-/// not complete cleanly.
+/// The original request outcome retained after observation or cancellation fails.
 #[derive(Debug)]
-pub enum OriginalOutcome {
+pub enum OriginalOutcome<T = OkFrame3> {
     /// No validated terminal reply for the original request arrived before
     /// cancellation failed: its execution outcome is unknown and must not be
     /// treated as `not_executed`.
     Unknown,
     /// A validated `ok` terminal for the original request arrived before
     /// cancellation failed.
-    Ok(OkFrame3),
+    Ok(T),
+    /// An unconfirmed read has no execution side effects.
+    NotExecuted,
     /// A validated `err` terminal for the original request arrived before
     /// cancellation failed.
     Remote(Box<ErrorBody>),
 }
 
-impl OriginalOutcome {
-    /// Whether no validated terminal reply for the original request arrived.
+impl<T> OriginalOutcome<T> {
+    /// Whether the original request has no execution certainty.
     pub fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
     }
@@ -49,24 +54,25 @@ impl OriginalOutcome {
     fn label(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
+            Self::NotExecuted => "not executed",
             Self::Ok(_) => "ok",
             Self::Remote(_) => "remote error",
         }
     }
 }
 
-/// Why [`Call::cancel`] did not return a clean terminal `ok` frame.
+/// Why observation or cancellation did not return a clean terminal `ok` frame.
 #[derive(Debug, thiserror::Error)]
-pub enum CancelError {
-    /// Cancellation completed cleanly (the lane is free) and the original
-    /// request ended with this daemon refusal.
+pub enum CancelError<T = OkFrame3> {
+    /// The original request ended with this daemon refusal and this session
+    /// is reusable. [`crate::lane::dispatch`] keeps its own session only for a
+    /// `NotExecuted` refusal.
     #[error("{}", orch_proto::path::escape_controls(.0.message.as_str()))]
     OriginalRemote(Box<ErrorBody>),
     /// The daemon refused `request.cancel` itself (`refusal`). That refusal's
     /// `execution` classifies only the cancel frame, never the original
     /// request. `original` preserves any validated original terminal that had
-    /// already arrived; otherwise it is [`OriginalOutcome::Unknown`]. The lane
-    /// remains permanently failed.
+    /// arrived. The lane remains permanently failed.
     #[error(
         "request cancel refused (original outcome {}): {}",
         original.label(),
@@ -74,7 +80,7 @@ pub enum CancelError {
     )]
     CancelRefused {
         refusal: Box<ErrorBody>,
-        original: OriginalOutcome,
+        original: OriginalOutcome<T>,
     },
     /// Cancellation did not complete because of a client, transport, protocol,
     /// or timeout failure (or because the call was already finished or the lane
@@ -83,11 +89,11 @@ pub enum CancelError {
     #[error("{error}")]
     Client {
         error: Box<ClientError>,
-        original: OriginalOutcome,
+        original: OriginalOutcome<T>,
     },
 }
 
-impl CancelError {
+impl<T> CancelError<T> {
     /// Exit status matching [`ClientError::exit_code`]: a clean original
     /// refusal uses the daemon's exit code, a refused cancel reports `7` so it
     /// is never mistaken for the original operation's status, and client
@@ -290,6 +296,7 @@ impl Session {
         let bytes = prepare_request_frame(&mut frame, false)?;
         let keyed = frame.key.is_some();
         let mode = PartMode::for_request(&frame.req);
+        let read = frame.req.class() == OpClass::Read;
 
         let reserved = self.reserve()?;
         debug_assert_eq!(reserved, id);
@@ -305,7 +312,9 @@ impl Session {
             id,
             mode,
             keyed,
+            read,
             done: false,
+            observation: None,
         })
     }
 
@@ -339,9 +348,7 @@ impl Session {
     }
 
     fn unknown(&self) -> ClientError {
-        self.project
-            .failure(NoDaemonDetail::RequestOutcomeUnknown)
-            .into()
+        unknown(&self.project)
     }
 
     /// The next protocol-3 frame addressed to a request. Unsolicited
@@ -353,14 +360,9 @@ impl Session {
         }
         let guard = FailOnDrop::arm(&mut self.failed);
         let frame = loop {
-            let line = match self.io.read_line(MAX_FRAME_BYTES).await {
-                Ok(Some(bytes)) => bytes,
-                Ok(None) | Err(_) => break None,
-            };
-            match decode_server_frame(&line) {
+            match read_frame(&mut self.io).await {
                 Some(ServerFrame3::Event) => continue,
-                Some(frame) => break Some(frame),
-                None => break None,
+                frame => break frame,
             }
         };
         match frame {
@@ -374,6 +376,17 @@ impl Session {
             }
         }
     }
+}
+
+async fn read_frame(io: &mut Reader) -> Option<ServerFrame3> {
+    let line = io.read_line(MAX_FRAME_BYTES).await.ok()??;
+    decode_server_frame(&line)
+}
+
+fn unknown(project: &Project) -> ClientError {
+    project
+        .failure(NoDaemonDetail::RequestOutcomeUnknown)
+        .into()
 }
 
 fn refuse_non_call_op(req: &Request) -> Result<(), ClientError> {
@@ -424,7 +437,9 @@ pub struct Call<'s> {
     id: RequestId,
     mode: PartMode,
     keyed: bool,
+    read: bool,
     done: bool,
+    observation: Option<OriginalOutcome>,
 }
 
 impl Call<'_> {
@@ -449,7 +464,7 @@ impl Call<'_> {
         loop {
             match self.session.read_frame().await? {
                 ServerFrame3::Part(frame) if frame.id == self.id => {
-                    let event = match self.handle_part(frame.part) {
+                    let event = match self.mode.handle_part(frame.part, &self.session.project) {
                         Ok(event) => event,
                         Err(error) => {
                             self.session.failed = true;
@@ -461,7 +476,10 @@ impl Call<'_> {
                     }
                 }
                 ServerFrame3::Ok(frame) if frame.id == self.id => {
-                    let ok = match self.finish_ok(frame) {
+                    let ok = match self
+                        .mode
+                        .finish_ok(frame, self.keyed, &self.session.project)
+                    {
                         Ok(ok) => ok,
                         Err(error) => {
                             self.session.failed = true;
@@ -495,170 +513,244 @@ impl Call<'_> {
         }
     }
 
-    /// Ask the daemon to end this request (`request.cancel`) and wait, within
-    /// the bounded completion deadline, for both terminal frames in either
-    /// order. In-flight events arriving before the original terminal are
-    /// validated and discarded. A refused cancel is returned distinctly from
-    /// any original outcome (preserving a validated original terminal if one
-    /// already arrived) and leaves the lane permanently failed. A protocol
-    /// violation or timeout also leaves the lane permanently failed.
+    /// Ask the daemon to end this request and collect both terminal replies.
+    /// A refusal of the cancel itself retires the lane immediately.
     pub async fn cancel(mut self) -> Result<OkFrame3, CancelError> {
-        if self.session.failed {
-            return Err(CancelError::Client {
-                error: Box::new(self.session.unknown()),
-                original: OriginalOutcome::Unknown,
-            });
-        }
-        if self.done {
-            return Err(CancelError::Client {
-                error: Box::new(ClientError::InvalidArguments(
-                    "request already finished".into(),
-                )),
-                original: OriginalOutcome::Unknown,
-            });
-        }
-        let cancel_id = match self.session.next_request_id() {
-            Ok(id) => id,
-            Err(error) => {
-                self.session.failed = true;
-                return Err(CancelError::Client {
-                    error: Box::new(error),
-                    original: OriginalOutcome::Unknown,
-                });
+        self.drive(std::future::ready(()), |_| {}, false).await
+    }
+
+    /// Own observation until the original reply or until cancellation settles.
+    /// Deliver events before the signal, then send one correlated cancel and
+    /// validate the remaining frames without delivering further events.
+    ///
+    /// Keep this future running when the signal arrives. Dropping it abandons
+    /// the call and retires the session. Recover any outcome it had validated
+    /// with [`Self::take_abandoned_outcome`].
+    pub async fn observe(
+        &mut self,
+        signal: impl Future<Output = ()>,
+        on_event: impl FnMut(Box<orch_domain::OrchestratorEvent>),
+    ) -> Result<OkFrame3, CancelError> {
+        self.drive(signal, on_event, true).await
+    }
+
+    /// Recover the original outcome once after a pending observation was
+    /// abandoned. The call and its session stay retired.
+    pub fn take_abandoned_outcome(&mut self) -> Option<OriginalOutcome> {
+        self.observation.take()
+    }
+
+    async fn drive(
+        &mut self,
+        signal: impl Future<Output = ()>,
+        mut on_event: impl FnMut(Box<orch_domain::OrchestratorEvent>),
+        observe: bool,
+    ) -> Result<OkFrame3, CancelError> {
+        let read = observe && self.read;
+        let unconfirmed = || {
+            if read {
+                OriginalOutcome::NotExecuted
+            } else {
+                OriginalOutcome::Unknown
             }
         };
-        let mut cancel_frame = RequestFrame3 {
-            id: cancel_id,
+        let project = &self.session.project;
+        let unavailable = || {
+            if read {
+                let mut error = ErrorBody::new(
+                    ErrorCode::General,
+                    "the daemon connection failed or the observation reply could not be read",
+                    Execution::NotExecuted,
+                );
+                error.exit_code = 7;
+                ClientError::Remote(error)
+            } else {
+                unknown(project)
+            }
+        };
+        if self.session.failed || self.done {
+            let error = if self.session.failed {
+                unavailable()
+            } else {
+                ClientError::InvalidArguments("request already finished".into())
+            };
+            return Err(CancelError::Client {
+                error: Box::new(error),
+                original: unconfirmed(),
+            });
+        }
+
+        let guard = FailOnDrop::arm(&mut self.session.failed);
+        self.observation = Some(unconfirmed());
+        let mut signal = pin!(signal);
+        let mut writer = Some(&mut self.session.writer);
+        let mut send: Option<CancelWrite<'_>> = None;
+        let mut deadline = pin!(sleep_until(Instant::now()));
+        let mut cancel: Option<CancelDrain> = None;
+        let settled = 'drive: loop {
+            // Keep the same frame future across the signal and the cancel
+            // write. Its NDJSON prefix can already have left the read buffer.
+            let original_done = matches!(
+                self.observation,
+                Some(OriginalOutcome::Ok(_) | OriginalOutcome::Remote(_))
+            );
+            if original_done && cancel.is_none() {
+                break true;
+            }
+            let incoming = {
+                let mut frame = pin!(read_frame(&mut self.session.io));
+                loop {
+                    if let Some(cancel) = &cancel {
+                        if Instant::now() >= deadline.deadline() {
+                            break 'drive false;
+                        }
+                        if original_done && cancel.reply.is_some() && send.is_none() {
+                            break 'drive true;
+                        }
+                    }
+                    let want_frame = !original_done
+                        || cancel.as_ref().is_some_and(|cancel| cancel.reply.is_none());
+                    tokio::select! {
+                        biased;
+                        () = &mut deadline, if cancel.is_some() => break 'drive false,
+                        () = &mut signal, if cancel.is_none() => {
+                            deadline.as_mut().reset(Instant::now() + handshake::STOP_COMPLETION_TIMEOUT);
+                            let Some(id) = NonZeroU64::new(self.session.next_id).map(RequestId) else {
+                                break 'drive false;
+                            };
+                            self.session.next_id = self.session.next_id.checked_add(1).unwrap_or(0);
+                            let Ok(bytes) = cancel_bytes(id, self.id) else {
+                                break 'drive false;
+                            };
+                            let cancel_writer = writer.take().expect("signal starts one cancel write");
+                            send = Some(Box::pin(async move {
+                                cancel_writer.write_all(&bytes).await?;
+                                cancel_writer.flush().await
+                            }));
+                            cancel = Some(CancelDrain { id, reply: None });
+                        }
+                        written = async {
+                            send.as_mut().expect("cancel write is pending").await
+                        }, if send.is_some() => {
+                            if written.is_err() {
+                                break 'drive false;
+                            }
+                            send = None;
+                        }
+                        incoming = &mut frame, if want_frame => break incoming,
+                    }
+                }
+            };
+
+            let Some(incoming) = incoming else {
+                break false;
+            };
+            match incoming {
+                ServerFrame3::Event => {}
+                ServerFrame3::Part(frame) if frame.id == self.id && !original_done => {
+                    match self.mode.handle_part(frame.part, project) {
+                        Ok(Some(event)) if cancel.is_none() => on_event(event),
+                        Ok(_) => {}
+                        Err(_) => break false,
+                    }
+                }
+                ServerFrame3::Ok(frame) if frame.id == self.id && !original_done => {
+                    let Ok(ok) = self.mode.finish_ok(frame, self.keyed, project) else {
+                        break false;
+                    };
+                    self.session.last_commit_seq = Some(ok.commit_seq);
+                    self.observation = Some(OriginalOutcome::Ok(ok));
+                }
+                ServerFrame3::Err(frame) if frame.id == self.id && !original_done => {
+                    self.observation = Some(OriginalOutcome::Remote(Box::new(frame.err)));
+                }
+                frame => {
+                    let Some(cancel) = &mut cancel else {
+                        break false;
+                    };
+                    if !cancel.accept(frame) {
+                        break false;
+                    }
+                    if !observe && matches!(cancel.reply, Some(Err(_))) {
+                        break false;
+                    }
+                }
+            }
+        };
+
+        let original = self
+            .observation
+            .take()
+            .expect("observation owns its outcome");
+        if let Some(Err(refusal)) = cancel.and_then(|cancel| cancel.reply) {
+            return Err(CancelError::CancelRefused { refusal, original });
+        }
+        if settled {
+            guard.disarm();
+            self.done = true;
+            self.session.request_may_have_been_sent = false;
+        }
+        match original {
+            OriginalOutcome::Ok(ok) if settled => Ok(ok),
+            OriginalOutcome::Remote(error) if settled => Err(CancelError::OriginalRemote(error)),
+            original => Err(CancelError::Client {
+                error: Box::new(unavailable()),
+                original,
+            }),
+        }
+    }
+}
+
+type CancelWrite<'a> = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send + 'a>>;
+
+struct CancelDrain {
+    id: RequestId,
+    reply: Option<Result<(), Box<ErrorBody>>>,
+}
+
+impl CancelDrain {
+    fn accept(&mut self, frame: ServerFrame3) -> bool {
+        if self.reply.is_some() {
+            return false;
+        }
+        self.reply = Some(match frame {
+            ServerFrame3::Ok(frame)
+                if frame.id == self.id
+                    && !frame.replayed
+                    && !frame.result_truncated
+                    && frame.ok.get() == "null" =>
+            {
+                Ok(())
+            }
+            ServerFrame3::Err(frame) if frame.id == self.id => Err(Box::new(frame.err)),
+            _ => return false,
+        });
+        true
+    }
+}
+
+fn cancel_bytes(id: RequestId, original: RequestId) -> Result<Vec<u8>, ClientError> {
+    prepare_request_frame(
+        &mut RequestFrame3 {
+            id,
             key: None,
-            req: Request::RequestCancel(args::RequestCancelArgs { id: self.id }),
+            req: Request::RequestCancel(args::RequestCancelArgs { id: original }),
             expected_revision: None,
             page: None,
             agent_limit: AgentLimitArgs::default(),
-        };
-        let bytes = match prepare_request_frame(&mut cancel_frame, false) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                self.session.failed = true;
-                return Err(CancelError::Client {
-                    error: Box::new(self.session.unknown()),
-                    original: OriginalOutcome::Unknown,
-                });
-            }
-        };
-        {
-            let guard = FailOnDrop::arm(&mut self.session.failed);
-            let written = send_frame(&mut self.session.writer, &bytes, None).await;
-            if written.is_err() {
-                drop(guard);
-                return Err(CancelError::Client {
-                    error: Box::new(self.session.unknown()),
-                    original: OriginalOutcome::Unknown,
-                });
-            }
-            guard.disarm();
-        }
+        },
+        false,
+    )
+}
 
-        let mut original = OriginalOutcome::Unknown;
-        let mut acknowledged = false;
-        let wait = tokio::time::timeout(handshake::STOP_COMPLETION_TIMEOUT, async {
-            while original.is_unknown() || !acknowledged {
-                let frame = match self.session.read_frame().await {
-                    Ok(frame) => frame,
-                    Err(error) => {
-                        return Err(CancelError::Client {
-                            error: Box::new(error),
-                            original: std::mem::replace(&mut original, OriginalOutcome::Unknown),
-                        });
-                    }
-                };
-                match frame {
-                    ServerFrame3::Part(frame) if frame.id == self.id && original.is_unknown() => {
-                        if let Err(error) = self.handle_part(frame.part) {
-                            self.session.failed = true;
-                            return Err(CancelError::Client {
-                                error: Box::new(error),
-                                original: OriginalOutcome::Unknown,
-                            });
-                        }
-                    }
-                    ServerFrame3::Ok(frame) if frame.id == self.id && original.is_unknown() => {
-                        match self.finish_ok(frame) {
-                            Ok(ok) => {
-                                self.session.last_commit_seq = Some(ok.commit_seq);
-                                original = OriginalOutcome::Ok(ok);
-                            }
-                            Err(error) => {
-                                self.session.failed = true;
-                                return Err(CancelError::Client {
-                                    error: Box::new(error),
-                                    original: OriginalOutcome::Unknown,
-                                });
-                            }
-                        }
-                    }
-                    ServerFrame3::Err(frame) if frame.id == self.id && original.is_unknown() => {
-                        original = OriginalOutcome::Remote(Box::new(frame.err));
-                    }
-                    ServerFrame3::Ok(frame)
-                        if frame.id == cancel_id
-                            && !acknowledged
-                            && !frame.replayed
-                            && frame.ok.get() == "null" =>
-                    {
-                        acknowledged = true;
-                    }
-                    // A refused cancel establishes only the cancel outcome,
-                    // never the original request's execution certainty. Retain
-                    // any validated original terminal and keep the lane failed.
-                    ServerFrame3::Err(frame) if frame.id == cancel_id && !acknowledged => {
-                        self.session.failed = true;
-                        return Err(CancelError::CancelRefused {
-                            refusal: Box::new(frame.err),
-                            original: std::mem::replace(&mut original, OriginalOutcome::Unknown),
-                        });
-                    }
-                    _ => {
-                        self.session.failed = true;
-                        return Err(CancelError::Client {
-                            error: Box::new(self.session.unknown()),
-                            original: std::mem::replace(&mut original, OriginalOutcome::Unknown),
-                        });
-                    }
-                }
-            }
-            self.done = true;
-            self.session.request_may_have_been_sent = false;
-            match std::mem::replace(&mut original, OriginalOutcome::Unknown) {
-                OriginalOutcome::Ok(ok) => Ok(ok),
-                OriginalOutcome::Remote(err) => Err(CancelError::OriginalRemote(err)),
-                OriginalOutcome::Unknown => {
-                    self.session.failed = true;
-                    Err(CancelError::Client {
-                        error: Box::new(self.session.unknown()),
-                        original: OriginalOutcome::Unknown,
-                    })
-                }
-            }
-        })
-        .await;
-        match wait {
-            Ok(outcome) => outcome,
-            Err(_) => {
-                self.session.failed = true;
-                Err(CancelError::Client {
-                    error: Box::new(self.session.unknown()),
-                    original,
-                })
-            }
-        }
-    }
-
+impl PartMode {
     fn handle_part(
         &mut self,
         part: Part,
+        project: &Project,
     ) -> Result<Option<Box<orch_domain::OrchestratorEvent>>, ClientError> {
-        let unknown = || self.session.unknown();
-        match &mut self.mode {
+        let unknown = || unknown(project);
+        match self {
             PartMode::ReadChunks(parts) => {
                 parts.push(part).map_err(|_| unknown())?;
                 Ok(None)
@@ -688,12 +780,17 @@ impl Call<'_> {
         }
     }
 
-    fn finish_ok(&mut self, frame: OkFrame3) -> Result<OkFrame3, ClientError> {
-        let unknown = || self.session.unknown();
-        if frame.replayed && !self.keyed {
+    fn finish_ok(
+        &mut self,
+        frame: OkFrame3,
+        keyed: bool,
+        project: &Project,
+    ) -> Result<OkFrame3, ClientError> {
+        let unknown = || unknown(project);
+        if frame.replayed && !keyed {
             return Err(unknown());
         }
-        match &mut self.mode {
+        match self {
             PartMode::ReadChunks(parts) => {
                 std::mem::take(parts).finish(frame).map_err(|_| unknown())
             }

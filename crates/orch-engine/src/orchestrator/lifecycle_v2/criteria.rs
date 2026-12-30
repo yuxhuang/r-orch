@@ -6,6 +6,7 @@ use super::{
     start,
 };
 use crate::container::held_launch::{LaunchRefused, LaunchSettlement, ReapUnresolved};
+use crate::peer_facade::inbound::controller_of;
 use futures::StreamExt;
 use orch_core::{
     adapter::{AgentEventKind, ExecuteParams},
@@ -13,7 +14,7 @@ use orch_core::{
     store::{Entity, Record, leases::Lease},
     workspace::LocalWorkspace,
 };
-use orch_domain::{ReviewCriterion, ReviewResult};
+use orch_domain::{ReviewCriterion, ReviewResult, Task};
 use std::{collections::BTreeMap, time::Duration};
 use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, Error>;
@@ -118,6 +119,34 @@ fn display(workspace: &LocalWorkspace) -> String {
         LocalWorkspace::SharedRoot { project_root } => project_root.display().to_string(),
     }
 }
+fn criterion_params(
+    task: &Task,
+    agent: &str,
+    workspace: &LocalWorkspace,
+    command: &str,
+    cancel: CancellationToken,
+) -> ExecuteParams {
+    ExecuteParams {
+        prompt: String::new(),
+        system_prompt: None,
+        workspace: display(workspace).into(),
+        env: BTreeMap::from([
+            ("ORCH_TASK_ID".into(), task.id.clone()),
+            ("ORCH_AGENT_ID".into(), agent.into()),
+        ]),
+        // The same mirror classification as admission and the agent launch.
+        inherit_env: if controller_of(task).is_some() {
+            EnvInheritance::WithoutSecrets
+        } else {
+            EnvInheritance::Full
+        },
+        config: orch_domain::AgentConfig {
+            command: Some(command.into()),
+            ..Default::default()
+        },
+        cancel,
+    }
+}
 pub(super) async fn run(
     deps: &Dependencies,
     run: &Record,
@@ -158,7 +187,10 @@ pub(super) async fn run(
         if token.is_cancelled() {
             break;
         }
-        super::completion::authorized(deps, run, lease, "criterion", token).await?;
+        let row = super::completion::authorized(deps, run, lease, "criterion", token).await?;
+        let Entity::Task(task) = &row.entity else {
+            unreachable!()
+        };
         if token.is_cancelled() {
             break;
         }
@@ -168,21 +200,7 @@ pub(super) async fn run(
             ReviewCriterion::TestPass => "npm test",
         };
         let cancel = token.child_token();
-        let params = ExecuteParams {
-            prompt: String::new(),
-            system_prompt: None,
-            workspace: display(workspace).into(),
-            env: BTreeMap::from([
-                ("ORCH_TASK_ID".into(), lease.task.clone()),
-                ("ORCH_AGENT_ID".into(), lease.agent.clone()),
-            ]),
-            inherit_env: EnvInheritance::Full,
-            config: orch_domain::AgentConfig {
-                command: Some(command.into()),
-                ..Default::default()
-            },
-            cancel: cancel.clone(),
-        };
+        let params = criterion_params(task, &lease.agent, workspace, command, cancel.clone());
         #[cfg(test)]
         {
             control.before_criterion_hold().await;
@@ -443,6 +461,9 @@ pub(super) async fn invalidate(
     );
     super::completion::save_task(deps, run, lease, before, after).await
 }
+
+#[cfg(test)]
+mod environment_tests;
 
 #[cfg(test)]
 mod boundary_tests {

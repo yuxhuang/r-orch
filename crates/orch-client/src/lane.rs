@@ -34,6 +34,7 @@
 //! whole or not at all. `agent.list` then reads `remote.status` once and adds the
 //! agents of remote peers, as protocol 2 does; no caller adds them again.
 
+pub mod dispatch;
 pub mod paging;
 
 use paging::Listed;
