@@ -24,7 +24,7 @@ use super::{
     ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DatabaseRecords,
     DeletionExclusion, EventPrunePass, NativeEvents, NativeReadError, OwnedSemaphorePermit, Page,
     PageRequest, PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner,
-    SnapshotWork, SqliteStorage, Staging, TaskCancelled, VerifiedStatus, VerifyOptions,
+    SnapshotWork, SqliteStorage, Staging, StoreError, TaskCancelled, VerifiedStatus, VerifyOptions,
     WriteAttempt, WriteWork, write,
 };
 
@@ -134,6 +134,26 @@ impl JoinedRequestHandle {
         detached(self.owner.lend(|runtime| runtime.read_active(caller, work)))
     }
 
+    /// Read current claims and project rows from the pinned view after the
+    /// caller's boundary handoff.
+    pub fn read_active_at_pin<T, W>(
+        &self,
+        caller: Caller,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        work: W,
+    ) -> impl Future<Output = Result<T, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot, Vec<ActiveClaim>) -> SnapshotWork<'s, T>
+            + Send
+            + 'static,
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_active_at_pin(caller, after_pin, work)),
+        )
+    }
+
     pub fn read_team_page<T, P>(
         &self,
         caller: Caller,
@@ -150,6 +170,24 @@ impl JoinedRequestHandle {
         )
     }
 
+    /// Read from the pinned view after the caller's boundary handoff.
+    pub fn read_team_page_at_pin<T, P>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        prepare: P,
+    ) -> impl Future<Output = Result<(T, OwnedSemaphorePermit), NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_team_page_at_pin(caller, page, after_pin, prepare)),
+        )
+    }
+
     pub fn read_event_array(
         &self,
         caller: Caller,
@@ -161,6 +199,20 @@ impl JoinedRequestHandle {
             self.owner
                 .lend(|runtime| runtime.read_event_array(caller, run, last, max_bytes)),
         )
+    }
+
+    /// Read from the pinned view after the caller's boundary handoff.
+    pub fn read_event_array_at_pin(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
+        detached(self.owner.lend(|runtime| {
+            runtime.read_event_array_at_pin(caller, run, last, max_bytes, after_pin)
+        }))
     }
 
     /// Subscribe to live events from now without keeping the runtime alive.
@@ -180,6 +232,23 @@ impl JoinedRequestHandle {
         detached(
             self.owner
                 .lend(|runtime| runtime.read_attachment(caller, task, name)),
+        )
+    }
+
+    /// Read from the pinned view after the caller's boundary handoff.
+    pub fn read_attachment_at_pin(
+        &self,
+        caller: Caller,
+        task: String,
+        name: String,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + 'static {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.read_attachment_at_pin(caller, task, name, after_pin)),
         )
     }
 

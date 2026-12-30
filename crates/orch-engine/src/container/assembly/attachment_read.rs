@@ -3,7 +3,7 @@
 
 use std::future::Future;
 
-use orch_core::store::Caller;
+use orch_core::store::{Caller, StoreError};
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{AttachmentRead, NativeReadError, NativeRuntime};
@@ -25,8 +25,26 @@ impl NativeRuntime {
         Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
     > + Send
     + use<> {
+        self.read_attachment_at_pin(caller, task, name, std::future::ready(Ok(())))
+    }
+
+    pub(super) fn read_attachment_at_pin<A>(
+        &self,
+        caller: Caller,
+        task: String,
+        name: String,
+        after_pin: A,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + use<A>
+    where
+        A: Future<Output = Result<(), StoreError>> + Send + 'static,
+    {
         self.admit_read(caller, |storage, caller| async move {
-            storage.read_attachment(caller, &task, &name).await
+            storage
+                .read_attachment_at_pin(caller, &task, &name, after_pin)
+                .await
         })
     }
 }

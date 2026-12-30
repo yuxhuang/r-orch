@@ -44,6 +44,7 @@ impl AdmittedRead {
         self.registry_reply(&entries)
     }
 
+    #[cfg(test)]
     pub(in crate::ops::authorization) async fn run_remote_status<F>(
         self,
         setting: impl FnOnce(Caller, ReadSetting) -> F,
@@ -52,6 +53,20 @@ impl AdmittedRead {
     ) -> Result<ReadReply, ErrorBody>
     where
         F: Future<Output = Result<Result<ConfigValue, ErrorBody>, NativeReadError>>,
+    {
+        self.run_remote_status_with(setting, || std::future::ready(files()), links)
+            .await
+    }
+
+    pub(in crate::ops::authorization) async fn run_remote_status_with<F, H>(
+        self,
+        setting: impl FnOnce(Caller, ReadSetting) -> F,
+        files: impl FnOnce() -> H,
+        links: impl Fn(&str) -> bool,
+    ) -> Result<ReadReply, ErrorBody>
+    where
+        F: Future<Output = Result<Result<ConfigValue, ErrorBody>, NativeReadError>>,
+        H: Future<Output = FileRemoteStore>,
     {
         if !matches!(self.request.req, Request::RemoteStatus(_)) {
             return Err(refuse("this operation does not report remote status"));
@@ -75,7 +90,7 @@ impl AdmittedRead {
             .as_ref()
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        let files = files();
+        let files = files().await;
         let inbound = files.read_inbound_snapshot().await.map_err(service_error)?;
         let mut report = RemoteStatusReport {
             listen: None,

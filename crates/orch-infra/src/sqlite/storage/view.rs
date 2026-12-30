@@ -454,10 +454,22 @@ impl SqliteStorage {
     pub async fn read_team_page_with<T>(
         &self,
         caller: Caller,
+        request: PageRequest,
+        prepare: impl FnMut(&Page<Record>) -> ControlFlow<T, usize>,
+    ) -> store::Result<(T, OwnedSemaphorePermit)> {
+        self.read_team_page_at_pin(caller, request, std::future::ready(Ok(())), prepare)
+            .await
+    }
+
+    /// Like [Self::read_team_page_with], with a handoff before the first scan.
+    pub async fn read_team_page_at_pin<T>(
+        &self,
+        caller: Caller,
         mut request: PageRequest,
+        after_pin: impl std::future::Future<Output = store::Result<()>>,
         mut prepare: impl FnMut(&Page<Record>) -> ControlFlow<T, usize>,
     ) -> store::Result<(T, OwnedSemaphorePermit)> {
-        let snapshot = self.snapshot(caller).await?;
+        let snapshot = self.snapshot_then(caller, after_pin).await?;
         loop {
             let charge = reserve(&REPLY_BYTES, REPLY_WORKSPACE)?;
             let page = request.clone();
@@ -512,7 +524,20 @@ impl SqliteStorage {
         last: Option<u32>,
         max_bytes: usize,
     ) -> store::Result<Option<Vec<u8>>> {
-        self.snapshot(caller)
+        self.read_event_array_at_pin(caller, run, last, max_bytes, std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Like [Self::read_event_array], with a handoff before event selection.
+    pub async fn read_event_array_at_pin(
+        &self,
+        caller: Caller,
+        run: &str,
+        last: Option<u32>,
+        max_bytes: usize,
+        after_pin: impl std::future::Future<Output = store::Result<()>>,
+    ) -> store::Result<Option<Vec<u8>>> {
+        self.snapshot_then(caller, after_pin)
             .await?
             .event_array(run, last, max_bytes)
             .await

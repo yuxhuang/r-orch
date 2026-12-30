@@ -256,6 +256,10 @@ pub(super) struct Refusing {
     failure: Option<fn() -> NativeReadError>,
     /// An invented database for successful snapshot reads and the saved switch.
     pub(super) storage: Option<Arc<SqliteStorage>>,
+    before_snapshot: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    after_snapshot: Option<Arc<TestBarrier>>,
+    before_hydration: Option<Arc<TestBarrier>>,
+    remote_status_projection: Option<(Paths, Arc<TestBarrier>)>,
     bootstrap_sample: Option<orch_engine::joined_controls::Sample>,
     staging: Arc<StagingChanges>,
     /// Scratch in an invented data directory. With one, the runtime hands the
@@ -295,6 +299,20 @@ impl Refusing {
         Self {
             pause: Mutex::new(Some(reply)),
             ..Self::default()
+        }
+    }
+
+    fn pause_before_hydration(
+        &self,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
+        let barrier = self.before_hydration.clone();
+        async move {
+            after_pin.await?;
+            if let Some(barrier) = barrier {
+                barrier.arrive_and_wait().await;
+            }
+            Ok(())
         }
     }
 
@@ -350,9 +368,18 @@ impl Refusing {
         match self.storage.clone() {
             Some(storage) => {
                 self.note(seam);
+                let before = self.before_snapshot.lock().expect("fixture barrier").take();
+                let after = self.after_snapshot.clone();
                 Box::pin(async move {
+                    if let Some(before) = before {
+                        before.await.expect("the intervening write has settled");
+                    }
                     let snapshot = storage.read(caller).await?;
-                    Ok(work(snapshot.as_ref()).await)
+                    let reply = work(snapshot.as_ref());
+                    if let Some(after) = after {
+                        after.arrive_and_wait().await;
+                    }
+                    Ok(reply.await)
                 })
             }
             None => Box::pin(self.refuse(seam)),
@@ -417,6 +444,35 @@ impl Runtime for Refusing {
         self.refuse("read_active")
     }
 
+    fn team_page_at_pin<T, P>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        prepare: P,
+    ) -> impl Future<Output = Result<(T, OwnedSemaphorePermit), NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+    {
+        let storage = self.storage.clone();
+        let pause = self.pause_before_hydration(after_pin);
+        let refused = storage.is_none().then(|| self.refuse("team_page"));
+        async move {
+            match storage {
+                Some(storage) => storage
+                    .read_team_page_at_pin(caller, page, pause, prepare)
+                    .await
+                    .map_err(NativeReadError::Store),
+                None => {
+                    refused
+                        .expect("the runtime records a missing supplier")
+                        .await
+                }
+            }
+        }
+    }
+
     fn team_page<T, P>(
         &self,
         _caller: Caller,
@@ -430,6 +486,32 @@ impl Runtime for Refusing {
         self.refuse("team_page")
     }
 
+    fn events_at_pin(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
+        let storage = self.storage.clone();
+        let pause = self.pause_before_hydration(after_pin);
+        let refused = storage.is_none().then(|| self.refuse("events"));
+        async move {
+            match storage {
+                Some(storage) => storage
+                    .read_event_array_at_pin(caller, &run, last, max_bytes, pause)
+                    .await
+                    .map_err(NativeReadError::Store),
+                None => {
+                    refused
+                        .expect("the runtime records a missing supplier")
+                        .await
+                }
+            }
+        }
+    }
+
     fn events(
         &self,
         _caller: Caller,
@@ -438,6 +520,34 @@ impl Runtime for Refusing {
         _max_bytes: usize,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
         self.refuse("events")
+    }
+
+    fn attachment_at_pin(
+        &self,
+        caller: Caller,
+        task: String,
+        name: String,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + 'static {
+        let storage = self.storage.clone();
+        let pause = self.pause_before_hydration(after_pin);
+        let refused = storage.is_none().then(|| self.refuse("attachment"));
+        async move {
+            match storage {
+                Some(storage) => storage
+                    .read_attachment_at_pin(caller, &task, &name, pause)
+                    .await
+                    .map_err(NativeReadError::Store),
+                None => {
+                    refused
+                        .expect("the runtime records a missing supplier")
+                        .await
+                }
+            }
+        }
     }
 
     fn attachment(
@@ -619,6 +729,15 @@ impl Runtime for Refusing {
 impl Host for Refusing {
     fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore {
         never("remote_files")
+    }
+
+    async fn remote_status_files(&self) -> FileRemoteStore {
+        let (paths, projection) = self
+            .remote_status_projection
+            .as_ref()
+            .expect("remote status reached the host projection");
+        projection.arrive_and_wait().await;
+        FileRemoteStore::new(paths.clone())
     }
 
     fn process(&self) -> DaemonProcess {
@@ -924,6 +1043,403 @@ async fn run_frame_on(
 }
 
 #[tokio::test]
+async fn task_read_returns_the_sequence_of_its_priority_snapshot() {
+    use orch_core::store::EntityKind;
+    use orch_domain::Task;
+    use serde_json::json;
+    use tokio::sync::oneshot;
+
+    async fn update_priority(storage: &SqliteStorage, caller: Caller, priority: i64) {
+        storage
+            .transaction(caller, Lane::Entities, move |unit| {
+                let row = unit.get(EntityKind::Task, "tsk_1")?.expect("seed task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected a task");
+                };
+                task.priority = priority;
+                unit.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("commit the priority change");
+    }
+
+    fn assert_read(reply: Result<Reply, ErrorBody>, priority: i64, sequence: u64) {
+        let Reply::Read(reply) = reply.expect("task.get succeeds") else {
+            panic!("expected a read reply");
+        };
+        let wire = terminal(Answer::Read(Ok(reply)));
+        assert_eq!(wire["ok"]["priority"], priority, "{wire}");
+        assert_eq!(wire["commit_seq"], sequence, "{wire}");
+    }
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let mut runtime = with_database(root.path());
+    let storage = runtime.storage.clone().expect("an invented database");
+    let task: Task = serde_json::from_value(json!({
+        "id": "tsk_1", "title": "Invented task", "description": "", "status": "todo",
+        "priority": 3, "created_at": "2026-01-01T00:00:00.000Z",
+        "updated_at": "2026-01-01T00:00:00.000Z", "attempts": 0, "max_attempts": 3
+    }))
+    .expect("an invented task");
+    storage
+        .transaction(owner_of(project), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(task)))?;
+            Ok(())
+        })
+        .await
+        .expect("seed task");
+
+    let boundary = Arc::new(OperationBoundary::new());
+    let first_sequence = {
+        let (settled, wait_for_commit) = oneshot::channel();
+        *runtime.before_snapshot.lock().expect("fixture barrier") = Some(wait_for_commit);
+        let read = run_frame_on(
+            project,
+            &runtime,
+            frame("task.get", r#"{"id":"tsk_1"}"#),
+            false,
+            boundary.clone(),
+        );
+        tokio::pin!(read);
+        let (entered, holding_boundary) = oneshot::channel();
+        let (commit, allowed_to_commit) = oneshot::channel();
+        let writer = tokio::spawn({
+            let boundary = boundary.clone();
+            let storage = storage.clone();
+            let caller = owner_of(project);
+            async move {
+                boundary
+                    .run(true, async {
+                        entered.send(()).expect("reader is waiting");
+                        allowed_to_commit.await.expect("allow the priority change");
+                        update_priority(&storage, caller, 1).await;
+                    })
+                    .await
+            }
+        });
+        holding_boundary
+            .await
+            .expect("the writer holds the boundary");
+        // Poll while the writer owns the boundary. The old router sampled 0
+        // here and reached the blocked snapshot opener.
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("the read cannot finish before the commit"),
+            () = std::future::ready(()) => {}
+        }
+        commit.send(()).expect("allow the priority change");
+        let updated = writer.await.expect("the priority writer settled");
+        assert_eq!(updated.commit_seq, 1);
+        settled.send(()).expect("the read will open its snapshot");
+
+        assert_read(read.await, 1, updated.commit_seq);
+        updated.commit_seq
+    };
+
+    // WAL also allows a later commit while the reader holds its first
+    // snapshot. The reply must retain the ordinal of that pinned view.
+    let pinned = TestBarrier::new();
+    runtime.after_snapshot = Some(pinned.clone());
+    let read = run_frame_on(
+        project,
+        &runtime,
+        frame("task.get", r#"{"id":"tsk_1"}"#),
+        false,
+        boundary.clone(),
+    );
+    let later_write = async {
+        pinned.wait_arrived().await;
+        let written = boundary
+            .run(true, update_priority(&storage, owner_of(project), 4))
+            .await;
+        pinned.release();
+        written.commit_seq
+    };
+    let (earlier, later) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(read, later_write)
+    })
+    .await
+    .expect("a pinned snapshot does not hold the writer boundary");
+    assert_eq!(later, 2);
+    assert_read(earlier, 1, first_sequence);
+    storage.close().await.expect("close invented database");
+}
+
+#[tokio::test]
+async fn remote_status_keeps_its_pinned_sequence_while_host_projection_waits() {
+    use orch_core::store::EntityKind;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let mut runtime = with_database(root.path());
+    let storage = runtime.storage.clone().expect("an invented database");
+    let projection = TestBarrier::new();
+    runtime.remote_status_projection = Some((Paths::new(root.path()), projection.clone()));
+    let boundary = Arc::new(OperationBoundary::new());
+
+    let earlier = boundary
+        .run(true, async {
+            storage
+                .transaction(owner_of(project), Lane::Entities, |unit| {
+                    unit.create(Entity::Config(ConfigEntry {
+                        key: "peer.listen".into(),
+                        value: r#""127.0.0.1:7690""#.into(),
+                    }))?;
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = "tsk_status_witness".into();
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the project's listen setting");
+        })
+        .await;
+    assert_eq!(earlier.commit_seq, 1);
+
+    let status = run_frame_on(
+        project,
+        &runtime,
+        frame("remote.status", "{}"),
+        false,
+        boundary.clone(),
+    );
+    tokio::pin!(status);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = &mut status => panic!("status returned before entering host projection"),
+            () = projection.wait_arrived() => {}
+        }
+    })
+    .await
+    .expect("status reaches host projection after settling its snapshot");
+
+    let change = boundary.run(true, async {
+        storage
+            .transaction(owner_of(project), Lane::Entities, |unit| {
+                let row = unit
+                    .get(EntityKind::Task, "tsk_status_witness")?
+                    .expect("seeded task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected a task");
+                };
+                task.priority = 1;
+                unit.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("commit the independent task change");
+    });
+    let written = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = &mut status => panic!("status returned before the write settled"),
+            written = change => written,
+        }
+    })
+    .await
+    .expect("the write settles while host projection is pending");
+    assert_eq!(written.commit_seq, 2);
+
+    projection.release();
+    let Reply::Read(reply) = status.await.expect("remote.status succeeds") else {
+        panic!("expected a read reply");
+    };
+    let wire = terminal(Answer::Read(Ok(reply)));
+    assert_eq!(wire["ok"]["listen_configured"], "127.0.0.1:7690", "{wire}");
+    assert_eq!(wire["commit_seq"], earlier.commit_seq, "{wire}");
+    storage.close().await.expect("close invented database");
+}
+
+const HYDRATION_TASK: &str = "tsk_hydration";
+const HYDRATION_RUN: &str = "run_hydration";
+const EVENT_BLOB_BYTES: usize = orch_infra::blob::INLINE_TEXT_MAX_BYTES + 1;
+
+#[tokio::test]
+async fn joined_events_release_the_write_boundary_before_hydration() {
+    let wire =
+        read_while_an_edit_commits(frame("run.events", r#"{"run_id":"run_hydration"}"#)).await;
+    let payload = wire["ok"][0]["data"]
+        .as_str()
+        .expect("the event contains its text");
+    assert_eq!(payload.len(), EVENT_BLOB_BYTES);
+    assert!(payload.bytes().all(|byte| byte == b'e'));
+    assert_eq!(wire["ok"].as_array().expect("events array").len(), 1);
+}
+
+#[tokio::test]
+async fn joined_attachment_releases_the_write_boundary_before_hydration() {
+    let wire = read_while_an_edit_commits(frame(
+        "task.attachment.read",
+        r#"{"task_id":"tsk_hydration","filename":"pin.txt"}"#,
+    ))
+    .await;
+    assert_eq!(wire["ok"]["filename"], "pin.txt", "{wire}");
+    assert_eq!(wire["ok"]["data_base64"], "cGlubmVk", "{wire}");
+}
+
+#[tokio::test]
+async fn joined_team_page_releases_the_write_boundary_before_its_first_scan() {
+    let wire = read_while_an_edit_commits(frame("team.list", r#"{"with_count":true}"#)).await;
+    assert_eq!(wire["ok"]["items"], serde_json::json!([]), "{wire}");
+    assert_eq!(wire["ok"]["total"], 0, "{wire}");
+}
+
+async fn read_while_an_edit_commits(request: RequestFrame3) -> Value {
+    use orch_core::store::EntityKind;
+    use orch_domain::{Team, TeamStatus};
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let mut runtime = with_database(root.path());
+    let storage = runtime.storage.clone().expect("invented SQLite database");
+    let pause = TestBarrier::new();
+    runtime.before_hydration = Some(pause.clone());
+    let boundary = Arc::new(OperationBoundary::new());
+    let seed = boundary
+        .run(true, async {
+            storage
+                .transaction(owner_of(project), Lane::Entities, |unit| {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = HYDRATION_TASK.into();
+                    task.priority = 3;
+                    unit.create(Entity::Task(Box::new(task)))?;
+                    Ok(())
+                })
+                .await
+                .expect("seed the task");
+            seed_read_payloads(&runtime, &storage, project).await;
+        })
+        .await;
+    assert_eq!(seed.commit_seq, 1);
+
+    let read = run_frame_on(project, &runtime, request, false, boundary.clone());
+    tokio::pin!(read);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = &mut read => panic!("the read returned before the post-pin pause"),
+            () = pause.wait_arrived() => {}
+        }
+    })
+    .await
+    .expect("SQLite acknowledges the pin before hydration");
+
+    let edit = boundary.run(true, async {
+        storage
+            .transaction(owner_of(project), Lane::Entities, |unit| {
+                let row = unit
+                    .get(EntityKind::Task, HYDRATION_TASK)?
+                    .expect("seed task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected a task");
+                };
+                task.priority = 1;
+                unit.update(Entity::Task(task), row.revision)?;
+                unit.create(Entity::Team(Box::new(Team {
+                    id: "team_later".into(),
+                    name: "Later team".into(),
+                    description: None,
+                    status: TeamStatus::Active,
+                    members: Vec::new(),
+                    task_pool: Vec::new(),
+                    lead_agent_id: "agt_invented".into(),
+                    created_at: "2026-01-01T00:00:00Z".into(),
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                    config: Default::default(),
+                })))?;
+                Ok(())
+            })
+            .await
+            .expect("commit the task edit and Team row");
+    });
+    let written = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = &mut read => panic!("the read returned before the edit committed"),
+            written = edit => written,
+        }
+    })
+    .await
+    .expect("the independent edit settles while hydration is paused");
+    assert_eq!(written.commit_seq, 2);
+
+    pause.release();
+    let Reply::Read(reply) = read.await.expect("the pinned read succeeds") else {
+        panic!("expected a read reply");
+    };
+    let wire = terminal(Answer::Read(Ok(reply)));
+    assert_eq!(wire["commit_seq"], seed.commit_seq, "{wire}");
+    storage.close().await.expect("close invented database");
+    wire
+}
+
+async fn seed_read_payloads(runtime: &Refusing, storage: &SqliteStorage, project: &str) {
+    use orch_core::store::events::SequencedEvent;
+    use orch_domain::{RunEvent, RunEventType};
+    use orch_infra::blob::{BlobReferences, DiskBlobStore};
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+    // Install a synthetic fence and attachment in this fixture only.
+    let lineage = {
+        let (_, directory) = runtime.scratch.as_ref().expect("invented data directory");
+        let disk = DiskBlobStore::open(directory.root()).expect("invented blob store");
+        let mut writer = open_connection(directory, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("fixture writer");
+        let mut unit = writer.transaction().expect("fixture seed transaction");
+        BlobReferences::new(&disk, project)
+            .store_attachment(&mut unit, HYDRATION_TASK, "pin.txt", b"pinned", 0)
+            .expect("seed the attachment");
+        let lineage: String = unit
+            .query_row(
+                "SELECT value FROM daemon_config WHERE key = 'lineage'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fixture lineage");
+        let now = 1_767_225_600_000_i64;
+        assert_eq!(
+            unit.execute(
+                "INSERT INTO leases (project_id, task_id, run_id, agent_id, worker_id,
+                                     epoch, lineage, state, granted_at, renewed_at, expires_at)
+                 VALUES (?1, ?2, ?3, 'agt_invented', 'local_worker',
+                         1, ?4, 'active', ?5, ?5, ?6)",
+                (
+                    project,
+                    HYDRATION_TASK,
+                    HYDRATION_RUN,
+                    &lineage,
+                    now,
+                    now + 1_000
+                ),
+            )
+            .expect("seed the invented fence"),
+            1,
+        );
+        unit.commit().expect("commit the fixture seed");
+        lineage
+    };
+    storage
+        .transaction(owner_of(project), Lane::Events, move |unit| {
+            unit.append_events(
+                HYDRATION_RUN,
+                &lineage,
+                1,
+                &[SequencedEvent {
+                    seq: 1,
+                    event: RunEvent {
+                        timestamp: "2026-01-01T00:00:00Z".into(),
+                        event_type: RunEventType::AgentOutput,
+                        data: serde_json::json!("e".repeat(EVENT_BLOB_BYTES)),
+                    },
+                }],
+            )?;
+            unit.release_lease(HYDRATION_TASK, &lineage, 1)?;
+            Ok(())
+        })
+        .await
+        .expect("seed the event and release the fixture fence");
+}
+
+#[tokio::test]
 async fn joined_router_reads_bootstrap_through_the_retirement_answer_and_stops_at_its_failure() {
     let refusing = Refusing::default();
     let error = run_refused(&refusing, "ui.bootstrap", "{}")
@@ -935,16 +1451,29 @@ async fn joined_router_reads_bootstrap_through_the_retirement_answer_and_stops_a
     assert_eq!(refusing.calls(), ["read_retired"]);
 }
 
+const READ_FAILURE_CASES: &[(&str, &str, &str)] = &[
+    ("task.list", "{}", "read"),
+    ("remote.status", "{}", "read"),
+    ("team.list", "{}", "team_page"),
+    ("run.events", r#"{"run_id":"run_hydration"}"#, "events"),
+    (
+        "run.events_tail",
+        r#"{"run_id":"run_hydration","count":2}"#,
+        "events",
+    ),
+    (
+        "task.attachment.read",
+        r#"{"task_id":"tsk_hydration","filename":"pin.txt"}"#,
+        "attachment",
+    ),
+    ("ui.bootstrap", "{}", "read_retired"),
+];
+
 #[tokio::test]
 async fn joined_router_answers_not_executed_for_each_read_a_stopping_runtime_refuses() {
-    for (operation, seam) in [
-        ("task.list", "read"),
-        ("remote.status", "read"),
-        ("team.list", "team_page"),
-        ("ui.bootstrap", "read_retired"),
-    ] {
+    for &(operation, args, seam) in READ_FAILURE_CASES {
         let refusing = Refusing::default();
-        let error = run_refused(&refusing, operation, "{}")
+        let error = run_refused(&refusing, operation, args)
             .await
             .expect_err("a stopping runtime gives no read");
         assert_eq!(error.execution, Execution::NotExecuted, "{operation}");
@@ -981,14 +1510,9 @@ async fn joined_router_answers_not_executed_for_a_read_that_failed_after_admissi
         ),
     ];
     for (failure, code, hint) in cases {
-        for (operation, seam) in [
-            ("task.list", "read"),
-            ("remote.status", "read"),
-            ("team.list", "team_page"),
-            ("ui.bootstrap", "read_retired"),
-        ] {
+        for &(operation, args, seam) in READ_FAILURE_CASES {
             let refusing = Refusing::failing(failure);
-            let error = run_refused(&refusing, operation, "{}")
+            let error = run_refused(&refusing, operation, args)
                 .await
                 .expect_err("a read that failed after admission gives no reply");
             assert_eq!(error.execution, Execution::NotExecuted, "{operation}");

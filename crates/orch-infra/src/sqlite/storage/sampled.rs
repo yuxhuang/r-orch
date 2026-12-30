@@ -56,7 +56,17 @@ impl SqliteStorage {
         &self,
         caller: Caller,
     ) -> store::Result<(Box<dyn ReadSnapshot>, Vec<ActiveClaim>)> {
-        let snapshot = self.snapshot(caller).await?;
+        self.read_with_activity_at_pin(caller, std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Like [Self::read_with_activity], with a handoff before scanning claims.
+    pub async fn read_with_activity_at_pin(
+        &self,
+        caller: Caller,
+        after_pin: impl std::future::Future<Output = store::Result<()>>,
+    ) -> store::Result<(Box<dyn ReadSnapshot>, Vec<ActiveClaim>)> {
+        let snapshot = self.snapshot_then(caller, after_pin).await?;
         let claims = snapshot.call(active_claims).await?;
         Ok((Box::new(snapshot), claims))
     }
