@@ -1,6 +1,7 @@
 //! Normal inactive SQLite assembly; never connected to file-daemon dispatch.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     io,
     ops::ControlFlow,
@@ -20,7 +21,8 @@ use orch_core::{
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority},
     storage::ConfigStore,
     store::{
-        Caller, Page, PageRequest, Principal, ReadSnapshot, Record, Storage, StoreError, WriteWork,
+        Caller, Entity, EntityKind, Page, PageRequest, Principal, ReadSnapshot, Record, Storage,
+        StoreError, WriteWork,
         leases::restart::PeerAuthority,
         request_keys::{KeyCheck, RequestScope},
     },
@@ -77,6 +79,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, oneshot},
     task::{JoinHandle, JoinSet},
 };
+use tracing::instrument::WithSubscriber as _;
 
 mod attachment_read;
 mod database;
@@ -231,6 +234,7 @@ pub(crate) struct Inactive {
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<stop_tests::RequestStopStep>>>,
     database_walk: Arc<tokio::sync::Semaphore>,
     authority: Arc<super::restart_authority::Authority>,
+    earlier_survivors: Arc<EarlierSurvivors>,
     timers: timers::Timers,
     /// The switch writer of `dispatch.set`, once something starts one.
     switch: std::sync::OnceLock<switch_writer::SwitchWriter>,
@@ -702,14 +706,17 @@ impl Inactive {
 
     fn spawn_drain(self: &Arc<Self>, to: Option<StopReporter>) -> JoinHandle<Report> {
         let owner = self.clone();
-        tokio::spawn(async move {
-            let report = owner.drain_shutdown(to.as_ref()).await;
-            owner.workspace.wait_for_custody().await;
-            if let Some(to) = &to {
-                stop_report::disposals(to, &report);
+        tokio::spawn(
+            async move {
+                let report = owner.drain_shutdown(to.as_ref()).await;
+                owner.workspace.wait_for_custody().await;
+                if let Some(to) = &to {
+                    stop_report::disposals(to, &report);
+                }
+                report
             }
-            report
-        })
+            .with_current_subscriber(),
+        )
     }
 }
 
@@ -831,9 +838,478 @@ impl NativeStopError {
 
 /// Writes drain for this long once a stop is admitted (R139).
 const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// Wait at most this long from admission for the writer to finish ending before
+/// reporting open and uncertain earlier survivors independently of a late
+/// writer (E777 F1-R).
+const STOP_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(12);
+/// Finish cutoff survivor reporting no later than this after admission, clearly
+/// before [`STOP_BOUND`] (19 s), regardless of pending reads or writer commits
+/// (E777 F1-R).
+const STOP_REPORT_BY: std::time::Duration = std::time::Duration::from_secs(15);
 /// A stop gives its outcome no later than this after its admission, inside the
 /// 20 s that R139 allows the whole stop of a process.
 const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(19);
+
+/// The recorded pid of an earlier-generation survivor for cutoff reporting
+/// (E761 clarification 2, E773 option 1, E777). Never logs argv or environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EarlierPid {
+    Recorded(u32),
+    Missing,
+    Unavailable,
+}
+
+impl EarlierPid {
+    fn from_run(run: &orch_domain::Run) -> Self {
+        match run.pid.filter(|pid| *pid != 0) {
+            Some(pid) => Self::Recorded(pid),
+            None => Self::Missing,
+        }
+    }
+
+    pub(crate) fn as_text(self) -> String {
+        match self {
+            Self::Recorded(pid) => pid.to_string(),
+            Self::Missing => "none".to_owned(),
+            Self::Unavailable => "unavailable".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EarlierCase {
+    pub(crate) run: String,
+    pub(crate) task: String,
+    pub(crate) pid: EarlierPid,
+}
+
+type AuthorityKey = (usize, String, i64, String);
+
+fn authority_key(authority: &Arc<super::restart_authority::Authority>) -> AuthorityKey {
+    (
+        Arc::as_ptr(authority) as usize,
+        authority.session.lineage.clone(),
+        authority.session.sequence,
+        authority.session.identity.clone(),
+    )
+}
+
+fn earlier_survivor_registry() -> &'static Mutex<BTreeMap<AuthorityKey, Weak<EarlierSurvivors>>> {
+    static REGISTRY: std::sync::OnceLock<Mutex<BTreeMap<AuthorityKey, Weak<EarlierSurvivors>>>> =
+        std::sync::OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[derive(Default)]
+struct EarlierSurvivorsState {
+    cases: BTreeMap<String, EarlierCase>,
+    entered_writes: BTreeSet<String>,
+    reported: BTreeSet<String>,
+}
+
+#[cfg(test)]
+type SettlementWriteHook = Arc<dyn Fn(&str, SettlementWritePhase) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettlementWritePhase {
+    BeforeChecks,
+    AfterChanges,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct EarlierSurvivorHooks {
+    refresh_pause: Option<oneshot::Receiver<()>>,
+    on_settlement_write: Option<SettlementWriteHook>,
+    after_collecting_report_candidates: Option<Box<dyn FnOnce() + Send>>,
+}
+
+/// Live earlier-generation survivor inventory shared between startup recovery,
+/// coordinator shutdown reconciliation and native stop cutoff/bound reporting
+/// (E773 option 1, E777 F1-R / W1 / W2). Settled siblings are removed
+/// immediately on commit, entered writes with unknown outcome are tracked as
+/// uncertain, and each case is logged at most once (marked only after its
+/// warning line is written).
+#[derive(Default)]
+pub(crate) struct EarlierSurvivors {
+    key: Option<AuthorityKey>,
+    state: Mutex<EarlierSurvivorsState>,
+    #[cfg(test)]
+    hooks: Mutex<EarlierSurvivorHooks>,
+}
+
+impl Drop for EarlierSurvivors {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let mut registry = earlier_survivor_registry()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if registry
+                .get(&key)
+                .is_some_and(|weak| weak.strong_count() == 0)
+            {
+                registry.remove(&key);
+            }
+        }
+    }
+}
+
+impl EarlierSurvivors {
+    fn register(authority: &Arc<super::restart_authority::Authority>) -> Arc<Self> {
+        let key = authority_key(authority);
+        let tracker = Arc::new(Self {
+            key: Some(key.clone()),
+            state: Mutex::default(),
+            #[cfg(test)]
+            hooks: Mutex::default(),
+        });
+        let mut registry = earlier_survivor_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        registry.retain(|_, weak| weak.strong_count() > 0);
+        registry.insert(key, Arc::downgrade(&tracker));
+        tracker
+    }
+
+    pub(crate) fn attach(
+        authority: &Arc<super::restart_authority::Authority>,
+    ) -> Option<Arc<Self>> {
+        let key = authority_key(authority);
+        let mut registry = earlier_survivor_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let found = registry.get(&key).and_then(Weak::upgrade);
+        registry.retain(|_, weak| weak.strong_count() > 0);
+        found
+    }
+
+    pub(crate) fn replace_inventory(&self, cases: impl IntoIterator<Item = EarlierCase>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cases = cases
+            .into_iter()
+            .map(|case| (case.run.clone(), case))
+            .collect();
+        state.entered_writes.clear();
+    }
+
+    pub(crate) fn retain_runs(&self, standing: &BTreeSet<String>) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cases.retain(|run, _| standing.contains(run));
+        state.entered_writes.retain(|run| standing.contains(run));
+    }
+
+    pub(crate) fn sync_standing(&self, standing: impl IntoIterator<Item = EarlierCase>) {
+        let standing: Vec<EarlierCase> = standing.into_iter().collect();
+        let live: BTreeSet<&str> = standing.iter().map(|case| case.run.as_str()).collect();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cases.retain(|run, _| live.contains(run.as_str()));
+        state
+            .entered_writes
+            .retain(|run| live.contains(run.as_str()));
+        for case in standing {
+            state.entered_writes.remove(&case.run);
+            state.cases.insert(case.run.clone(), case);
+        }
+    }
+
+    pub(crate) fn update_pid(&self, run: &str, pid: EarlierPid) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(case) = state.cases.get_mut(run) {
+            case.pid = pid;
+        }
+    }
+
+    pub(crate) fn mark_write_entered(&self, run: &str) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entered_writes
+            .insert(run.to_owned());
+    }
+
+    pub(crate) fn mark_settled(&self, run: &str) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cases.remove(run);
+        state.entered_writes.remove(run);
+    }
+
+    #[cfg(test)]
+    fn set_refresh_pause(&self, pause: oneshot::Receiver<()>) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refresh_pause = Some(pause);
+    }
+
+    #[cfg(test)]
+    fn take_refresh_pause(&self) -> Option<oneshot::Receiver<()>> {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refresh_pause
+            .take()
+    }
+
+    #[cfg(test)]
+    fn set_on_settlement_write(
+        &self,
+        hook: impl Fn(&str, SettlementWritePhase) + Send + Sync + 'static,
+    ) {
+        self.hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .on_settlement_write = Some(Arc::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_settlement_write(&self, run: &str, phase: SettlementWritePhase) {
+        let hook = self
+            .hooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .on_settlement_write
+            .clone();
+        if let Some(hook) = hook {
+            hook(run, phase);
+        }
+    }
+
+    fn has_unreported_cases(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cases.keys().any(|run| !state.reported.contains(run))
+    }
+
+    async fn read_pid(
+        view: &dyn ReadSnapshot,
+        run_id: &str,
+        prior: Option<EarlierPid>,
+    ) -> EarlierPid {
+        match view.get(EntityKind::Run, run_id).await {
+            Ok(Some(Record {
+                entity: Entity::Run(run),
+                ..
+            })) => EarlierPid::from_run(&run),
+            Ok(_) => EarlierPid::Unavailable,
+            Err(_) => prior.unwrap_or(EarlierPid::Unavailable),
+        }
+    }
+
+    /// Bound coordinators report from live inventory. Unbound coordinators can
+    /// report a case supplied directly by reconciliation.
+    pub(crate) fn report_reconciled(&self, case: &EarlierCase, reason: &'static str) {
+        self.report_case(
+            &case.run,
+            self.key.is_none().then_some(case),
+            reason,
+            reason,
+        );
+    }
+
+    fn report_case(
+        &self,
+        run: &str,
+        unbound_case: Option<&EarlierCase>,
+        open_reason: &'static str,
+        uncertain_reason: &'static str,
+    ) {
+        // Hold the inventory lock through emission so settlement, entry and
+        // another reporter cannot invalidate the notice after classification.
+        // No storage is accessed under this lock.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.reported.contains(run) {
+            return;
+        }
+        let Some(case) = state.cases.get(run).or(unbound_case) else {
+            return;
+        };
+        if state.entered_writes.contains(run) {
+            let reason = uncertain_reason;
+            tracing::warn!(
+                run = %case.run,
+                task = %case.task,
+                pid = %case.pid.as_text(),
+                outcome = "uncertain",
+                reason,
+                "daemon stop entered a settlement write for an earlier generation's survivor whose outcome is uncertain (neither confirmed open nor confirmed settled); if its lease remains at restart, R41 rechecks identity (a matching live survivor remains leased; if the process is gone, R41 closes the run and cancels the still-owned task for operator retry)"
+            );
+        } else {
+            let reason = open_reason;
+            tracing::warn!(
+                run = %case.run,
+                task = %case.task,
+                pid = %case.pid.as_text(),
+                outcome = "open",
+                reason,
+                "daemon stop left an earlier generation's lease in place; restart rechecks identity under R41 (a matching live survivor remains leased; if the process is gone, R41 closes the run and cancels the still-owned task with no automatic retry and operator retry only)"
+            );
+        }
+        state.reported.insert(run.to_owned());
+    }
+
+    async fn refresh_snapshot(
+        &self,
+        storage: &SqliteStorage,
+        caller: &Caller,
+    ) -> orch_core::store::Result<Vec<EarlierCase>> {
+        let tracked: BTreeMap<String, EarlierCase> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.cases.clone()
+        };
+        if tracked.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        let pause = self.take_refresh_pause();
+        let view = storage.read(caller.clone()).await?;
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            let _ = pause.await;
+        }
+        let leases = view.read_leases().await?;
+        let mut standing = Vec::new();
+        for lease in leases {
+            let Some(cached) = tracked.get(&lease.run) else {
+                continue;
+            };
+            let pid = Self::read_pid(view.as_ref(), &lease.run, Some(cached.pid)).await;
+            standing.push(EarlierCase {
+                run: lease.run,
+                task: lease.task,
+                pid,
+            });
+        }
+        Ok(standing)
+    }
+
+    fn reconcile_post_writer_snapshot(&self, standing: Vec<EarlierCase>) {
+        let live: BTreeSet<&str> = standing.iter().map(|case| case.run.as_str()).collect();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.cases.retain(|run, _| live.contains(run.as_str()));
+        state
+            .entered_writes
+            .retain(|run| live.contains(run.as_str()));
+        for case in standing {
+            if let Some(existing) = state.cases.get_mut(&case.run) {
+                existing.pid = case.pid;
+            }
+            // The writer has ended and this lease still stands in SQLite, so
+            // any entered settlement write for this run did not commit.
+            state.entered_writes.remove(&case.run);
+        }
+    }
+
+    fn report_current_inventory(
+        &self,
+        open_reason: &'static str,
+        uncertain_reason: &'static str,
+        log_refresh_warning: bool,
+    ) {
+        let runs: Vec<String> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state
+                .cases
+                .keys()
+                .filter(|run| !state.reported.contains(*run))
+                .cloned()
+                .collect()
+        };
+        if runs.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let hook = self
+                .hooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .after_collecting_report_candidates
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        if log_refresh_warning {
+            tracing::warn!(
+                unreported_cases = runs.len(),
+                reason = open_reason,
+                "daemon stop could not refresh the earlier-lease inventory before the reporting deadline; reporting from current live inventory"
+            );
+        }
+        for run in runs {
+            self.report_case(&run, None, open_reason, uncertain_reason);
+        }
+    }
+
+    /// Run after the T0 + 10 s writer cutoff (`drain_by`): bound both the
+    /// writer wait (`writer_wait_by`) and the snapshot refresh (`report_by`)
+    /// strictly before the 19 s stop bound, exclude settled siblings, preserve
+    /// uncertainty on entered writes whose outcome is unknown, and never mark
+    /// a case reported until its warning line is emitted (E777 F1-R, W2).
+    async fn report_at_cutoff(
+        &self,
+        storage: &SqliteStorage,
+        caller: &Caller,
+        writer_done: oneshot::Receiver<bool>,
+        writer_wait_by: tokio::time::Instant,
+        report_by: tokio::time::Instant,
+    ) {
+        if !self.has_unreported_cases() {
+            return;
+        }
+        let writer_ended = match tokio::time::timeout_at(writer_wait_by, writer_done).await {
+            Ok(Ok(true)) => true,
+            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => false,
+        };
+        if !self.has_unreported_cases() {
+            return;
+        }
+        if !writer_ended {
+            self.report_current_inventory(
+                "the native stop writer had not ended by the reporting deadline",
+                "a settlement write entered the writer and its outcome is unknown at the reporting deadline",
+                false,
+            );
+            return;
+        }
+        match tokio::time::timeout_at(report_by, self.refresh_snapshot(storage, caller)).await {
+            Ok(Ok(standing)) => {
+                self.reconcile_post_writer_snapshot(standing);
+                self.report_current_inventory(
+                    "the survivor exit was not confirmed before the writer cutoff",
+                    "a settlement write was entered and its outcome is unknown at the writer cutoff",
+                    false,
+                );
+            }
+            Ok(Err(_)) => {
+                self.report_current_inventory(
+                    "the earlier-lease inventory could not be read at the writer cutoff",
+                    "a settlement write was entered and the cutoff inventory read failed before its outcome could be confirmed",
+                    true,
+                );
+            }
+            Err(_) => {
+                self.report_current_inventory(
+                    "the earlier-lease inventory read remained pending at the reporting deadline",
+                    "a settlement write was entered and the cutoff inventory read remained pending at the reporting deadline",
+                    true,
+                );
+            }
+        }
+    }
+
+    /// Synchronous fallback if the 19 s stop bound fires before cutoff
+    /// reporting emitted every case: still name every unreported open or
+    /// uncertain survivor from the live inventory before returning the
+    /// incomplete stop error.
+    fn report_at_bound(&self) {
+        self.report_current_inventory(
+            "the native stop reached its bound before survivor reconciliation finished",
+            "a settlement write was entered and the native stop reached its bound before its outcome was confirmed",
+            false,
+        );
+    }
+}
 
 /// What a stop has reached, so that an answer at its bound can name it.
 #[derive(Default)]
@@ -842,6 +1318,11 @@ struct StopProgress {
     /// What the drain reported, once it has.
     settled: std::sync::OnceLock<NativeShutdown>,
     storage: std::sync::OnceLock<Weak<SqliteStorage>>,
+    /// Live earlier-generation survivors handed from startup, for bound
+    /// fallback reporting. Absent when startup was parked or has not finished.
+    survivors: std::sync::OnceLock<Arc<EarlierSurvivors>>,
+    /// Deduplicates the parked/missing-inventory notice (E777 W3).
+    inventory_unavailable_reported: AtomicBool,
     /// Told how each part ends, for a caller that asked.
     report: Option<StopReporter>,
 }
@@ -851,8 +1332,29 @@ impl StopProgress {
         *self.step.lock().expect("native stop step") = step;
     }
 
+    /// Report once that startup supplied no earlier-survivor inventory
+    /// (E777 W3): never imply that all earlier survivors were identified.
+    fn report_inventory_unavailable(&self, reason: &'static str) {
+        if self
+            .inventory_unavailable_reported
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        tracing::warn!(
+            reason,
+            "daemon stop has no earlier-survivor inventory because startup supplied none (inventory unavailable); leaving the stop unclean without implying all earlier survivors were identified"
+        );
+    }
+
     /// The answer at the bound: not finished, and what the stop still waits for.
     fn incomplete(&self) -> NativeStopError {
+        match self.survivors.get() {
+            Some(survivors) => survivors.report_at_bound(),
+            None => self.report_inventory_unavailable(
+                "the native stop reached its bound before startup supplied an earlier-survivor inventory",
+            ),
+        }
         let step = *self.step.lock().expect("native stop step");
         let copy = self
             .storage
@@ -891,7 +1393,7 @@ async fn bounded_stop(
     progress: Arc<StopProgress>,
     bound: tokio::time::Instant,
 ) -> std::result::Result<NativeShutdown, NativeStopError> {
-    match tokio::time::timeout_at(bound, tokio::spawn(settlement)).await {
+    match tokio::time::timeout_at(bound, tokio::spawn(settlement.with_current_subscriber())).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(_)) => Err(NativeStopError::driver_lost()),
         Err(_) => Err(progress.incomplete()),
@@ -947,7 +1449,9 @@ impl NativeStop {
         admitted: tokio::time::Instant,
     ) -> Self {
         Self {
-            driver: tokio::spawn(bounded_stop(settlement, progress, admitted + STOP_BOUND)),
+            driver: tokio::spawn(
+                bounded_stop(settlement, progress, admitted + STOP_BOUND).with_current_subscriber(),
+            ),
             outcome: None,
         }
     }
@@ -1079,6 +1583,8 @@ impl NativeRuntime {
             Some(Box::new(|imported| Box::pin(check(imported)))),
             #[cfg(test)]
             TestSeam::default(),
+            #[cfg(test)]
+            None,
         )
         .await
         .and_then(Self::served)
@@ -2049,6 +2555,9 @@ impl NativeRuntime {
             report,
             ..Default::default()
         });
+        let _ = progress
+            .survivors
+            .set(Arc::clone(&self.inner.earlier_survivors));
         // Boxed, here and after a begun build: the whole stop is a large future.
         let settlement = Box::pin(self.join_stop(admitted, progress.clone(), give_back));
         NativeStop::start(settlement, progress, admitted)
@@ -2147,7 +2656,7 @@ impl NativeRuntime {
         let settlement = async move {
             let (returned_at, must_park, built) = build.await;
             if must_park || returned_at >= admitted + STOP_DRAIN {
-                return Err(Self::park(built, directory, admitted));
+                return Err(Self::park(built, directory, admitted, &reached));
             }
             match built {
                 Ok(runtime) => {
@@ -2156,13 +2665,21 @@ impl NativeRuntime {
                     drop(directory);
                     runtime.inner.observe_switch_debt(reached.report.as_ref());
                     runtime.seal_stop(admitted);
+                    let _ = reached
+                        .survivors
+                        .set(Arc::clone(&runtime.inner.earlier_survivors));
                     Box::pin(runtime.join_stop(admitted, reached, give_back)).await
                 }
-                Err(error) => NativeStopError::outcome(
-                    None,
-                    Some(format!("the begun build failed: {error}")),
-                    directory.end(),
-                ),
+                Err(error) => {
+                    reached.report_inventory_unavailable(
+                        "the begun build failed before supplying an earlier-survivor inventory to the stop",
+                    );
+                    NativeStopError::outcome(
+                        None,
+                        Some(format!("the begun build failed: {error}")),
+                        directory.end(),
+                    )
+                }
             }
         };
         NativeStop::start(settlement, progress, admitted)
@@ -2174,7 +2691,11 @@ impl NativeRuntime {
         built: Result<Self>,
         directory: StopDirectory,
         admitted: tokio::time::Instant,
+        progress: &StopProgress,
     ) -> NativeStopError {
+        progress.report_inventory_unavailable(
+            "the begun build was parked without supplying an earlier-survivor inventory to the stop",
+        );
         let storage = match &built {
             Ok(runtime) => {
                 runtime.seal_stop(admitted);
@@ -2229,8 +2750,9 @@ impl NativeRuntime {
             inner,
             retained_drain,
         } = self;
-        // Nothing else sets it in a stop.
+        // Nothing else sets these in a stop.
         let _ = progress.storage.set(Arc::downgrade(&inner.storage));
+        let _ = progress.survivors.set(Arc::clone(&inner.earlier_survivors));
         // Keep the directory through every join, then release or return it on
         // this task before reporting success. Reading the strong count cannot
         // prove that no other owner is left.
@@ -2300,17 +2822,30 @@ impl NativeRuntime {
                 // R139: at the drain deadline the writer gives up what it retries
                 // and runs nothing still queued, while these waits go on.
                 Err(_) => {
+                    let (writer_done_tx, writer_done_rx) = oneshot::channel();
                     let end = async {
                         let ended = inner
                             .storage
                             .end_writes_by(drain_by.into_std(), (admitted + STOP_BOUND).into_std())
                             .await;
+                        let _ = writer_done_tx.send(ended);
                         #[cfg(test)]
                         inner.report_request_stop(stop_tests::RequestStopStep::WriterEnded(ended));
                         #[cfg(not(test))]
                         let _ = ended;
                     };
-                    tokio::join!(end, &mut owners).1
+                    // E773 option 1 + E777 F1-R: report open and uncertain
+                    // earlier survivors strictly before the 19 s stop bound and
+                    // before returning, independently of pending reads, a late
+                    // writer or a pending process manager.
+                    let report = inner.earlier_survivors.report_at_cutoff(
+                        inner.storage.as_ref(),
+                        &inner.caller,
+                        writer_done_rx,
+                        admitted + STOP_WRITER_WAIT,
+                        admitted + STOP_REPORT_BY,
+                    );
+                    tokio::join!(end, report, &mut owners).2
                 }
             }
         };
@@ -2467,6 +3002,8 @@ pub(crate) async fn build_with(
         None,
         #[cfg(test)]
         TestSeam::default(),
+        #[cfg(test)]
+        None,
     )
     .await
 }
@@ -2521,6 +3058,7 @@ pub(crate) async fn build_with_seam(
         elapsed,
         None,
         seam,
+        None,
     )
     .await
 }
@@ -2542,6 +3080,7 @@ async fn build_gated(
     elapsed: ElapsedSeam,
     check: Option<start_check::StartCheck>,
     #[cfg(test)] seam: TestSeam,
+    #[cfg(test)] process_override: Option<Arc<dyn orch_core::process::HeldProcessManager>>,
 ) -> Result<Inactive> {
     if !matches!(caller.principal, Principal::Owner { .. }) {
         return Err(Error::invalid_arguments(
@@ -2660,12 +3199,18 @@ async fn build_gated(
     let timers = timers::Timers::new(clock.clone());
     // One flag for both routes: the outbound path sets it when it is sealed.
     let sealed = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let lifecycle_process: Arc<dyn orch_core::process::HeldProcessManager> =
+        process_override.unwrap_or(held);
+    #[cfg(not(test))]
+    let lifecycle_process = held;
+    let earlier_survivors = EarlierSurvivors::register(&authority);
     let lifecycle = Arc::new(
         Lifecycle::assemble(
             storage.clone(),
             caller.clone(),
             scratch.clone(),
-            held,
+            lifecycle_process,
             factory,
             Arc::new(SealedSpawnAdmission {
                 tracked: TrackedSpawnAdmission::new(domain, work.clone()),
@@ -2761,6 +3306,7 @@ async fn build_gated(
         request_stop_steps: Default::default(),
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
         authority,
+        earlier_survivors,
         timers,
         switch: Default::default(),
         outstanding_save: Default::default(),
@@ -6329,6 +6875,1776 @@ mod stop_bound_tests {
             })
         );
         DataDir::acquire(&path, &holder).expect("the failed build released its directory");
+    }
+}
+
+/// E773 option 1 proofs over a real `NativeRuntime` with its real T0 + 10 s
+/// write cutoff (`STOP_DRAIN`) and 19 s bound (`STOP_BOUND`), using a scripted
+/// `HeldProcessManager` over an invented SQLite project. No process is
+/// launched and nothing is dispatched.
+#[cfg(test)]
+mod survivor_cutoff_tests {
+    use super::stop_report::tests::Told;
+    use super::*;
+    use crate::joined_controls::LineEnd;
+    use async_trait::async_trait;
+    use orch_core::{
+        process::{
+            HeldChild, HeldProcessManager, HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessStart,
+        },
+        store::{
+            Entity, EntityKind, Lane, StorageExt,
+            intents::IntentPayload,
+            leases::{ClaimOutcome, NewLease},
+        },
+    };
+    use orch_domain::{AgentStatus, RunStatus, TaskStatus};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    const PID: u32 = 5_100_000;
+    const START: &str = "linux:synthetic-cutoff-boot:1";
+
+    fn owner() -> Caller {
+        Caller {
+            project: "synthetic-survivor-cutoff".into(),
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+        }
+    }
+
+    type TimestampedEvent = (Instant, BTreeMap<String, String>);
+
+    #[derive(Clone, Default)]
+    struct TimestampedLogs(Arc<Mutex<Vec<TimestampedEvent>>>);
+
+    impl TimestampedLogs {
+        fn events(&self) -> Vec<TimestampedEvent> {
+            self.0.lock().expect("captured log events lock").clone()
+        }
+    }
+
+    struct FieldMap<'a>(&'a mut BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldMap<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.0.insert(field.name().to_owned(), value.to_string());
+        }
+    }
+
+    impl tracing::Subscriber for TimestampedLogs {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = BTreeMap::new();
+            event.record(&mut FieldMap(&mut fields));
+            self.0
+                .lock()
+                .expect("captured log events lock")
+                .push((Instant::now(), fields));
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    enum StopPlan {
+        Immediate,
+        SleepGracePlus(Duration),
+        Pending {
+            entered: oneshot::Sender<Duration>,
+            release: oneshot::Receiver<orch_core::Result<IdentifiedStop>>,
+        },
+    }
+
+    #[derive(Default)]
+    struct ScriptedCutoff {
+        seen: Mutex<BTreeMap<u32, ProcessStart>>,
+        plans: Mutex<BTreeMap<u32, StopPlan>>,
+        stops: Mutex<Vec<(ProcessIdentity, Duration)>>,
+        in_flight: AtomicUsize,
+        most_in_flight: AtomicUsize,
+    }
+
+    impl ScriptedCutoff {
+        fn alive(&self, pid: u32, start: &str) {
+            self.seen.lock().expect("scripted seen lock").insert(
+                pid,
+                ProcessStart::from_recorded(start).expect("valid synthetic start identity"),
+            );
+        }
+
+        fn plan(&self, pid: u32, plan: StopPlan) {
+            self.plans
+                .lock()
+                .expect("scripted plans lock")
+                .insert(pid, plan);
+        }
+
+        fn stops(&self) -> Vec<(ProcessIdentity, Duration)> {
+            self.stops.lock().expect("scripted stops lock").clone()
+        }
+    }
+
+    #[async_trait]
+    impl HeldProcessManager for ScriptedCutoff {
+        async fn spawn_held(
+            &self,
+            _: Box<dyn SpawnReservation>,
+            _: HeldSpawn<'_>,
+        ) -> orch_core::Result<HeldChild> {
+            panic!("native cutoff proof must never launch a process")
+        }
+
+        fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
+            Ok(self
+                .seen
+                .lock()
+                .expect("scripted seen lock")
+                .get(&pid)
+                .cloned())
+        }
+
+        async fn stop_identified(
+            &self,
+            identity: &ProcessIdentity,
+            grace: Duration,
+        ) -> orch_core::Result<IdentifiedStop> {
+            self.stops
+                .lock()
+                .expect("scripted stops lock")
+                .push((identity.clone(), grace));
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_in_flight.fetch_max(active, Ordering::SeqCst);
+            let plan = self
+                .plans
+                .lock()
+                .expect("scripted plans lock")
+                .remove(&identity.pid)
+                .unwrap_or(StopPlan::Immediate);
+            let answer = match plan {
+                StopPlan::Immediate => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    self.seen
+                        .lock()
+                        .expect("scripted seen lock")
+                        .remove(&identity.pid);
+                    Ok(IdentifiedStop::Stopped)
+                }
+                StopPlan::SleepGracePlus(extra) => {
+                    tokio::time::sleep(grace + extra).await;
+                    self.seen
+                        .lock()
+                        .expect("scripted seen lock")
+                        .remove(&identity.pid);
+                    Ok(IdentifiedStop::Stopped)
+                }
+                StopPlan::Pending { entered, release } => {
+                    let _ = entered.send(grace);
+                    release
+                        .await
+                        .unwrap_or_else(|_| Err(Error::other("scripted pending stop closed")))
+                }
+            };
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            answer
+        }
+    }
+
+    fn init_project(root: &Path) -> PathBuf {
+        std::fs::create_dir_all(root.join(".orchestry")).expect("create invented .orchestry");
+        let image = root.join("unused-held-image");
+        std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("write inert image");
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod inert image");
+        image
+    }
+
+    async fn seed_earlier(root: &Path, count: u32) {
+        let data = Arc::new(
+            DataDir::acquire(&root.join("data"), &tests::holder())
+                .expect("acquire data dir for seeding"),
+        );
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("open sqlite for seeding");
+        storage
+            .ensure_generation(owner())
+            .await
+            .expect("ensure generation for seeding");
+        storage
+            .transaction(owner(), Lane::Maintenance, move |unit| {
+                for n in 1..=count {
+                    let pid = PID + n - 1;
+                    let run_id = format!("r{n}");
+                    let task_id = format!("t{n}");
+                    let agent_id = format!("a{n}");
+                    let ClaimOutcome::Granted(_) = unit.claim_lease(
+                        &NewLease {
+                            task: task_id.clone(),
+                            agent: agent_id.clone(),
+                            run: run_id.clone(),
+                        },
+                        0,
+                    )?
+                    else {
+                        panic!("seeded lease {run_id} must be granted");
+                    };
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = task_id.clone();
+                    task.status = TaskStatus::InProgress;
+                    task.assignee = Some(agent_id.clone());
+                    task.attempts = 1;
+                    task.max_attempts = 3;
+                    unit.create(Entity::Task(Box::new(task)))?;
+
+                    let mut agent = orch_core::test_support::make_agent();
+                    agent.id = agent_id.clone();
+                    agent.status = AgentStatus::Running;
+                    agent.current_task = Some(task_id.clone());
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+
+                    let mut run = orch_core::test_support::make_run();
+                    run.id = run_id.clone();
+                    run.task_id = task_id.clone();
+                    run.agent_id = agent_id.clone();
+                    run.attempt = 1;
+                    run.status = RunStatus::Running;
+                    run.pid = Some(pid);
+                    run.process_start = Some(START.to_owned());
+                    unit.create(Entity::Run(Box::new(run)))?;
+                    unit.add_intent(&IntentPayload::ProcessStart { run: run_id }, 0)?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seeding transaction must commit");
+        storage.close().await.expect("close seeding sqlite");
+        drop((storage, data));
+    }
+
+    async fn open_scripted(
+        root: &Path,
+        image: &Path,
+        process: Arc<dyn HeldProcessManager>,
+    ) -> NativeRuntime {
+        let data = Arc::new(
+            DataDir::acquire(&root.join("data"), &tests::holder())
+                .expect("acquire data dir for scripted native runtime"),
+        );
+        let inactive = build_gated(
+            root.to_path_buf(),
+            data,
+            owner(),
+            image.to_path_buf(),
+            EnvSnapshot {
+                base: vec![("HOME".into(), root.as_os_str().into())],
+                forced: vec![],
+            },
+            tests::seams(root),
+            Arc::default(),
+            ElapsedSeam::default(),
+            None,
+            TestSeam::default(),
+            Some(process),
+        )
+        .await
+        .expect("build scripted native runtime");
+        NativeRuntime::over(inactive)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct StoredSurvivor {
+        run_status: RunStatus,
+        task_status: TaskStatus,
+        agent_status: AgentStatus,
+        has_lease: bool,
+        retry_attempt: Option<u32>,
+        pending_start_intents: usize,
+    }
+
+    async fn inspect_stored(root: &Path, n: u32) -> StoredSurvivor {
+        let data = Arc::new(
+            DataDir::acquire(&root.join("data"), &tests::holder())
+                .expect("acquire data dir for inspection"),
+        );
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("open sqlite for inspection");
+        let view = storage
+            .read(owner())
+            .await
+            .expect("read snapshot for inspection");
+        let run_id = format!("r{n}");
+        let task_id = format!("t{n}");
+        let agent_id = format!("a{n}");
+        let run = view
+            .get(EntityKind::Run, &run_id)
+            .await
+            .expect("read run")
+            .expect("seeded run exists");
+        let task = view
+            .get(EntityKind::Task, &task_id)
+            .await
+            .expect("read task")
+            .expect("seeded task exists");
+        let agent = view
+            .get(EntityKind::Agent, &agent_id)
+            .await
+            .expect("read agent")
+            .expect("seeded agent exists");
+        let has_lease = view
+            .read_lease(&task_id)
+            .await
+            .expect("read lease")
+            .is_some();
+        let retry_attempt = view
+            .read_retry(&task_id)
+            .await
+            .expect("read retry")
+            .map(|retry| retry.attempt);
+        let pending_start_intents = view
+            .read_pending_intents(0, 64)
+            .await
+            .expect("read pending intents")
+            .into_iter()
+            .filter(|intent| {
+                matches!(&intent.payload, IntentPayload::ProcessStart { run } if run == &run_id)
+            })
+            .count();
+        let (Entity::Run(run), Entity::Task(task), Entity::Agent(agent)) =
+            (&run.entity, &task.entity, &agent.entity)
+        else {
+            panic!("expected seeded run, task and agent rows");
+        };
+        let state = StoredSurvivor {
+            run_status: run.status,
+            task_status: task.status,
+            agent_status: agent.status,
+            has_lease,
+            retry_attempt,
+            pending_start_intents,
+        };
+        drop(view);
+        storage.close().await.expect("close inspection sqlite");
+        drop((storage, data));
+        state
+    }
+
+    fn has_open_r41_log_before(
+        events: &[TimestampedEvent],
+        bound: Instant,
+        run_id: &str,
+        task_id: &str,
+        pid: u32,
+    ) -> bool {
+        let pid_text = pid.to_string();
+        events.iter().any(|(at, fields)| {
+            *at < bound
+                && fields.get("run").map(String::as_str) == Some(run_id)
+                && fields.get("task").map(String::as_str) == Some(task_id)
+                && fields.get("pid").map(String::as_str) == Some(pid_text.as_str())
+                && fields.get("outcome").map(String::as_str) == Some("open")
+                && fields.get("message").is_some_and(|msg| {
+                    msg.contains("left an earlier generation's lease in place")
+                        && msg.contains("restart rechecks identity under R41")
+                        && msg.contains("matching live survivor remains leased")
+                        && msg.contains("if the process is gone, R41 closes the run and cancels")
+                        && msg.contains("operator retry only")
+                        && !msg.contains("will cancel")
+                })
+                && !fields.contains_key("argv")
+                && !fields.contains_key("cmdline")
+                && !fields.contains_key("env")
+        })
+    }
+
+    fn has_uncertain_log_before(
+        events: &[TimestampedEvent],
+        bound: Instant,
+        run_id: &str,
+        task_id: &str,
+        pid: u32,
+    ) -> bool {
+        let pid_text = pid.to_string();
+        events.iter().any(|(at, fields)| {
+            *at < bound
+                && fields.get("run").map(String::as_str) == Some(run_id)
+                && fields.get("task").map(String::as_str) == Some(task_id)
+                && fields.get("pid").map(String::as_str) == Some(pid_text.as_str())
+                && fields.get("outcome").map(String::as_str) == Some("uncertain")
+                && fields.get("message").is_some_and(|msg| {
+                    msg.contains("outcome is uncertain")
+                        && msg.contains("neither confirmed open nor confirmed settled")
+                        && msg.contains("R41 rechecks identity")
+                        && msg.contains("matching live survivor remains leased")
+                        && !msg.contains("left an earlier generation's lease in place")
+                        && !msg.contains("ended or found gone")
+                        && !msg.contains("will cancel")
+                })
+                && !fields.contains_key("argv")
+                && !fields.contains_key("cmdline")
+                && !fields.contains_key("env")
+        })
+    }
+
+    fn count_survivor_notices(events: &[TimestampedEvent], run_id: &str) -> usize {
+        events
+            .iter()
+            .filter(|(_, fields)| {
+                fields.get("run").map(String::as_str) == Some(run_id)
+                    && matches!(
+                        fields.get("outcome").map(String::as_str),
+                        Some("open" | "uncertain")
+                    )
+            })
+            .count()
+    }
+
+    fn count_inventory_unavailable_logs(events: &[TimestampedEvent]) -> usize {
+        events
+            .iter()
+            .filter(|(_, fields)| {
+                fields.get("message").is_some_and(|msg| {
+                    msg.contains("inventory unavailable")
+                        && msg.contains("without implying all earlier survivors were identified")
+                })
+            })
+            .count()
+    }
+
+    /// E773 proof 1: a sibling that exits immediately settles with a retry
+    /// before the T0 + 10 s writer cutoff while a slower survivor uses the full
+    /// 10 s grace, hits the cutoff, keeps its lease, is reported before the
+    /// 19 s bound and is cancelled on the next start by R41.
+    #[tokio::test]
+    async fn immediate_sibling_settles_while_full_grace_survivor_hits_native_cutoff() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 2).await;
+
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.alive(PID + 1, START);
+        process.plan(PID, StopPlan::Immediate);
+        process.plan(
+            PID + 1,
+            StopPlan::SleepGracePlus(Duration::from_millis(150)),
+        );
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        let admitted = Instant::now();
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let report = outcome.expect("stop finishes cleanly after full-grace kill");
+        assert!(Instant::now() < bound, "stop must answer before 19 s bound");
+        assert_eq!(
+            (report.restart_remaining, report.failed),
+            (1, 0),
+            "{report:?}"
+        );
+        assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+        let parts = told.parts();
+        assert_eq!(parts.get(&StopPart::Runs), Some(&LineEnd::Failed));
+        assert_eq!(parts.get(&StopPart::Collectors), Some(&LineEnd::Failed));
+        assert_eq!(parts.get(&StopPart::Seats), Some(&LineEnd::Failed));
+        assert_eq!(process.most_in_flight.load(Ordering::SeqCst), 2);
+        let mut stops = process.stops();
+        stops.sort_by_key(|(id, _)| id.pid);
+        assert_eq!(
+            stops,
+            vec![
+                (
+                    ProcessIdentity {
+                        pid: PID,
+                        start: ProcessStart::from_recorded(START).expect("start id"),
+                    },
+                    Duration::from_secs(10),
+                ),
+                (
+                    ProcessIdentity {
+                        pid: PID + 1,
+                        start: ProcessStart::from_recorded(START).expect("start id"),
+                    },
+                    Duration::from_secs(10),
+                ),
+            ]
+        );
+        let data = returned.await.expect("stop returns directory");
+        drop(data);
+
+        // r1 settled immediately before cutoff; r2 remained untouched.
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Retrying,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: Some(2),
+                pending_start_intents: 0,
+            }
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 2).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+
+        let events = logs.events();
+        assert!(
+            events.iter().any(|(at, fields)| {
+                *at < bound
+                    && fields.get("run").map(String::as_str) == Some("r1")
+                    && fields
+                        .get("message")
+                        .is_some_and(|msg| msg.contains("ended or found gone"))
+            }),
+            "r1 settled log missing: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|(_, fields)| {
+                fields.get("run").map(String::as_str) == Some("r1")
+                    && fields
+                        .get("message")
+                        .is_some_and(|msg| msg.contains("left an earlier generation's lease"))
+            }),
+            "settled r1 must not be logged as open: {events:?}"
+        );
+        assert!(
+            has_open_r41_log_before(&events, bound, "r2", "t2", PID + 1),
+            "r2 open log before bound missing: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r1"),
+            0,
+            "settled r1 must not receive any open/uncertain notice: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r2"),
+            1,
+            "W2: r2 must be logged once across cutoff and reconciliation: {events:?}"
+        );
+
+        // Next start observes r2 gone (killed after grace) and applies R41:
+        // cancels t2 with no automatic retry.
+        let next = open_scripted(temp.path(), &image, process.clone()).await;
+        let (give_back, returned) = oneshot::channel();
+        let next_report = next
+            .stop_admitted_giving_back(Instant::now(), give_back)
+            .wait()
+            .await
+            .clone()
+            .expect("next stop is clean");
+        assert_eq!(
+            (next_report.restart_remaining, next_report.failed),
+            (0, 0),
+            "{next_report:?}"
+        );
+        drop(returned.await.expect("next stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 2).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Cancelled,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: None,
+                pending_start_intents: 0,
+            }
+        );
+    }
+
+    /// E773 proof 2: a survivor killed after the full 10 s grace misses the
+    /// T0 + 10 s writer cutoff, retains its lease, logs run, task and pid
+    /// before the 19 s bound, exits 1, and is cancelled by R41 on the next
+    /// start with no automatic retry.
+    #[tokio::test]
+    async fn full_grace_kill_retains_lease_reports_and_cancels_on_next_start() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 1).await;
+
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.plan(PID, StopPlan::SleepGracePlus(Duration::from_millis(150)));
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        let admitted = Instant::now();
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let report = outcome.expect("stop answers after full-grace kill");
+        assert!(Instant::now() < bound, "stop must answer before 19 s bound");
+        assert_eq!(
+            (report.restart_remaining, report.failed),
+            (1, 0),
+            "{report:?}"
+        );
+        let parts = told.parts();
+        assert_eq!(parts.get(&StopPart::Runs), Some(&LineEnd::Failed));
+        assert_eq!(parts.get(&StopPart::Collectors), Some(&LineEnd::Failed));
+        assert_eq!(parts.get(&StopPart::Seats), Some(&LineEnd::Failed));
+        assert_eq!(
+            process.stops(),
+            vec![(
+                ProcessIdentity {
+                    pid: PID,
+                    start: ProcessStart::from_recorded(START).expect("start id"),
+                },
+                Duration::from_secs(10),
+            )]
+        );
+        drop(returned.await.expect("stop returns directory"));
+
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+        let events = logs.events();
+        assert!(
+            has_open_r41_log_before(&events, bound, "r1", "t1", PID),
+            "open case log before bound missing: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r1"),
+            1,
+            "W2: r1 must be logged once across cutoff and reconciliation: {events:?}"
+        );
+
+        // Next start applies R41: cancels owned task t1 with no retry row.
+        let next = open_scripted(temp.path(), &image, process.clone()).await;
+        let (give_back, returned) = oneshot::channel();
+        let next_report = next
+            .stop_admitted_giving_back(Instant::now(), give_back)
+            .wait()
+            .await
+            .clone()
+            .expect("next stop is clean");
+        assert_eq!(
+            (next_report.restart_remaining, next_report.failed),
+            (0, 0),
+            "{next_report:?}"
+        );
+        drop(returned.await.expect("next stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Cancelled,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: None,
+                pending_start_intents: 0,
+            }
+        );
+    }
+
+    /// E773 proof 3: a survivor whose process manager never confirms still logs
+    /// run, task and pid with the R41 next-start cancellation notice strictly
+    /// before the 19 s native stop bound, even while the manager is still
+    /// pending, leaves the stop incomplete (exit 1) and preserves every row and
+    /// lease untouched.
+    #[tokio::test]
+    async fn unconfirmed_survivor_logs_open_case_before_native_bound_while_manager_is_pending() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 1).await;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.plan(
+            PID,
+            StopPlan::Pending {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        );
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        let admitted = Instant::now();
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            let grace = tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("stop_identified must start promptly")
+                .expect("entered sender alive");
+            assert_eq!(grace, Duration::from_secs(10));
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let err = outcome.expect_err("stalled manager must hit the 19 s stop bound");
+        assert!(err.settled.is_none(), "{err:?}");
+        assert!(!err.directory_free, "{err:?}");
+        assert!(
+            err.storage
+                .as_deref()
+                .is_some_and(|msg| msg.starts_with("stop incomplete at its bound")),
+            "{err:?}"
+        );
+        let parts = told.parts();
+        assert_ne!(parts.get(&StopPart::Runs), Some(&LineEnd::Done));
+        assert_ne!(parts.get(&StopPart::Collectors), Some(&LineEnd::Done));
+        assert_ne!(parts.get(&StopPart::Seats), Some(&LineEnd::Done));
+
+        // Manager is STILL pending here: verify the open survivor was already
+        // logged once strictly before the 19 s bound!
+        let events = logs.events();
+        assert!(
+            has_open_r41_log_before(&events, bound, "r1", "t1", PID),
+            "open case must be logged before 19 s bound while manager is pending: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r1"),
+            1,
+            "W2: r1 must be logged once before bound: {events:?}"
+        );
+
+        // Release the stalled manager so the detached stop finishes and gives
+        // back the directory cleanly before checking stored state.
+        let _ = release_tx.send(Err(Error::other("exit never confirmed")));
+        let data = tokio::time::timeout(Duration::from_secs(5), returned)
+            .await
+            .expect("detached stop returns directory once manager releases")
+            .expect("directory sender alive");
+        drop(data);
+        assert_eq!(
+            count_survivor_notices(&logs.events(), "r1"),
+            1,
+            "W2: detached reconciliation must not duplicate r1's cutoff notice"
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+    }
+
+    /// E773 proof 4 (own-work delay): when earlier work holds the stop past the
+    /// T0 + 10 s writer cutoff before survivor reconciliation even begins, the
+    /// stop logs run, task and pid before the 19 s bound while that earlier
+    /// work is still pending, never signals after the cutoff, retains the lease
+    /// and exits 1, and the next start cancels the owned task under R41.
+    #[tokio::test]
+    async fn own_work_delay_past_cutoff_retains_lease_and_logs_open_case_before_bound() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 1).await;
+
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let weak = runtime.request_owner();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder_thread = tokio::task::spawn_blocking(move || {
+            weak.admit(|_| {
+                entered_tx
+                    .send(())
+                    .expect("request handout entered notification");
+                release_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release held request handout");
+            })
+        });
+        entered_rx.await.expect("request handout upgraded");
+
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        // Start with 150 ms left before the real T0 + 10 s writer cutoff so the
+        // held earlier work crosses the cutoff cleanly while 9.15 s remain
+        // before the 19 s bound.
+        let admitted = Instant::now() - STOP_DRAIN + Duration::from_millis(150);
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            // Wait until cutoff reporting fires WHILE earlier work still blocks
+            // survivor reconciliation from even starting.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if has_open_r41_log_before(&logs.events(), bound, "r1", "t1", PID) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("cutoff report must fire while earlier work holds stop past cutoff");
+            release_tx.send(()).expect("release held earlier work");
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        holder_thread
+            .await
+            .expect("holder thread joined")
+            .expect("request handout returned ok");
+
+        let report = outcome.expect("stop completes after held earlier work finishes");
+        assert_eq!(
+            (report.restart_remaining, report.failed),
+            (1, 0),
+            "{report:?}"
+        );
+        let parts = told.parts();
+        assert_eq!(parts.get(&StopPart::Runs), Some(&LineEnd::Failed));
+        assert_eq!(parts.get(&StopPart::Collectors), Some(&LineEnd::Failed));
+        assert_eq!(parts.get(&StopPart::Seats), Some(&LineEnd::Failed));
+        assert!(
+            process.stops().is_empty(),
+            "past writer cutoff, eligible() fails inspection without signalling"
+        );
+        drop(returned.await.expect("stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+
+        // Once the process is gone, the next start cancels t1 under R41 with no retry.
+        process
+            .seen
+            .lock()
+            .expect("scripted seen lock")
+            .remove(&PID);
+        let next = open_scripted(temp.path(), &image, process.clone()).await;
+        let (give_back, returned) = oneshot::channel();
+        let next_report = next
+            .stop_admitted_giving_back(Instant::now(), give_back)
+            .wait()
+            .await
+            .clone()
+            .expect("next stop is clean");
+        assert_eq!(
+            (next_report.restart_remaining, next_report.failed),
+            (0, 0),
+            "{next_report:?}"
+        );
+        drop(returned.await.expect("next stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Cancelled,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: None,
+                pending_start_intents: 0,
+            }
+        );
+        assert_eq!(
+            count_survivor_notices(&logs.events(), "r1"),
+            1,
+            "W2: r1 must be logged once across cutoff and reconciliation"
+        );
+    }
+
+    /// E777 F1-R + W2: when a cutoff read opens a snapshot and remains pending
+    /// past the reporting deadline (before the 19 s stop bound), the stop does
+    /// not suppress the report: it emits the open survivor once strictly before
+    /// the 19 s bound and before returning, while excluding a sibling that
+    /// already settled.
+    #[tokio::test]
+    async fn blocked_cutoff_read_still_reports_open_survivor_before_bound_excluding_settled_sibling()
+     {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 2).await;
+
+        let (r2_entered_tx, r2_entered_rx) = oneshot::channel();
+        let (r2_release_tx, r2_release_rx) = oneshot::channel();
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.alive(PID + 1, START);
+        process.plan(PID, StopPlan::Immediate);
+        process.plan(
+            PID + 1,
+            StopPlan::Pending {
+                entered: r2_entered_tx,
+                release: r2_release_rx,
+            },
+        );
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let (refresh_release_tx, refresh_release_rx) = oneshot::channel();
+        runtime
+            .inner
+            .earlier_survivors
+            .set_refresh_pause(refresh_release_rx);
+
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        // 1 s until STOP_DRAIN (10 s), 6 s until STOP_REPORT_BY (15 s),
+        // 10 s until STOP_BOUND (19 s).
+        let admitted = Instant::now() - Duration::from_secs(9);
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            let grace = tokio::time::timeout(Duration::from_secs(5), r2_entered_rx)
+                .await
+                .expect("r2 stop_identified must start")
+                .expect("r2 entered channel open");
+            assert_eq!(grace, Duration::from_secs(10));
+            // Wait for r2's open notice to arrive strictly before the 19 s bound
+            // while BOTH the cutoff read AND r2's process manager remain pending.
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if has_open_r41_log_before(&logs.events(), bound, "r2", "t2", PID + 1) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("open notice must fire before 19 s bound while cutoff read is pending");
+            assert!(
+                Instant::now() < bound,
+                "open notice must fire strictly before 19 s stop bound"
+            );
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let err = outcome.expect_err("pending manager must hit 19 s stop bound");
+        assert!(err.settled.is_none(), "{err:?}");
+        assert!(!err.directory_free, "{err:?}");
+        assert!(
+            err.storage
+                .as_deref()
+                .is_some_and(|msg| msg.starts_with("stop incomplete at its bound")),
+            "{err:?}"
+        );
+
+        let events = logs.events();
+        assert!(
+            has_open_r41_log_before(&events, bound, "r2", "t2", PID + 1),
+            "r2 open log missing: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r1"),
+            0,
+            "settled sibling r1 must be excluded when cutoff read blocks: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r2"),
+            1,
+            "W2: r2 must be logged once: {events:?}"
+        );
+
+        let _ = refresh_release_tx.send(());
+        let _ = r2_release_tx.send(Err(Error::other("exit never confirmed")));
+        let data = tokio::time::timeout(Duration::from_secs(5), returned)
+            .await
+            .expect("detached stop returns directory")
+            .expect("directory sender alive");
+        drop(data);
+        assert_eq!(
+            count_survivor_notices(&logs.events(), "r2"),
+            1,
+            "W2: detached finish must not duplicate r2 notice"
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Retrying,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: Some(2),
+                pending_start_intents: 0,
+            }
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 2).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+    }
+
+    /// E777 F1-R + W2: when a cutoff refresh read fails in SQLite after one
+    /// sibling has already settled, fallback reporting names ONLY the still-open
+    /// sibling before 19 s and never misreports the settled sibling.
+    #[tokio::test]
+    async fn failed_cutoff_refresh_after_settled_sibling_names_only_open_survivor() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 2).await;
+
+        let (r2_entered_tx, r2_entered_rx) = oneshot::channel();
+        let (r2_release_tx, r2_release_rx) = oneshot::channel();
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.alive(PID + 1, START);
+        process.plan(PID, StopPlan::Immediate);
+        process.plan(
+            PID + 1,
+            StopPlan::Pending {
+                entered: r2_entered_tx,
+                release: r2_release_rx,
+            },
+        );
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let storage = runtime.inner.storage.clone();
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        // 1 s until STOP_DRAIN (10 s) so r1 settles first and then the armed
+        // real SQLite read fault fires on the cutoff refresh read.
+        let admitted = Instant::now() - Duration::from_secs(9);
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            tokio::time::timeout(Duration::from_secs(5), r2_entered_rx)
+                .await
+                .expect("r2 stop_identified must start")
+                .expect("r2 entered channel open");
+            // Wait until r1 has committed its settlement and been removed from
+            // the live inventory before arming the real SQLite read fault.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let settled = logs.events().iter().any(|(_, fields)| {
+                        fields.get("run").map(String::as_str) == Some("r1")
+                            && fields
+                                .get("message")
+                                .is_some_and(|msg| msg.contains("ended or found gone"))
+                    });
+                    if settled {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("r1 must settle before cutoff");
+            storage.fail_next_read();
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if has_open_r41_log_before(&logs.events(), bound, "r2", "t2", PID + 1) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("r2 must be reported before 19 s bound when cutoff refresh fails");
+            assert!(
+                !storage.read_fault_pending(),
+                "cutoff refresh must have consumed the real SQLite read fault"
+            );
+            let _ = r2_release_tx.send(Err(Error::other("exit never confirmed")));
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let report = outcome.expect("stop finishes once r2 manager answers");
+        assert_eq!(
+            (report.restart_remaining, report.failed),
+            (1, 0),
+            "{report:?}"
+        );
+        drop(returned.await.expect("stop returns directory"));
+
+        let events = logs.events();
+        assert!(
+            events.iter().any(|(_, fields)| {
+                fields.get("message").is_some_and(|msg| {
+                    msg.contains("could not refresh the earlier-lease inventory")
+                })
+            }),
+            "cutoff refresh failure warning missing: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r1"),
+            0,
+            "settled sibling r1 must never be misreported on failed refresh: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r2"),
+            1,
+            "W2: only open sibling r2 is reported, once: {events:?}"
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Retrying,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: Some(2),
+                pending_start_intents: 0,
+            }
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 2).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn competing_fallbacks_report_current_survivor_state_once() {
+        let tracker = EarlierSurvivors::default();
+        tracker.replace_inventory((0..3).map(|index| EarlierCase {
+            run: format!("r{}", index + 1),
+            task: format!("t{}", index + 1),
+            pid: EarlierPid::Recorded(PID + index),
+        }));
+        tracker.mark_write_entered("r1");
+
+        let pause_reporter = || {
+            let (collected_tx, collected_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let hook = Box::new(move || {
+                collected_tx
+                    .send(())
+                    .expect("reporter collected candidates");
+                resume_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("resume reporter");
+            });
+            tracker
+                .hooks
+                .lock()
+                .expect("hooks lock")
+                .after_collecting_report_candidates = Some(hook);
+            (collected_rx, resume_tx)
+        };
+
+        let logs = TimestampedLogs::default();
+        let bound = Instant::now() + STOP_BOUND;
+        std::thread::scope(|scope| {
+            let (cutoff_collected, resume_cutoff) = pause_reporter();
+            let cutoff = scope.spawn(|| {
+                tracing::subscriber::with_default(logs.clone(), || {
+                    tracker.report_current_inventory("cutoff open", "cutoff uncertain", false);
+                });
+            });
+            cutoff_collected
+                .recv_timeout(Duration::from_secs(5))
+                .expect("cutoff reporter collected the original inventory");
+
+            let (bound_collected, resume_bound) = pause_reporter();
+            let fallback = scope.spawn(|| {
+                tracing::subscriber::with_default(logs.clone(), || tracker.report_at_bound());
+            });
+            bound_collected
+                .recv_timeout(Duration::from_secs(5))
+                .expect("bound reporter collected the original inventory");
+
+            tracker.mark_settled("r1");
+            tracker.mark_write_entered("r2");
+            resume_cutoff.send(()).expect("cutoff reporter waiting");
+            cutoff.join().expect("cutoff reporter joined");
+            resume_bound.send(()).expect("bound reporter waiting");
+            fallback.join().expect("bound reporter joined");
+        });
+
+        let events = logs.events();
+        assert_eq!(count_survivor_notices(&events, "r1"), 0, "{events:?}");
+        assert_eq!(count_survivor_notices(&events, "r2"), 1, "{events:?}");
+        assert!(
+            has_uncertain_log_before(&events, bound, "r2", "t2", PID + 1),
+            "{events:?}"
+        );
+        assert_eq!(count_survivor_notices(&events, "r3"), 1, "{events:?}");
+        assert!(
+            has_open_r41_log_before(&events, bound, "r3", "t3", PID + 2),
+            "{events:?}"
+        );
+    }
+
+    /// E777 F1-R + point 2 + W2: when the real SQLite writer is still in an
+    /// entered survivor settlement transaction past the reporting deadline (and
+    /// past the 19 s bound), the stop does not wait for the writer before
+    /// reporting: strictly before 19 s and before returning, it excludes an
+    /// already-settled sibling (r1), reports the entered write with unknown
+    /// outcome (r2) as UNCERTAIN (neither open nor settled), and reports a
+    /// never-entered survivor (r3) as OPEN once each.
+    #[tokio::test]
+    async fn late_writer_preserves_entered_write_uncertainty_and_reports_before_bound() {
+        held_writer_reports_uncertainty_before_bound(SettlementWritePhase::AfterChanges).await;
+    }
+
+    #[tokio::test]
+    async fn writer_held_before_checks_reports_uncertainty_and_later_commits() {
+        held_writer_reports_uncertainty_before_bound(SettlementWritePhase::BeforeChecks).await;
+    }
+
+    async fn held_writer_reports_uncertainty_before_bound(hold_at: SettlementWritePhase) {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 3).await;
+
+        let (r2_entered_tx, r2_entered_rx) = oneshot::channel();
+        let (r2_release_tx, r2_release_rx) = oneshot::channel();
+        let (r3_entered_tx, r3_entered_rx) = oneshot::channel();
+        let (r3_release_tx, r3_release_rx) = oneshot::channel();
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.alive(PID + 1, START);
+        process.alive(PID + 2, START);
+        process.plan(PID, StopPlan::Immediate);
+        process.plan(
+            PID + 1,
+            StopPlan::Pending {
+                entered: r2_entered_tx,
+                release: r2_release_rx,
+            },
+        );
+        process.plan(
+            PID + 2,
+            StopPlan::Pending {
+                entered: r3_entered_tx,
+                release: r3_release_rx,
+            },
+        );
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let (write_entered_tx, write_entered_rx) = std::sync::mpsc::channel::<String>();
+        let (write_release_tx, write_release_rx) = std::sync::mpsc::channel::<()>();
+        let write_release_rx = Mutex::new(write_release_rx);
+        runtime
+            .inner
+            .earlier_survivors
+            .set_on_settlement_write(move |run, phase| {
+                if run == "r2" && phase == hold_at {
+                    let _ = write_entered_tx.send(run.to_owned());
+                    let _ = write_release_rx
+                        .lock()
+                        .expect("write release lock")
+                        .recv_timeout(Duration::from_secs(15));
+                }
+            });
+
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        // 1 s until STOP_DRAIN (10 s), 3 s until STOP_WRITER_WAIT (12 s),
+        // 10 s until STOP_BOUND (19 s).
+        let admitted = Instant::now() - Duration::from_secs(9);
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            tokio::time::timeout(Duration::from_secs(5), r2_entered_rx)
+                .await
+                .expect("r2 stop_identified must start")
+                .expect("r2 entered channel open");
+            tokio::time::timeout(Duration::from_secs(5), r3_entered_rx)
+                .await
+                .expect("r3 stop_identified must start")
+                .expect("r3 entered channel open");
+            // Wait until r1 commits its settlement cleanly before letting r2
+            // enter and hold the single SQLite writer thread.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let settled = logs.events().iter().any(|(_, fields)| {
+                        fields.get("run").map(String::as_str) == Some("r1")
+                            && fields
+                                .get("message")
+                                .is_some_and(|msg| msg.contains("ended or found gone"))
+                    });
+                    if settled {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("r1 must settle before r2 holds writer");
+
+            // Confirm r2 exit so r2 enters its settlement write on the real
+            // SQLite writer thread and blocks inside that transaction past
+            // STOP_DRAIN, STOP_WRITER_WAIT and STOP_BOUND.
+            let _ = r2_release_tx.send(Ok(IdentifiedStop::Stopped));
+            let entered_run = tokio::task::spawn_blocking(move || {
+                write_entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("r2 must enter real SQLite writer transaction")
+            })
+            .await
+            .expect("spawn_blocking joined");
+            assert_eq!(entered_run, "r2");
+
+            // While the writer is STILL held in r2's transaction (and r3's
+            // manager is STILL pending), BOTH r2 (uncertain) and r3 (open) must
+            // be reported strictly before the 19 s bound!
+            tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let events = logs.events();
+                    if has_uncertain_log_before(&events, bound, "r2", "t2", PID + 1)
+                        && has_open_r41_log_before(&events, bound, "r3", "t3", PID + 2)
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("late writer must emit uncertain r2 and open r3 before 19 s bound");
+            assert!(
+                Instant::now() < bound,
+                "late-writer reporting must complete strictly before 19 s stop bound"
+            );
+
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let err = outcome.expect_err("held writer and manager must hit 19 s stop bound");
+        assert!(err.settled.is_none(), "{err:?}");
+        assert!(!err.directory_free, "{err:?}");
+
+        let events = logs.events();
+        assert_eq!(
+            count_survivor_notices(&events, "r1"),
+            0,
+            "settled sibling r1 must be excluded: {events:?}"
+        );
+        assert!(
+            has_uncertain_log_before(&events, bound, "r2", "t2", PID + 1),
+            "entered write r2 must be logged as uncertain (neither open nor settled): {events:?}"
+        );
+        assert!(
+            !has_open_r41_log_before(&events, bound, "r2", "t2", PID + 1),
+            "entered write r2 must never be reported as open: {events:?}"
+        );
+        assert!(
+            has_open_r41_log_before(&events, bound, "r3", "t3", PID + 2),
+            "never-entered r3 must be logged as open: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r2"),
+            1,
+            "W2: r2 must be reported once: {events:?}"
+        );
+        assert_eq!(
+            count_survivor_notices(&events, "r3"),
+            1,
+            "W2: r3 must be reported once: {events:?}"
+        );
+
+        // Release r2's held writer transaction and r3's pending manager: r2
+        // actually commits once released (proving its outcome really was
+        // unknown at the reporting deadline), r3 stays untouched, and neither
+        // is double-logged.
+        let _ = write_release_tx.send(());
+        let _ = r3_release_tx.send(Err(Error::other("exit never confirmed")));
+        let data = tokio::time::timeout(Duration::from_secs(5), returned)
+            .await
+            .expect("detached stop returns directory once writer and manager release")
+            .expect("directory sender alive");
+        drop(data);
+
+        assert_eq!(
+            count_survivor_notices(&logs.events(), "r2"),
+            1,
+            "W2: detached finish must not duplicate r2 notice"
+        );
+        assert_eq!(
+            count_survivor_notices(&logs.events(), "r3"),
+            1,
+            "W2: detached finish must not duplicate r3 notice"
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Retrying,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: Some(2),
+                pending_start_intents: 0,
+            }
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 2).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Retrying,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: Some(2),
+                pending_start_intents: 0,
+            }
+        );
+        assert_eq!(
+            inspect_stored(temp.path(), 3).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+    }
+
+    /// E777 W1 (both restart identities under unchanged R41): after an unclean
+    /// stop retains a survivor's lease and logs the conditional R41 notice,
+    /// a restart that still observes the matching live identity RETAINS the
+    /// lease without cancelling the task; a later restart once the process is
+    /// gone closes the run and cancels the still-owned task with no retry.
+    #[tokio::test]
+    async fn restart_recheck_retains_matching_live_survivor_and_cancels_when_gone() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 1).await;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.plan(
+            PID,
+            StopPlan::Pending {
+                entered: entered_tx,
+                release: release_rx,
+            },
+        );
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
+        let admitted = Instant::now() - Duration::from_secs(9);
+        let bound = admitted + STOP_BOUND;
+
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                .await
+                .expect("r1 stop_identified must start")
+                .expect("entered channel open");
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if has_open_r41_log_before(&logs.events(), bound, "r1", "t1", PID) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("conditional R41 open notice must fire before bound");
+            let _ = release_tx.send(Err(Error::other("still alive")));
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+
+        let report = outcome.expect("stop answers after unconfirmed exit");
+        assert_eq!(
+            (report.restart_remaining, report.failed),
+            (1, 0),
+            "{report:?}"
+        );
+        drop(returned.await.expect("stop returns directory"));
+        assert_eq!(
+            count_survivor_notices(&logs.events(), "r1"),
+            1,
+            "W2: r1 must be logged once"
+        );
+
+        // Restart 1: original (PID, START) is STILL alive. Unchanged R41 must
+        // retain the lease and keep run/task/agent running (no cancellation!).
+        let (r1_again_tx, r1_again_rx) = oneshot::channel();
+        let (r1_again_rel_tx, r1_again_rel_rx) = oneshot::channel();
+        process.plan(
+            PID,
+            StopPlan::Pending {
+                entered: r1_again_tx,
+                release: r1_again_rel_rx,
+            },
+        );
+        let live_restart = open_scripted(temp.path(), &image, process.clone()).await;
+        let (give_back, returned) = oneshot::channel();
+        let mut live_stop = live_restart.stop_admitted_giving_back(Instant::now(), give_back);
+        tokio::time::timeout(Duration::from_secs(5), r1_again_rx)
+            .await
+            .expect("live survivor must still be retained on restart and seen by stop")
+            .expect("entered channel open");
+        let _ = r1_again_rel_tx.send(Err(Error::other("still alive on second stop")));
+        let live_report = live_stop
+            .wait()
+            .await
+            .clone()
+            .expect("second stop finishes with retained survivor");
+        assert_eq!(
+            (live_report.restart_remaining, live_report.failed),
+            (1, 0),
+            "matching live survivor must remain leased across restart: {live_report:?}"
+        );
+        drop(returned.await.expect("second stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Running,
+                task_status: TaskStatus::InProgress,
+                agent_status: AgentStatus::Running,
+                has_lease: true,
+                retry_attempt: None,
+                pending_start_intents: 1,
+            }
+        );
+
+        // Restart 2: original process is now gone. Unchanged R41 closes the
+        // run and cancels the still-owned task with no automatic retry.
+        process
+            .seen
+            .lock()
+            .expect("scripted seen lock")
+            .remove(&PID);
+        let gone_restart = open_scripted(temp.path(), &image, process.clone()).await;
+        let (give_back, returned) = oneshot::channel();
+        let gone_report = gone_restart
+            .stop_admitted_giving_back(Instant::now(), give_back)
+            .wait()
+            .await
+            .clone()
+            .expect("restart after process exit is clean");
+        assert_eq!(
+            (gone_report.restart_remaining, gone_report.failed),
+            (0, 0),
+            "{gone_report:?}"
+        );
+        drop(returned.await.expect("clean stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Cancelled,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: None,
+                pending_start_intents: 0,
+            }
+        );
+    }
+
+    /// E777 W3 (parked startup scope): when startup has supplied no earlier
+    /// survivor inventory — either because the begun build returned at or past
+    /// the drain deadline and was parked, or because the 19 s bound fired while
+    /// startup was still pending — shutdown explicitly reports
+    /// `inventory unavailable` once without implying all cases were identified,
+    /// returns an unclean stop error (exit 1 path) and keeps the directory held.
+    #[tokio::test]
+    async fn parked_startup_without_inventory_reports_inventory_unavailable_and_unclean_stop() {
+        // Case 1: begun build returns past STOP_DRAIN and is parked.
+        {
+            let root = tempfile::tempdir().expect("invented tempdir for parked build");
+            let path = root.path().join("data");
+            let holder = tests::holder();
+            let data = Arc::new(
+                DataDir::acquire(&path, &holder).expect("acquire data dir for parked build"),
+            );
+            let (give_back, mut returned) = oneshot::channel();
+            let told = Told::default();
+            let logs = TimestampedLogs::default();
+            let admitted = Instant::now() - STOP_DRAIN + Duration::from_millis(40);
+            let build = async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Err(Error::other("synthetic parked startup"))
+            };
+
+            let outcome = async {
+                let mut stop = NativeRuntime::stop_begun_build_reporting(
+                    data,
+                    admitted,
+                    build,
+                    give_back,
+                    told.reporter(),
+                );
+                stop.wait().await.clone()
+            }
+            .with_subscriber(logs.clone())
+            .await;
+
+            let err = outcome.expect_err("parked build must return unclean stop error");
+            assert!(err.settled.is_none(), "{err:?}");
+            assert!(!err.directory_free, "{err:?}");
+            assert!(
+                err.storage
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("past the drain deadline")),
+                "{err:?}"
+            );
+            assert!(told.parts().is_empty());
+            assert!(matches!(
+                returned.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert!(matches!(
+                DataDir::acquire(&path, &holder),
+                Err(DataDirError::Held(_))
+            ));
+            let events = logs.events();
+            assert_eq!(
+                count_inventory_unavailable_logs(&events),
+                1,
+                "W3: parked startup must report inventory unavailable once: {events:?}"
+            );
+        }
+
+        // Case 2: begun build stays pending past STOP_BOUND (hits incomplete()
+        // first, then parks later when build finishes) — must log inventory
+        // unavailable once before returning the unclean stop error.
+        {
+            let root = tempfile::tempdir().expect("invented tempdir for bound parked build");
+            let path = root.path().join("data");
+            let holder = tests::holder();
+            let data = Arc::new(
+                DataDir::acquire(&path, &holder).expect("acquire data dir for bound parked build"),
+            );
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let (done_tx, done_rx) = oneshot::channel::<()>();
+            let (give_back, mut returned) = oneshot::channel();
+            let told = Told::default();
+            let logs = TimestampedLogs::default();
+            let admitted = Instant::now() - STOP_BOUND + Duration::from_millis(80);
+            let build = async move {
+                let _ = release_rx.await;
+                let _ = done_tx.send(());
+                Err(Error::other("synthetic build ended past bound"))
+            };
+
+            let outcome = async {
+                let mut stop = NativeRuntime::stop_begun_build_reporting(
+                    data,
+                    admitted,
+                    build,
+                    give_back,
+                    told.reporter(),
+                );
+                stop.wait().await.clone()
+            }
+            .with_subscriber(logs.clone())
+            .await;
+
+            let err = outcome.expect_err("pending build at bound must return unclean stop error");
+            assert!(err.settled.is_none(), "{err:?}");
+            assert!(!err.directory_free, "{err:?}");
+            assert!(
+                err.storage
+                    .as_deref()
+                    .is_some_and(|msg| msg.starts_with("stop incomplete at its bound")),
+                "{err:?}"
+            );
+            assert_eq!(
+                count_inventory_unavailable_logs(&logs.events()),
+                1,
+                "W3: bound without inventory must report inventory unavailable once before returning"
+            );
+
+            let _ = release_tx.send(());
+            tokio::time::timeout(Duration::from_secs(5), done_rx)
+                .await
+                .expect("detached build finishes")
+                .expect("done sender alive");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert!(matches!(
+                returned.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(
+                count_inventory_unavailable_logs(&logs.events()),
+                1,
+                "W3: subsequent park() must not duplicate inventory unavailable notice"
+            );
+        }
     }
 }
 

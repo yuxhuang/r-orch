@@ -667,7 +667,30 @@ across a crash, lists that do not load everything, and a retried request that ru
     R96, R100 and `process.stop` treat a pid as the recorded child, or signal it, only with a verified matching identity
     and the run or lease authority that each requires; a pid with no identity is not alive and is never signalled (the
     spec states this as the reading of "a verified matching identity" that the lifecycle owner confirms, open reading 3
-    of "The start identity of a process"). The
+    of "The start identity of a process"). An amendment of 2026-12-30 (E761, signed by the supervisor with three
+    clarifications; amended on 2026-12-30 by E773 signed option 1 and clarified by E777 signed six points) adds one authority to that list: after claims are closed and every own worker is joined, the daemon
+    that owns the data directory may stop, by `stop_identified` with 10 seconds of grace that every survivor of one stop
+    shares, a local run that holds an earlier generation's lease in the directory's current lineage, under the same
+    agreement of the detail, `local` and the observed identity, and never a replacement, a remote run, an imported or
+    backup pid or a run in protected custody. Each survivor is settled immediately as soon as its own exit is confirmed,
+    never waiting behind a slower sibling. The native stop keeps its 10-second grace, its T0 + 10 s writer cutoff and
+    its 19-second answer bound. The stop writes no intent, so a crash before the settlement leaves the
+    lease for R41; it confirms the original process gone before one fenced transaction applies R41's judgement of a run
+    whose process is gone, with 1.0's shutdown result for an owned task (retry or failure, never cancellation, and R41's
+    transfer rule before that). Under E773 option 1 and E777, a survivor whose exit is not confirmed before the T0 + 10 s writer
+    cutoff is not settled in this stop, whatever used up the time (its own grace or the daemon's own workers before it):
+    its rows and lease stay untouched, the stop maintains a live inventory (excluding settled siblings immediately) and
+    names run, task and pid of each open case once before the 19-second bound and before returning — independently of
+    pending reads, a late writer or a pending process manager — and exits 1. An entered settlement write whose outcome
+    is unknown is reported as uncertain (neither open nor settled). Restart applies unchanged R41, which rechecks
+    identity: a matching live survivor remains leased; only when its process is gone does R41 close the run and cancel
+    the task it still owns, and then the operator retries it (no automatic retry; logs and notices never promise
+    unconditional cancellation). Where the process cannot be observed, the records disagree, the authority is lost or
+    the exit is unconfirmed, it likewise changes no row and no lease, names the case once before the bound and exits 1.
+    Coverage begins when startup hands inventory to the stop: if a parked startup has supplied no inventory, the stop
+    explicitly reports `inventory unavailable`, is unclean, exits 1 and never implies all cases were identified.
+    Startup (R41) is unchanged and signals nothing on survivor judgement (existing replay of separately authorized
+    `process.stop` intents at startup is unchanged). The
     import keeps R105 and R119: values from a source are data, and a 1.0 directory has no identity to import. The
     mechanism is the producer's, under `unsafe_code = "forbid"`. The core port and its double, the producer in `orch-infra`, and the
     engine's consumer have separate owners, as decision 29's slices do. The decision releases the contract work only and

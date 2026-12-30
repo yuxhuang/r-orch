@@ -37,6 +37,54 @@ fn alive(manager: &dyn HeldProcessManager, identity: &ProcessIdentity) -> bool {
     manager.observe(identity.pid).unwrap().as_ref() == Some(&identity.start)
 }
 
+/// Delegates to the real held-process manager while recording every
+/// identity-checked stop and its confirmed outcome.
+struct RecordingManager {
+    inner: Arc<dyn HeldProcessManager>,
+    stops: Mutex<Vec<(ProcessIdentity, IdentifiedStop)>>,
+}
+
+impl RecordingManager {
+    fn new(inner: Arc<dyn HeldProcessManager>) -> Self {
+        Self {
+            inner,
+            stops: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_stops(&self) -> Vec<(ProcessIdentity, IdentifiedStop)> {
+        std::mem::take(&mut *self.stops.lock().expect("recording manager stop log lock"))
+    }
+}
+
+#[async_trait::async_trait]
+impl HeldProcessManager for RecordingManager {
+    async fn spawn_held(
+        &self,
+        admission: Box<dyn SpawnReservation>,
+        request: HeldSpawn<'_>,
+    ) -> orch_core::Result<HeldChild> {
+        self.inner.spawn_held(admission, request).await
+    }
+
+    fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
+        self.inner.observe(pid)
+    }
+
+    async fn stop_identified(
+        &self,
+        identity: &ProcessIdentity,
+        grace: Duration,
+    ) -> orch_core::Result<IdentifiedStop> {
+        let outcome = self.inner.stop_identified(identity, grace).await?;
+        self.stops
+            .lock()
+            .expect("recording manager stop log lock")
+            .push((identity.clone(), outcome));
+        Ok(outcome)
+    }
+}
+
 /// The parent that is lost. It does nothing unless a root is named for it.
 #[tokio::test]
 async fn manager_loss_parent() {
@@ -202,25 +250,26 @@ async fn a_child_that_outlived_its_manager_is_stopped_by_its_committed_stop() {
         close_store(store).await;
         drop((storage, authority, holder));
 
-        // The next start, and the one after it.
-        for time in [100, 200] {
+        // The next start, the restart after shutdown settles r3, and a later start.
+        let recorded = Arc::new(RecordingManager::new(replacement.clone()));
+        let mut after_stop = None;
+        for time in [100, 200, 300] {
             let holder = real::data(&path);
             let (authority, store) = open_recovery_store(&holder, sqlite).await;
-            let storage = authority.storage(&caller()).unwrap();
+            let storage = authority.storage(&caller()).expect("open recovery storage");
             let started = runtime(
                 &fixture,
                 diagnostic_fixture::native_runtime_ports(fixture.root.path()).await,
                 Arc::new(authority),
-                replacement.clone(),
+                recorded.clone(),
                 Arc::new(FixedClock::at(time)),
             )
             .await;
+            let startup_stops = recorded.take_stops();
             let first = intent_row(storage.as_ref(), stop.id).await;
             let second = intent_row(storage.as_ref(), reused.id).await;
             let third = intent_row(storage.as_ref(), leased.id).await;
             let survivor = linked_rows(storage.as_ref(), 3).await;
-            started.shutdown().await;
-            close_store(store).await;
 
             assert_eq!(
                 first,
@@ -236,26 +285,195 @@ async fn a_child_that_outlived_its_manager_is_stopped_by_its_committed_stop() {
                     ..reused.clone()
                 }
             );
-            assert_eq!(third, leased, "a leased run's stop stays pending");
-            assert_eq!(survivor, kept);
             assert!(!alive(replacement.as_ref(), &stubborn));
-            assert!(alive(replacement.as_ref(), &ordinary));
-            assert!(alive(replacement.as_ref(), &other));
+            assert!(
+                alive(replacement.as_ref(), &other),
+                "mismatched bystander stays untouched at startup time={time}"
+            );
             wait("the member's exit", || {
-                replacement.observe(member).unwrap().is_none()
+                replacement
+                    .observe(member)
+                    .expect("observe stubborn member")
+                    .is_none()
             })
             .await;
+
+            if time == 100 {
+                assert_eq!(
+                    startup_stops,
+                    vec![
+                        (stubborn.clone(), IdentifiedStop::Stopped),
+                        (earlier.clone(), IdentifiedStop::Replaced),
+                    ],
+                    "startup stops only unleased r1 and skips mismatched r2 without signalling leased r3"
+                );
+                assert_eq!(
+                    third, leased,
+                    "a leased run's stop stays pending before shutdown"
+                );
+                assert_eq!(
+                    survivor, kept,
+                    "ordinary's linked rows and lease stay intact before first shutdown"
+                );
+                assert!(
+                    alive(replacement.as_ref(), &ordinary),
+                    "ordinary stays alive before first shutdown"
+                );
+            } else if time == 200 {
+                assert_eq!(
+                    startup_stops.len(),
+                    1,
+                    "only r3's pending stop intent replays after shutdown releases its lease"
+                );
+                assert_eq!(startup_stops[0].0, ordinary);
+                assert!(
+                    matches!(
+                        startup_stops[0].1,
+                        IdentifiedStop::NotRunning | IdentifiedStop::Replaced
+                    ),
+                    "restart must settle r3's stop intent with no second signal: {:?}",
+                    startup_stops[0].1
+                );
+                assert_eq!(
+                    third,
+                    Intent {
+                        done_at: Some(200),
+                        ..leased.clone()
+                    },
+                    "r3's stop intent settles on restart after shutdown"
+                );
+                assert_eq!(
+                    &survivor,
+                    after_stop
+                        .as_ref()
+                        .expect("first shutdown settled r3 before restart")
+                );
+                assert!(
+                    !alive(replacement.as_ref(), &ordinary),
+                    "ordinary stays gone on restart"
+                );
+            } else {
+                assert!(
+                    startup_stops.is_empty(),
+                    "later start replays no completed stop intent: {startup_stops:?}"
+                );
+                assert_eq!(
+                    third,
+                    Intent {
+                        done_at: Some(200),
+                        ..leased.clone()
+                    }
+                );
+                assert_eq!(
+                    &survivor,
+                    after_stop
+                        .as_ref()
+                        .expect("first shutdown settled r3 before later start")
+                );
+                assert!(!alive(replacement.as_ref(), &ordinary));
+            }
+
+            let report = started.shutdown().await;
+            let shutdown_stops = recorded.take_stops();
+            let post_third = intent_row(storage.as_ref(), leased.id).await;
+            let post_r3 = linked_rows(storage.as_ref(), 3).await;
+            let retry_t3 = storage
+                .read(caller())
+                .await
+                .expect("read storage after shutdown")
+                .read_retry("t3")
+                .await
+                .expect("read t3 retry after shutdown");
+            close_store(store).await;
+
+            assert_eq!(report.failed, 0);
+            assert_eq!(report.restart_remaining, 0);
+            assert!(report.survivors.open.is_empty());
+            assert!(!report.survivors.inventory_failed);
+            assert!(
+                !alive(replacement.as_ref(), &ordinary),
+                "ordinary is ended by first shutdown and stays gone at time={time}"
+            );
+            assert!(
+                alive(replacement.as_ref(), &other),
+                "mismatched bystander stays untouched after shutdown time={time}"
+            );
+            if time == 100 {
+                assert_eq!(
+                    shutdown_stops,
+                    vec![(ordinary.clone(), IdentifiedStop::Stopped)],
+                    "first shutdown stops matching survivor ordinary once"
+                );
+                assert_eq!(report.survivors.settled.len(), 1);
+                assert_eq!(report.survivors.settled[0].run, "r3");
+                assert_eq!(report.survivors.settled[0].task, "t3");
+                assert_eq!(
+                    post_third, leased,
+                    "shutdown settlement leaves process.stop pending for restart replay"
+                );
+                let Entity::Run(r3) = &post_r3.0[0].entity else {
+                    unreachable!();
+                };
+                assert_eq!(r3.status, RunStatus::Cancelled);
+                assert_eq!(r3.finished_at, Some(iso_from_epoch_ms(100)));
+                let Entity::Task(t3) = &post_r3.0[1].entity else {
+                    unreachable!();
+                };
+                assert_eq!(t3.status, TaskStatus::Retrying);
+                let Entity::Agent(a3) = &post_r3.0[2].entity else {
+                    unreachable!();
+                };
+                assert_eq!(a3.status, AgentStatus::Idle);
+                assert_eq!(a3.current_task, None);
+                assert_eq!(post_r3.1, None);
+                assert_eq!(
+                    retry_t3
+                        .expect("first shutdown schedules retry for t3")
+                        .attempt,
+                    2
+                );
+                after_stop = Some(post_r3);
+            } else {
+                assert!(
+                    shutdown_stops.is_empty(),
+                    "no duplicate shutdown signal at time={time}: {shutdown_stops:?}"
+                );
+                assert!(report.survivors.settled.is_empty());
+                assert_eq!(
+                    post_third,
+                    Intent {
+                        done_at: Some(200),
+                        ..leased.clone()
+                    }
+                );
+                assert_eq!(
+                    &post_r3,
+                    after_stop
+                        .as_ref()
+                        .expect("first shutdown settled r3 before later shutdown")
+                );
+                assert_eq!(
+                    retry_t3
+                        .expect("t3 retry stays intact after later shutdown")
+                        .attempt,
+                    2
+                );
+            }
         }
 
-        // The two that no stop may touch end with their scratch root.
+        // The bystander that no stop may touch ends with its scratch root.
+        assert!(
+            alive(replacement.as_ref(), &other),
+            "mismatched bystander stays untouched until scratch cleanup"
+        );
         drop(seal);
-        scratch.close().unwrap();
-        wait("the survivors' exit", || {
+        scratch.close().expect("remove scratch root");
+        wait("the bystander's exit", || {
             !alive(replacement.as_ref(), &ordinary) && !alive(replacement.as_ref(), &other)
         })
         .await;
         tokio::time::timeout(BOUND, bystander.exit.wait())
             .await
-            .unwrap();
+            .expect("bounded wait for bystander exit");
     }
 }

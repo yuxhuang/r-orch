@@ -9,11 +9,14 @@ use crate::container::held_launch::{HoldAck, HoldGate};
 use crate::orchestrator::lifecycle_v2::assembly::typed::{
     self, Failure, Finish, Phase as Reached, Settled, Start, Store,
 };
-use orch_core::process::{HeldProcessManager, ProcessIdentity};
+use orch_core::process::{
+    ExitOutcome, ExitSignal, HeldProcessManager, ProcessIdentity, ProcessManager, Signal,
+    SpawnOptions,
+};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, StorageExt,
-    intents::IntentPayload,
-    leases::{ClaimOutcome, NewLease},
+    intents::{Intent, IntentPayload},
+    leases::{ClaimOutcome, Lease, NewLease},
 };
 use orch_domain::{AgentStatus, RunStatus, TaskStatus, WorkspaceMode};
 use std::{
@@ -3622,25 +3625,68 @@ async fn parent_loss_on_either_side_of_the_receipt_never_runs_the_agent_and_sett
     }
 }
 
-/// A matching live identity keeps its own claim across startup. Use the
-/// harness as the observed process and give recovery only a start intent.
-#[tokio::test]
-async fn startup_retains_the_claim_while_the_recorded_helper_is_still_live() {
-    const RUN: &str = "run_live_helper";
-    let first = Fixture::new().await;
-    first.seed(WorkspaceMode::Shared, MARK).await;
-    assert_eq!(first.runtime.shutdown().await.restart_remaining, 0);
+/// The process port without a spawn gate and without an environment, as a
+/// stand-in is started: in a process group of its own, reaped in the background.
+fn process_port() -> SnapshotEnvProcessManager {
+    SnapshotEnvProcessManager::new(EnvSnapshot {
+        base: vec![],
+        forced: vec![],
+    })
+}
 
-    let pid = std::process::id();
-    let observer = Observer::of(first.path());
-    let start = observer
-        .0
-        .observe(pid)
-        .unwrap()
-        .expect("the harness is live");
-    let recorded_start = start.as_str().to_owned();
-    let (lease, intent) = first
-        .runtime
+/// A long-lived stand-in for an agent an earlier daemon left running: a `sleep`
+/// started through the process port, in a process group of its own, so that a
+/// signal to the group reaches it alone. A test that ends before the stop ends
+/// it kills it here, so no stand-in outlives its test.
+struct Survivor {
+    identity: ProcessIdentity,
+    exit: ExitSignal,
+    armed: bool,
+}
+
+impl Survivor {
+    fn spawn(observer: &Observer) -> Self {
+        let child = process_port()
+            .spawn("/bin/sleep", &["600".to_owned()], SpawnOptions::default())
+            .expect("spawn the helper");
+        let identity = ProcessIdentity {
+            pid: child.pid,
+            start: observer
+                .0
+                .observe(child.pid)
+                .unwrap()
+                .expect("the helper is live"),
+        };
+        Self {
+            identity,
+            exit: child.exit,
+            armed: true,
+        }
+    }
+
+    /// How the helper ended, once the stop has been asked to end it.
+    async fn ended(mut self) -> ExitOutcome {
+        self.armed = false;
+        tokio::time::timeout(WAIT, self.exit.wait())
+            .await
+            .expect("the helper ended")
+    }
+}
+
+impl Drop for Survivor {
+    fn drop(&mut self) {
+        if self.armed {
+            process_port().kill(self.identity.pid, Signal::Term);
+        }
+    }
+}
+
+/// What an earlier daemon leaves behind when it crashes under a run on
+/// `identity`: the lease stands, the run is `running` with that identity and a
+/// pending start intent, and the task is in progress on an agent naming it.
+async fn leave_running(f: &Fixture, run: &str, identity: &ProcessIdentity) -> (Lease, Intent) {
+    let (identity, run) = (identity.clone(), run.to_owned());
+    f.runtime
         .inner
         .storage
         .transaction(caller(), Lane::Entities, move |unit| {
@@ -3648,27 +3694,66 @@ async fn startup_retains_the_claim_while_the_recorded_helper_is_still_live() {
                 &NewLease {
                     task: TASK.into(),
                     agent: AGENT.into(),
-                    run: RUN.into(),
+                    run: run.clone(),
                 },
                 0,
             )?
             else {
                 panic!("the seeded lease must be granted");
             };
-            let mut run = orch_core::test_support::make_run();
-            run.id = RUN.into();
-            run.task_id = TASK.into();
-            run.agent_id = AGENT.into();
-            run.status = RunStatus::Running;
-            run.finished_at = None;
-            run.pid = Some(pid);
-            run.process_start = Some(recorded_start);
-            unit.create(Entity::Run(Box::new(run)))?;
-            let intent = unit.add_intent(&IntentPayload::ProcessStart { run: RUN.into() }, 0)?;
+            let mut row = orch_core::test_support::make_run();
+            row.id = run.clone();
+            row.task_id = TASK.into();
+            row.agent_id = AGENT.into();
+            row.status = RunStatus::Running;
+            row.finished_at = None;
+            row.pid = Some(identity.pid);
+            row.process_start = Some(identity.start.as_str().to_owned());
+            unit.create(Entity::Run(Box::new(row)))?;
+            let intent = unit.add_intent(&IntentPayload::ProcessStart { run }, 0)?;
+            let row = unit.get(EntityKind::Task, TASK)?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.status = TaskStatus::InProgress;
+            task.attempts = 1;
+            task.max_attempts = 3;
+            unit.update(Entity::Task(task), row.revision)?;
+            let row = unit.get(EntityKind::Agent, AGENT)?.unwrap();
+            let Entity::Agent(mut agent) = row.entity else {
+                unreachable!()
+            };
+            agent.status = AgentStatus::Running;
+            agent.current_task = Some(TASK.into());
+            unit.update(Entity::Agent(agent), row.revision)?;
             Ok((lease, intent))
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// An owner built over `root` once every earlier one has let go of its lock.
+async fn adopt_after_release(root: &tempfile::TempDir) -> Fixture {
+    drop(reacquire(&root.path().join("data")).await);
+    Fixture::adopt(root.path()).await
+}
+
+/// A matching live identity keeps its own claim across startup (R41), and the
+/// stop of the daemon that owns the directory ends it (E761): the helper is
+/// stopped under the shared grace, the run is cancelled, the lease released
+/// and the task retried, never cancelled. The helper is a real process of its
+/// own group, so the signal reaches it alone and nothing else.
+#[tokio::test]
+async fn startup_keeps_an_identified_helpers_claim_and_the_stop_ends_it() {
+    const RUN: &str = "run_live_helper";
+    let first = Fixture::new().await;
+    first.seed(WorkspaceMode::Shared, MARK).await;
+    assert_eq!(first.runtime.shutdown().await.restart_remaining, 0);
+
+    let observer = Observer::of(first.path());
+    let helper = Survivor::spawn(&observer);
+    let recorded_start = helper.identity.start.as_str().to_owned();
+    let (lease, intent) = leave_running(&first, RUN, &helper.identity).await;
 
     first.runtime.inner.storage.close().await.unwrap();
     let root = first.root.expect("the first owner made the root");
@@ -3711,15 +3796,95 @@ async fn startup_retains_the_claim_while_the_recorded_helper_is_still_live() {
     drop(view);
     let run = adopted.run(RUN).await.unwrap();
     assert_eq!(run.status, RunStatus::Running);
-    assert_eq!(recorded(&run), ProcessIdentity { pid, start });
+    assert_eq!(recorded(&run), helper.identity);
     assert!(run.finished_at.is_none());
     assert!(adopted.runtime.inner.work.is_idle());
     assert_eq!(marker(&adopted), None);
+
+    let report = adopted.runtime.shutdown().await;
+    assert_eq!(report.restart_remaining, 0, "{report:?}");
+    assert_eq!((report.completed, report.failed), (0, 0), "{report:?}");
+    assert!(report.workspace_outstanding.is_empty(), "{report:?}");
+    assert_eq!(
+        helper.ended().await.signal,
+        Some(15),
+        "the helper was not asked to end"
+    );
+    drop(adopted);
+
+    // The next start finds nothing to recover: the stop settled the run.
+    let settled = adopt_after_release(&root).await;
+    let run = settled.run(RUN).await.unwrap();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(run.finished_at.is_some());
+    assert_eq!(recorded(&run).start.as_str(), recorded_start);
+    assert_eq!(settled.leases().await, 0);
+    let view = settled.runtime.inner.storage.read(caller()).await.unwrap();
+    assert!(view.read_pending_intents(0, 10).await.unwrap().is_empty());
+    let retry = view
+        .read_retry(TASK)
+        .await
+        .unwrap()
+        .expect("the task is retried");
+    assert_eq!((retry.task.as_str(), retry.attempt), (TASK, 2));
+    drop(view);
+    assert_eq!(settled.task(TASK).await.status, TaskStatus::Retrying);
+    let agent = settled.agent(AGENT).await;
+    assert_eq!(
+        (agent.status, agent.current_task),
+        (AgentStatus::Idle, None)
+    );
+    drop(settled);
+    reacquire(&root.path().join("data")).await;
+}
+
+/// A live identity the stop cannot act on is kept and reported (E761 B). The
+/// recorded process is pid 1 with its true identity: alive, so the start keeps
+/// the claim, and one no stop may signal, so the stop leaves the rows and the
+/// lease as they are and reports the case. A later start still finds it.
+#[tokio::test]
+async fn startup_keeps_a_claim_the_stop_cannot_end_and_the_stop_reports_it() {
+    const RUN: &str = "run_unstoppable_helper";
+    let first = Fixture::new().await;
+    first.seed(WorkspaceMode::Shared, MARK).await;
+    assert_eq!(first.runtime.shutdown().await.restart_remaining, 0);
+
+    let observer = Observer::of(first.path());
+    let init = ProcessIdentity {
+        pid: 1,
+        start: observer.0.observe(1).unwrap().expect("pid 1 is live"),
+    };
+    let (lease, _) = leave_running(&first, RUN, &init).await;
+
+    first.runtime.inner.storage.close().await.unwrap();
+    let root = first.root.expect("the first owner made the root");
+    drop(first.runtime);
+    let adopted = Fixture::adopt(root.path()).await;
+    assert_eq!(adopted.leases().await, 1);
+    assert_eq!(recorded(&adopted.run(RUN).await.unwrap()), init);
+
     let report = adopted.runtime.shutdown().await;
     assert_eq!(report.restart_remaining, 1, "{report:?}");
     assert_eq!((report.completed, report.failed), (0, 0), "{report:?}");
     assert!(report.workspace_outstanding.is_empty(), "{report:?}");
     drop(adopted);
+
+    // Nothing was written: the next start judges the same claim again.
+    let again = adopt_after_release(&root).await;
+    assert_eq!(again.leases().await, 1);
+    let view = again.runtime.inner.storage.read(caller()).await.unwrap();
+    assert_eq!(view.read_leases().await.unwrap(), [lease]);
+    drop(view);
+    let run = again.run(RUN).await.unwrap();
+    assert_eq!(run.status, RunStatus::Running);
+    assert!(run.finished_at.is_none());
+    assert_eq!(again.task(TASK).await.status, TaskStatus::InProgress);
+    assert_eq!(
+        again.runtime.shutdown().await.restart_remaining,
+        1,
+        "the case stays open across stops"
+    );
+    drop(again);
     reacquire(&root.path().join("data")).await;
 }
 

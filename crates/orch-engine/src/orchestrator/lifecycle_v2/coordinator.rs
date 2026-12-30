@@ -36,6 +36,7 @@ pub(super) mod preparing;
 mod recovery;
 mod renewal;
 mod retained;
+mod shutdown;
 use disposal::{Disposals, PendingDisposal};
 pub(crate) use expiry::TimerExpiry;
 use futures::StreamExt;
@@ -425,6 +426,9 @@ pub(super) struct Report {
     pub stopping: bool,
     pub restart_remaining: usize,
     pub pending_disposals: usize,
+    /// What the stop did with the leases of earlier generations (E761): what
+    /// it settled, and every case it left in place, named.
+    pub survivors: shutdown::Survivors,
     pub finish: FinishReport,
 }
 type Completion = Arc<Result<Outcome>>;
@@ -1104,6 +1108,9 @@ struct Continuations {
     /// Earlier leases in place when last read.
     restart_remaining: std::sync::atomic::AtomicUsize,
     earlier: std::sync::Mutex<EarlierRuns>,
+    /// Live earlier-survivor reporting tracker shared with native assembly
+    /// when assembled under a native stop owner, or standalone for unit tests.
+    earlier_survivors: Arc<crate::container::assembly::EarlierSurvivors>,
     disposals: Disposals,
     // A fresh token per publication. A scan retains its token, so a later
     // publication cannot compare equal even after a publication is withdrawn.
@@ -1243,6 +1250,11 @@ struct EarlierRuns {
     /// Earlier leases without a proven live process. A current exact parked
     /// finish can exempt one from the project-wide admission hold.
     uncleared: BTreeSet<String>,
+    /// Last verified reporting identity for each standing earlier lease: run,
+    /// task and recorded pid (never a command line, never an environment).
+    /// Retained across failed reads so shutdown can still name every open case
+    /// if the inventory read fails (E761, clarification 2).
+    cases: BTreeMap<String, shutdown::Case>,
 }
 #[derive(Default)]
 struct EarlierLeases {
@@ -1260,18 +1272,28 @@ impl Continuations {
         }
         let view = deps.storage.read(deps.caller.clone()).await?;
         let leases = view.read_leases().await?;
-        let earlier = self.earlier.lock().unwrap_or_else(|e| e.into_inner());
-        let mut remaining = 0;
-        for lease in leases {
-            if earlier.matched.contains(&lease.run) {
-                found.matched.push(lease);
-                remaining += 1;
-            } else if earlier.uncleared.contains(&lease.run) {
-                remaining += 1;
-                found.uncleared |= !parked.iter().any(|held| same_claim(held, &lease));
+        let standing = {
+            let mut earlier = self.earlier.lock().unwrap_or_else(|e| e.into_inner());
+            let mut remaining = 0;
+            let mut standing = BTreeSet::new();
+            for lease in leases {
+                if earlier.matched.contains(&lease.run) {
+                    standing.insert(lease.run.clone());
+                    found.matched.push(lease);
+                    remaining += 1;
+                } else if earlier.uncleared.contains(&lease.run) {
+                    standing.insert(lease.run.clone());
+                    remaining += 1;
+                    found.uncleared |= !parked.iter().any(|held| same_claim(held, &lease));
+                }
             }
-        }
-        self.restart_remaining.store(remaining, Ordering::Release);
+            earlier.matched.retain(|run| standing.contains(run));
+            earlier.uncleared.retain(|run| standing.contains(run));
+            earlier.cases.retain(|run, _| standing.contains(run));
+            self.restart_remaining.store(remaining, Ordering::Release);
+            standing
+        };
+        self.earlier_survivors.retain_runs(&standing);
         Ok(found)
     }
 }
@@ -1298,12 +1320,23 @@ impl Runtime {
         self.deps.factory.worker_permits_available()
     }
     fn assemble(deps: Dependencies, spool: Arc<dyn FinishSpool>, lineage: String) -> Result<Self> {
+        Self::assemble_with_survivors(deps, spool, lineage, None)
+    }
+    fn assemble_with_survivors(
+        deps: Dependencies,
+        spool: Arc<dyn FinishSpool>,
+        lineage: String,
+        earlier_survivors: Option<Arc<crate::container::assembly::EarlierSurvivors>>,
+    ) -> Result<Self> {
         if !matches!(deps.caller.principal, Principal::Owner { .. }) {
             return Err(Error::Stopped);
         }
         let finish = Owner::new_runtime(deps.storage.clone(), spool, deps.caller.clone(), lineage);
         finish.publish_to(deps.events.clone());
-        let continuations = Arc::new(Continuations::default());
+        let continuations = Arc::new(Continuations {
+            earlier_survivors: earlier_survivors.unwrap_or_default(),
+            ..Continuations::default()
+        });
         Ok(Self {
             #[cfg(test)]
             bound_test: None,
@@ -1364,7 +1397,13 @@ impl Runtime {
             Ok(probe) => (probe.install(&mut deps, spool), Some(probe)),
             Err(_) => (spool, None),
         };
-        let mut runtime = Self::assemble(deps, spool, authority.session.lineage.clone())?;
+        let earlier_survivors = crate::container::assembly::EarlierSurvivors::attach(&authority);
+        let mut runtime = Self::assemble_with_survivors(
+            deps,
+            spool,
+            authority.session.lineage.clone(),
+            earlier_survivors,
+        )?;
         runtime.authority = Some(authority);
         #[cfg(test)]
         if let Some(probe) = probe {
@@ -1432,12 +1471,31 @@ impl Runtime {
         if let Some(authority) = &self.authority {
             authority.record_earlier_runs(leases.iter().map(|lease| lease.run.clone()).collect());
         }
+        let prior_cases = self
+            .continuations
+            .earlier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cases
+            .clone();
+        let mut cases = BTreeMap::new();
+        for lease in &leases {
+            let prior = prior_cases.get(&lease.run).map(|case| case.pid);
+            cases.insert(
+                lease.run.clone(),
+                shutdown::read_case(view.as_ref(), lease, prior).await,
+            );
+        }
+        self.continuations
+            .earlier_survivors
+            .replace_inventory(cases.values().map(shutdown::earlier_case));
         {
             let mut earlier = self
                 .continuations
                 .earlier
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            earlier.cases = cases;
             (earlier.matched, earlier.uncleared) = leases
                 .into_iter()
                 .map(|lease| lease.run)
@@ -2011,6 +2069,15 @@ impl Runtime {
         // Every worker is joined, so no new mail task can start.
         drop(self.continuations.mail_writes.write().await);
         drop(self.continuations.releases.write().await);
+        // Every own worker is joined and no release is in flight, so a lease
+        // that still stands is an earlier generation's (E761).
+        report.survivors = self.reconcile_survivors().await;
+        report.restart_remaining = self.continuations.restart_remaining.load(Ordering::Acquire);
+        if (report.survivors.inventory_failed || !report.survivors.open.is_empty())
+            && report.restart_remaining == 0
+        {
+            report.failed += 1;
+        }
         match self.finish.shutdown().await {
             Ok(finish) => report.finish = finish,
             Err(_) => report.failed += 1,
