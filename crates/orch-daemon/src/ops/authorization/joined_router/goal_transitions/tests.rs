@@ -1,10 +1,11 @@
 use orch_core::store::{Entity, EntityKind, Lane, Storage, StorageExt, StoreError};
-use orch_domain::{DomainError, GoalStatus, TaskStatus};
+use orch_domain::{DomainError, Goal, GoalStatus, TaskStatus};
 use orch_engine::NativeReadError;
 use orch_engine::container::commit::{CommitRecord, CommitStore};
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
+use orch_proto::v3::revision::Versioned;
 use serde_json::json;
 
 use super::super::tests::{
@@ -47,7 +48,7 @@ async fn pause_refusal_comes_from_the_owned_transition() {
 }
 
 /// The versioned goal a pause answers, as text.
-const RECEIPT: &str = r#"{"entity":{"id":"goal_invented","title":"Invented goal","description":"","status":"paused","created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z"},"revision":2}"#;
+const RECEIPT: &str = r#"{"id":"goal_invented","title":"Invented goal","description":"","status":"paused","created_at":"2026-01-01T00:00:00.000Z","updated_at":"2026-01-01T00:00:00.000Z","revision":2}"#;
 
 fn pause() -> RequestFrame3 {
     decoded(
@@ -71,6 +72,11 @@ async fn published(answer: PauseReply) -> (Result<bool, ErrorBody>, Vec<CommitRe
         Ok(Reply::Change(line)) => match serde_json::from_slice::<OkFrame3>(&line) {
             Ok(frame) => {
                 assert_eq!(frame.ok.get(), RECEIPT);
+                let goal: Versioned<Goal> =
+                    serde_json::from_str(frame.ok.get()).expect("a flat versioned goal");
+                assert_eq!(goal.entity.id, GOAL);
+                assert_eq!(goal.entity.status, GoalStatus::Paused);
+                assert_eq!(goal.revision.get(), 2);
                 Ok(frame.replayed)
             }
             // A change answers its refusal inside the same envelope.

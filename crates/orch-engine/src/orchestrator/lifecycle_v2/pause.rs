@@ -483,8 +483,10 @@ impl Transaction {
                     let Entity::Goal(goal) = record.entity else {
                         return Err(StoreError::Unrepresentable);
                     };
+                    // Match the flat protocol 3 reply without a wire-crate dependency.
                     #[derive(serde::Serialize)]
                     struct Versioned {
+                        #[serde(flatten)]
                         entity: Box<orch_domain::Goal>,
                         revision: Revision,
                     }
@@ -655,8 +657,11 @@ mod joined_tests {
             panic!("the pause applied");
         };
         let reply: Value = serde_json::from_str(&text).expect("a JSON receipt");
-        assert_eq!(reply["entity"]["status"], "paused");
+        assert!(reply.get("entity").is_none());
         assert_eq!(reply["revision"], 2);
+        let goal: orch_domain::Goal = serde_json::from_value(reply).expect("a flat goal receipt");
+        assert_eq!(goal.id, "goal_keyed");
+        assert_eq!(goal.status, GoalStatus::Paused);
         assert_eq!(
             pause("goal_keyed", Some(Revision::ONE), request_key())
                 .await
@@ -690,8 +695,11 @@ mod joined_tests {
             panic!("the plain pause applied");
         };
         let reply: Value = serde_json::from_str(&text).expect("a JSON receipt");
-        assert_eq!(reply["entity"]["status"], "paused");
+        assert!(reply.get("entity").is_none());
         assert_eq!(reply["revision"], 2);
+        let goal: orch_domain::Goal = serde_json::from_value(reply).expect("a flat goal receipt");
+        assert_eq!(goal.id, "goal_plain");
+        assert_eq!(goal.status, GoalStatus::Paused);
         storage.close().await.expect("the fixture storage closes");
     }
 
@@ -912,7 +920,7 @@ mod joined_tests {
             panic!("the pause applied");
         };
         assert_eq!(
-            serde_json::from_str::<Value>(&text).expect("a JSON receipt")["entity"]["status"],
+            serde_json::from_str::<Value>(&text).expect("a JSON receipt")["status"],
             "paused"
         );
 
