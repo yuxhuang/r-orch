@@ -36,6 +36,11 @@
 //! never signalled. Either one makes the teardown panic (unless the test is
 //! already unwinding).
 //!
+//! The group is signalled only while the daemon child is unreaped, which keeps
+//! its pid and group number from naming anyone else. Its exit is therefore
+//! watched without reaping it, and it is reaped last. If something else reaped
+//! it, nothing is signalled and the teardown fails.
+//!
 //! # Using it from a fixture
 //!
 //! * Start the daemon **last**, after everything the fixture writes by hand
@@ -79,7 +84,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -98,7 +103,7 @@ const MAX_SOCKET_BYTES: usize = 100;
 
 /// A running foreground test daemon plus its isolated socket directory.
 pub struct TestDaemon {
-    child: Child,
+    child: Reaped,
     pgid: i32,
     root: PathBuf,
     home: PathBuf,
@@ -146,19 +151,18 @@ impl TestDaemon {
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&err_path).expect("daemon stderr file"))
             .process_group(0);
-        let mut child = command.spawn().expect("spawn `orch daemon start`");
-        let pgid = i32::try_from(child.id()).expect("pid fits i32");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let lines = read_lines(stdout);
+        let child = command.spawn().expect("spawn `orch daemon start`");
+        // The guard is in place before anything else can fail.
         let mut daemon = TestDaemon {
-            child,
-            pgid,
+            pgid: child.id().cast_signed(),
+            child: Reaped(child),
             root,
             home,
             socket,
             short,
             done: false,
         };
+        let lines = read_lines(daemon.child.0.stdout.take().expect("piped stdout"));
         daemon.await_ready(&lines, &err_path);
         daemon
     }
@@ -173,7 +177,7 @@ impl TestDaemon {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
-                    if self.child.try_wait().expect("try_wait").is_some() {
+                    if observe(&mut self.child.0) != Leader::Running {
                         // A readiness line printed just before exit may still
                         // be queued; the loop above would have taken it.
                         break;
@@ -186,8 +190,12 @@ impl TestDaemon {
                 }
             }
         }
-        let status = self.child.wait().expect("wait for the daemon child");
+        // Watched, not reaped: a leftover group is still the daemon's to end.
+        self.wait_exit(deadline.saturating_duration_since(Instant::now()));
         self.kill_group();
+        let status = self
+            .teardown(false)
+            .map_or_else(|| "status lost".to_owned(), |status| status.to_string());
         panic!(
             "test daemon exited before readiness ({status}): {}",
             fs::read_to_string(err_path).unwrap_or_default()
@@ -210,7 +218,7 @@ impl TestDaemon {
     }
 
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.child.0.id()
     }
 
     /// Point `command` at this daemon: `ORCH_SOCKET`, `ORCH_TEST_SOCKET_ROOT`
@@ -259,9 +267,10 @@ impl TestDaemon {
         self.teardown(true);
     }
 
-    fn teardown(&mut self, may_panic: bool) {
+    /// The daemon's exit status, from the call that reaped it.
+    fn teardown(&mut self, may_panic: bool) -> Option<ExitStatus> {
         if self.done {
-            return;
+            return None;
         }
         self.done = true;
         // Polite stop first: SIGTERM is the documented clean exit (the same
@@ -269,38 +278,48 @@ impl TestDaemon {
         // would add minutes to fixtures that start hundreds of daemons). A
         // daemon that already died (a test that crashed it on purpose) is a
         // valid end state; the process-table check below is the verdict.
-        if self.child.try_wait().ok().flatten().is_none() {
+        if observe(&mut self.child.0) == Leader::Running {
             let _ = nix::sys::signal::kill(Pid::from_raw(self.pgid), Signal::SIGTERM);
         }
         if !self.wait_exit(WAIT) {
             self.kill_group();
-            let _ = self.child.wait();
         }
         let Survivors { group, escaped } = self.survivors();
-        if group.is_empty() && escaped.is_empty() {
-            return;
-        }
+        // Without `waitid` an exit is only seen by reaping it, so `Lost` says
+        // nothing about another reaper there.
+        let lost = cfg!(target_os = "linux") && observe(&mut self.child.0) == Leader::Lost;
         if !group.is_empty() {
             self.kill_group();
+        }
+        // Last: until here the unreaped child kept the group number ours.
+        let status = self.child.0.wait().ok();
+        if group.is_empty() && escaped.is_empty() && !lost {
+            return status;
         }
         // An escaped process is reported, never signalled: by now its number
         // may name another process.
         let survivors: Vec<i32> = group.iter().chain(&escaped).copied().collect();
         let report = format!(
             "processes survived the test daemon teardown (pids {survivors:?}, socket dir {}); \
-             escaped and left running: {escaped:?}",
-            self.short.path().display()
+             escaped and left running: {escaped:?}{}",
+            self.short.path().display(),
+            if lost {
+                "; the daemon was reaped elsewhere, so its group was not signalled"
+            } else {
+                ""
+            }
         );
         if may_panic && !std::thread::panicking() {
             panic!("{report}");
         }
         eprintln!("test daemon teardown: {report}");
+        status
     }
 
     fn wait_exit(&mut self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
+            if observe(&mut self.child.0) != Leader::Running {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -310,12 +329,16 @@ impl TestDaemon {
         }
     }
 
-    fn kill_group(&self) {
-        let _ = killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
+    /// SIGKILL the daemon's group, only while the unreaped child keeps the
+    /// number its own.
+    fn kill_group(&mut self) {
+        if observe(&mut self.child.0) != Leader::Lost {
+            let _ = killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
+        }
     }
 
-    /// What is left once the leader is reaped: a surviving pgid member is a
-    /// real leak, not the daemon itself.
+    /// What is left beside the exited leader: another pgid member is a real
+    /// leak.
     fn survivors(&self) -> Survivors {
         let private = [
             self.root.clone(),
@@ -335,6 +358,48 @@ impl TestDaemon {
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.teardown(true);
+    }
+}
+
+/// The daemon child, reaped however the fixture ends, a panicking teardown
+/// included.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.wait();
+    }
+}
+
+/// Where a child stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leader {
+    Running,
+    /// Exited and unreaped: its pid and group number are still ours.
+    Exited,
+    /// Reaped, so the number may name someone else.
+    Lost,
+}
+
+/// Look at `child` without reaping it.
+#[cfg(target_os = "linux")]
+pub fn observe(child: &mut Child) -> Leader {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match waitid(Id::Pid(Pid::from_raw(child.id().cast_signed())), flags) {
+        Ok(WaitStatus::StillAlive) => Leader::Running,
+        Ok(_) => Leader::Exited,
+        Err(_) => Leader::Lost,
+    }
+}
+
+/// Without `waitid` an exit is only seen by reaping it, which gives up the
+/// number: a leftover group is then reported and left alone.
+#[cfg(not(target_os = "linux"))]
+pub fn observe(child: &mut Child) -> Leader {
+    match child.try_wait() {
+        Ok(None) => Leader::Running,
+        _ => Leader::Lost,
     }
 }
 
@@ -623,7 +688,7 @@ fn output_within(mut command: Command, within: Duration) -> Result<std::process:
 /// Pids that outlived a daemon.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Survivors {
-    /// Still in the daemon's process group.
+    /// Still in the daemon's process group, the leader's own row aside.
     pub group: Vec<i32>,
     /// Left the group, and confirmed to be the fixture's.
     pub escaped: Vec<i32>,
@@ -649,7 +714,10 @@ pub fn find_survivors(
         let mut unknown = false;
         for process in &table {
             if process.pgid == leader {
-                found.group.push(process.pid);
+                // The leader stays in the table until it is reaped.
+                if process.pid != leader {
+                    found.group.push(process.pid);
+                }
             } else if ours(process.pid) {
                 match ancestry(&table, process.pid, test) {
                     Ancestry::Unrelated => found.escaped.push(process.pid),

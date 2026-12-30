@@ -16,6 +16,10 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use daemon::{Ancestry, Proc, Survivors, TestDaemon, ancestry, find_survivors, process_table};
+#[cfg(target_os = "linux")]
+use daemon::{Leader, observe};
+#[cfg(target_os = "linux")]
+use std::io::{self, BufRead, BufReader, Read};
 
 /// An initialised project plus private HOME, both under one tempdir.
 struct Fixture {
@@ -240,8 +244,25 @@ struct Orphan {
     pid: i32,
     shell: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
-    /// Its stdout; `None` once every holder of the pipe has ended.
-    lines: Receiver<Option<String>>,
+    /// Its stdout, see [`read_outcomes`]; `None` only until the reader starts.
+    lines: Option<Receiver<io::Result<Option<String>>>>,
+}
+
+/// The lines of `output`, then `Ok(None)` at its end of file, or else the error
+/// that cut it short.
+#[cfg(target_os = "linux")]
+fn read_outcomes(output: impl Read + Send + 'static) -> Receiver<io::Result<Option<String>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let failed = line.is_err();
+            if tx.send(line.map(Some)).is_err() || failed {
+                return;
+            }
+        }
+        let _ = tx.send(Ok(None));
+    });
+    rx
 }
 
 #[cfg(target_os = "linux")]
@@ -252,7 +273,7 @@ impl Orphan {
     fn spawn(program: &str, args: &[&str], cwd: &Path, home: &Path) -> Self {
         // A background job gets `/dev/null` as stdin unless redirected.
         let script = r#"exec 3<&0; "$@" <&3 3<&- 2>/dev/null & echo $!"#;
-        let mut shell = Command::new("/bin/sh")
+        let shell = Command::new("/bin/sh")
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
@@ -266,46 +287,57 @@ impl Orphan {
             .process_group(0)
             .spawn()
             .expect("spawn the launching shell");
-        // The guard holds both pipes before anything can fail. Taken now:
-        // `wait` closes a stdin the child still owns.
-        let stdin = shell.stdin.take();
-        let lines = daemon::read_lines(shell.stdout.take().expect("piped stdout"));
+        let deadline = Instant::now() + Self::WAIT;
+        // The guard is in place before anything else can fail.
         let mut orphan = Orphan {
             pid: 0,
             shell,
-            stdin,
-            lines,
+            stdin: None,
+            lines: None,
         };
-        let deadline = Instant::now() + Self::WAIT;
-        let pid = orphan.line(deadline).expect("the orphan's pid");
+        // Taken now: `wait` closes a stdin the child still owns.
+        orphan.stdin = orphan.shell.stdin.take();
+        let stdout = orphan.shell.stdout.take().expect("piped stdout");
+        orphan.lines = Some(read_outcomes(stdout));
+        let pid = orphan
+            .line(deadline)
+            .expect("a readable stdout")
+            .expect("the orphan's pid");
         orphan.pid = pid.trim().parse().expect("a pid");
-        while orphan.shell.try_wait().expect("poll the shell").is_none() {
+        let status = loop {
+            if let Some(status) = orphan.shell.try_wait().expect("poll the shell") {
+                break status;
+            }
             assert!(Instant::now() < deadline, "the launching shell did not end");
             std::thread::sleep(Duration::from_millis(20));
-        }
+        };
+        assert!(status.success(), "the launching shell failed: {status}");
         // An answer also proves the job is past its `exec`.
         assert!(orphan.answers(deadline), "{program} did not start");
         orphan
     }
 
-    /// The next line of its stdout; `None` at end of file.
-    fn line(&self, deadline: Instant) -> Option<String> {
+    /// The next line of its stdout; `Ok(None)` at end of file.
+    fn line(&self, deadline: Instant) -> io::Result<Option<String>> {
         self.lines
+            .as_ref()
+            .expect("stdout is being read")
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("a line or end of file within the deadline")
+            .expect("a line, end of file or a read error within the deadline")
     }
 
     /// Whether it is still there to answer one request.
     fn answers(&mut self, deadline: Instant) -> bool {
         let stdin = self.stdin.as_mut().expect("stdin is open");
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).is_ok()
-            && self.line(deadline).is_some()
+            && matches!(self.line(deadline), Ok(Some(_)))
     }
 
     /// Close its stdin and see it go.
     fn end(mut self) {
         self.stdin = None;
-        assert_eq!(self.line(Instant::now() + Self::WAIT), None);
+        let last = self.line(Instant::now() + Self::WAIT);
+        assert!(matches!(last, Ok(None)), "no end of file: {last:?}");
     }
 }
 
@@ -339,8 +371,8 @@ fn teardown_reports_an_escaped_child_and_leaves_test_owned_front_ends_alone() {
     let orch = env!("CARGO_BIN_EXE_orch");
     let mut escaped = Orphan::spawn(orch, &["mcp"], &fx.root(), &fx.home());
     // The same binary in somebody else's folder, and another binary in ours.
-    let foreign_cwd = Orphan::spawn(orch, &["mcp"], &other.root(), &other.home());
-    let foreign_binary = Orphan::spawn("/bin/cat", &[], &fx.root(), &fx.home());
+    let mut foreign_cwd = Orphan::spawn(orch, &["mcp"], &other.root(), &other.home());
+    let mut foreign_binary = Orphan::spawn("/bin/cat", &[], &fx.root(), &fx.home());
     // The same binary in our folder, but still this test's child.
     let mut client = Client(
         Command::new(orch)
@@ -371,12 +403,52 @@ fn teardown_reports_an_escaped_child_and_leaves_test_owned_front_ends_alone() {
         "the teardown must not signal it"
     );
     assert!(
+        foreign_cwd.answers(Instant::now() + Orphan::WAIT),
+        "the same binary elsewhere is not the daemon's"
+    );
+    assert!(
+        foreign_binary.answers(Instant::now() + Orphan::WAIT),
+        "another binary in our folder is not the daemon's"
+    );
+    assert!(
         client.0.try_wait().expect("poll the client").is_none(),
         "the test's own client is not the daemon's"
     );
     escaped.end();
     foreign_cwd.end();
     foreign_binary.end();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_error_is_not_taken_for_end_of_file() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken"))
+        }
+    }
+    let ended = read_outcomes(io::empty()).recv().expect("an outcome");
+    assert!(matches!(ended, Ok(None)), "{ended:?}");
+    let failed = read_outcomes(Broken).recv().expect("an outcome");
+    assert!(failed.is_err(), "{failed:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watching_a_child_leaves_it_unreaped_until_it_is_waited_for() {
+    let mut child = Command::new("/bin/true")
+        .env_clear()
+        .spawn()
+        .expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while observe(&mut child) == Leader::Running {
+        assert!(Instant::now() < deadline, "the child did not end");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(observe(&mut child), Leader::Exited, "watching reaped it");
+    assert!(child.wait().expect("reap").success());
+    assert_eq!(observe(&mut child), Leader::Lost);
 }
 
 /// The test process, the daemon's group, and the process that may have escaped.
@@ -413,6 +485,8 @@ fn survivors_skip_the_tests_own_processes_and_unknown_ancestry() {
     let rows = table(&[
         (1, 0, 1),
         (TEST, 1, TEST),
+        // The unreaped leader is not a survivor; another member is.
+        (LEADER, TEST, LEADER),
         (21, 1, LEADER),
         (11, TEST, 11),
         (STRAY, 99, STRAY),
