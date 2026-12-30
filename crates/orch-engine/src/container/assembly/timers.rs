@@ -4269,6 +4269,13 @@ mod tests {
                 let held = start_held(&engine, &time).await;
                 held.outlive_the_sample().await;
 
+                // The dispatch timeout can arrive before the parallel disk probes
+                // record their measurements, and Stop retires those probes.
+                until("both disk measurements before Stop", async || {
+                    held.disk.asked().len() >= 2
+                })
+                .await;
+
                 engine.timers.close();
                 {
                     let mut settled = pin!(engine.timers.settled());
