@@ -38,6 +38,7 @@ fn create(key: &str, paths: &[PathBuf]) -> RequestFrame3 {
 
 fn admitted(request: &RequestFrame3) -> AdmittedChange {
     AdmittedChange {
+        peer_paths: None,
         caller: owner(),
         request: request.clone(),
         now_ms: 0,

@@ -1405,7 +1405,7 @@ async fn standalone_change(
 ) -> Result<Executed, ErrorBody> {
     let change: Handler = match &request.req {
         Request::TaskCreate(_) => {
-            let create = LocalTaskCreate::prepare(&request.req).expect("a local creation");
+            let create = LocalTaskCreate::prepare(&request.req, false).expect("a local creation");
             Box::new(move |unit: &mut dyn UnitOfWork| {
                 handled(create.apply(unit, &NanoIdGenerator::new()))
             })
@@ -3108,4 +3108,226 @@ async fn exercise_assignment_observation_without_writer() {
 #[test]
 fn joined_offline_assignment_observes_without_holding_the_writer() {
     within(exercise_assignment_observation_without_writer);
+}
+
+#[test]
+fn local_reassignment_leaves_the_original_lease_finishable() {
+    within(|| reassignment_finishes("agt_replacement", "agt_replacement"));
+}
+
+#[test]
+fn qualified_reassignment_leaves_the_original_lease_finishable() {
+    within(|| reassignment_finishes("worker@invented", "agt_one@invented"));
+}
+
+async fn reassignment_finishes(address: &str, expected: &str) {
+    use orch_core::store::leases::ClaimedRunOutcome;
+    use orch_core::test_support::{make_agent, make_run, make_task};
+    use orch_domain::{AgentStatus, RunStatus};
+    use orch_infra::data_dir::{
+        confined::ConfinedDir,
+        spool::{FinishPolicy, FinishRecordV2, FinishSpool, FinishUsage},
+    };
+
+    const TASK: &str = "tsk_running";
+    const AGENT: &str = "agt_original";
+    const RUN: &str = "run_original";
+    let root = tempfile::tempdir().expect("a new invented project");
+    let path = root.path();
+    let paths = Paths::new(path);
+    let data_path = path.join("data");
+    std::fs::create_dir(paths.root()).expect("initialize the synthetic project");
+    let mut served = ServedProject::from_root(path);
+    let caller = owner(&served.key);
+    seed_peer(&paths, "invented", &[("agt_one", "worker")], true).await;
+    let storage = open_storage(&data_path);
+    let now = orch_core::clock::Clock::now_ms(&orch_infra::clock::SystemClock);
+    let lease = storage
+        .transaction(caller.clone(), Lane::Entities, move |unit| {
+            let mut task = make_task();
+            task.id = TASK.into();
+            task.assignee = Some(AGENT.into());
+            task.status = TaskStatus::InProgress;
+            task.attempts = 1;
+            unit.create(Entity::Task(Box::new(task)))?;
+
+            let mut old = make_agent();
+            old.id = AGENT.into();
+            old.status = AgentStatus::Running;
+            old.current_task = Some(TASK.into());
+            unit.create(Entity::Agent(Box::new(old)))?;
+            let mut replacement = make_agent();
+            replacement.id = "agt_replacement".into();
+            replacement.name = "replacement".into();
+            unit.create(Entity::Agent(Box::new(replacement)))?;
+
+            let mut run = make_run();
+            run.id = RUN.into();
+            run.task_id = TASK.into();
+            run.agent_id = AGENT.into();
+            run.status = RunStatus::Running;
+            run.attempt = 1;
+            run.workspace_path.clear();
+            run.prompt.clear();
+            // A finish checks both the lease and the run's persisted claim epoch.
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, now)?
+            else {
+                panic!("claim the synthetic execution")
+            };
+            Ok(lease)
+        })
+        .await
+        .expect("store a synthetic execution without dispatch");
+
+    let request = request(
+        "task.assign",
+        "leased-assign",
+        json!({
+            "id": TASK, "agent_id": address, "expected_revision": 1,
+        }),
+    );
+    let connection = session(CallerKind::Cli, SessionMode::Normal);
+    let authenticated = Authenticated {
+        session_id: connection.session_id,
+        caller: caller.clone(),
+        lease: None,
+    };
+    let facts = Served {
+        project: &served.key,
+        lease: None,
+        now_ms: now,
+    };
+    let admitted = AdmittedChange::admit(&facts, &connection, Some(&authenticated), &request)
+        .expect("admit assignment as the owner");
+    let write = async |caller, work| {
+        Ok(storage
+            .retained_write(caller, Lane::Entities, None)
+            .attempt(work)
+            .await?)
+    };
+    let reply = if address.contains('@') {
+        Box::pin(admitted.run_complete_task_assignment(&paths, write)).await
+    } else {
+        Box::pin(admitted.run_local_task_edit(write)).await
+    };
+    let Some(Executed::Applied(reply)) = reply.expect("assignment settles") else {
+        panic!("assignment applies before the original run finishes");
+    };
+    let task = decoded(&reply).entity;
+    assert_eq!(task.assignee.as_deref(), Some(expected));
+    assert_eq!(task.status, TaskStatus::InProgress);
+    let view = storage
+        .read(caller.clone())
+        .await
+        .expect("open the reassigned snapshot");
+    assert_eq!(
+        view.read_lease(TASK).await.expect("read exact task lease"),
+        Some(lease.clone())
+    );
+    assert_eq!(
+        view.read_agent_lease(AGENT)
+            .await
+            .expect("read exact agent lease"),
+        Some(lease.clone())
+    );
+    drop(view);
+
+    let directory = ConfinedDir::open(&data_path).expect("open synthetic data");
+    let spool = FinishSpool::open(&directory).expect("open synthetic finish spool");
+    let record = FinishRecordV2 {
+        project: served.key.clone(),
+        run: RUN.into(),
+        task: TASK.into(),
+        agent: AGENT.into(),
+        lineage: lease.lineage.clone(),
+        epoch: lease.epoch,
+        status: RunStatus::Succeeded,
+        finished_at: orch_core::clock::iso_from_epoch_ms(now),
+        result: Some("synthetic success".into()),
+        error: None,
+        error_kind: None,
+        tokens: None,
+        usage: FinishUsage::default(),
+        last_event_number: None,
+        event_gaps: Vec::new(),
+        policy: FinishPolicy {
+            attempt: 1,
+            max_attempts: 3,
+            task_autonomous: false,
+            remote_controlled: false,
+            approval_policy: None,
+            completion_override: None,
+            local_accounting: false,
+            runtime_ms: 0,
+            remove_workspace: false,
+            now_ms: now,
+            retry: None,
+        },
+    };
+    spool
+        .write_checked(&record)
+        .expect("park the original run's finish");
+    storage.close().await.expect("close the seed database");
+    drop(storage);
+
+    // The runtime applies the recorded finish without enabling dispatch.
+    use std::os::unix::fs::PermissionsExt;
+    let image = path.join("unused-held-image");
+    std::fs::write(&image, b"synthetic placeholder").expect("create unused bootstrap fixture");
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o500))
+        .expect("prepare bootstrap fixture mode");
+    served.reopen_as = Some(caller.clone());
+    let runtime = Box::pin(start(path, &data_path, &served)).await;
+    let expected = expected.to_owned();
+    runtime
+        .read(caller, move |view| {
+            Box::pin(async move {
+                let task = view
+                    .get(EntityKind::Task, TASK)
+                    .await
+                    .expect("read the task")
+                    .expect("task remains");
+                let agent = view
+                    .get(EntityKind::Agent, AGENT)
+                    .await
+                    .expect("read the agent")
+                    .expect("agent remains");
+                let run = view
+                    .get(EntityKind::Run, RUN)
+                    .await
+                    .expect("read the run")
+                    .expect("run remains");
+                let (Entity::Task(task), Entity::Agent(agent), Entity::Run(run)) =
+                    (task.entity, agent.entity, run.entity)
+                else {
+                    panic!("expected the original task, agent and run");
+                };
+                assert_eq!(task.assignee.as_deref(), Some(expected.as_str()));
+                assert_eq!(task.status, TaskStatus::Review);
+                assert_eq!(agent.current_task, None);
+                assert_eq!(agent.status, AgentStatus::Idle);
+                assert_eq!(run.status, RunStatus::Succeeded);
+                assert!(
+                    view.read_lease(TASK)
+                        .await
+                        .expect("read task lease")
+                        .is_none()
+                );
+                assert!(
+                    view.read_agent_lease(AGENT)
+                        .await
+                        .expect("read agent lease")
+                        .is_none()
+                );
+            })
+        })
+        .await
+        .expect("read the settled execution");
+    assert!(
+        spool
+            .select_exact(&record)
+            .expect("check the exact finish")
+            .is_none()
+    );
+    Box::pin(stop_and_reopen(runtime, &data_path)).await;
 }

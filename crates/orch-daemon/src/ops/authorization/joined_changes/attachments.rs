@@ -126,13 +126,14 @@ impl AdmittedChange {
         W: Future<Output = Result<WriteAttempt, NativeReadError>>,
         A: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
-        let (task, paths) = match &self.request.req {
+        let (mut task, paths) = match &self.request.req {
             Request::TaskCreate(args) => {
                 let Some(paths) = args.attachments.as_ref().filter(|paths| !paths.is_empty())
                 else {
                     return Ok(None);
                 };
-                let Some(create) = LocalTaskCreate::local(args) else {
+                let Some(create) = LocalTaskCreate::with_assignee(args, self.peer_paths.is_some())
+                else {
                     return Ok(None);
                 };
                 (AttachedTask::Create(Box::new(create)), paths)
@@ -178,6 +179,11 @@ impl AdmittedChange {
             Err(error) => Err(error.clone()),
         };
         let classified = kind.is_ok();
+        if names.is_ok()
+            && let AttachedTask::Create(create) = &mut task
+        {
+            create.observe_peer(self.peer_paths.as_ref()).await;
+        }
 
         let shortage = work_admission::measure(&self.caller.project, sample)
             .await

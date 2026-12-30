@@ -64,6 +64,7 @@ pub(super) struct AdmittedChange {
     session: u64,
     /// What the session declared itself to be. It narrows and never admits.
     client: CallerKind,
+    peer_paths: Option<Paths>,
 }
 
 impl AdmittedChange {
@@ -88,8 +89,15 @@ impl AdmittedChange {
                 cancelled: Arc::clone(&connection.cancelled),
                 session: connection.session_id,
                 client: connection.session.caller.kind,
+                peer_paths: None,
             },
         )
+    }
+
+    /// Supply the served project's registry only for the qualified routes.
+    pub(super) fn with_peer_paths(mut self, paths: Paths) -> Self {
+        self.peer_paths = Some(paths);
+        self
     }
 
     /// A result of `None` marks a request outside the private local cut. It
@@ -200,9 +208,12 @@ impl AdmittedChange {
     where
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
-        let Some(create) = LocalTaskCreate::prepare(&self.request.req) else {
+        let Some(mut create) =
+            LocalTaskCreate::prepare(&self.request.req, self.peer_paths.is_some())
+        else {
             return Ok(None);
         };
+        create.observe_peer(self.peer_paths.as_ref()).await;
         let shortage = if work_admission::adds_work(&self.request.req) {
             work_admission::measure(&self.caller.project, sample)
                 .await

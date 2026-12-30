@@ -81,7 +81,7 @@ enum Edit {
     Delete,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PeerMatches {
     by_id: Option<String>,
     by_name: Option<String>,
@@ -166,17 +166,7 @@ impl LocalTaskChange {
         };
         let assignee = args.agent_id.clone();
         let edit = if assignee.contains('@') {
-            let peers = RemoteAgentDirectory::new(paths.clone())
-                .observe()
-                .await
-                .map(|agents| PeerMatches::find(agents, assignee.as_str()))
-                .map_err(|_| {
-                    ErrorBody::new(
-                        ErrorCode::General,
-                        "remote agents could not be read",
-                        Execution::NotExecuted,
-                    )
-                });
+            let peers = observe_assignee(paths, assignee.as_str()).await;
             Edit::AssignPeer(assignee, peers)
         } else {
             Edit::Assign(assignee)
@@ -371,6 +361,20 @@ fn local_assignee(unit: &dyn UnitOfWork, assignee: &str) -> Result<Option<String
     })
 }
 
+async fn observe_assignee(paths: &Paths, assignee: &str) -> Result<PeerMatches, ErrorBody> {
+    RemoteAgentDirectory::new(paths.clone())
+        .observe()
+        .await
+        .map(|agents| PeerMatches::find(agents, assignee))
+        .map_err(|_| {
+            ErrorBody::new(
+                ErrorCode::General,
+                "remote agents could not be read",
+                Execution::NotExecuted,
+            )
+        })
+}
+
 fn peer_assignee(
     unit: &dyn UnitOfWork,
     assignee: &str,
@@ -484,12 +488,15 @@ const ID_ATTEMPTS: usize = 9;
 
 /// `task.create` inside the local cut.
 #[derive(Clone)]
-pub(super) struct LocalTaskCreate(TaskCreateArgs);
+pub(super) struct LocalTaskCreate {
+    args: TaskCreateArgs,
+    peers: Option<Result<PeerMatches, ErrorBody>>,
+}
 
 impl LocalTaskCreate {
     /// `None` for a request outside the cut: attachments, a peer assignee and
     /// the labels reserved for worker mirrors.
-    pub(super) fn prepare(request: &Request) -> Option<Self> {
+    pub(super) fn prepare(request: &Request, allow_peer: bool) -> Option<Self> {
         let Request::TaskCreate(args) = request else {
             return None;
         };
@@ -500,20 +507,33 @@ impl LocalTaskCreate {
         {
             return None;
         }
-        Self::local(args)
+        Self::with_assignee(args, allow_peer)
     }
 
-    pub(super) fn local(args: &TaskCreateArgs) -> Option<Self> {
-        let peer = args
-            .assignee
-            .as_ref()
-            .is_some_and(|assignee| assignee.as_str().contains('@'));
+    pub(super) fn with_assignee(args: &TaskCreateArgs, allow_peer: bool) -> Option<Self> {
         let reserved = args.labels.as_ref().is_some_and(|labels| {
             labels.iter().any(|label| {
                 label.as_str().starts_with("remote-ctl:") || label.as_str().starts_with("exec:")
             })
         });
-        (!peer && !reserved).then(|| Self(args.clone()))
+        let peer = args
+            .assignee
+            .as_ref()
+            .is_some_and(|id| id.as_str().contains('@'));
+        (!reserved && (!peer || allow_peer)).then(|| Self {
+            args: args.clone(),
+            peers: None,
+        })
+    }
+
+    /// Gather only a qualified assignee's remote facts. The writer decides
+    /// whether to use the result after key replay and task validation.
+    pub(super) async fn observe_peer(&mut self, paths: Option<&Paths>) {
+        if let Some((paths, assignee)) = paths.zip(self.args.assignee.as_ref())
+            && assignee.as_str().contains('@')
+        {
+            self.peers = Some(observe_assignee(paths, assignee.as_str()).await);
+        }
     }
 
     /// The 1.0 rules in 1.0 order, every fact read in this unit.
@@ -532,7 +552,7 @@ impl LocalTaskCreate {
         names: Vec<String>,
     ) -> Result<Task, EditError> {
         require_own_lease(unit)?;
-        let args = self.0;
+        let Self { args, peers } = self;
         let title = args.title.as_str().trim().to_owned();
         if title.is_empty() {
             return Err(refuse("Task title is required").into());
@@ -564,9 +584,10 @@ impl LocalTaskCreate {
             ))
             .into());
         }
-        let assignee = match &args.assignee {
-            Some(assignee) => local_assignee(unit, assignee.as_str())?,
-            None => None,
+        let assignee = match (&args.assignee, peers) {
+            (Some(assignee), Some(peers)) => Some(peer_assignee(unit, assignee.as_str(), peers?)?),
+            (Some(assignee), None) => local_assignee(unit, assignee.as_str())?,
+            (None, _) => None,
         };
         let max_attempts = match args.max_attempts {
             Some(attempts) => attempts,

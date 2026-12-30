@@ -22,7 +22,7 @@ pub(super) async fn create_task(
     host: &impl Host,
 ) -> Result<Option<Executed>, ErrorBody> {
     // The existing attachment preparation has precedence over the local
-    // create path, including its peer-address check.
+    // create path, including its registry observation.
     if joined_changes::attaches(&call.request.req) {
         return Box::pin(call.attach(call.context(), runtime, host)).await;
     }
@@ -35,6 +35,7 @@ pub(super) async fn create_task(
     let ids = host.task_ids();
     let mut sample = host.disk_sampler();
     change
+        .with_peer_paths(host.peer_paths())
         .run_local_task_create(
             ids,
             move |subject| sample(subject),
@@ -46,17 +47,22 @@ pub(super) async fn create_task(
 pub(super) async fn assign_task(
     change: AdmittedChange,
     runtime: &impl Runtime,
+    host: &impl Host,
 ) -> Result<Option<Executed>, ErrorBody> {
     change
-        .run_local_task_edit(|caller, work| runtime.write(caller, work))
+        .run_complete_task_assignment(&host.peer_paths(), |caller, work| {
+            runtime.write(caller, work)
+        })
         .await
 }
 
 pub(super) async fn send_message(
     change: AdmittedChange,
     runtime: &impl Runtime,
+    host: &impl Host,
 ) -> Result<Option<Executed>, ErrorBody> {
     change
+        .with_peer_paths(host.peer_paths())
         .run_message_change(|caller, work| runtime.write(caller, work))
         .await
 }
