@@ -1,4 +1,5 @@
 use super::*;
+use orch_proto::frame::PartKind;
 use orch_proto::handshake::{Caller, CallerKind, SessionMode};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -109,6 +110,103 @@ async fn a_lost_request_is_answered_with_what_is_known_of_it() {
     tokio::time::timeout(WITHIN, async { tokio::join!(serving, asking) })
         .await
         .expect("the connection ends");
+}
+
+/// A launch that reports one event, then holds its result until released. As
+/// for the daemon's requests, a request given no part channel reports nothing.
+struct Launching {
+    release: Option<oneshot::Receiver<()>>,
+    lose: bool,
+}
+
+impl Requests for Launching {
+    fn accept(&mut self, frame: RequestFrame3) -> Work {
+        let line = format!("{{\"id\":{}}}\n", frame.id.0.get());
+        Box::pin(std::future::ready(Answer::Change(line.into_bytes())))
+    }
+
+    fn accept_with_parts(&mut self, frame: RequestFrame3, parts: mpsc::Sender<Part>) -> Work {
+        let release = self.release.take().expect("the peer launches once");
+        let lose = self.lose;
+        Box::pin(async move {
+            let data = serde_json::value::RawValue::from_string("{}".to_owned())
+                .expect("an invented event");
+            let part = Part {
+                n: 0,
+                kind: PartKind::Event,
+                data,
+            };
+            parts.send(part).await.expect("the request is observed");
+            release.await.expect("the test releases the request");
+            assert!(!lose, "an invented lost request");
+            Answer::Change(format!("{{\"id\":{}}}\n", frame.id.0.get()).into_bytes())
+        })
+    }
+
+    fn retire(&mut self) {}
+}
+
+#[tokio::test]
+async fn a_task_launch_is_confirmed_before_its_one_final_reply() {
+    for lose in [false, true] {
+        let (client, stream) = tokio::io::duplex(64 * 1024);
+        let (read, write) = tokio::io::split(stream);
+        let (from_daemon, mut to_daemon) = tokio::io::split(client);
+        let (_drain, draining) = watch::channel(false);
+        let (release, held) = oneshot::channel();
+        let mut launching = Launching {
+            release: Some(held),
+            lose,
+        };
+        let serving = channel().serve(
+            FrameReader::new(BufReader::new(read)),
+            write,
+            draining,
+            &mut launching,
+        );
+        let asking = async {
+            to_daemon
+                .write_all(
+                    b"{\"id\":1,\"req\":{\"op\":\"dispatch.run_task\",\"args\":{\"task_id\":\"tsk_live\"}}}\n",
+                )
+                .await
+                .expect("the frame fits the pipe");
+            let mut lines = BufReader::new(from_daemon).lines();
+            let line = lines
+                .next_line()
+                .await
+                .expect("the event is readable")
+                .expect("an event while the launch is unfinished");
+            let event: Value = serde_json::from_str(&line).expect("a part line is JSON");
+            assert_eq!(event["id"], 1, "{event}");
+            assert_eq!(event["part"]["n"], 0, "{event}");
+            assert_eq!(event["part"]["kind"], "event", "{event}");
+            release.send(()).expect("the launch is still held");
+            let line = lines
+                .next_line()
+                .await
+                .expect("the reply is readable")
+                .expect("a final reply");
+            let reply: Value = serde_json::from_str(&line).expect("a reply line is JSON");
+            assert_eq!(reply["id"], 1, "{reply}");
+            if lose {
+                // The launch was reported, then its task was lost.
+                assert_eq!(reply["err"]["code"], "general", "{reply}");
+                assert_eq!(reply["err"]["execution"], "unknown", "{reply}");
+            } else {
+                assert_eq!(line, r#"{"id":1}"#);
+            }
+            to_daemon.shutdown().await.expect("the peer closes");
+            assert_eq!(
+                lines.next_line().await.expect("the stream is readable"),
+                None,
+                "one final reply"
+            );
+        };
+        tokio::time::timeout(WITHIN, async { tokio::join!(serving, asking) })
+            .await
+            .expect("the connection ends");
+    }
 }
 
 #[tokio::test]

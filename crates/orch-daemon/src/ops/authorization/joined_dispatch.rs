@@ -16,13 +16,14 @@ use std::time::Duration;
 
 use orch_core::store::{Caller, Entity, EntityKind, Filter, PageRequest, ReadSnapshot, StoreError};
 use orch_domain::{
-    Agent, AgentStatus, Run, RunStatus, Task, TaskStatus, is_dispatchable, is_terminal,
+    Agent, AgentStatus, OrchestratorEvent, Run, RunStatus, Task, TaskStatus, is_dispatchable,
+    is_terminal,
 };
 use orch_engine::NativeReadError;
 use orch_engine::container::{LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use orch_engine::joined_controls::{BatchRefusal, Certainty, LaunchSample};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES, RequestId};
+use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES, Part, PartKind, RequestId, WRITE_TIMEOUT};
 use orch_proto::ndjson;
 use orch_proto::ops::Request;
 use orch_proto::ops::results::{BatchResult, RunOutcome, TickResult};
@@ -558,6 +559,7 @@ async fn observe_runs<T: Ticket>(
     targets: &[(String, String)],
     ops: &Ops<'_, T>,
 ) -> Result<RunOutcome, ErrorBody> {
+    let mut confirmed = false;
     loop {
         if ctx.is_cancelled() {
             return Err(interrupted(&ticket.sample()));
@@ -582,10 +584,54 @@ async fn observe_runs<T: Ticket>(
         if runs_finished(targets, &runs, &ticket.sample())? {
             return Ok(run_outcome(targets, tasks, &runs));
         }
+        if !confirmed {
+            confirmed = confirm_launch(ctx, targets, &runs).await;
+        }
         if !sleep_or_cancel(ctx, POLL_INTERVAL).await {
             return Err(interrupted(&ticket.sample()));
         }
     }
+}
+
+/// Tell an observing caller that its launch happened, ahead of the terminal
+/// result. Only a running run is reported: a preparing one has no process yet,
+/// and a finished one is answered by the result itself. A caller that cannot
+/// take the event is no longer observing.
+async fn confirm_launch(ctx: &OpContext, targets: &[(String, String)], runs: &[Run]) -> bool {
+    let Some(run) = runs.iter().find(|run| {
+        run.status == RunStatus::Running
+            && targets
+                .iter()
+                .any(|(task, id)| *task == run.task_id && *id == run.id)
+    }) else {
+        return false;
+    };
+    let Some(parts) = &ctx.parts else {
+        return true;
+    };
+    let event = OrchestratorEvent::AgentStarted {
+        run_id: run.id.clone(),
+        task_id: run.task_id.clone(),
+        agent_id: run.agent_id.clone(),
+    };
+    let sent = match serde_json::value::to_raw_value(&event) {
+        Ok(data) => {
+            let part = Part {
+                n: 0,
+                kind: PartKind::Event,
+                data,
+            };
+            matches!(
+                tokio::time::timeout(WRITE_TIMEOUT, parts.send(part)).await,
+                Ok(Ok(()))
+            )
+        }
+        Err(_) => false,
+    };
+    if !sent {
+        ctx.cancel_observation();
+    }
+    true
 }
 
 struct ProjectSnapshot {
@@ -1327,11 +1373,13 @@ mod tests {
     use orch_core::store::leases::{ClaimOutcome, NewLease};
     use orch_core::store::{Lane, Principal, Storage, StorageExt};
     use orch_domain::{
-        Agent, AgentConfig, AgentStats, AgentStatus, Run, RunStatus, Task, TaskStatus,
+        Agent, AgentConfig, AgentStats, AgentStatus, OrchestratorEvent, Run, RunStatus, Task,
+        TaskStatus,
     };
     use orch_engine::container::Launched;
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+    use orch_proto::frame::{Part, PartKind};
     use orch_proto::handshake::{CallerKind, SessionMode};
     use orch_proto::ops::args::{
         DispatchRunAllArgs, DispatchRunTaskArgs, DispatchTickArgs, DispatchUntilTerminalArgs,
@@ -3768,6 +3816,213 @@ mod tests {
         .await
         .expect_err("storage error during observation");
         assert_eq!(error.execution, Execution::Unknown);
+        fixture.close().await;
+    }
+
+    fn run_task_request(task: &str) -> Request {
+        Request::DispatchRunTask(DispatchRunTaskArgs {
+            task_id: task.try_into().expect("valid task id"),
+        })
+    }
+
+    async fn seed_launch(fixture: &Fixture, status: RunStatus) {
+        fixture
+            .seed_task(Task {
+                id: "tsk_live".into(),
+                status: TaskStatus::InProgress,
+                ..make_task()
+            })
+            .await;
+        fixture
+            .seed_run(make_run("run_live", "tsk_live", "agt_live", status))
+            .await;
+    }
+
+    fn script_launch(fixture: &Fixture, observed: bool) -> ScriptedPort {
+        let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+        port.push_open_ok();
+        port.push_round_ok(RoundResult {
+            launched: vec![Launched {
+                task: "tsk_live".into(),
+                run: "run_live".into(),
+                observed,
+            }],
+            ended_by: None,
+            sample: sample(!observed, if observed { &[] } else { &["run_live"] }),
+        });
+        port
+    }
+
+    async fn set_run_status(fixture: &Fixture, status: RunStatus) {
+        fixture
+            .storage
+            .transaction(fixture.caller(), Lane::Entities, move |unit| {
+                let row = unit
+                    .get(EntityKind::Run, "run_live")?
+                    .expect("invented run");
+                let Entity::Run(mut run) = row.entity else {
+                    panic!("expected run entity");
+                };
+                run.status = status;
+                unit.update(Entity::Run(run), row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("change invented run");
+    }
+
+    fn streaming_session() -> (OpContext, tokio::sync::mpsc::Receiver<Part>) {
+        let (parts, received) = tokio::sync::mpsc::channel(16);
+        let mut ctx = session(CallerKind::Cli, SessionMode::Normal);
+        ctx.parts = Some(parts);
+        (ctx, received)
+    }
+
+    fn assert_launch_part(part: &Part) {
+        assert_eq!(part.n, 0);
+        assert_eq!(part.kind, PartKind::Event);
+        let event: OrchestratorEvent =
+            serde_json::from_str(part.data.get()).expect("decode launch event");
+        assert!(
+            matches!(
+                &event,
+                OrchestratorEvent::AgentStarted { run_id, task_id, agent_id }
+                    if run_id == "run_live" && task_id == "tsk_live" && agent_id == "agt_live"
+            ),
+            "unexpected event: {event:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_task_confirms_a_running_launch_once_before_the_result() {
+        for observed in [false, true] {
+            let fixture = Fixture::new();
+            seed_launch(&fixture, RunStatus::Running).await;
+            let port = script_launch(&fixture, observed);
+            let (ctx, mut parts) = streaming_session();
+            let caller = fixture.caller();
+            let request = run_task_request("tsk_live");
+            let mut call = std::pin::pin!(run_scripted(&ctx, &caller, &request, &port));
+
+            let part = tokio::time::timeout(Duration::from_secs(10), async {
+                tokio::select! {
+                    biased;
+                    part = parts.recv() => part.expect("open part channel"),
+                    _ = &mut call => panic!("the result must wait for the unfinished run"),
+                }
+            })
+            .await
+            .expect("a launch confirmation while the run is unfinished");
+            assert_launch_part(&part);
+
+            // Several more observation passes must not confirm again.
+            tokio::select! {
+                () = tokio::time::sleep(POLL_INTERVAL * 4) => {}
+                _ = &mut call => panic!("the run is still unfinished"),
+            }
+            set_run_status(&fixture, RunStatus::Succeeded).await;
+            let raw = call.await.expect("terminal result");
+            let outcome: RunOutcome = serde_json::from_str(raw.get()).expect("decode RunOutcome");
+            assert_eq!(outcome.exit_code, 0);
+            assert!(parts.try_recv().is_err(), "one confirmation per launch");
+            assert_eq!(port.round_calls(), ["tasks:explicit=true:tsk_live"]);
+            fixture.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_task_confirms_only_after_the_run_is_running() {
+        let fixture = Fixture::new();
+        seed_launch(&fixture, RunStatus::Preparing).await;
+        let port = script_launch(&fixture, false);
+        let (ctx, mut parts) = streaming_session();
+        let caller = fixture.caller();
+        let request = run_task_request("tsk_live");
+        let mut call = std::pin::pin!(run_scripted(&ctx, &caller, &request, &port));
+
+        tokio::select! {
+            () = tokio::time::sleep(POLL_INTERVAL * 4) => {}
+            _ = &mut call => panic!("the run is still unfinished"),
+        }
+        assert!(parts.try_recv().is_err(), "a preparing run is not a launch");
+
+        set_run_status(&fixture, RunStatus::Running).await;
+        let part = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                part = parts.recv() => part.expect("open part channel"),
+                _ = &mut call => panic!("the result must wait for the unfinished run"),
+            }
+        })
+        .await
+        .expect("a confirmation once the run is running");
+        assert_launch_part(&part);
+        set_run_status(&fixture, RunStatus::Failed).await;
+        call.await.expect("terminal result");
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn run_task_never_confirms_a_launch_that_did_not_happen() {
+        // No run was selected, the round failed, and the request was already
+        // cancelled: none of them may report a start.
+        for case in ["not_eligible", "round_failed", "cancelled"] {
+            let fixture = Fixture::new();
+            seed_launch(&fixture, RunStatus::Running).await;
+            let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+            port.push_open_ok();
+            match case {
+                "not_eligible" => port.push_round_ok(RoundResult {
+                    launched: Vec::new(),
+                    ended_by: None,
+                    sample: sample(false, &[]),
+                }),
+                "round_failed" => port.push_round_err(LaunchError::Lost),
+                _ => {}
+            }
+            let (ctx, mut parts) = streaming_session();
+            if case == "cancelled" {
+                ctx.cancel_observation();
+            }
+            run_scripted(
+                &ctx,
+                &fixture.caller(),
+                &run_task_request("tsk_live"),
+                &port,
+            )
+            .await
+            .expect_err("nothing launched");
+            assert!(parts.try_recv().is_err(), "{case} must not confirm");
+            fixture.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_task_disconnect_at_confirmation_stops_watching_without_relaunching() {
+        let fixture = Fixture::new();
+        seed_launch(&fixture, RunStatus::Running).await;
+        let port = script_launch(&fixture, false);
+        let (ctx, parts) = streaming_session();
+        drop(parts);
+        let before = fixture.snapshot_rows().await;
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_scripted(
+                &ctx,
+                &fixture.caller(),
+                &run_task_request("tsk_live"),
+                &port,
+            ),
+        )
+        .await
+        .expect("a lost observer ends the observation")
+        .expect_err("no result for a lost observer");
+
+        assert_eq!(error.message.as_str(), INTERRUPTED);
+        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(port.round_calls(), ["tasks:explicit=true:tsk_live"]);
+        assert_eq!(fixture.snapshot_rows().await, before, "the run continues");
         fixture.close().await;
     }
 
