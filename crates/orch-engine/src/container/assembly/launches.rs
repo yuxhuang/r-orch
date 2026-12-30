@@ -171,11 +171,26 @@ pub(super) struct Routes {
 pub(super) struct Automatic {
     wake: Notify,
     settled: AtomicBool,
+    /// Why the last round ended, so a reason is logged once per change.
+    ended: Mutex<Option<&'static str>>,
 }
 
 impl Automatic {
     pub(super) fn failed(&self) -> bool {
         !self.settled.load(Ordering::Acquire)
+    }
+
+    /// Log why a round ended before it planned everything. The same reason
+    /// again is silent; a round that ran to its end clears the reason, so the
+    /// same reason later is a new event.
+    fn ended(&self, reason: Option<&'static str>) {
+        let mut last = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        if *last != reason {
+            if let Some(reason) = reason {
+                tracing::warn!(reason, "automatic launch round ended");
+            }
+            *last = reason;
+        }
     }
 }
 
@@ -403,7 +418,7 @@ impl Routes {
                 if row == Row::Off && refused == Some("switched_off") {
                     tracing::trace!(name: "automatic_launch_saved_off", "automatic launch skipped after reading saved Off");
                 }
-                if refused.is_none() {
+                let ended = if refused.is_none() {
                     let launch = Launch::open(self.controls.clone(), Origin::Automatic, row)
                         .ok_or(LaunchError::Lost)?;
                     let ticket = LaunchTicket {
@@ -413,8 +428,11 @@ impl Routes {
                         cancelled: CancellationToken::new(),
                     };
                     self.plan_round(&ticket.launch, row, Round::Tick, &mut Vec::new())
-                        .await?;
-                }
+                        .await?
+                } else {
+                    None
+                };
+                state.ended(ended);
                 Ok::<(), LaunchError>(())
             };
             tokio::select! {
@@ -608,8 +626,11 @@ impl Routes {
                         ) => {
                             skips.refused(agent);
                         }
-                        // Capacity and a settled exhaustion both have no kind.
-                        // The Book records whether the latter committed.
+                        // Capacity, a settled exhaustion and a failed start whose
+                        // run the finish settled all have no kind. The Book
+                        // records whether the exhaustion committed; a failed
+                        // start is its failed run, one attempt and a back-off,
+                        // and the next tick plans around it.
                         reason => return Ok(reason.or(Some("start_ended"))),
                     }
                 }
@@ -762,6 +783,76 @@ mod tests {
     use crate::container::EngineSeams;
     use crate::joined_controls::{Certainty, Effect};
     use orch_core::store::{Principal, request_keys::RequestScope};
+
+    /// The `reason` of every warning, in order.
+    #[derive(Clone, Default)]
+    struct Reasons(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Reasons {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Reason(Option<String>);
+            impl tracing::field::Visit for Reason {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "reason" {
+                        self.0 = Some(value.to_owned());
+                    }
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "reason" {
+                        self.0 = Some(format!("{value:?}"));
+                    }
+                }
+            }
+            let mut reason = Reason(None);
+            event.record(&mut reason);
+            if let Some(reason) = reason.0 {
+                self.0.lock().expect("record a reason").push(reason);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn an_ended_round_logs_its_reason_once_per_change() {
+        let reasons = Reasons::default();
+        let _capture = tracing::subscriber::set_default(reasons.clone());
+        let state = Automatic::default();
+        // A disk floor ends every tick while it lasts, and is logged once.
+        state.ended(Some("disk_floor"));
+        state.ended(Some("disk_floor"));
+        state.ended(Some("disk_unavailable"));
+        state.ended(Some("disk_unavailable"));
+        // A round that plans to its end is silent and clears the reason, so
+        // the same reason later is a new event.
+        state.ended(None);
+        state.ended(None);
+        state.ended(Some("disk_unavailable"));
+        // A failed start whose run the finish settled ends its round too.
+        state.ended(Some("start_ended"));
+        state.ended(Some("start_ended"));
+        assert_eq!(
+            *reasons.0.lock().expect("read the reasons"),
+            [
+                "disk_floor".to_owned(),
+                "disk_unavailable".to_owned(),
+                "disk_unavailable".to_owned(),
+                "start_ended".to_owned(),
+            ]
+        );
+    }
 
     #[test]
     fn a_generated_launch_key_is_a_valid_request_key() {

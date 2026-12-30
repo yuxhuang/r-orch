@@ -3630,7 +3630,7 @@ exit 72"#.into());
             assert_eq!(committed.read_lease(ORIGINAL_TASK).await.unwrap().as_ref(), Some(&cut.claim));
             assert_eq!(committed.get(EntityKind::Agent, &cut.claim.agent).await.unwrap(), agent);
             if let C0Completion::ReadStartIntent(response) = case {
-                use super::super::assembly::typed::{Failure, Phase, Settled, Start, Store};
+                use super::super::assembly::typed::{Finish, Settled};
 
                 let before = x6_start_rows(committed.as_ref(), &cut.claim, done.id).await;
                 drop(committed);
@@ -3684,30 +3684,35 @@ exit 72"#.into());
                     eprintln!("X6 {response:?}: one selected read, exact committed rows retained, original child awaiting reap proof with zero release frames and markers");
                     reap_faults.resume_reap();
                     let typed = completion.await.unwrap().typed();
-                    let start = match &typed {
-                        Settled::Failed(Failure::Start(start)) => start,
-                        Settled::Failed(Failure::UnconfirmedStart { start, .. }) => start.as_ref(),
-                        other => panic!("X6 {response:?} expected typed start refusal: {other:?}"),
-                    };
-                    assert!(matches!(start, Start::AfterClaim {
-                        phase: Phase::CommitUnknown, cause, cleanup: None, delivery_cleanup: None,
-                    } if matches!(cause.as_ref(), Start::Store(Store::Backend(_)))), "{typed:?}");
+                    // The refused receipt is settled by its finish (E753 O-1):
+                    // before, the typed start refusal was the worker's own
+                    // failure and counted as one.
+                    assert!(
+                        matches!(typed, Settled::Finished(Finish::Committed)),
+                        "X6 {response:?}: {typed:?}"
+                    );
                     assert!(reap_faults.unproved().is_empty());
                     assert!(reap_faults.release_frames().is_empty());
                     assert!(!root.join("child.starts").exists());
                     assert!(!root.join("child.ready").exists());
                     let joined = owner.lifecycle.drain().await;
-                    assert_eq!(joined.failed(), 1);
-                    assert!(reap_faults.unproved().is_empty());
+                    assert_eq!(joined.failed(), 0);
                     let after = owner.storage.read(caller()).await.unwrap();
                     assert_eq!(after.read_intent(done.id).await.unwrap(), Some(done));
                     assert_eq!(stored_ticket().await.unwrap(), KeyCheck::Replay(cut.claim.run.clone()));
-                    eprintln!("X6 {response:?}: typed refusal, exact original intent and ticket at join, no unproved child; {typed:?}");
+                    let Entity::Run(run) = after.get(EntityKind::Run, &cut.claim.run).await.unwrap().unwrap().entity else {
+                        panic!("X6 {response:?}: run row")
+                    };
+                    assert_eq!(run.status, RunStatus::Failed, "X6 {response:?}");
+                    assert!(run.error.as_deref().is_some_and(|error| error.ends_with("synthetic lost publication receipt")), "X6 {response:?}: {run:?}");
+                    assert_eq!(after.read_lease(&cut.claim.task).await.unwrap(), None);
+                    drop(after);
+                    eprintln!("X6 {response:?}: settled failure, exact original intent and ticket at join, no unproved child; {typed:?}");
                     return;
                 }
             } else {
             if let C0Completion::RejectedStart(change) = case {
-                use super::super::assembly::typed::{Failure, Phase, Settled, Start, Store};
+                use super::super::assembly::typed::{Failure, Finish, Phase, Settled, Start, Store};
                 let before = x6_start_rows(committed.as_ref(), &cut.claim, done.id).await;
                 drop(committed);
                 change.publish(owner.storage.as_ref(), &cut.claim, done.id).await;
@@ -3748,15 +3753,26 @@ exit 72"#.into());
                     completion = job.wait() => completion.unwrap(),
                 };
                 let typed = completion.typed();
-                let start = match &typed {
-                    Settled::Failed(Failure::Start(start)) => start,
-                    Settled::Failed(Failure::UnconfirmedStart { start, .. }) => start.as_ref(),
-                    other => panic!("X6 {change:?} expected typed start refusal: {other:?}"),
-                };
-                assert!(matches!(start, Start::AfterClaim {
-                    phase: Phase::CommitUnknown, cause, cleanup: None, delivery_cleanup: None,
-                } if matches!(cause.as_ref(), Start::Store(Store::Backend(_)))),
-                    "X6 {change:?} failed outside fresh receipt reconciliation: {typed:?}");
+                let view = owner.storage.read(caller()).await.expect("read after the start answer");
+                let settled = x6_start_rows(view.as_ref(), &cut.claim, done.id).await;
+                match &typed {
+                    Settled::Finished(Finish::Committed) => {
+                        let Some(Record { entity: Entity::Run(run), .. }) = &settled.0 else {
+                            panic!("X6 {change:?}: expected the failed run");
+                        };
+                        assert_eq!(run.status, RunStatus::Failed, "X6 {change:?}: {run:?}");
+                        assert!(run.error.as_deref().is_some_and(|error| error.ends_with("synthetic lost publication receipt")), "X6 {change:?}: {run:?}");
+                        assert_eq!(settled.1, None, "X6 {change:?}: settled failure released the lease");
+                    }
+                    Settled::Failed(Failure::UnconfirmedStart { start, .. })
+                        if matches!(start.as_ref(), Start::AfterClaim {
+                            phase: Phase::CommitUnknown, cause, cleanup: None, delivery_cleanup: None,
+                        } if matches!(cause.as_ref(), Start::Store(Store::Backend(_)))) => {
+                            assert_eq!(settled, expected, "X6 {change:?}: unconfirmed start did not settle");
+                        }
+                    other => panic!("X6 {change:?} failed outside fresh receipt reconciliation: {other:?}"),
+                }
+                drop(view);
                 assert!(reap_faults.release_frames().is_empty());
                 assert!(reap_faults.unproved().is_empty());
                 assert!(!root.join("child.starts").exists());

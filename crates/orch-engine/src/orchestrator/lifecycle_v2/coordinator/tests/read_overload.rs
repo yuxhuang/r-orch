@@ -729,7 +729,14 @@ async fn a_backoff_that_holds_the_gate_gives_way_to_a_finished_run() {
             "{:?}",
             first.typed()
         );
-        assert!(second.unwrap().failed());
+        // The start that gave up is settled by its own finish: a failed run,
+        // not a failed worker.
+        let second = second.unwrap();
+        assert!(
+            matches!(second.typed(), Settled::Finished(_)) && !second.failed(),
+            "{:?}",
+            second.typed()
+        );
         assert!(storage.opens.load(Ordering::SeqCst) < 30);
         let view = owner.storage.read(caller()).await.unwrap();
         // The second run kept its claim until its own settlement released it.

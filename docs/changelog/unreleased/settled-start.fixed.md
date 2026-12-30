@@ -1,0 +1,1 @@
+Keep the inactive SQLite dispatch loop running after a start fails before its agent runs and the failed run is recorded: the task counts one attempt and waits out its back-off while other tasks still start, a start whose failure could not be settled still holds its claim and stops new work, and the reason an automatic round ends is logged when it changes, a full disk included.

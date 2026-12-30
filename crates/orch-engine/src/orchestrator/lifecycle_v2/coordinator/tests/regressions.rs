@@ -1171,22 +1171,17 @@ async fn one_watched(
                 .await
                 .unwrap()
                 .unwrap();
-            let Err(Error::Start(error)) = outcome.as_ref() else {
-                panic!("{outcome:?}")
-            };
-            let StartError::AfterClaim(failure) = error.as_ref() else {
-                panic!("{error:?}")
-            };
-            assert_eq!(failure.phase, start::StartPhase::Preparing);
+            // The observation refused the start's write and its child was
+            // reaped: the finish settles that failed run, so the start is the
+            // worker's outcome. Before E753 O-1 it was the worker's own fatal
+            // error, and closed admission until restart.
             assert!(
-                failure.claim.process.is_some(),
-                "failure must retain original owned child identity"
+                matches!(
+                    outcome.as_ref(),
+                    Ok(Outcome::Finished(Disposition::Committed))
+                ),
+                "{outcome:?}"
             );
-            assert!(matches!(
-                failure.cause.as_ref(),
-                StartError::Store(StoreError::StaleEpoch)
-            ));
-            assert!(failure.cleanup.is_none() && failure.delivery_cleanup.is_none());
             assert!(
                 work.is_idle(),
                 "observation refusal must definitely reap before reporting"
@@ -1198,7 +1193,7 @@ async fn one_watched(
                     .exists()
             );
             let report = runtime.drain().await;
-            assert_eq!(report.failed, 1);
+            assert_eq!(report.failed, 0);
             let view = f.storage.read(caller()).await.unwrap();
             assert!(view.read_leases().await.unwrap().is_empty());
             let Entity::Run(run) = view
@@ -1211,6 +1206,12 @@ async fn one_watched(
                 panic!()
             };
             assert_eq!(run.status, RunStatus::Failed);
+            assert!(
+                run.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("stale lease lineage or epoch")),
+                "{run:?}"
+            );
             drop(view);
             let replay = runtime
                 .dispatch(request.clone())
@@ -1223,16 +1224,16 @@ async fn one_watched(
                 matches!(replay.as_ref(), Ok(Outcome::Replay(_))),
                 "durable receipt precedes mutable failed admission"
             );
-            let mut fresh = request;
-            fresh.key.push_str("-new");
-            assert!(matches!(runtime.dispatch(fresh).await, Err(Error::Stopped)));
-            assert!(matches!(runtime.admit_claim().await, Err(Error::Stopped)));
-            assert_eq!(runtime.shutdown().await.failed, 1);
+            assert!(
+                runtime.admit_claim().await.is_ok(),
+                "a settled failed start closes no admission"
+            );
+            assert_eq!(runtime.shutdown().await.failed, 0);
             let (intent, done_at) = startup_stop.expect("restart case");
             assert_stopped_once(f.storage.as_ref(), &stops, intent, done_at).await;
             f.sqlite.as_ref().unwrap().close().await.unwrap();
             eprintln!(
-                "BOUND_NATIVE restart_observation original_identity_retained=true never_released=true definitely_reaped=true failed_once=true admission_stopped=true"
+                "BOUND_NATIVE restart_observation original_identity_retained=true never_released=true definitely_reaped=true failed_once=true admission_open=true"
             );
             return;
         }
@@ -1691,20 +1692,32 @@ async fn one_watched(
         let outcome = early
             .expect("refused publication must never signal entry")
             .unwrap();
-        let Err(Error::Start(error)) = outcome.as_ref() else {
-            panic!("expected a failed start, got {outcome:?}");
-        };
-        let StartError::AfterClaim(failure) = error.as_ref() else {
-            panic!("expected failure after the claim, got {error:?}");
-        };
-        assert!(matches!(
-            failure.cause.as_ref(),
-            StartError::Store(StoreError::Backend(orch_core::Error::Domain(
-                orch_domain::DomainError::Other(message)
-            ))) if message == "overloaded"
-        ));
-        assert!(failure.claim.process.is_some() && failure.cleanup.is_none());
+        // The refused publication fails the start once its child is reaped,
+        // and the finish settles that failed run (E753 O-1): the run carries
+        // the refusal, and no worker failure remains.
+        assert!(
+            matches!(outcome.as_ref(), Ok(Outcome::Finished(_))),
+            "expected a settled failed start, got {outcome:?}"
+        );
         assert!(work.is_idle() && !working.join("marker").exists());
+        let view = f.storage.read(caller()).await.unwrap();
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, "run_0000001")
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!("run row")
+        };
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|error| error.ends_with("overloaded")),
+            "{run:?}"
+        );
+        drop(view);
         runtime.shutdown().await;
         f.sqlite.as_ref().unwrap().close().await.unwrap();
         return;
@@ -3728,13 +3741,13 @@ async fn criterion_custody_case(
         let result = criterion_within("ordinary proven no-launch refusal", job.wait())
             .await
             .unwrap();
+        // The ordinary refusal is settled by its finish (E753 O-1): the run
+        // is Failed with the workspace's refusal, not a worker failure.
         assert!(
-            matches!(result.as_ref(), Err(Error::Start(error))
-            if matches!(error.as_ref(), StartError::AfterClaim(failure)
-                if failure.phase == StartPhase::Preparing
-                    && failure.cleanup.is_none()
-                    && matches!(failure.cause.as_ref(), StartError::Process(cause)
-                        if cause.to_string().contains("workspace")))),
+            matches!(
+                result.as_ref(),
+                Ok(Outcome::Finished(Disposition::Committed))
+            ),
             "{result:?}"
         );
         assert!(removed_workspace.is_dir());
@@ -3744,10 +3757,23 @@ async fn criterion_custody_case(
         assert_eq!(control.seams.finish_submissions.load(Ordering::Relaxed), 1);
         let view = f.storage.read(caller()).await.unwrap();
         assert!(view.read_lease(ORIGINAL).await.unwrap().is_none());
-        assert!(matches!(
-            view.get(EntityKind::Run, RUN).await.unwrap().unwrap().entity,
-            Entity::Run(run) if run.status == RunStatus::Failed && run.pid.is_none()
-        ));
+        let Entity::Run(run) = view
+            .get(EntityKind::Run, RUN)
+            .await
+            .unwrap()
+            .unwrap()
+            .entity
+        else {
+            panic!("run row")
+        };
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.pid.is_none());
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|error| error.contains("workspace")),
+            "{run:?}"
+        );
         // The run never spawned: the finish carries the requested model only.
         assert_eq!(
             view.read_run_usage(RUN).await.unwrap(),
@@ -4183,14 +4209,10 @@ async fn criterion_custody_case(
                 .unwrap();
             match result.as_ref() {
                 Ok(Outcome::Cancelled) if cancelled && stop.during_start() => {}
-                Err(Error::Start(error)) if !cancelled && stop.during_start() => {
-                    let StartError::AfterClaim(failure) = error.as_ref() else {
-                        panic!("senderless timeout lost the claim: {error:?}");
-                    };
-                    assert!(failure.cleanup.is_none());
-                    assert!(matches!(failure.cause.as_ref(), StartError::Process(cause)
-                        if cause.to_string() == "held launch admission deadline elapsed"));
-                }
+                // The refusal is settled by its finish (E753 O-1): the run
+                // carries the deadline, checked below.
+                Ok(Outcome::Finished(Disposition::Committed))
+                    if !cancelled && stop.during_start() => {}
                 Err(Error::Completion {
                     primary,
                     finish: Disposition::Committed,
@@ -4233,6 +4255,24 @@ async fn criterion_custody_case(
             assert_eq!(spool.submissions.load(Ordering::SeqCst), 1);
             let view = f.storage.read(caller()).await.unwrap();
             assert!(view.read_lease(ORIGINAL).await.unwrap().is_none());
+            if stop.during_start() && !cancelled {
+                let Entity::Run(run) = view
+                    .get(EntityKind::Run, RUN)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .entity
+                else {
+                    panic!("run row")
+                };
+                assert_eq!(run.status, RunStatus::Failed);
+                assert!(
+                    run.error.as_deref().is_some_and(|error| {
+                        error.ends_with("held launch admission deadline elapsed")
+                    }),
+                    "{run:?}"
+                );
+            }
             assert!(
                 !view
                     .read_events(RUN, 0, 1000)
@@ -4312,20 +4352,27 @@ async fn criterion_custody_case(
             );
             assert!(LaunchRefused::of(cause).is_none());
         };
+        // The same refusal as the failed run records it.
+        let workspace_failure_text = |error: &Option<String>| {
+            assert!(
+                error.as_deref().is_some_and(|error| {
+                    error.contains("held workspace handoff refused: injected setup refusal")
+                }),
+                "{error:?}"
+            );
+        };
         if setup == SetupProof::Reaped {
             assert!(matches!(original.settlement(), LaunchSettlement::Reaped(_)));
             if stop.during_start() {
-                let Err(Error::Start(error)) = result.as_ref() else {
-                    panic!("ordinary setup lost its typed refusal: {result:?}");
-                };
-                let StartError::AfterClaim(failure) = error.as_ref() else {
-                    panic!("ordinary setup lost its claim: {error:?}");
-                };
-                let StartError::Process(cause) = failure.cause.as_ref() else {
-                    panic!("ordinary setup lost its process error: {failure:?}");
-                };
-                workspace_failure(cause);
-                assert!(failure.cleanup.is_none());
+                // The reaped setup refusal is settled by its finish (E753
+                // O-1): the run carries the refusal, checked below.
+                assert!(
+                    matches!(
+                        result.as_ref(),
+                        Ok(Outcome::Finished(Disposition::Committed))
+                    ),
+                    "ordinary setup lost its settled failure: {result:?}"
+                );
             } else {
                 let Err(Error::Completion {
                     primary,
@@ -4344,6 +4391,19 @@ async fn criterion_custody_case(
             assert_eq!(control.seams.finish_submissions.load(Ordering::Relaxed), 1);
             let view = f.storage.read(caller()).await.unwrap();
             assert!(view.read_lease(ORIGINAL).await.unwrap().is_none());
+            if stop.during_start() {
+                let Entity::Run(run) = view
+                    .get(EntityKind::Run, RUN)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .entity
+                else {
+                    panic!("run row")
+                };
+                assert_eq!(run.status, RunStatus::Failed);
+                workspace_failure_text(&run.error);
+            }
             assert_eq!(spool.submissions.load(Ordering::SeqCst), 1);
         } else {
             let cleanup = match result.as_ref() {
@@ -7262,16 +7322,20 @@ mod rq12 {
     #[tokio::test]
     async fn rq12_failed_start_release_and_close_footprints_follow_the_same_predicates() {
         let start_primary = |out: &Result<Outcome>| {
+            let error = out
+                .as_ref()
+                .expect_err("partial finish must remain an error");
             assert!(
-                matches!(out, Err(Error::Start(start)) if matches!(start.as_ref(), StartError::AfterClaim(_))),
+                matches!(error, Error::Start(start) if matches!(start.as_ref(), StartError::AfterClaim(_))),
                 "{out:?}"
             );
+            assert!(classify_worker_failure(error, false) == WorkerFailure::Fatal);
         };
         // Whole finish.
         let rig = Rig::new(None).await;
         let before = rig.snap().await;
         let out = rig.fail_start(&Control::new()).await;
-        start_primary(&out);
+        assert!(committed(&out), "{out:?}");
         let after = rig.snap().await;
         assert!(is_run(&after, RunStatus::Failed) && after.lease.is_none());
         assert_ne!(after.task, before.task);
@@ -9520,9 +9584,9 @@ mod rq7 {
     }
 
     /// B:2183-2195 (2.22h2/h3): the failed start's one caller answer over every
-    /// disposition and failure. The start failure always survives as the
-    /// primary; a disposition never reaches the caller, so the durable
-    /// footprint is what tells the arms apart (RQ-3b/3c/3d, RQ-12).
+    /// disposition and failure. The ordinary failed finish answers with its
+    /// committed outcome (E753 O-1). Recovery closure and refusal preserve
+    /// the start failure as primary (RQ-3b/3c/3d, RQ-12).
     #[tokio::test]
     async fn rq3bcd_failed_start_answers_every_disposition_and_failure_with_the_start_primary() {
         let after_claim = |out: &Result<Outcome>| matches!(out, Err(Error::Start(start)) if matches!(start.as_ref(), StartError::AfterClaim(_)));
@@ -9582,12 +9646,16 @@ mod rq7 {
                 .await;
             let after = rig.snap().await;
             match case {
-                Case::Committed
-                | Case::Closed
+                Case::Committed => {
+                    assert!(
+                        matches!(&out, Ok(Outcome::Finished(Disposition::Committed))),
+                        "{context}: {out:?}"
+                    );
+                }
+                Case::Closed
                 | Case::RestoreClosed
                 | Case::CounterExhausted
                 | Case::RecoveryRequired => {
-                    // Every disposition reads the same to the caller (B:2191-2195).
                     assert!(after_claim(&out), "{context}: {out:?}");
                 }
                 Case::Invalid => assert!(
@@ -10318,7 +10386,7 @@ mod rq7 {
         let rig = Rig::build(None, None, None).await;
         let out = rig.fail_start(&Control::new()).await;
         assert!(
-            matches!(&out, Err(Error::Start(start)) if matches!(start.as_ref(), StartError::AfterClaim(_))),
+            matches!(&out, Ok(Outcome::Finished(Disposition::Committed))),
             "{out:?}"
         );
         assert_eq!(rig.wire.submissions.load(Ordering::SeqCst), 1);

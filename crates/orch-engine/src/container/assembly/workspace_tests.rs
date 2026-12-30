@@ -962,9 +962,27 @@ fn expect(completion: &NativeCompletion, expected: &Settled) -> std::result::Res
     }
 }
 
-/// The refusal of a stop at the receipt: nothing was written.
+/// The refusal of a stop at the receipt: nothing was written, and the failed
+/// run is settled by its finish. Before E753 O-1 the typed start failure was
+/// the worker's own error here.
 fn receipt_stopped() -> Settled {
-    refused_after_claim(Reached::Preparing, Start::Store(Store::StaleEpoch))
+    Settled::Finished(Finish::Committed)
+}
+
+async fn assert_receipt_refusal(fixture: &Fixture, completion: &NativeCompletion) {
+    expect(completion, &receipt_stopped()).expect("the refused receipt settled");
+    let run = fixture
+        .run("run_0000001")
+        .await
+        .expect("the refused receipt has a run");
+    assert_eq!((run.status, run.pid), (RunStatus::Failed, None));
+    assert!(
+        run.error
+            .as_deref()
+            .is_some_and(|error| error.ends_with("stale lease lineage or epoch")),
+        "{run:?}"
+    );
+    assert_eq!(fixture.leases().await, 0);
 }
 
 /// The refusal of a stop at the release check: the committed receipt stands,
@@ -1553,7 +1571,8 @@ async fn both_phase_acknowledgements_bind_the_original_helper_and_release_waits_
 
 /// A refused receipt and a refused release check are different refusals of
 /// different writer requests; each aborts the original helper, which never ran
-/// the agent, and each is the exact typed refusal of that request.
+/// the agent. The release check retains its typed refusal. The failed run
+/// records the exact refusal of the receipt.
 #[tokio::test]
 async fn each_writer_request_of_the_start_is_refused_by_type_and_the_original_helper_never_runs() {
     for phase in [Phase::BeforeReceiptCommit, Phase::AfterCommitBeforeRelease] {
@@ -1568,7 +1587,7 @@ async fn each_writer_request_of_the_start_is_refused_by_type_and_the_original_he
         held.read.stop().unwrap();
         let completion = finished(job).await;
         match phase {
-            Phase::BeforeReceiptCommit => expect(&completion, &receipt_stopped()).unwrap(),
+            Phase::BeforeReceiptCommit => assert_receipt_refusal(&f, &completion).await,
             Phase::AfterCommitBeforeRelease => expect(&completion, &release_stopped()).unwrap(),
         }
         assert!(
@@ -1577,16 +1596,10 @@ async fn each_writer_request_of_the_start_is_refused_by_type_and_the_original_he
         );
         assert_eq!(marker(&f), None, "{phase:?}: the agent never ran");
         let run = f.run("run_0000001").await.unwrap();
-        match phase {
-            Phase::BeforeReceiptCommit => {
-                assert_eq!((run.status, run.pid), (RunStatus::Failed, None));
-                assert_eq!(f.leases().await, 0);
-            }
-            Phase::AfterCommitBeforeRelease => {
-                // The committed row and its lease stay for restart recovery.
-                assert_eq!(recorded(&run), held.helper);
-                assert_eq!((run.status, f.leases().await), (RunStatus::Running, 1));
-            }
+        if phase == Phase::AfterCommitBeforeRelease {
+            // The committed row and its lease stay for restart recovery.
+            assert_eq!(recorded(&run), held.helper);
+            assert_eq!((run.status, f.leases().await), (RunStatus::Running, 1));
         }
         assert!(f.run("run_0000002").await.is_none());
         f.runtime.shutdown().await;
@@ -1594,8 +1607,9 @@ async fn each_writer_request_of_the_start_is_refused_by_type_and_the_original_he
 }
 
 /// A helper that is gone before its start looks at it is refused by identity,
-/// at the start's own observation and before any write: the same typed shape
-/// as a refused receipt, which is why that shape alone proves no phase.
+/// at the start's own observation and before any write. Which of the two
+/// identity refusals answers is a race between two observers; neither is a
+/// phase, and the failed run's error is what records the one that did.
 #[tokio::test]
 async fn a_helper_that_vanishes_before_the_receipt_is_refused_by_identity_before_any_write() {
     let (f, mut hooks) = Fixture::hooked().await;
@@ -1616,21 +1630,19 @@ async fn a_helper_that_vanishes_before_the_receipt_is_refused_by_identity_before
     hold.proceed();
     let completion = finished(job).await;
     hooks.script.disarm();
-    // Two typed identity refusals, both before any write: the start's own
+    // Two identity refusals, both before any write: the start's own
     // observation finds the identity absent (the stale-epoch shape), or the
     // supervisor, having reaped the stopped helper first, no longer owns it.
-    // Which one wins is a race between the two observers; neither is a phase.
-    let absent = receipt_stopped();
-    let unowned = refused_after_claim(
-        Reached::Preparing,
-        Start::Process(typed::Core::DomainOther("held child is not owned".into())),
-    );
+    // Either is settled by its finish (E753 O-1).
+    expect(&completion, &receipt_stopped()).unwrap();
+    let run = f.run("run_0000001").await.unwrap();
+    assert_eq!(run.status, RunStatus::Failed);
     assert!(
-        [&absent, &unowned]
-            .iter()
-            .any(|shape| expect(&completion, shape).is_ok()),
-        "{:?}",
-        settled(&completion)
+        run.error.as_deref().is_some_and(|error| {
+            error.ends_with("stale lease lineage or epoch")
+                || error.ends_with("held child is not owned")
+        }),
+        "{run:?}"
     );
     assert!(
         hooks.reads.try_recv().is_err(),
@@ -1837,7 +1849,7 @@ async fn an_expired_hold_fails_closed_and_cannot_be_looked_at_or_acted_on() {
     assert!(refused.contains("ran out"), "{refused}");
     assert_eq!(read.pass(), Err(Expired));
     // The write itself was refused, as a stop is, and nothing launched.
-    expect(&completion, &receipt_stopped()).unwrap();
+    assert_receipt_refusal(&f, &completion).await;
     assert!(!observer.alive(&helper));
     assert_eq!(marker(&f), None);
     f.runtime.shutdown().await;
@@ -1864,7 +1876,7 @@ async fn a_dropped_acknowledgement_fails_the_held_write_closed() {
     assert_eq!(*decision.lock(), Verdict::Expired);
     hooks.script.disarm();
     let completion = finished(job).await;
-    expect(&completion, &receipt_stopped()).unwrap();
+    assert_receipt_refusal(&f, &completion).await;
     assert!(!observer.alive(&helper));
     assert_eq!(marker(&f), None);
     f.runtime.shutdown().await;
@@ -1903,7 +1915,7 @@ async fn a_receiver_closed_before_publication_makes_the_writer_refuse_at_both_wr
         }
         let completion = finished(job).await;
         match phase {
-            Phase::BeforeReceiptCommit => expect(&completion, &receipt_stopped()).unwrap(),
+            Phase::BeforeReceiptCommit => assert_receipt_refusal(&f, &completion).await,
             Phase::AfterCommitBeforeRelease => expect(&completion, &release_stopped()).unwrap(),
         }
         assert!(
@@ -1958,7 +1970,7 @@ async fn the_timeout_before_expiry_is_recorded_is_one_decision_at_both_writes() 
             hooks.script.disarm();
             let completion = finished(job).await;
             match phase {
-                Phase::BeforeReceiptCommit => expect(&completion, &receipt_stopped()).unwrap(),
+                Phase::BeforeReceiptCommit => assert_receipt_refusal(&f, &completion).await,
                 Phase::AfterCommitBeforeRelease => expect(&completion, &release_stopped()).unwrap(),
             }
             assert!(
@@ -2109,16 +2121,20 @@ async fn a_changed_intent_task_or_agent_refuses_the_held_receipt_one_field_at_a_
             assert_eq!(run.status, RunStatus::Succeeded);
         } else {
             // The intent is refused as a replaced fence; a task or an agent as
-            // a revision that is no longer the one the claim selected.
+            // a revision that is no longer the one the claim selected. The
+            // refusal is settled by its finish (E753 O-1): the run is Failed
+            // with that refusal.
             let cause = match changed {
-                Changed::Intent => Store::StaleEpoch,
-                _ => Store::StaleRevision,
+                Changed::Intent => "stale lease lineage or epoch",
+                _ => "stale revision",
             };
-            expect(
-                &completion,
-                &refused_after_claim(Reached::Preparing, Start::Store(cause)),
-            )
-            .unwrap_or_else(|e| panic!("{changed:?}: {e}"));
+            expect(&completion, &receipt_stopped()).unwrap_or_else(|e| panic!("{changed:?}: {e}"));
+            assert!(
+                run.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(cause)),
+                "{changed:?}: {run:?}"
+            );
             assert!(
                 !observer.alive(&helper),
                 "{changed:?}: the original helper was aborted"
@@ -4506,11 +4522,9 @@ async fn an_ambiguous_receipt_releases_only_after_the_fresh_snapshot_matches_exa
     hooks.script.disarm();
     held.read.pass().unwrap();
     let completion = finished(job).await;
-    expect(
-        &completion,
-        &refused_after_claim(Reached::CommitUnknown, Start::Store(not_committed())),
-    )
-    .unwrap();
+    // The start's failure is settled by its finish (E753 O-1): the run is
+    // Failed with the unknown COMMIT as its error.
+    expect(&completion, &Settled::Finished(Finish::Committed)).unwrap();
     assert!(
         !observer.alive(&held.helper),
         "the original helper was aborted"
@@ -4518,13 +4532,19 @@ async fn an_ambiguous_receipt_releases_only_after_the_fresh_snapshot_matches_exa
     assert_eq!(marker(&f), None);
     let run = f.run("run_0000001").await.unwrap();
     assert_eq!((run.status, run.pid), (RunStatus::Failed, None));
+    assert!(
+        run.error
+            .as_deref()
+            .is_some_and(|error| error.ends_with("daemon write did not commit")),
+        "{run:?}"
+    );
     assert_eq!(f.leases().await, 0);
     f.runtime.shutdown().await;
 }
 
 /// The release check's own COMMIT reported as unknown, whether it ran or not, is
-/// never a reason to release: the original helper is aborted, unreleased, with
-/// the typed phase of a confirmed receipt.
+/// never a reason to release: the original helper is aborted, unreleased, and
+/// the failed run is settled by its finish.
 #[tokio::test]
 async fn an_ambiguous_release_check_never_releases_the_original_helper() {
     for fault in [
@@ -4547,15 +4567,21 @@ async fn an_ambiguous_release_check_never_releases_the_original_helper() {
         hooks.script.disarm();
         held.read.pass().unwrap();
         let completion = finished(job).await;
-        expect(
-            &completion,
-            &refused_after_claim(Reached::RunningConfirmed, Start::Store(not_committed())),
-        )
-        .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+        // The start's failure is settled by its finish (E753 O-1): the run
+        // is Failed with the unknown COMMIT as its error.
+        expect(&completion, &Settled::Finished(Finish::Committed))
+            .unwrap_or_else(|e| panic!("{fault:?}: {e}"));
         assert!(!observer.alive(&held.helper), "{fault:?}");
         assert_eq!(marker(&f), None, "{fault:?}: the agent never ran");
         // The committed receipt is the process the controller saw held.
-        assert_eq!(recorded(&f.run("run_0000001").await.unwrap()), held.helper);
+        let run = f.run("run_0000001").await.unwrap();
+        assert_eq!(recorded(&run), held.helper);
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|error| error.ends_with("daemon write did not commit")),
+            "{fault:?}: {run:?}"
+        );
         f.runtime.shutdown().await;
     }
 }

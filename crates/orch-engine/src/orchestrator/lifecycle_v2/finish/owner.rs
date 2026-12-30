@@ -27,6 +27,23 @@ pub(in crate::orchestrator::lifecycle_v2) enum Disposition {
     RecoveryRequired,
     NotSupervisor,
 }
+/// The disposition governs spool retirement. A failed start also needs the
+/// writer's proof that the ordinary Failed outcome was applied in full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Settlement {
+    disposition: Disposition,
+    full_failed: bool,
+}
+
+impl From<Disposition> for Settlement {
+    fn from(disposition: Disposition) -> Self {
+        Self {
+            disposition,
+            full_failed: false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::orchestrator::lifecycle_v2) enum Failure {
     Storage,
@@ -471,11 +488,32 @@ impl Owner {
         self.capacity.clone().acquire_many_owned(32).await.unwrap()
     }
 
-    /// Failed starts have no collector. Refuse gap data before admitting them.
+    /// True only when the writer applied the complete Failed outcome and the
+    /// finish owner acknowledged it.
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit_failed_start(
+        self: &Arc<Self>,
+        record: FinishRecord,
+    ) -> OwnedResult<bool> {
+        self.submit_gap_free_inner(record)
+            .await
+            .map(|answer| answer.full_failed)
+    }
+
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn submit_gap_free(
         self: &Arc<Self>,
         record: FinishRecord,
     ) -> OwnedResult<Disposition> {
+        self.submit_gap_free_inner(record)
+            .await
+            .map(|answer| answer.disposition)
+    }
+
+    /// Failed starts have no collector. Refuse gap data before admitting them.
+    async fn submit_gap_free_inner(
+        self: &Arc<Self>,
+        record: FinishRecord,
+    ) -> OwnedResult<Settlement> {
         if !record.event_gaps.is_empty() {
             return Err(Failure::Invalid);
         }
@@ -510,13 +548,14 @@ impl Owner {
     ) -> OwnedResult<Disposition> {
         self.submit_inner(record, Some((collector, gate.clone())))
             .await
+            .map(|answer| answer.disposition)
     }
 
     async fn submit_inner(
         self: &Arc<Self>,
         mut record: FinishRecord,
         collected: Option<(super::collector::Collector, Arc<FinishGate>)>,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         let (collector, gate) = match collected {
             Some((collector, gate)) => (collector, Some(gate)),
             None => (super::collector::Collector::default(), None),
@@ -544,7 +583,7 @@ impl Owner {
         // R36: never spool a new finish carrying an earlier generation token.
         if record.lineage != self.current_lineage {
             self.state.lock().await.report.recovery_required = true;
-            return Ok(Disposition::RecoveryRequired);
+            return Ok(Disposition::RecoveryRequired.into());
         }
         let permit = match self.capacity.clone().try_acquire_owned() {
             Ok(permit) => permit,
@@ -640,7 +679,7 @@ impl Owner {
         mut record: FinishRecord,
         collector: super::collector::Collector,
         failure: Failure,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         collector.flushed().await;
         let owes = collector.owes_settlement();
         collector.capture_loss(&mut record);
@@ -757,7 +796,7 @@ impl Owner {
         &self,
         record: FinishRecord,
         gate: Option<&FinishGate>,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         let previous = self
             .state
             .lock()
@@ -784,10 +823,11 @@ impl Owner {
         } else {
             false
         };
-        let disposition = match previous {
-            Some(d) => d, // never resubmit a known committed finish to get a token
+        let settlement = match previous {
+            Some(d) => d.into(), // never resubmit a known committed finish
             None => self.apply(&record, gate).await?,
         };
+        let disposition = settlement.disposition;
         if matches!(
             disposition,
             Disposition::Committed | Disposition::Closed | Disposition::RestoreClosed
@@ -821,7 +861,7 @@ impl Owner {
         let mut state = self.state.lock().await;
         state.report.pending = step.pending;
         state.report.unknown_names = step.unrecognized.len();
-        Ok(disposition)
+        Ok(settlement)
     }
 
     fn budget(&self) -> Duration {
@@ -906,13 +946,13 @@ impl Owner {
         &self,
         record: &FinishRecord,
         gate: Option<&FinishGate>,
-    ) -> OwnedResult<Disposition> {
+    ) -> OwnedResult<Settlement> {
         if gate.is_none() && !record.event_gaps.is_empty() {
             return Err(Failure::Invalid);
         }
         let key = budget_key(record);
         if self.state.lock().await.refused.contains_key(&key) {
-            return Ok(Disposition::RecoveryRequired);
+            return Ok(Disposition::RecoveryRequired.into());
         }
         if self.state.lock().await.exhausted.contains_key(&key) {
             return Err(Failure::RetrySpent);
@@ -926,15 +966,15 @@ impl Owner {
             .map(|p| (p.kind, p.next));
         if let Some((Disposition::RecoveryRequired, _)) = parked {
             return if self.restore_footprint(&record.run).await? {
-                Ok(Disposition::RestoreClosed)
+                Ok(Disposition::RestoreClosed.into())
             } else {
-                Ok(Disposition::RecoveryRequired)
+                Ok(Disposition::RecoveryRequired.into())
             };
         }
         if let Some((Disposition::CounterExhausted, next)) = parked
             && Instant::now() < next
         {
-            return Ok(Disposition::CounterExhausted);
+            return Ok(Disposition::CounterExhausted.into());
         }
         let budget = self.budget();
         let mut deadline = None;
@@ -959,7 +999,7 @@ impl Owner {
                 Ok(submission) if closing => {
                     close_ended(self.storage.as_ref(), self.caller.clone(), submission)
                         .await
-                        .map(|()| Disposition::Closed)
+                        .map(|()| Disposition::Closed.into())
                 }
                 Ok(submission) => match finish_unit(
                     self.storage.as_ref(),
@@ -976,7 +1016,7 @@ impl Owner {
                         let mut state = self.state.lock().await;
                         state.parked.remove(&key);
                         state.refused.insert(key, error);
-                        return Ok(Disposition::RecoveryRequired);
+                        return Ok(Disposition::RecoveryRequired.into());
                     }
                     Ok(Submission::Settled(attempt)) => {
                         if let Some(events) = self.events.get() {
@@ -999,7 +1039,13 @@ impl Owner {
                                 },
                             );
                         }
-                        Ok(match attempt.outcome {
+                        let full_failed = matches!(
+                            &attempt.outcome,
+                            FinishOutcome::Finished(finished)
+                                if matches!(&finished.run.entity, Entity::Run(run)
+                                    if run.status == RunStatus::Failed)
+                        );
+                        let disposition = match attempt.outcome {
                             FinishOutcome::Refused(FinishRefusal::EarlierLineage) => {
                                 if attempt.restore_closed {
                                     Disposition::RestoreClosed
@@ -1012,17 +1058,23 @@ impl Owner {
                             }
                             FinishOutcome::Refused(_) => Disposition::Closed,
                             _ => Disposition::Committed,
+                        };
+                        Ok(Settlement {
+                            disposition,
+                            full_failed,
                         })
                     }
                 },
             };
             match result {
-                Ok(Disposition::Closed) if !closing => {
+                Ok(answer) if answer.disposition == Disposition::Closed && !closing => {
                     closing = true;
                     continue;
                 }
-                Ok(Disposition::NotSupervisor) => return Err(Failure::Invalid),
-                Ok(Disposition::RecoveryRequired) => {
+                Ok(answer) if answer.disposition == Disposition::NotSupervisor => {
+                    return Err(Failure::Invalid);
+                }
+                Ok(answer) if answer.disposition == Disposition::RecoveryRequired => {
                     self.state.lock().await.parked.insert(
                         key,
                         Parked {
@@ -1030,7 +1082,7 @@ impl Owner {
                             next: Instant::now(),
                         },
                     );
-                    return Ok(Disposition::RecoveryRequired);
+                    return Ok(Disposition::RecoveryRequired.into());
                 }
                 Ok(answer) => {
                     self.state.lock().await.parked.remove(&key);
@@ -1044,7 +1096,7 @@ impl Owner {
                             next: Instant::now() + Duration::from_secs(2),
                         },
                     );
-                    return Ok(Disposition::CounterExhausted);
+                    return Ok(Disposition::CounterExhausted.into());
                 }
                 Err(StoreError::Backend(_) | StoreError::StaleRevision { .. }) => {
                     deadline.get_or_insert_with(|| Instant::now() + budget);
@@ -1584,7 +1636,9 @@ impl Owner {
                     Ok(selected) => {
                         let answer = match selected.record() {
                             StoredFinish::V2(record) if record.project == self.caller.project => {
-                                self.apply(record, Some(gate)).await
+                                self.apply(record, Some(gate))
+                                    .await
+                                    .map(|answer| answer.disposition)
                             }
                             StoredFinish::Damaged => Ok(Disposition::Closed),
                             StoredFinish::Legacy {
