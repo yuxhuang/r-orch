@@ -24,10 +24,22 @@
 //! [`TestDaemon::shutdown`] (also run by `Drop`) sends SIGTERM (the daemon's
 //! documented clean exit, ~0.1 s; `orch daemon stop` polls for ~1 s, which adds
 //! minutes to fixtures that start hundreds of daemons), falls back to SIGKILL
-//! of the process group, and then takes a **process-table** snapshot: nothing
-//! in the daemon's group and nothing whose command line names the unique
-//! socket directory may survive. A survivor is killed and the teardown panics
-//! (unless the test is already unwinding).
+//! of the process group, and then takes a **process-table** snapshot (pids,
+//! parents and process groups only, never a command line): nothing in the
+//! daemon's group may survive, and no escaped descendant, known by this build's
+//! `orch` as its executable *and* a working directory inside the fixture's
+//! private folders (Linux only). The test's own clients (`orch web`, `orch mcp`,
+//! what they start) are not the daemon's: they still descend from the test
+//! process, which nothing the dead daemon started can. A process whose parent
+//! chain is incomplete is read again and, if it stays unknown, ignored. What is
+//! left of the daemon's group is killed; an escaped descendant is only named,
+//! never signalled. Either one makes the teardown panic (unless the test is
+//! already unwinding).
+//!
+//! The group is signalled only while the daemon child is unreaped, which keeps
+//! its pid and group number from naming anyone else. Its exit is therefore
+//! watched without reaping it, and it is reaped last. If something else reaped
+//! it, nothing is signalled and the teardown fails.
 //!
 //! # Using it from a fixture
 //!
@@ -72,7 +84,7 @@ use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -91,7 +103,7 @@ const MAX_SOCKET_BYTES: usize = 100;
 
 /// A running foreground test daemon plus its isolated socket directory.
 pub struct TestDaemon {
-    child: Child,
+    child: Reaped,
     pgid: i32,
     root: PathBuf,
     home: PathBuf,
@@ -139,19 +151,18 @@ impl TestDaemon {
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&err_path).expect("daemon stderr file"))
             .process_group(0);
-        let mut child = command.spawn().expect("spawn `orch daemon start`");
-        let pgid = i32::try_from(child.id()).expect("pid fits i32");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let lines = read_lines(stdout);
+        let child = command.spawn().expect("spawn `orch daemon start`");
+        // The guard is in place before anything else can fail.
         let mut daemon = TestDaemon {
-            child,
-            pgid,
+            pgid: child.id().cast_signed(),
+            child: Reaped(child),
             root,
             home,
             socket,
             short,
             done: false,
         };
+        let lines = read_lines(daemon.child.0.stdout.take().expect("piped stdout"));
         daemon.await_ready(&lines, &err_path);
         daemon
     }
@@ -166,7 +177,7 @@ impl TestDaemon {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
-                    if self.child.try_wait().expect("try_wait").is_some() {
+                    if observe(&mut self.child.0) != Leader::Running {
                         // A readiness line printed just before exit may still
                         // be queued; the loop above would have taken it.
                         break;
@@ -179,8 +190,12 @@ impl TestDaemon {
                 }
             }
         }
-        let status = self.child.wait().expect("wait for the daemon child");
+        // Watched, not reaped: a leftover group is still the daemon's to end.
+        self.wait_exit(deadline.saturating_duration_since(Instant::now()));
         self.kill_group();
+        let status = self
+            .teardown(false)
+            .map_or_else(|| "status lost".to_owned(), |status| status.to_string());
         panic!(
             "test daemon exited before readiness ({status}): {}",
             fs::read_to_string(err_path).unwrap_or_default()
@@ -203,7 +218,7 @@ impl TestDaemon {
     }
 
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.child.0.id()
     }
 
     /// Point `command` at this daemon: `ORCH_SOCKET`, `ORCH_TEST_SOCKET_ROOT`
@@ -252,9 +267,10 @@ impl TestDaemon {
         self.teardown(true);
     }
 
-    fn teardown(&mut self, may_panic: bool) {
+    /// The daemon's exit status, from the call that reaped it.
+    fn teardown(&mut self, may_panic: bool) -> Option<ExitStatus> {
         if self.done {
-            return;
+            return None;
         }
         self.done = true;
         // Polite stop first: SIGTERM is the documented clean exit (the same
@@ -262,33 +278,48 @@ impl TestDaemon {
         // would add minutes to fixtures that start hundreds of daemons). A
         // daemon that already died (a test that crashed it on purpose) is a
         // valid end state; the process-table check below is the verdict.
-        if self.child.try_wait().ok().flatten().is_none() {
+        if observe(&mut self.child.0) == Leader::Running {
             let _ = nix::sys::signal::kill(Pid::from_raw(self.pgid), Signal::SIGTERM);
         }
         if !self.wait_exit(WAIT) {
             self.kill_group();
-            let _ = self.child.wait();
         }
-        let survivors = self.survivors();
-        if !survivors.is_empty() {
-            for pid in &survivors {
-                let _ = nix::sys::signal::kill(Pid::from_raw(*pid), Signal::SIGKILL);
-            }
-            if may_panic && !std::thread::panicking() {
-                panic!(
-                    "processes survived the test daemon teardown (pids {survivors:?}, \
-                     socket dir {})",
-                    self.short.path().display()
-                );
-            }
-            eprintln!("test daemon teardown: killed survivors {survivors:?}");
+        let Survivors { group, escaped } = self.survivors();
+        // Without `waitid` an exit is only seen by reaping it, so `Lost` says
+        // nothing about another reaper there.
+        let lost = cfg!(target_os = "linux") && observe(&mut self.child.0) == Leader::Lost;
+        if !group.is_empty() {
+            self.kill_group();
         }
+        // Last: until here the unreaped child kept the group number ours.
+        let status = self.child.0.wait().ok();
+        if group.is_empty() && escaped.is_empty() && !lost {
+            return status;
+        }
+        // An escaped process is reported, never signalled: by now its number
+        // may name another process.
+        let survivors: Vec<i32> = group.iter().chain(&escaped).copied().collect();
+        let report = format!(
+            "processes survived the test daemon teardown (pids {survivors:?}, socket dir {}); \
+             escaped and left running: {escaped:?}{}",
+            self.short.path().display(),
+            if lost {
+                "; the daemon was reaped elsewhere, so its group was not signalled"
+            } else {
+                ""
+            }
+        );
+        if may_panic && !std::thread::panicking() {
+            panic!("{report}");
+        }
+        eprintln!("test daemon teardown: {report}");
+        status
     }
 
     fn wait_exit(&mut self, within: Duration) -> bool {
         let deadline = Instant::now() + within;
         loop {
-            if self.child.try_wait().expect("try_wait").is_some() {
+            if observe(&mut self.child.0) != Leader::Running {
                 return true;
             }
             if Instant::now() >= deadline {
@@ -298,38 +329,77 @@ impl TestDaemon {
         }
     }
 
-    fn kill_group(&self) {
-        let _ = killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
+    /// SIGKILL the daemon's group, only while the unreaped child keeps the
+    /// number its own.
+    fn kill_group(&mut self) {
+        if observe(&mut self.child.0) != Leader::Lost {
+            let _ = killpg(Pid::from_raw(self.pgid), Signal::SIGKILL);
+        }
     }
 
-    /// Pids of every process still in the daemon's group, or whose command line
-    /// names the unique socket directory. The leader is reaped, so a surviving
-    /// pgid member is a real leak, not the daemon itself.
-    fn survivors(&self) -> Vec<i32> {
-        let marker = self.short.path().to_string_lossy().into_owned();
-        let leader = self.pgid;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let found: Vec<i32> = process_table()
-                .into_iter()
-                .filter(|p| p.pgid == leader || p.command.contains(&marker))
-                // Never count the `ps` that took this very snapshot.
-                .filter(|p| !p.command.starts_with("/bin/ps") && !p.command.starts_with("ps "))
-                .map(|p| p.pid)
-                .collect();
-            // Group members may still be mid-exit right after SIGKILL: give the
-            // kernel a bounded window to reap them before calling it a leak.
-            if found.is_empty() || Instant::now() >= deadline {
-                return found;
-            }
-            std::thread::sleep(POLL);
-        }
+    /// What is left beside the exited leader: another pgid member is a real
+    /// leak.
+    fn survivors(&self) -> Survivors {
+        let private = [
+            self.root.clone(),
+            self.home.clone(),
+            canonical(self.short.path()),
+        ];
+        find_survivors(
+            process_table,
+            self.pgid,
+            i32::try_from(std::process::id()).expect("pid fits i32"),
+            |pid| is_escaped_descendant(pid, &private),
+            Duration::from_secs(5),
+        )
     }
 }
 
 impl Drop for TestDaemon {
     fn drop(&mut self) {
         self.teardown(true);
+    }
+}
+
+/// The daemon child, reaped however the fixture ends, a panicking teardown
+/// included.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.wait();
+    }
+}
+
+/// Where a child stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leader {
+    Running,
+    /// Exited and unreaped: its pid and group number are still ours.
+    Exited,
+    /// Reaped, so the number may name someone else.
+    Lost,
+}
+
+/// Look at `child` without reaping it.
+#[cfg(target_os = "linux")]
+pub fn observe(child: &mut Child) -> Leader {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match waitid(Id::Pid(Pid::from_raw(child.id().cast_signed())), flags) {
+        Ok(WaitStatus::StillAlive) => Leader::Running,
+        Ok(_) => Leader::Exited,
+        Err(_) => Leader::Lost,
+    }
+}
+
+/// Without `waitid` an exit is only seen by reaping it, which gives up the
+/// number: a leftover group is then reported and left alone.
+#[cfg(not(target_os = "linux"))]
+pub fn observe(child: &mut Child) -> Leader {
+    match child.try_wait() {
+        Ok(None) => Leader::Running,
+        _ => Leader::Lost,
     }
 }
 
@@ -557,7 +627,7 @@ pub fn apply_env(command: &mut Command, socket: &Path, socket_dir: &Path) {
         .env("ORCH_TEST_SOCKET_ROOT", socket_dir);
 }
 
-fn read_lines(stdout: std::process::ChildStdout) -> Receiver<Option<String>> {
+pub fn read_lines(stdout: std::process::ChildStdout) -> Receiver<Option<String>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -615,12 +685,113 @@ fn output_within(mut command: Command, within: Duration) -> Result<std::process:
     })
 }
 
-/// One row of `ps -axo pid=,ppid=,pgid=,command=`.
+/// Pids that outlived a daemon.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Survivors {
+    /// Still in the daemon's process group, the leader's own row aside.
+    pub group: Vec<i32>,
+    /// Left the group, and confirmed to be the fixture's.
+    pub escaped: Vec<i32>,
+}
+
+/// Read the table until nothing of the daemon is left, or `window` has passed.
+/// `ours` says whether a process outside group `leader` runs as the fixture's;
+/// it counts only once its ancestry is complete and does not reach `test`.
+pub fn find_survivors(
+    mut read: impl FnMut() -> Vec<Proc>,
+    leader: i32,
+    test: i32,
+    ours: impl Fn(i32) -> bool,
+    window: Duration,
+) -> Survivors {
+    let deadline = Instant::now() + window;
+    loop {
+        let table = read();
+        let mut found = Survivors {
+            group: Vec::new(),
+            escaped: Vec::new(),
+        };
+        let mut unknown = false;
+        for process in &table {
+            if process.pgid == leader {
+                // The leader stays in the table until it is reaped.
+                if process.pid != leader {
+                    found.group.push(process.pid);
+                }
+            } else if ours(process.pid) {
+                match ancestry(&table, process.pid, test) {
+                    Ancestry::Unrelated => found.escaped.push(process.pid),
+                    Ancestry::Unknown => unknown = true,
+                    Ancestry::Descends => {}
+                }
+            }
+        }
+        // Group members may still be mid-exit right after SIGKILL: give the
+        // kernel a bounded window to reap them before calling it a leak.
+        let clean = found.group.is_empty() && found.escaped.is_empty() && !unknown;
+        if clean || Instant::now() >= deadline {
+            return found;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// What one snapshot says about a process's parent chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ancestry {
+    /// The ancestor is a parent, at some depth.
+    Descends,
+    /// The chain ends at the root without meeting the ancestor.
+    Unrelated,
+    /// A row is missing, or the chain loops.
+    Unknown,
+}
+
+/// Where `pid` stands relative to `ancestor` in `table`.
+pub fn ancestry(table: &[Proc], mut pid: i32, ancestor: i32) -> Ancestry {
+    // Bounded: a snapshot taken while pids are reused could hold a cycle.
+    for _ in 0..table.len() {
+        let Some(process) = table.iter().find(|p| p.pid == pid) else {
+            break;
+        };
+        if process.ppid == ancestor {
+            return Ancestry::Descends;
+        }
+        if process.ppid == 0 {
+            return Ancestry::Unrelated;
+        }
+        pid = process.ppid;
+    }
+    Ancestry::Unknown
+}
+
+/// Whether `pid` left the daemon's group but is still the fixture's: it runs
+/// this build's `orch` **and** its working directory is inside one of the
+/// `private` folders (canonical paths). A link that cannot be read or does not
+/// match means the process is not ours. A replaced binary reads as
+/// `... (deleted)` and does not match; a removed working directory reads the
+/// same way, and still counts if it was below a private folder.
+#[cfg(target_os = "linux")]
+fn is_escaped_descendant(pid: i32, private: &[PathBuf]) -> bool {
+    let binary = canonical(Path::new(env!("CARGO_BIN_EXE_orch")));
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == binary)
+        && fs::read_link(format!("/proc/{pid}/cwd"))
+            .is_ok_and(|cwd| private.iter().any(|dir| cwd.starts_with(dir)))
+}
+
+/// Without `/proc` ownership cannot be established, so only the daemon's
+/// process group is checked.
+#[cfg(not(target_os = "linux"))]
+fn is_escaped_descendant(_pid: i32, _private: &[PathBuf]) -> bool {
+    false
+}
+
+/// One row of `ps -axo pid=,ppid=,pgid=`.
 #[derive(Debug, Clone)]
 pub struct Proc {
     pub pid: i32,
+    pub ppid: i32,
     pub pgid: i32,
-    pub command: String,
 }
 
 /// The whole process table (`ps` is the portable macOS/Linux reader).
@@ -633,7 +804,7 @@ pub fn process_table() -> Vec<Proc> {
     let out = loop {
         attempt += 1;
         let out = Command::new("/bin/ps")
-            .args(["-axo", "pid=,pgid=,command="])
+            .args(["-axo", "pid=,ppid=,pgid="])
             .output()
             .expect("ps runs");
         if out.status.success() || attempt == 3 {
@@ -650,20 +821,11 @@ pub fn process_table() -> Vec<Proc> {
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
-            let mut rest = line.trim_start();
-            let mut number = || {
-                let end = rest.find(char::is_whitespace)?;
-                let (head, tail) = rest.split_at(end);
-                rest = tail.trim_start();
-                head.parse::<i32>().ok()
-            };
-            let pid = number()?;
-            let pgid = number()?;
-            Some(Proc {
-                pid,
-                pgid,
-                command: rest.to_owned(),
-            })
+            let mut numbers = line.split_whitespace().map(|field| field.parse().ok());
+            let pid = numbers.next()??;
+            let ppid = numbers.next()??;
+            let pgid = numbers.next()??;
+            Some(Proc { pid, ppid, pgid })
         })
         .collect()
 }

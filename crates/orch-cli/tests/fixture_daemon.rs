@@ -6,14 +6,20 @@
 mod daemon;
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::process::CommandExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use daemon::{TestDaemon, process_table};
+use daemon::{Ancestry, Proc, Survivors, TestDaemon, ancestry, find_survivors, process_table};
+#[cfg(target_os = "linux")]
+use daemon::{Leader, observe};
+#[cfg(target_os = "linux")]
+use std::io::{self, BufRead, BufReader, Read};
 
 /// An initialised project plus private HOME, both under one tempdir.
 struct Fixture {
@@ -198,12 +204,12 @@ fn shutdown_stops_the_daemon_and_leaves_no_process_behind() {
     let fx = Fixture::new();
     let daemon = fx.start();
     let pid = daemon.pid();
-    let marker = daemon.socket_dir().to_string_lossy().into_owned();
+    let group = i32::try_from(pid).unwrap();
     daemon.shutdown();
     assert!(!alive(pid), "daemon pid {pid} still alive");
     assert!(
-        !process_table().iter().any(|p| p.command.contains(&marker)),
-        "a process still names {marker}"
+        !process_table().iter().any(|p| p.pgid == group),
+        "a process is still in the daemon's group {group}"
     );
 }
 
@@ -229,36 +235,297 @@ fn teardown_of_an_already_crashed_daemon_is_clean() {
     daemon.shutdown();
 }
 
+/// A long-lived process that left both the daemon's group and this test's
+/// process tree, as an escaped descendant has: a shell starts it and exits.
+/// It holds this test's pipes and ends when its stdin closes, so it is never
+/// signalled by number.
+#[cfg(target_os = "linux")]
+struct Orphan {
+    pid: i32,
+    shell: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    /// Its stdout, see [`read_outcomes`]; `None` only until the reader starts.
+    lines: Option<Receiver<io::Result<Option<String>>>>,
+}
+
+/// The lines of `output`, then `Ok(None)` at its end of file, or else the error
+/// that cut it short.
+#[cfg(target_os = "linux")]
+fn read_outcomes(output: impl Read + Send + 'static) -> Receiver<io::Result<Option<String>>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines() {
+            let failed = line.is_err();
+            if tx.send(line.map(Some)).is_err() || failed {
+                return;
+            }
+        }
+        let _ = tx.send(Ok(None));
+    });
+    rx
+}
+
+#[cfg(target_os = "linux")]
+impl Orphan {
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// `program` must echo or answer the line [`Orphan::answers`] writes.
+    fn spawn(program: &str, args: &[&str], cwd: &Path, home: &Path) -> Self {
+        // A background job gets `/dev/null` as stdin unless redirected.
+        let script = r#"exec 3<&0; "$@" <&3 3<&- 2>/dev/null & echo $!"#;
+        let shell = Command::new("/bin/sh")
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("ORCHESTRY_GLOBAL_CONFIG_PATH", home.join("global.yml"))
+            .current_dir(cwd)
+            .args(["-c", script, "sh", program])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn the launching shell");
+        let deadline = Instant::now() + Self::WAIT;
+        // The guard is in place before anything else can fail.
+        let mut orphan = Orphan {
+            pid: 0,
+            shell,
+            stdin: None,
+            lines: None,
+        };
+        // Taken now: `wait` closes a stdin the child still owns.
+        orphan.stdin = orphan.shell.stdin.take();
+        let stdout = orphan.shell.stdout.take().expect("piped stdout");
+        orphan.lines = Some(read_outcomes(stdout));
+        let pid = orphan
+            .line(deadline)
+            .expect("a readable stdout")
+            .expect("the orphan's pid");
+        orphan.pid = pid.trim().parse().expect("a pid");
+        let status = loop {
+            if let Some(status) = orphan.shell.try_wait().expect("poll the shell") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the launching shell did not end");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(status.success(), "the launching shell failed: {status}");
+        // An answer also proves the job is past its `exec`.
+        assert!(orphan.answers(deadline), "{program} did not start");
+        orphan
+    }
+
+    /// The next line of its stdout; `Ok(None)` at end of file.
+    fn line(&self, deadline: Instant) -> io::Result<Option<String>> {
+        self.lines
+            .as_ref()
+            .expect("stdout is being read")
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("a line, end of file or a read error within the deadline")
+    }
+
+    /// Whether it is still there to answer one request.
+    fn answers(&mut self, deadline: Instant) -> bool {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).is_ok()
+            && matches!(self.line(deadline), Ok(Some(_)))
+    }
+
+    /// Close its stdin and see it go.
+    fn end(mut self) {
+        self.stdin = None;
+        let last = self.line(Instant::now() + Self::WAIT);
+        assert!(matches!(last, Ok(None)), "no end of file: {last:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Orphan {
+    fn drop(&mut self) {
+        self.stdin = None;
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
+    }
+}
+
+/// A client of the fixture: this test's own child, in its own group.
+#[cfg(target_os = "linux")]
+struct Client(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[test]
-fn teardown_fails_loudly_when_a_process_naming_the_socket_dir_survives() {
+fn teardown_reports_an_escaped_child_and_leaves_test_owned_front_ends_alone() {
     let fx = Fixture::new();
+    let other = Fixture::new();
     let daemon = fx.start();
-    let marker = daemon.socket_dir().to_string_lossy().into_owned();
-    // A leak: its own process group, so only the command-line check can see it.
-    let mut leak = Command::new("/bin/sh")
-        .args(["-c", &format!("sleep 300; : {marker}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
+    let orch = env!("CARGO_BIN_EXE_orch");
+    let mut escaped = Orphan::spawn(orch, &["mcp"], &fx.root(), &fx.home());
+    // The same binary in somebody else's folder, and another binary in ours.
+    let mut foreign_cwd = Orphan::spawn(orch, &["mcp"], &other.root(), &other.home());
+    let mut foreign_binary = Orphan::spawn("/bin/cat", &[], &fx.root(), &fx.home());
+    // The same binary in our folder, but still this test's child.
+    let mut client = Client(
+        Command::new(orch)
+            .env_clear()
+            .env("HOME", fx.home())
+            .env("PATH", "/usr/bin:/bin")
+            .env("ORCHESTRY_GLOBAL_CONFIG_PATH", fx.home().join("global.yml"))
+            .current_dir(fx.root())
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn a client"),
+    );
+
+    let report = catch_unwind(AssertUnwindSafe(|| daemon.shutdown()))
+        .expect_err("a survivor must fail the teardown");
+
+    let report = report.downcast_ref::<String>().expect("a panic message");
+    let only_the_escaped = format!("(pids [{}], ", escaped.pid);
+    assert!(report.contains(&only_the_escaped), "{report}");
+    let left_running = format!("escaped and left running: [{}]", escaped.pid);
+    assert!(report.contains(&left_running), "{report}");
+    assert!(
+        escaped.answers(Instant::now() + Orphan::WAIT),
+        "the teardown must not signal it"
+    );
+    assert!(
+        foreign_cwd.answers(Instant::now() + Orphan::WAIT),
+        "the same binary elsewhere is not the daemon's"
+    );
+    assert!(
+        foreign_binary.answers(Instant::now() + Orphan::WAIT),
+        "another binary in our folder is not the daemon's"
+    );
+    assert!(
+        client.0.try_wait().expect("poll the client").is_none(),
+        "the test's own client is not the daemon's"
+    );
+    escaped.end();
+    foreign_cwd.end();
+    foreign_binary.end();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_error_is_not_taken_for_end_of_file() {
+    struct Broken;
+    impl Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("broken"))
+        }
+    }
+    let ended = read_outcomes(io::empty()).recv().expect("an outcome");
+    assert!(matches!(ended, Ok(None)), "{ended:?}");
+    let failed = read_outcomes(Broken).recv().expect("an outcome");
+    assert!(failed.is_err(), "{failed:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watching_a_child_leaves_it_unreaped_until_it_is_waited_for() {
+    let mut child = Command::new("/bin/true")
+        .env_clear()
         .spawn()
-        .expect("spawn leak");
-    let leaked = catch_unwind(AssertUnwindSafe(|| daemon.shutdown()));
-    // SIGKILL takes effect asynchronously. Give teardown's kill a bounded
-    // window before cleaning up ourselves, so a broken teardown still fails
-    // without blocking on the live survivor.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let killed_by_teardown = loop {
-        if leak.try_wait().expect("poll leak").is_some() {
-            break true;
-        }
-        if Instant::now() >= deadline {
-            break false;
-        }
+        .expect("spawn");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while observe(&mut child) == Leader::Running {
+        assert!(Instant::now() < deadline, "the child did not end");
         std::thread::sleep(Duration::from_millis(20));
-    };
-    let _ = leak.kill();
-    let _ = leak.wait();
-    assert!(leaked.is_err(), "a survivor must fail the teardown");
-    assert!(killed_by_teardown, "the teardown must kill what it reports");
+    }
+    assert_eq!(observe(&mut child), Leader::Exited, "watching reaped it");
+    assert!(child.wait().expect("reap").success());
+    assert_eq!(observe(&mut child), Leader::Lost);
+}
+
+/// The test process, the daemon's group, and the process that may have escaped.
+const TEST: i32 = 10;
+const LEADER: i32 = 20;
+const STRAY: i32 = 30;
+
+fn table(rows: &[(i32, i32, i32)]) -> Vec<Proc> {
+    rows.iter()
+        .map(|&(pid, ppid, pgid)| Proc { pid, ppid, pgid })
+        .collect()
+}
+
+#[test]
+fn ancestry_is_unknown_when_the_parent_chain_is_incomplete() {
+    let complete = table(&[
+        (1, 0, 1),
+        (TEST, 1, TEST),
+        (11, TEST, 11),
+        (12, 11, 12),
+        (STRAY, 1, STRAY),
+    ]);
+    assert_eq!(ancestry(&complete, 12, TEST), Ancestry::Descends);
+    assert_eq!(ancestry(&complete, STRAY, TEST), Ancestry::Unrelated);
+    assert_eq!(ancestry(&complete, 99, TEST), Ancestry::Unknown);
+    let missing_parent = table(&[(1, 0, 1), (12, 11, 12)]);
+    assert_eq!(ancestry(&missing_parent, 12, TEST), Ancestry::Unknown);
+    let cycle = table(&[(11, 12, 11), (12, 11, 12)]);
+    assert_eq!(ancestry(&cycle, 12, TEST), Ancestry::Unknown);
+}
+
+#[test]
+fn survivors_skip_the_tests_own_processes_and_unknown_ancestry() {
+    let rows = table(&[
+        (1, 0, 1),
+        (TEST, 1, TEST),
+        // The unreaped leader is not a survivor; another member is.
+        (LEADER, TEST, LEADER),
+        (21, 1, LEADER),
+        (11, TEST, 11),
+        (STRAY, 99, STRAY),
+    ]);
+    let found = find_survivors(
+        || rows.clone(),
+        LEADER,
+        TEST,
+        |pid| pid == 11 || pid == STRAY,
+        Duration::from_millis(100),
+    );
+    assert_eq!(
+        found,
+        Survivors {
+            group: vec![21],
+            escaped: vec![]
+        }
+    );
+}
+
+#[test]
+fn survivors_read_again_until_the_ancestry_is_complete() {
+    let mut reads = 0;
+    let found = find_survivors(
+        || {
+            reads += 1;
+            let parent = if reads == 1 { 99 } else { 1 };
+            table(&[(1, 0, 1), (STRAY, parent, STRAY)])
+        },
+        LEADER,
+        TEST,
+        |pid| pid == STRAY,
+        Duration::from_secs(1),
+    );
+    assert_eq!(
+        found,
+        Survivors {
+            group: vec![],
+            escaped: vec![STRAY]
+        }
+    );
 }
