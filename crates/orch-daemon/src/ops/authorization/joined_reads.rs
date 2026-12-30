@@ -74,9 +74,8 @@ pub(super) type ReadWork = Box<
 /// the reply, or ask for a smaller page.
 pub(super) type TeamPageWork = Box<dyn FnMut(&Page<Record>) -> TeamPageReply + Send>;
 
-/// One read the matrix admitted, with everything its reply needs. It owns the
-/// time and the commit ordinal observed at admission, so that the reply claims
-/// no commit its snapshot may lack.
+/// One read the matrix admitted, with everything its reply needs. For
+/// project reads the router pairs the ordinal with the SQLite snapshot.
 pub(super) struct AdmittedRead {
     caller: Caller,
     request: RequestFrame3,

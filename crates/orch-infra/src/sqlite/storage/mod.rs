@@ -1839,6 +1839,18 @@ impl SqliteStorage {
         drop(retirement);
         Ok(snapshot)
     }
+    /// Give the caller a chance to hand off its write boundary after the
+    /// reader acknowledges the pin, before submitting any work to that view.
+    async fn snapshot_then(
+        &self,
+        caller: Caller,
+        after_pin: impl std::future::Future<Output = store::Result<()>>,
+    ) -> store::Result<Snapshot> {
+        let snapshot = self.snapshot(caller).await?;
+        after_pin.await?;
+        Ok(snapshot)
+    }
+
     /// The snapshot and the receiver of the one answer that its reader has
     /// returned from `ReadPool::read_tracked`: the transaction has ended and
     /// its connection lease is back in the pool. The worker answers on every

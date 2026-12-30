@@ -44,12 +44,12 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use super::db_query::reply::Encoding;
 use super::joined_changes::staging::{StagingChanges, StagingReply};
 use super::joined_changes::{self, AdmittedChange, agent_changes, context, controls, maintenance};
-use super::joined_reads::AdmittedRead;
 use super::joined_reads::bootstrap::AdmittedBootstrap;
 use super::joined_reads::daemon_status::AdmittedDaemonStatus;
 use super::joined_reads::diagnostics::AdmittedDoctor;
 use super::joined_reads::logs::LogSource;
 use super::joined_reads::status::AdmittedStatus;
+use super::joined_reads::{AdmittedRead, native_error};
 use super::read_catalog_reply;
 use super::session::{Authenticated, Served, enter};
 use super::{OpContext, Subject};
@@ -130,6 +130,22 @@ impl Route {
                 | Route::TemplateWrite
                 | Route::OrgDeploy
                 | Route::RegistryWrite
+        )
+    }
+
+    /// These replies carry data from the project's SQLite snapshot.
+    fn reads_project_snapshot(self) -> bool {
+        matches!(
+            self,
+            Self::Read
+                | Self::TeamPage
+                | Self::Events
+                | Self::Attachment
+                | Self::Status
+                | Self::Bootstrap
+                | Self::DaemonStatus
+                | Self::RemoteStatus
+                | Self::PeerAgentRead
         )
     }
 
@@ -412,6 +428,45 @@ pub(super) trait Runtime: Sync {
             + Send
             + 'static;
 
+    fn read_active_at_pin<T, W>(
+        &self,
+        caller: Caller,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        work: W,
+    ) -> impl Future<Output = Result<Result<T, ErrorBody>, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(
+                &'s dyn ReadSnapshot,
+                Vec<ActiveClaim>,
+            ) -> SnapshotWork<'s, Result<T, ErrorBody>>
+            + Send
+            + 'static,
+    {
+        self.read_active(caller, move |snapshot, claims| {
+            Box::pin(async move {
+                after_pin
+                    .await
+                    .map_err(|error| native_error(NativeReadError::Store(error)))?;
+                work(snapshot, claims).await
+            })
+        })
+    }
+
+    fn team_page_at_pin<T, P>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        _after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        prepare: P,
+    ) -> impl Future<Output = Result<(T, OwnedSemaphorePermit), NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+    {
+        self.team_page(caller, page, prepare)
+    }
+
     fn team_page<T, P>(
         &self,
         caller: Caller,
@@ -422,6 +477,17 @@ pub(super) trait Runtime: Sync {
         T: Send + 'static,
         P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static;
 
+    fn events_at_pin(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+        _after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
+        self.events(caller, run, last, max_bytes)
+    }
+
     fn events(
         &self,
         caller: Caller,
@@ -429,6 +495,19 @@ pub(super) trait Runtime: Sync {
         last: Option<u32>,
         max_bytes: usize,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static;
+    fn attachment_at_pin(
+        &self,
+        caller: Caller,
+        task: String,
+        name: String,
+        _after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + 'static {
+        self.attachment(caller, task, name)
+    }
+
     fn attachment(
         &self,
         caller: Caller,
@@ -535,6 +614,11 @@ pub(super) type DiskSample =
 /// Process and session facts owned by the daemon, separately from storage.
 pub(super) trait Host: Sync {
     fn remote_files(&self) -> orch_infra::storage::remote::FileRemoteStore;
+    fn remote_status_files(
+        &self,
+    ) -> impl Future<Output = orch_infra::storage::remote::FileRemoteStore> + Send {
+        std::future::ready(self.remote_files())
+    }
     fn process(&self) -> DaemonProcess;
     fn status(&self) -> DaemonStatus;
     fn global_config(
@@ -1063,190 +1147,233 @@ impl<'a> Call<'a> {
                 Execution::NotExecuted,
             ));
         }
-        let commit = self.boundary.current_commit_seq();
+        if route.reads_project_snapshot() {
+            return runtime::with_snapshot_sequence(self.boundary, |commit, pin| {
+                self.run_admitted(runtime, host, route, commit, pin)
+            })
+            .await;
+        }
+        self.run_admitted(
+            runtime,
+            host,
+            route,
+            self.boundary.current_commit_seq(),
+            None,
+        )
+        .await
+    }
+
+    async fn run_admitted(
+        &self,
+        runtime: &impl Runtime,
+        host: &impl Host,
+        route: Route,
+        commit: u64,
+        pin: Option<runtime::SnapshotPin>,
+    ) -> Result<Reply, ErrorBody> {
+        let request = &self.request;
+        let ctx = self.context();
+        // A snapshot read can be called off while waiting for a writer.
+        if route.reads_project_snapshot() && ctx.is_cancelled() {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "request cancelled before execution",
+                Execution::NotExecuted,
+            ));
+        }
         let read =
             || AdmittedRead::admit(&self.served, ctx, Some(self.authenticated), request, commit);
-        let snapshot = |caller, work| runtime.read(caller, work);
         let health = |caller| runtime.health(caller);
         // Each handler's future is boxed: held inline, the largest of them and
         // of every change family would make each request's future too large
         // for a thread's stack.
-        let reply =
-            match route {
-                Route::Read => Box::pin(read()?.run(snapshot)).await,
-                Route::TeamPage => {
-                    Box::pin(read()?.run_team_list(|caller, page, prepare| {
-                        runtime.team_page(caller, page, prepare)
-                    }))
-                    .await
-                }
-                Route::Events => {
-                    Box::pin(read()?.run_events(|caller, run, last, bound| {
-                        runtime.events(caller, run, last, bound)
-                    }))
-                    .await
-                }
-                Route::Attachment => {
-                    Box::pin(read()?.run_attachment(|caller, task, name| {
-                        runtime.attachment(caller, task, name)
-                    }))
-                    .await
-                }
-                Route::Status => {
-                    Box::pin(
-                        AdmittedStatus::admit(
-                            &self.served,
-                            ctx,
-                            Some(self.authenticated),
-                            request,
-                            commit,
-                        )?
-                        .run_with_health(
-                            host.process(),
-                            |caller, work| runtime.read_active(caller, work),
-                            health,
-                        ),
-                    )
-                    .await
-                }
-                Route::Bootstrap => {
-                    Box::pin(
-                        AdmittedBootstrap::admit(
-                            &self.served,
-                            ctx,
-                            Some(self.authenticated),
-                            request,
-                            commit,
-                        )?
-                        .run(
-                            |caller, work| runtime.read_retired(caller, work),
-                            |caller| runtime.saved_dispatch(caller),
-                            || host.global_config(),
-                            || runtime.dispatch_sample(),
-                        ),
-                    )
-                    .await
-                }
-                Route::DaemonStatus => {
-                    Box::pin(
-                        AdmittedDaemonStatus::admit(
-                            &self.served,
-                            ctx,
-                            Some(self.authenticated),
-                            request,
-                            commit,
-                        )?
-                        .run(
-                            host.status(),
-                            host.process(),
-                            |caller, work| runtime.read_active(caller, work),
-                            |caller| runtime.saved_dispatch(caller),
-                            || runtime.dispatch_sample(),
-                            health,
-                        ),
-                    )
-                    .await
-                }
-                Route::EmbeddedCatalogue => {
-                    Box::pin(read_catalog_reply::read(
+        let reply = match route {
+            Route::Read => {
+                Box::pin(
+                    read()?
+                        .run(|caller, work| runtime.read(caller, runtime::when_pinned(pin, work))),
+                )
+                .await
+            }
+            Route::TeamPage => {
+                Box::pin(read()?.run_team_list(|caller, page, prepare| {
+                    runtime.team_page_at_pin(caller, page, runtime::hand_off_pin(pin), prepare)
+                }))
+                .await
+            }
+            Route::Events => {
+                Box::pin(read()?.run_events(|caller, run, last, bound| {
+                    runtime.events_at_pin(caller, run, last, bound, runtime::hand_off_pin(pin))
+                }))
+                .await
+            }
+            Route::Attachment => {
+                Box::pin(read()?.run_attachment(|caller, task, name| {
+                    runtime.attachment_at_pin(caller, task, name, runtime::hand_off_pin(pin))
+                }))
+                .await
+            }
+            Route::Status => {
+                Box::pin(
+                    AdmittedStatus::admit(
                         &self.served,
                         ctx,
                         Some(self.authenticated),
                         request,
                         commit,
-                    ))
-                    .await
-                }
-                Route::Doctor => {
-                    Box::pin(
-                        AdmittedDoctor::admit(
-                            &self.served,
-                            ctx,
-                            Some(self.authenticated),
-                            request,
-                            commit,
-                        )?
-                        .run(
-                            |caller| runtime.admit_health_read(caller),
-                            || host.doctor(),
-                            health,
-                        ),
-                    )
-                    .await
-                }
-                Route::GlobalRead => Box::pin(host_reads::global(self, runtime, host)).await,
-                Route::CatalogueRead => Box::pin(host_reads::catalogue(self, runtime, host)).await,
-                Route::HostWrite => {
-                    return Box::pin(host_writes::run(self, runtime, host)).await;
-                }
-                Route::TemplateWrite => {
-                    return Box::pin(template_writes::run(self, runtime, host)).await;
-                }
-                Route::OrgDeploy => {
-                    return Box::pin(deploy::run(self, runtime, host)).await;
-                }
-                Route::LogsFollow => Box::pin(logs::run(self, runtime, host)).await,
-                Route::RegistryRead => Box::pin(registry::read(self, runtime, host)).await,
-                Route::RegistryWrite => {
-                    return Box::pin(registry::write(self, runtime, host)).await;
-                }
-                Route::RemoteStatus => Box::pin(remote_status::run(read()?, runtime, host)).await,
-                Route::PeerAgentRead => Box::pin(peers::read_agent(read()?, runtime)).await,
-                Route::Change(change) => {
-                    let settled = controls::with_write_hints(
-                        self.boundary,
-                        Box::pin(self.change(ctx, request, runtime, host, change)),
-                    )
-                    .await;
-                    return Ok(Reply::Change(change_reply(
-                        request,
-                        settled.value,
-                        settled.commit_seq,
-                    )));
-                }
-                Route::Staging => {
-                    let body = Box::pin(self.stage(runtime, host)).await?;
-                    ReadReply::new(
-                        OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
-                        || request.req.name().to_owned(),
-                    )
-                }
-                Route::SessionControl => match self.connection {
-                    Some(connection) => connection.control(&self.served, request, commit),
-                    None => Err(unavailable(
-                        request.req.name(),
-                        "a session control runs on its connection",
-                    )),
-                },
-                Route::DispatchSet => {
-                    let Request::DispatchSet(args) = &request.req else {
-                        unreachable!("only dispatch.set selects the switch route");
-                    };
-                    let state = host.set_dispatch(&self.authenticated.caller, args).await?;
-                    let body = crate::ops::encode(state)?;
-                    ReadReply::new(
-                        OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
-                        || request.req.name().to_owned(),
-                    )
-                }
-                Route::Dispatch => {
-                    let result = Box::pin(joined_dispatch::run(
+                    )?
+                    .run_with_health(
+                        host.process(),
+                        |caller, work| {
+                            runtime.read_active_at_pin(caller, runtime::hand_off_pin(pin), work)
+                        },
+                        health,
+                    ),
+                )
+                .await
+            }
+            Route::Bootstrap => {
+                Box::pin(
+                    AdmittedBootstrap::admit(
+                        &self.served,
                         ctx,
-                        &self.authenticated.caller,
-                        &request.req,
-                        runtime,
-                    ))
-                    .await?;
-                    result.reply(request.id, self.boundary.current_commit_seq())
-                }
-                Route::Stop => {
-                    let body = crate::ops::encode(host.stop().await?)?;
-                    ReadReply::new(
-                        OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
-                        || request.req.name().to_owned(),
-                    )
-                }
-            };
+                        Some(self.authenticated),
+                        request,
+                        commit,
+                    )?
+                    .run(
+                        |caller, work| {
+                            runtime.read_retired(caller, runtime::when_pinned(pin, work))
+                        },
+                        |caller| runtime.saved_dispatch(caller),
+                        || host.global_config(),
+                        || runtime.dispatch_sample(),
+                    ),
+                )
+                .await
+            }
+            Route::DaemonStatus => {
+                Box::pin(
+                    AdmittedDaemonStatus::admit(
+                        &self.served,
+                        ctx,
+                        Some(self.authenticated),
+                        request,
+                        commit,
+                    )?
+                    .run(
+                        host.status(),
+                        host.process(),
+                        |caller, work| {
+                            runtime.read_active_at_pin(caller, runtime::hand_off_pin(pin), work)
+                        },
+                        |caller| runtime.saved_dispatch(caller),
+                        || runtime.dispatch_sample(),
+                        health,
+                    ),
+                )
+                .await
+            }
+            Route::EmbeddedCatalogue => {
+                Box::pin(read_catalog_reply::read(
+                    &self.served,
+                    ctx,
+                    Some(self.authenticated),
+                    request,
+                    commit,
+                ))
+                .await
+            }
+            Route::Doctor => {
+                Box::pin(
+                    AdmittedDoctor::admit(
+                        &self.served,
+                        ctx,
+                        Some(self.authenticated),
+                        request,
+                        commit,
+                    )?
+                    .run(
+                        |caller| runtime.admit_health_read(caller),
+                        || host.doctor(),
+                        health,
+                    ),
+                )
+                .await
+            }
+            Route::GlobalRead => Box::pin(host_reads::global(self, runtime, host)).await,
+            Route::CatalogueRead => Box::pin(host_reads::catalogue(self, runtime, host)).await,
+            Route::HostWrite => {
+                return Box::pin(host_writes::run(self, runtime, host)).await;
+            }
+            Route::TemplateWrite => {
+                return Box::pin(template_writes::run(self, runtime, host)).await;
+            }
+            Route::OrgDeploy => {
+                return Box::pin(deploy::run(self, runtime, host)).await;
+            }
+            Route::LogsFollow => Box::pin(logs::run(self, runtime, host)).await,
+            Route::RegistryRead => Box::pin(registry::read(self, runtime, host)).await,
+            Route::RegistryWrite => {
+                return Box::pin(registry::write(self, runtime, host)).await;
+            }
+            Route::RemoteStatus => Box::pin(remote_status::run(read()?, runtime, host, pin)).await,
+            Route::PeerAgentRead => Box::pin(peers::read_agent(read()?, runtime, pin)).await,
+            Route::Change(change) => {
+                let settled = controls::with_write_hints(
+                    self.boundary,
+                    Box::pin(self.change(ctx, request, runtime, host, change)),
+                )
+                .await;
+                return Ok(Reply::Change(change_reply(
+                    request,
+                    settled.value,
+                    settled.commit_seq,
+                )));
+            }
+            Route::Staging => {
+                let body = Box::pin(self.stage(runtime, host)).await?;
+                ReadReply::new(
+                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                    || request.req.name().to_owned(),
+                )
+            }
+            Route::SessionControl => match self.connection {
+                Some(connection) => connection.control(&self.served, request, commit),
+                None => Err(unavailable(
+                    request.req.name(),
+                    "a session control runs on its connection",
+                )),
+            },
+            Route::DispatchSet => {
+                let Request::DispatchSet(args) = &request.req else {
+                    unreachable!("only dispatch.set selects the switch route");
+                };
+                let state = host.set_dispatch(&self.authenticated.caller, args).await?;
+                let body = crate::ops::encode(state)?;
+                ReadReply::new(
+                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                    || request.req.name().to_owned(),
+                )
+            }
+            Route::Dispatch => {
+                let result = Box::pin(joined_dispatch::run(
+                    ctx,
+                    &self.authenticated.caller,
+                    &request.req,
+                    runtime,
+                ))
+                .await?;
+                result.reply(request.id, self.boundary.current_commit_seq())
+            }
+            Route::Stop => {
+                let body = crate::ops::encode(host.stop().await?)?;
+                ReadReply::new(
+                    OkFrame3::applied(request.id, body, self.boundary.current_commit_seq()),
+                    || request.req.name().to_owned(),
+                )
+            }
+        };
         read_not_executed(route, reply).map(Reply::Read)
     }
 

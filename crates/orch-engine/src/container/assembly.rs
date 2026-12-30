@@ -1890,8 +1890,24 @@ impl NativeRuntime {
             + Send
             + 'static,
     {
+        self.read_active_at_pin(caller, std::future::ready(Ok(())), work)
+    }
+
+    fn read_active_at_pin<T, W, A>(
+        &self,
+        caller: Caller,
+        after_pin: A,
+        work: W,
+    ) -> impl Future<Output = std::result::Result<T, NativeReadError>> + Send + use<T, W, A>
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot, Vec<ActiveClaim>) -> SnapshotWork<'s, T>
+            + Send
+            + 'static,
+        A: Future<Output = std::result::Result<(), StoreError>> + Send + 'static,
+    {
         self.admit_read(caller, |storage, caller| async move {
-            let (snapshot, claims) = storage.read_with_activity(caller).await?;
+            let (snapshot, claims) = storage.read_with_activity_at_pin(caller, after_pin).await?;
             let value = work(snapshot.as_ref(), claims).await;
             // A slow receiver must not keep a reader slot.
             drop(snapshot);
@@ -1977,8 +1993,27 @@ impl NativeRuntime {
         T: Send + 'static,
         P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
     {
+        self.read_team_page_at_pin(caller, page, std::future::ready(Ok(())), prepare)
+    }
+
+    fn read_team_page_at_pin<T, P, A>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        after_pin: A,
+        prepare: P,
+    ) -> impl Future<Output = std::result::Result<(T, OwnedSemaphorePermit), NativeReadError>>
+    + Send
+    + use<T, P, A>
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+        A: Future<Output = std::result::Result<(), StoreError>> + Send + 'static,
+    {
         self.admit_read(caller, |storage, caller| async move {
-            storage.read_team_page_with(caller, page, prepare).await
+            storage
+                .read_team_page_at_pin(caller, page, after_pin, prepare)
+                .await
         })
     }
 
@@ -1992,13 +2027,27 @@ impl NativeRuntime {
         max_bytes: usize,
     ) -> impl Future<Output = std::result::Result<Option<Vec<u8>>, NativeReadError>> + Send + use<>
     {
+        self.read_event_array_at_pin(caller, run, last, max_bytes, std::future::ready(Ok(())))
+    }
+
+    fn read_event_array_at_pin<A>(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+        after_pin: A,
+    ) -> impl Future<Output = std::result::Result<Option<Vec<u8>>, NativeReadError>> + Send + use<A>
+    where
+        A: Future<Output = std::result::Result<(), StoreError>> + Send + 'static,
+    {
         let abandoned = tokio_util::sync::CancellationToken::new();
         let abandon_on_drop = abandoned.clone().drop_guard();
         let read = self.admit_read(caller, move |storage, caller| async move {
             tokio::select! {
                 biased;
                 () = abandoned.cancelled() => Err(StoreError::Backend(Error::other("event read abandoned"))),
-                result = storage.read_event_array(caller, &run, last, max_bytes) => result,
+                result = storage.read_event_array_at_pin(caller, &run, last, max_bytes, after_pin) => result,
             }
         });
         async move {

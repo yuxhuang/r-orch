@@ -6,8 +6,10 @@ use super::{
 pub(super) async fn read_agent(
     read: AdmittedRead,
     runtime: &impl Runtime,
+    pin: Option<super::runtime::SnapshotPin>,
 ) -> Result<ReadReply, ErrorBody> {
-    read.run(|caller, work| runtime.read(caller, work)).await
+    read.run(|caller, work| runtime.read(caller, super::runtime::when_pinned(pin, work)))
+        .await
 }
 
 #[expect(

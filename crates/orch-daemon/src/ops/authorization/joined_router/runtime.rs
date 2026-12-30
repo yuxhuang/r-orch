@@ -27,7 +27,7 @@ use orch_infra::sqlite::{
 };
 use orch_proto::error::ErrorBody;
 use serde_json::Value;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use super::super::db_query::reply::{Encoding, query_error};
 use super::super::joined_reads::native_error;
@@ -35,6 +35,84 @@ use super::Runtime;
 use super::host::{DispatchRequests, Front, HostFacts, JoinedHost};
 use crate::hub::Hub;
 use crate::session::JoinedSessions;
+
+/// The running read signals when its transaction has pinned the project view.
+pub(super) struct SnapshotPin {
+    pinned: oneshot::Sender<()>,
+    released: oneshot::Receiver<()>,
+}
+
+/// Pause the read at the pin until the boundary has actually been released.
+pub(super) async fn hand_off_pin(pin: Option<SnapshotPin>) -> Result<(), StoreError> {
+    wait_for_release(announce_pin(pin)).await
+}
+
+fn announce_pin(pin: Option<SnapshotPin>) -> Option<oneshot::Receiver<()>> {
+    pin.map(|pin| {
+        let _ = pin.pinned.send(());
+        pin.released
+    })
+}
+
+async fn wait_for_release(released: Option<oneshot::Receiver<()>>) -> Result<(), StoreError> {
+    if let Some(released) = released {
+        released.await.map_err(|_| {
+            StoreError::Backend(orch_core::Error::other(
+                "snapshot boundary handoff abandoned",
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+pub(super) fn when_pinned<T>(
+    pin: Option<SnapshotPin>,
+    work: impl for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, Result<T, ErrorBody>>
+    + Send
+    + 'static,
+) -> impl for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, Result<T, ErrorBody>> {
+    move |snapshot| {
+        let released = announce_pin(pin);
+        Box::pin(async move {
+            wait_for_release(released)
+                .await
+                .map_err(|error| native_error(NativeReadError::Store(error)))?;
+            work(snapshot).await
+        })
+    }
+}
+
+/// Capture the ordinal while SQLite pins the view, under the same boundary
+/// that covers the write from SQLite commit to ordinal assignment. Once
+/// pinned, WAL keeps the view stable as later writes proceed. Suppliers that
+/// only return an owned result hold the boundary until that result settles.
+pub(super) async fn with_snapshot_sequence<T, F>(
+    boundary: &OperationBoundary,
+    read: impl FnOnce(u64, Option<SnapshotPin>) -> F,
+) -> T
+where
+    F: Future<Output = T>,
+{
+    let (pinned, pin_answer) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let pin = SnapshotPin { pinned, released };
+    let mut work = None;
+    let result = boundary
+        .run(false, async {
+            let work = work.insert(Box::pin(read(boundary.current_commit_seq(), Some(pin))));
+            tokio::select! {
+                biased;
+                result = work => Some(result),
+                Ok(()) = pin_answer => None,
+            }
+        })
+        .await;
+    let _ = release.send(());
+    match result.value {
+        Some(result) => result,
+        None => work.expect("the read was polled under the boundary").await,
+    }
+}
 
 /// One operation's view of the engine, supplied by composition.
 pub(in crate::ops::authorization) struct HandleRuntime {
@@ -198,6 +276,39 @@ impl Runtime for HandleRuntime {
         self.handle.read_active(caller, work)
     }
 
+    fn read_active_at_pin<T, W>(
+        &self,
+        caller: Caller,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        work: W,
+    ) -> impl Future<Output = Result<Result<T, ErrorBody>, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(
+                &'s dyn ReadSnapshot,
+                Vec<ActiveClaim>,
+            ) -> SnapshotWork<'s, Result<T, ErrorBody>>
+            + Send
+            + 'static,
+    {
+        self.handle.read_active_at_pin(caller, after_pin, work)
+    }
+
+    fn team_page_at_pin<T, P>(
+        &self,
+        caller: Caller,
+        page: PageRequest,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        prepare: P,
+    ) -> impl Future<Output = Result<(T, OwnedSemaphorePermit), NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        P: FnMut(&Page<Record>) -> ControlFlow<T, usize> + Send + 'static,
+    {
+        self.handle
+            .read_team_page_at_pin(caller, page, after_pin, prepare)
+    }
+
     fn team_page<T, P>(
         &self,
         caller: Caller,
@@ -211,6 +322,18 @@ impl Runtime for HandleRuntime {
         self.handle.read_team_page(caller, page, prepare)
     }
 
+    fn events_at_pin(
+        &self,
+        caller: Caller,
+        run: String,
+        last: Option<u32>,
+        max_bytes: usize,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
+        self.handle
+            .read_event_array_at_pin(caller, run, last, max_bytes, after_pin)
+    }
+
     fn events(
         &self,
         caller: Caller,
@@ -219,6 +342,20 @@ impl Runtime for HandleRuntime {
         max_bytes: usize,
     ) -> impl Future<Output = Result<Option<Vec<u8>>, NativeReadError>> + Send + 'static {
         self.handle.read_event_array(caller, run, last, max_bytes)
+    }
+
+    fn attachment_at_pin(
+        &self,
+        caller: Caller,
+        task: String,
+        name: String,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+    ) -> impl Future<
+        Output = Result<(AttachmentRead, Option<OwnedSemaphorePermit>), NativeReadError>,
+    > + Send
+    + 'static {
+        self.handle
+            .read_attachment_at_pin(caller, task, name, after_pin)
     }
 
     fn attachment(

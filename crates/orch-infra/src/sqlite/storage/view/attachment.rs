@@ -52,7 +52,19 @@ impl SqliteStorage {
         task: &str,
         name: &str,
     ) -> store::Result<(AttachmentRead, Option<OwnedSemaphorePermit>)> {
-        self.snapshot(caller)
+        self.read_attachment_at_pin(caller, task, name, std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Like [Self::read_attachment], with a handoff before attachment lookup.
+    pub async fn read_attachment_at_pin(
+        &self,
+        caller: Caller,
+        task: &str,
+        name: &str,
+        after_pin: impl std::future::Future<Output = store::Result<()>>,
+    ) -> store::Result<(AttachmentRead, Option<OwnedSemaphorePermit>)> {
+        self.snapshot_then(caller, after_pin)
             .await?
             .attachment_read(task, name)
             .await
