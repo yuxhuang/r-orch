@@ -26,6 +26,7 @@ use crate::container::{
 };
 use crate::joined_controls::{self, Launch, Origin};
 use crate::maintenance::dispatch::SavedDispatch;
+use crate::peer_facade::inbound::controller_of;
 use crate::run_cap;
 use crate::run_events::RunEventSequence;
 mod disposal;
@@ -51,7 +52,9 @@ use orch_core::{
     },
     template::TemplateEngine,
 };
-use orch_domain::{Agent, ApprovalPolicy, OrchestratorConfig, RunStatus, Task, TaskStatus};
+use orch_domain::{
+    Agent, AgentConfig, ApprovalPolicy, OrchestratorConfig, RunStatus, Task, TaskStatus,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
@@ -2063,7 +2066,7 @@ async fn select(
     // A remote-controlled task is an inbound mirror. It runs locally only while
     // its own controller is the admitted inbound session; any other such task,
     // including one left behind by an earlier controller, stays refused.
-    if let Some(controller) = crate::peer_facade::inbound::controller_of(t)
+    if let Some(controller) = controller_of(t)
         && !deps
             .inbound
             .as_ref()
@@ -2300,6 +2303,42 @@ fn report_unreleased(began: Option<oneshot::Sender<Began>>, result: &Completion)
             _ => Began::Ended(super::assembly::Completion(result.clone())),
         };
         let _ = began.send(decision);
+    }
+}
+
+fn agent_launch_params(
+    task: &Task,
+    agent: &Agent,
+    display: &str,
+    prompt: String,
+    system_prompt: Option<String>,
+    config: AgentConfig,
+    cancel: CancellationToken,
+) -> ExecuteParams {
+    let mut env = agent
+        .config
+        .env
+        .clone()
+        .unwrap_or_default()
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+    env.insert("ORCH_AGENT_ID".into(), agent.id.clone());
+    env.insert("ORCH_AGENT_NAME".into(), agent.name.clone());
+    env.insert("ORCH_TASK_ID".into(), task.id.clone());
+    ExecuteParams {
+        prompt,
+        system_prompt,
+        workspace: display.into(),
+        env,
+        // Use the same mirror classification as admission. The launch layer
+        // applies the worker's passthrough and then the explicit overlay.
+        inherit_env: if controller_of(task).is_some() {
+            EnvInheritance::WithoutSecrets
+        } else {
+            EnvInheritance::Full
+        },
+        config,
+        cancel,
     }
 }
 
@@ -2580,28 +2619,19 @@ async fn execute(
                 let prompt =
                     super::assembly::prepare(&deps, &claimed, task, agent, &display, agents)
                         .await?;
-                let mut env = agent
-                    .config
-                    .env
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect::<BTreeMap<_, _>>();
-                env.insert("ORCH_AGENT_ID".into(), agent.id.clone());
-                env.insert("ORCH_AGENT_NAME".into(), agent.name.clone());
-                env.insert("ORCH_TASK_ID".into(), task.id.clone());
-                let params = ExecuteParams {
-                    prompt: prompt.prompt.clone(),
-                    system_prompt: prompt.system_prompt,
-                    workspace: display.clone().into(),
-                    env,
-                    inherit_env: EnvInheritance::Full,
-                    config: prompt.config,
-                    #[cfg(not(test))]
-                    cancel: token,
-                    #[cfg(test)]
-                    cancel: token.clone(),
-                };
+                #[cfg(test)]
+                let launch_cancel = token.clone();
+                #[cfg(not(test))]
+                let launch_cancel = token;
+                let params = agent_launch_params(
+                    task,
+                    agent,
+                    &display,
+                    prompt.prompt.clone(),
+                    prompt.system_prompt,
+                    prompt.config,
+                    launch_cancel,
+                );
                 let factory = &deps.factory;
                 #[cfg(test)]
                 let target = control.seams.ordinary_factory.lock().unwrap().take();
@@ -4374,5 +4404,7 @@ fn finish_record(
         },
     })
 }
+#[cfg(test)]
+mod environment_tests;
 #[cfg(test)]
 pub(super) mod tests;
