@@ -288,7 +288,12 @@ impl Channel {
             }
             // Its own task, so that a request that is lost is still answered.
             let (work, parts) = match frame {
-                Frame::Catalogue(frame) if matches!(frame.req, Request::LogsFollow(_)) => {
+                Frame::Catalogue(frame)
+                    if matches!(
+                        frame.req,
+                        Request::LogsFollow(_) | Request::DispatchRunTask(_)
+                    ) =>
+                {
                     let (parts_tx, parts_rx) = mpsc::channel(16);
                     (
                         tokio::spawn(requests.accept_with_parts(frame, parts_tx)),
