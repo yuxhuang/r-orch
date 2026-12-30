@@ -17,7 +17,7 @@ fn id(text: &str) -> orch_proto::bounded::Id {
 }
 
 /// An invented project, with or without its pointer.
-fn invented(pointed: bool) -> (tempfile::TempDir, ClientConfig) {
+pub(super) fn invented(pointed: bool) -> (tempfile::TempDir, ClientConfig) {
     let dir = tempfile::tempdir().expect("an invented project");
     std::fs::DirBuilder::new()
         .mode(0o700)
@@ -39,7 +39,7 @@ fn invented(pointed: bool) -> (tempfile::TempDir, ClientConfig) {
     (dir, config)
 }
 
-fn caller() -> Caller {
+pub(super) fn caller() -> Caller {
     Caller {
         kind: CallerKind::Cli,
         agent_id: None,
@@ -57,7 +57,7 @@ const STALL: &str = "";
 
 /// Answer one connection. The welcome speaks `protocol`, or the client's own
 /// protocol when `None`. A reply is the members after `"id":n,`.
-async fn serve(
+pub(super) async fn serve(
     stream: impl AsyncRead + AsyncWrite + Send + Unpin,
     protocol: Option<u32>,
     replies: Vec<String>,
@@ -107,7 +107,7 @@ async fn serve(
     lines
 }
 
-fn ok(body: &serde_json::Value) -> String {
+pub(super) fn ok(body: &serde_json::Value) -> String {
     format!("\"ok\":{body},\"commit_seq\":7")
 }
 
@@ -134,7 +134,7 @@ async fn received(connection: Connection, peer: Received) -> Vec<Vec<u8>> {
     peer.await.expect("the peer finishes")
 }
 
-fn hello_protocol(lines: &[Vec<u8>]) -> u32 {
+pub(super) fn hello_protocol(lines: &[Vec<u8>]) -> u32 {
     let hello: HelloFrame = serde_json::from_slice(&lines[0]).expect("decode the hello");
     hello.hello.protocol
 }
