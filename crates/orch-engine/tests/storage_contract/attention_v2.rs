@@ -1,8 +1,17 @@
 //! Shared attention contract scenarios; registered on both references.
 #![allow(clippy::unwrap_used, reason = "contract assertion helpers")]
 
+use std::path::Path;
+use std::sync::Arc;
+
 use crate::v2_operations::Fixture;
 use orch_core::store::{attention::*, *};
+use orch_core::test_support::assert_hermetic;
+use orch_infra::{
+    data_dir::{DataDir, Holder, LockKind},
+    sqlite::{SqliteStorage, StorageOptions},
+    storage::v2::FileStorage,
+};
 
 fn caller(project: &str) -> Caller {
     Caller {
@@ -740,6 +749,202 @@ pub async fn a_retry_deletion_survives_restore_and_expires_after_the_cutoff(f: F
     })
     .await
     .unwrap();
+}
+
+enum AckStore {
+    File(FileStorage),
+    Sqlite(SqliteStorage),
+}
+
+impl AckStore {
+    fn sqlite(root: &Path) -> Self {
+        let data = DataDir::acquire(
+            &root.join("data"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .expect("acquire the private test data directory");
+        Self::Sqlite(
+            SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                .expect("open the test database"),
+        )
+    }
+
+    fn port(&self) -> &dyn Storage {
+        match self {
+            Self::File(store) => store,
+            Self::Sqlite(store) => store,
+        }
+    }
+
+    async fn reopen(self, root: &Path) -> Self {
+        match self {
+            Self::File(store) => {
+                drop(store);
+                Self::File(FileStorage::new(root))
+            }
+            Self::Sqlite(store) => {
+                store.close().await.expect("close the SQLite workers");
+                drop(store);
+                Self::sqlite(root)
+            }
+        }
+    }
+}
+
+// These owners are supplied directly to the storage port. Session authorization
+// belongs to the daemon and is outside this contract test.
+fn ack_caller(identity: &str) -> Caller {
+    Caller {
+        project: "ack_readback".into(),
+        principal: Principal::Owner {
+            identity: identity.into(),
+        },
+    }
+}
+
+async fn assert_ack_readback(storage: &dyn Storage, expected: &[Attention; 2]) {
+    let snapshot = storage
+        .read(ack_caller("reader_c"))
+        .await
+        .expect("open a fresh snapshot as C");
+    for row in expected {
+        assert_eq!(
+            snapshot.read_attention(row.id).await.expect("point read"),
+            Some(row.clone())
+        );
+    }
+    for (filter, rows) in [
+        (AttentionFilter::All, expected.as_slice()),
+        (AttentionFilter::Open, &expected[..1]),
+        (AttentionFilter::Resolved, &expected[1..]),
+    ] {
+        let page = snapshot
+            .read_attention_page(filter, None, 2)
+            .await
+            .expect("read the attention page");
+        assert_eq!(page.items, rows, "filter {filter:?}");
+        assert!(
+            page.next.is_none(),
+            "unexpected continuation for {filter:?}"
+        );
+    }
+}
+
+async fn first_ack_survives_reopen(store: AckStore, root: &Path) {
+    let initial = store
+        .port()
+        .transaction(ack_caller("seeder_a"), Lane::Maintenance, |unit| {
+            Ok([
+                unit.open_attention(&dispatch(), 20)?,
+                unit.open_attention(&retry_deletion(1, 2), 25)?,
+            ])
+        })
+        .await
+        .expect("seed a project warning and retry deletion as A");
+
+    let mut expected = [
+        Attention {
+            id: 1,
+            facts: dispatch(),
+            opened_at: 20,
+            acknowledgement: None,
+            resolution: None,
+            revision: Revision::ONE,
+        },
+        Attention {
+            id: 2,
+            facts: retry_deletion(1, 2),
+            opened_at: 25,
+            acknowledgement: None,
+            resolution: None,
+            revision: Revision::ONE,
+        },
+    ];
+    assert_eq!(initial, expected);
+
+    let acked = store
+        .port()
+        .transaction(ack_caller("first_owner_b"), Lane::Entities, |unit| {
+            Ok([
+                unit.ack_attention(1, Revision::ONE, 30)?,
+                unit.ack_attention(2, Revision::ONE, 30)?,
+            ])
+        })
+        .await
+        .expect("acknowledge both rows as B");
+    let current_revision = Revision::ONE.next().expect("advance revision one");
+    assert_eq!(current_revision.get(), 2);
+    for row in &mut expected {
+        row.acknowledgement = Some(Acknowledgement {
+            identity: "first_owner_b".into(),
+            at: 30,
+        });
+        row.revision = current_revision;
+    }
+    expected[1].resolution = Some(Resolution {
+        reason: ResolutionReason::Acknowledged,
+        at: 30,
+    });
+    let store = store.reopen(root).await;
+    assert_ack_readback(store.port(), &expected).await;
+    assert_eq!(acked, expected);
+
+    for row in &expected {
+        let id = row.id;
+        let repeated = store
+            .port()
+            .transaction(ack_caller("repeat_owner_d"), Lane::Entities, move |unit| {
+                unit.ack_attention(id, current_revision, 40)
+            })
+            .await
+            .expect("a repeat at the current revision is idempotent");
+        assert_eq!(&repeated, row);
+
+        let stale = store
+            .port()
+            .transaction(ack_caller("repeat_owner_d"), Lane::Entities, move |unit| {
+                unit.ack_attention(id, Revision::ONE, 50)
+            })
+            .await
+            .expect_err("a repeat at the stale revision must be refused");
+        assert!(matches!(
+            stale,
+            StoreError::StaleAttentionRevision {
+                id: stale_id,
+                expected: Revision::ONE,
+                actual: Some(actual),
+            } if stale_id == id && actual == current_revision
+        ));
+    }
+
+    let store = store.reopen(root).await;
+    assert_ack_readback(store.port(), &expected).await;
+    if let AckStore::Sqlite(store) = store {
+        store
+            .close()
+            .await
+            .expect("close the reopened SQLite workers");
+    }
+}
+
+#[tokio::test]
+async fn file_first_ack_survives_reopen() {
+    let root = tempfile::tempdir().expect("create a fresh file fixture");
+    assert_hermetic(root.path());
+    first_ack_survives_reopen(AckStore::File(FileStorage::new(root.path())), root.path()).await;
+}
+
+#[tokio::test]
+async fn sqlite_first_ack_survives_reopen() {
+    let root = tempfile::tempdir().expect("create a fresh SQLite fixture");
+    assert_hermetic(root.path());
+    first_ack_survives_reopen(AckStore::sqlite(root.path()), root.path()).await;
 }
 
 macro_rules! attention_suite {

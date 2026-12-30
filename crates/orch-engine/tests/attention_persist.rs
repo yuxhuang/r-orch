@@ -2,22 +2,29 @@
 //! the file reference and SQLite. Rows are read back through the storage port.
 
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::store::attention::{
     Attention, AttentionFacts, AttentionFilter, DiskSubject, MAX_ATTENTION_PAGE, Resolution,
-    ResolutionReason,
+    ResolutionReason, Severity, check_id,
 };
+use orch_core::store::events::SequencedEvent;
+use orch_core::store::leases::{ClaimOutcome, NewLease};
 use orch_core::store::{
-    Caller, CommitEvidence, Lane, Principal, ReadSnapshot, Result, Revision, Storage, StorageExt,
-    StoreError, WriteWork,
+    Caller, CommitEvidence, Entity, EntityKind, Lane, Principal, ReadSnapshot, Result, Revision,
+    Storage, StorageExt, StoreError, WriteWork,
 };
-use orch_core::test_support::assert_hermetic;
+use orch_core::test_support::{FixedClock, assert_hermetic, make_agent, make_run, make_task};
+use orch_domain::{RunEvent, RunEventType, RunStatus};
+use orch_engine::attention::waiting::WaitingInput;
 use orch_engine::attention::{WaitingWork, persist};
 use orch_engine::attention_page;
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::maintenance::dispatch::SavedDispatch;
+use orch_engine::scheduler::metrics::MonotonicClock;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::test_support::{self, CommitControl, CommitFault};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
@@ -138,6 +145,8 @@ on_both_stores!(
     each_kind_opens_once_resolves_once_and_recurs,
     only_the_evaluated_disk_subject_changes,
     projects_and_the_daemon_scope_are_separate,
+    evaluator_readback_with_outside_text,
+    evaluator_readback_with_clean_text,
     an_acknowledgement_survives_later_evaluations,
     a_time_before_the_last_transition_is_refused_and_recovers_later,
     a_clock_step_back_does_not_block_a_recurrence,
@@ -444,6 +453,321 @@ async fn projects_and_the_daemon_scope_are_separate(store: Store) {
     assert_eq!(rows(s, "").await, vec![on_disk]);
     assert!(rows(s, "p1").await[0].resolution.is_some());
     assert_eq!(rows(s, "p2").await, vec![opened[1].clone()]);
+}
+
+const OUTSIDE_TEXT: [&str; 3] = [
+    "task-marker \u{1b} sample punctuation ; --yes",
+    "agent-marker \u{07} sample punctuation [name]",
+    "run-marker \n sample quoted instruction",
+];
+const MARKERS: [&str; 3] = ["task-marker", "agent-marker", "run-marker"];
+
+struct DispatchOff;
+
+#[async_trait]
+impl SavedDispatch for DispatchOff {
+    async fn load(&self) -> Result<Option<bool>> {
+        Ok(Some(false))
+    }
+
+    async fn save(&self, _enabled: bool) -> Result<()> {
+        panic!("sampling must only read the dispatch setting");
+    }
+}
+
+#[derive(Default)]
+struct SampleTime(AtomicU64);
+
+impl MonotonicClock for SampleTime {
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::SeqCst))
+    }
+}
+
+async fn evaluator_readback_with_outside_text(store: Store) {
+    evaluator_readback(store, OUTSIDE_TEXT).await;
+
+    let invalid = AttentionFacts::DiskFloor {
+        subject: DiskSubject::ProjectWorkspaces {
+            project: "invalid project id".into(),
+        },
+        free_bytes: 1,
+        floor_bytes: 2,
+    };
+    assert!(matches!(
+        invalid.detail(),
+        Err(StoreError::InvalidAttention(_))
+    ));
+    assert!(matches!(
+        invalid.remedy(),
+        Err(StoreError::InvalidAttention(_))
+    ));
+}
+
+async fn evaluator_readback_with_clean_text(store: Store) {
+    evaluator_readback(store, ["Check inventory", "reader", "inventory checked"]).await;
+}
+
+async fn seed_evaluator_inputs(storage: &dyn Storage, [title, name, output]: [&'static str; 3]) {
+    const TASK: &str = "tsk_waiting";
+    const AGENT: &str = "agt_reader";
+    const RUN: &str = "run_prior";
+    for id in [PROJECT, TASK, AGENT, RUN] {
+        check_id(id).expect("the fixture uses checked identifiers");
+    }
+    let task = orch_domain::Task {
+        id: TASK.into(),
+        title: title.into(),
+        assignee: Some(AGENT.into()),
+        ..make_task()
+    };
+    let agent = orch_domain::Agent {
+        id: AGENT.into(),
+        name: name.into(),
+        ..make_agent()
+    };
+    let run = orch_domain::Run {
+        id: RUN.into(),
+        task_id: TASK.into(),
+        agent_id: AGENT.into(),
+        status: RunStatus::Succeeded,
+        ..make_run()
+    };
+    storage
+        .transaction(caller(PROJECT), Lane::Claims, move |unit| {
+            unit.create(Entity::Task(Box::new(task)))?;
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            unit.create(Entity::Run(Box::new(run)))?;
+            // Seed fenced event history and release the synthetic lease in
+            // this transaction, leaving the task available to the sampler.
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: AGENT.into(),
+                    run: RUN.into(),
+                },
+                T,
+            )?
+            else {
+                panic!("the invented event lease should be granted");
+            };
+            unit.append_events(
+                RUN,
+                &lease.lineage,
+                lease.epoch,
+                &[SequencedEvent {
+                    seq: 1,
+                    event: RunEvent {
+                        timestamp: "2025-01-01T00:00:00.000Z".into(),
+                        event_type: RunEventType::AgentOutput,
+                        data: serde_json::json!({"text": output}),
+                    },
+                }],
+            )?;
+            unit.release_lease(TASK, &lease.lineage, lease.epoch)?;
+            Ok(())
+        })
+        .await
+        .expect("seed the three sources of text");
+
+    let snapshot = storage
+        .read(caller(PROJECT))
+        .await
+        .expect("read fixture sources");
+    let task = snapshot
+        .get(EntityKind::Task, TASK)
+        .await
+        .expect("read task")
+        .expect("the fixture task exists");
+    let agent = snapshot
+        .get(EntityKind::Agent, AGENT)
+        .await
+        .expect("read agent")
+        .expect("the fixture agent exists");
+    let Entity::Task(task) = task.entity else {
+        panic!("expected a task")
+    };
+    let Entity::Agent(agent) = agent.entity else {
+        panic!("expected an agent")
+    };
+    assert_eq!(task.title, title);
+    assert_eq!(agent.name, name);
+    let events = snapshot
+        .read_events(RUN, 0, 10)
+        .await
+        .expect("read stored output");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event.event_type, RunEventType::AgentOutput);
+    assert_eq!(events[0].event.data, serde_json::json!({"text": output}));
+    assert!(
+        snapshot
+            .read_lease(&task.id)
+            .await
+            .expect("read lease")
+            .is_none()
+    );
+}
+
+async fn evaluator_readback(store: Store, text: [&'static str; 3]) {
+    seed_evaluator_inputs(store.port(), text).await;
+
+    let evaluator = store.evaluator();
+    let wall = Arc::new(FixedClock::at(T));
+    let monotonic = Arc::new(SampleTime::default());
+    let mut waiting = WaitingInput::new(
+        store.shared(),
+        Arc::new(DispatchOff),
+        caller(PROJECT),
+        None,
+        wall.clone(),
+        monotonic.clone(),
+    );
+    assert_eq!(
+        evaluator
+            .dispatch_off(PROJECT, async || waiting.sample().await)
+            .await
+            .expect("sample the first sighting"),
+        None
+    );
+    monotonic.0.store(600_000, Ordering::SeqCst);
+    wall.set_ms(1_600_000);
+    evaluator
+        .dispatch_off(PROJECT, async || waiting.sample().await)
+        .await
+        .expect("evaluate ten minutes of waiting")
+        .expect("warning opened");
+    disk(&evaluator, DiskSubject::DataDirectory, space(1), T)
+        .await
+        .expect("evaluate the data directory")
+        .expect("data directory finding opened");
+    disk(
+        &evaluator,
+        DiskSubject::ProjectWorkspaces {
+            project: PROJECT.into(),
+        },
+        space(2),
+        T + 1,
+    )
+    .await
+    .expect("evaluate workspaces")
+    .expect("workspaces finding opened");
+
+    drop((waiting, evaluator));
+    let store = store.reopen().await;
+    let data = Attention {
+        id: 1,
+        facts: AttentionFacts::DiskFloor {
+            subject: DiskSubject::DataDirectory,
+            free_bytes: 1_073_741_824,
+            floor_bytes: 5_368_709_120,
+        },
+        opened_at: 1_000_000,
+        revision: Revision::ONE,
+        acknowledgement: None,
+        resolution: None,
+    };
+    let workspaces = Attention {
+        id: 2,
+        facts: AttentionFacts::DiskFloor {
+            subject: DiskSubject::ProjectWorkspaces {
+                project: "p1".into(),
+            },
+            free_bytes: 2_147_483_648,
+            floor_bytes: 5_368_709_120,
+        },
+        opened_at: 1_000_001,
+        ..data.clone()
+    };
+    let dispatch = Attention {
+        id: 1,
+        facts: AttentionFacts::DispatchOffWithWork {
+            waiting_tasks: 1,
+            oldest_waiting_at: 1_000_000,
+        },
+        opened_at: 1_600_000,
+        ..data.clone()
+    };
+
+    for (scope, expected) in [
+        ("", vec![data, workspaces]),
+        (PROJECT, vec![dispatch]),
+        ("p2", vec![]),
+    ] {
+        let snapshot = store
+            .port()
+            .read(caller(scope))
+            .await
+            .expect("fresh point snapshot");
+        for row in &expected {
+            assert_eq!(
+                snapshot.read_attention(row.id).await.expect("scoped get"),
+                Some(row.clone())
+            );
+        }
+        if !scope.is_empty() {
+            assert_eq!(
+                snapshot
+                    .read_attention(2)
+                    .await
+                    .expect("foreign ID is absent"),
+                None
+            );
+        }
+        if scope == "p2" {
+            assert_eq!(
+                snapshot
+                    .read_attention(1)
+                    .await
+                    .expect("foreign ID is absent"),
+                None
+            );
+        }
+        drop(snapshot);
+
+        let actual = rows(store.port(), scope).await;
+        assert_eq!(actual, expected, "fresh scoped page for {scope:?}");
+        for row in actual {
+            let facts = &row.facts;
+            let (title, detail, remedy, severity) = match (scope, row.id) {
+                ("", 1) => (
+                    "Free disk space is below the floor",
+                    "The filesystem for data directory has 1073741824 free bytes; the floor is 5368709120 bytes.",
+                    "Free disk space on the affected filesystem.",
+                    Severity::Blocking,
+                ),
+                ("", 2) => (
+                    "Free disk space is below the floor",
+                    "The filesystem for workspaces of project p1 has 2147483648 free bytes; the floor is 5368709120 bytes.",
+                    "Free disk space on the affected filesystem.",
+                    Severity::Blocking,
+                ),
+                (PROJECT, 1) => (
+                    "Dispatch is off with work waiting",
+                    "Dispatch is off with 1 tasks waiting; the oldest has waited since UTC millisecond 1000000.",
+                    "Enable dispatch or remove the waiting work.",
+                    Severity::Warning,
+                ),
+                _ => panic!("unexpected row in scope {scope:?}: {row:?}"),
+            };
+            let shown_detail = facts.detail().expect("render checked detail");
+            let shown_remedy = facts.remedy().expect("render checked remedy");
+            assert_eq!(
+                (
+                    facts.title(),
+                    shown_detail.as_str(),
+                    shown_remedy,
+                    facts.severity()
+                ),
+                (title, detail, remedy, severity)
+            );
+            let json = serde_json::to_string(facts).expect("serialize reopened facts");
+            for rendered in [json.as_str(), facts.title(), &shown_detail, shown_remedy] {
+                for marker in MARKERS {
+                    assert!(!rendered.contains(marker), "outside text in {rendered:?}");
+                }
+            }
+        }
+    }
 }
 
 async fn an_acknowledgement_survives_later_evaluations(mut store: Store) {

@@ -1950,6 +1950,63 @@ pub(super) mod recovery_fixture {
     };
     use std::path::Path;
 
+    struct RefuseUntilSealed {
+        inner: RetainedClaim,
+        sealed: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ClaimCustody for RefuseUntilSealed {
+        fn number(&mut self) -> Option<u64> {
+            self.inner.number()
+        }
+
+        fn submit(&mut self, fragment: Handover) -> Result<(), Box<Refused>> {
+            if !self.sealed {
+                return Err(Box::new(Refused {
+                    error: StoreError::Backend(orch_core::Error::other(
+                        "fixture refuses handover before settlement",
+                    )),
+                    fragment,
+                }));
+            }
+            self.inner.submit(fragment)
+        }
+
+        fn seal(&mut self) -> orch_core::store::Result<()> {
+            self.inner.seal()?;
+            self.sealed = true;
+            Ok(())
+        }
+
+        async fn settled(&mut self) -> orch_core::store::Result<()> {
+            self.inner.settled().await
+        }
+    }
+
+    /// Keep early handovers in the collector while leaving the original
+    /// SQLite custody owner in charge of numbering and final settlement.
+    pub(in crate::orchestrator::lifecycle_v2) fn retain_until_sealed(
+        storage: SqliteStorage,
+    ) -> coordinator::Retainer {
+        let budget = CustodyBudget::default();
+        Arc::new(move |caller, lease, high| {
+            let owner = storage.custody_owner().expect("open fixture custody");
+            let custody = RefuseUntilSealed {
+                inner: RetainedClaim {
+                    claim: owner.claim(caller, lease, high)?,
+                    project: caller.project.clone(),
+                    lease: lease.clone(),
+                },
+                sealed: false,
+            };
+            Ok(Collector::retaining(
+                CustodyInventory::new(caller, lease, &budget, high, Box::new(custody)),
+                high,
+            ))
+        })
+    }
+
     pub(in crate::orchestrator::lifecycle_v2) fn data(path: &Path) -> Arc<DataDir> {
         Arc::new(
             DataDir::acquire(

@@ -15,6 +15,7 @@ use orch_core::store::events::{EventGap, SequencedEvent};
 use orch_core::store::leases::Lease;
 use orch_domain::RunEvent;
 use serde_json::Value;
+use tokio::time::Instant;
 
 /// Rows in one batch.
 pub(super) const BATCH_ROWS: usize = 256;
@@ -185,6 +186,7 @@ pub(super) struct Unsettled;
 struct Row {
     event: SequencedEvent,
     reserved: Reservation,
+    arrived: Instant,
 }
 
 pub(super) struct ClaimBuffer {
@@ -230,6 +232,25 @@ impl ClaimBuffer {
 
     pub(super) fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    /// A leading loss can go immediately. Otherwise the deadline follows the
+    /// oldest retained row, including when eviction or a handover removes it.
+    pub(super) fn handover_at(
+        &self,
+        now: Instant,
+        max_age: std::time::Duration,
+    ) -> Option<Instant> {
+        let oldest = self.rows.front();
+        if self.rows.len() == BATCH_ROWS
+            || self
+                .ranges
+                .first()
+                .is_some_and(|&(first, _)| oldest.is_none_or(|row| first < row.event.seq))
+        {
+            return Some(now);
+        }
+        oldest.map(|row| row.arrived + max_age)
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
@@ -279,6 +300,7 @@ impl ClaimBuffer {
     /// Reserve, evicting this claim's oldest rows as needed, then keep. The
     /// error is the number of a line that cannot be kept.
     fn retain(&mut self, event: SequencedEvent) -> Result<(), u64> {
+        let arrived = Instant::now();
         let seq = event.seq;
         let bytes = charge(&event.event).ok_or(seq)?;
         // What other claims hold is not this claim's to evict. If its own rows
@@ -292,7 +314,11 @@ impl ClaimBuffer {
         loop {
             if let Some(reserved) = self.budget.reserve(bytes) {
                 self.bytes += bytes;
-                self.rows.push_back(Row { event, reserved });
+                self.rows.push_back(Row {
+                    event,
+                    reserved,
+                    arrived,
+                });
                 return Ok(());
             }
             if !self.evict() {

@@ -3019,593 +3019,615 @@ async fn execute(
     tokio::pin!(deadline, stalled);
     let mut deadline_status = None;
     let mut unconfirmed_exit = false;
-    loop {
-        if mail_failure.is_some() {
-            break;
+    let handovers = collector.share();
+    let collecting = async {
+        loop {
+            if mail_failure.is_some() {
+                break;
+            }
+            let item = tokio::select! {
+                biased;
+                _ = token.cancelled() => break,
+                _ = &mut deadline => {
+                    deadline_status = Some(RunStatus::TimedOut);
+                    error = Some("Agent execution timed out".into());
+                    error_kind = Some(orch_domain::AdapterErrorKind::Timeout);
+                    break;
+                }
+                _ = &mut stalled => {
+                    error = Some("Agent stalled (no events)".into());
+                    break;
+                }
+                _ = tokio::time::sleep_until(grace.deadline), if renewing => {
+                    renewal_failure = Some(supervision_expired().into());
+                    break;
+                }
+                _ = renewal.tick(), if renewing => {
+                    let authority = authority.as_ref().expect("bound runtime");
+                    let Some(evidence) = evidence.clone() else {
+                        renewal_failure = Some(StoreError::StaleEpoch.into()); break;
+                    };
+                    #[cfg(test)]
+                    Control::start_barrier(&control.seams.before_live_renewal).await;
+                    let exit = supervised.original_exit();
+                    let renewed = renew_supervised(&deps, authority, exit, &run, &lease, &evidence);
+                    #[cfg(test)]
+                    let renewed = control.seams.renewal.scope(renewed);
+                    let submitted = tokio::time::Instant::now();
+                    let mut renewal_result = grace.bounded(observe_not_started(renewed)).await;
+                    // The writer's live-process check can race the original reap.
+                    // Keep the stale refusal unless that exact reaper proves exit.
+                    if exit.is_none()
+                        && matches!(renewal_result, Ok((Err(RenewError::Store(StoreError::StaleEpoch)), _)))
+                    {
+                        control.hold_reap_admission();
+                        #[cfg(test)]
+                        control.observe_supervision(SupervisionEvent::AwaitingOriginalExit(grace.deadline));
+                        // An advisory terminal row avoids waiting for a live child's
+                        // natural exit after R37. It only chooses immediate reap.
+                        // Admission still needs fenced proof after that reap. A
+                        // cancel asked here waits for neither the read nor the exit.
+                        // `grace` bounds the exit wait below; the future owns its
+                        // proof and starts no clock until polled.
+                        let exit_wait = supervised.wait_for_original_completion(
+                            grace.deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        );
+                        let completion = tokio::select! {
+                            biased;
+                            _ = token.cancelled() => Ok(None),
+                            result = async {
+                                let cancel_seen = grace.bounded(async {
+                                    #[cfg(test)]
+                                    Control::start_barrier(&control.seams.before_cancel_advisory).await;
+                                    let view = deps.storage.read(deps.caller.clone()).await?;
+                                    view.get(EntityKind::Run, &lease.run).await
+                                }).await.is_ok_and(|row| row.is_ok_and(|row| is_cancelled_run(row, &lease)));
+                                if cancel_seen {
+                                    return Ok(None);
+                                }
+                                grace.bounded(exit_wait).await
+                            } => result,
+                        };
+                        if let Ok(Some(outcome)) = completion
+                            && (outcome.code.is_some() || outcome.signal.is_some())
+                        {
+                            // Its own write, so its own refusal receipt (#1020).
+                            renewal_result = grace
+                                .bounded(observe_not_started(confirm_original_completion(
+                                    &deps, authority, &run, &lease, &evidence,
+                                )))
+                                .await
+                                .map(|(confirmed, not_started)| (confirmed.map(|()| false), not_started));
+                        }
+                    }
+                    match renewal_result {
+                        Ok((Ok(true), _)) => {
+                            grace.confirm_renewal(submitted);
+                            renewal.reset_after(RENEWAL_TICK);
+                        }
+                        Ok((Ok(false), _)) => {
+                            control.release_reap_admission();
+                            #[cfg(test)]
+                            control.observe_supervision(SupervisionEvent::OriginalExitConfirmed);
+                            renewing = false;
+                        }
+                        Ok((Err(RenewError::Store(StoreError::Backend(_))), true)) => {
+                            renewal.reset_at(grace.defer());
+                            #[cfg(test)]
+                            if exit.is_none() {
+                                control.observe_supervision(SupervisionEvent::LiveRefused(lease.clone(), grace.deadline));
+                            }
+                        }
+                        Ok((Err(error), _)) => {
+                            control.hold_reap_admission();
+                            #[cfg(test)]
+                            control.observe_supervision(SupervisionEvent::LiveTerminal(tokio::time::Instant::now()));
+                            renewal_failure = Some(error);
+                            break;
+                        }
+                        Err(expired) => {
+                            renewal_failure = Some(expired.into());
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                item = supervised.handle.events.next() => item,
+            };
+            let Some(item) = item else {
+                ordinary_eof = true;
+                break;
+            };
+            match item {
+                Err(cause) if cause.is_unconfirmed_exit() => {
+                    unconfirmed_exit = true;
+                    #[cfg(test)]
+                    {
+                        let observer = control
+                            .seams
+                            .ordinary_unconfirmed_exit
+                            .lock()
+                            .unwrap()
+                            .take();
+                        let barrier = control.seams.after_advisory.lock().unwrap().take();
+                        if let Some(observer) = observer {
+                            let proof = supervised.original_completion().expect("original child");
+                            observer(&lease, proof.identity(), supervised.original_exit());
+                        }
+                        if let Some(barrier) = barrier {
+                            match barrier.await {
+                                Ok(AdvisoryStop::Deadline) => {
+                                    deadline.as_mut().reset(tokio::time::Instant::now());
+                                }
+                                Ok(AdvisoryStop::Stall) => {
+                                    stalled.as_mut().reset(tokio::time::Instant::now());
+                                }
+                                Ok(AdvisoryStop::Cancel) | Err(_) => {}
+                            }
+                        }
+                    }
+                    break;
+                }
+                Err(cause) => {
+                    error_kind = error_kind.or(Some(cause.kind));
+                    error = Some(cause.to_string());
+                    break;
+                }
+                Ok(event) => {
+                    // Activity is an emitted adapter event, never bytes read from
+                    // an unparsed pipe. It cannot extend the total run deadline.
+                    stalled
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + stall_duration);
+                    launched.observe(&event, &mut usage);
+                    if event.error_kind.is_some() {
+                        error_kind = event.error_kind;
+                    }
+                    if event.kind == AgentEventKind::Done && event.tokens.is_some() {
+                        tokens = event.tokens;
+                    }
+                    if event.kind == AgentEventKind::Error {
+                        error = event
+                            .data
+                            .get("message")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    if event.kind == AgentEventKind::Done {
+                        reported_completion |= is_reported_completion(&agent.adapter, &event);
+                        result = event
+                            .data
+                            .get("result")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned);
+                    }
+                    let event = orch_domain::RunEvent {
+                        timestamp: event.timestamp,
+                        event_type: event.kind.to_run_event_type(),
+                        data: event.data,
+                    };
+                    // A line behind R37's cut has no number to show it under.
+                    if let Some(seq) = collector.keep(event.clone())? {
+                        control
+                            .live
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(seq, &event);
+                    }
+                    // An always-ready adapter stream must still yield to receipts.
+                    tokio::task::consume_budget().await;
+                }
+            }
         }
-        let item = tokio::select! {
+        // However the loop ended: what the adapter read after the last consumed
+        // event is part of this run's usage (ADR 0033).
+        launched.drain(&mut usage);
+        // Even an empty or dropped advisory must go through the original reaper.
+        // Keep its bounded wait running through deadline or cancellation.
+        #[cfg(test)]
+        if let Ok(proof) = supervised.original_completion() {
+            control.observe_supervision(SupervisionEvent::Reaping(
+                proof.identity().clone(),
+                tokio::time::Instant::now(),
+            ));
+            control.seams.renewal.reap_started(
+                proof.identity(),
+                proof.state(),
+                renewal_failure.as_ref(),
+                token.is_cancelled(),
+                deadline_status.is_some(),
+                error.is_some(),
+                unconfirmed_exit,
+            );
+        }
+        let reap = supervised.reap_outcome();
+        tokio::pin!(reap);
+        let reaped = tokio::select! {
             biased;
-            _ = token.cancelled() => break,
-            _ = &mut deadline => {
+            _ = token.cancelled(), if unconfirmed_exit => {
+                #[cfg(test)]
+                control.observe_advisory_stop(AdvisoryStop::Cancel);
+                reap.await
+            },
+            _ = &mut deadline, if unconfirmed_exit => {
+                #[cfg(test)]
+                control.observe_advisory_stop(AdvisoryStop::Deadline);
                 deadline_status = Some(RunStatus::TimedOut);
                 error = Some("Agent execution timed out".into());
                 error_kind = Some(orch_domain::AdapterErrorKind::Timeout);
-                break;
+                reap.await
             }
-            _ = &mut stalled => {
+            _ = &mut stalled, if unconfirmed_exit => {
+                #[cfg(test)]
+                control.observe_advisory_stop(AdvisoryStop::Stall);
                 error = Some("Agent stalled (no events)".into());
-                break;
+                reap.await
             }
-            _ = tokio::time::sleep_until(grace.deadline), if renewing => {
-                renewal_failure = Some(supervision_expired().into());
-                break;
-            }
-            _ = renewal.tick(), if renewing => {
-                let authority = authority.as_ref().expect("bound runtime");
-                let Some(evidence) = evidence.clone() else {
-                    renewal_failure = Some(StoreError::StaleEpoch.into()); break;
-                };
-                #[cfg(test)]
-                Control::start_barrier(&control.seams.before_live_renewal).await;
-                let exit = supervised.original_exit();
-                let renewed = renew_supervised(&deps, authority, exit, &run, &lease, &evidence);
-                #[cfg(test)]
-                let renewed = control.seams.renewal.scope(renewed);
-                let submitted = tokio::time::Instant::now();
-                let mut renewal_result = grace.bounded(observe_not_started(renewed)).await;
-                // The writer's live-process check can race the original reap.
-                // Keep the stale refusal unless that exact reaper proves exit.
-                if exit.is_none()
-                    && matches!(renewal_result, Ok((Err(RenewError::Store(StoreError::StaleEpoch)), _)))
-                {
-                    control.hold_reap_admission();
-                    #[cfg(test)]
-                    control.observe_supervision(SupervisionEvent::AwaitingOriginalExit(grace.deadline));
-                    // An advisory terminal row avoids waiting for a live child's
-                    // natural exit after R37. It only chooses immediate reap.
-                    // Admission still needs fenced proof after that reap. A
-                    // cancel asked here waits for neither the read nor the exit.
-                    // `grace` bounds the exit wait below; the future owns its
-                    // proof and starts no clock until polled.
-                    let exit_wait = supervised.wait_for_original_completion(
-                        grace.deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    );
-                    let completion = tokio::select! {
-                        biased;
-                        _ = token.cancelled() => Ok(None),
-                        result = async {
-                            let cancel_seen = grace.bounded(async {
-                                #[cfg(test)]
-                                Control::start_barrier(&control.seams.before_cancel_advisory).await;
-                                let view = deps.storage.read(deps.caller.clone()).await?;
-                                view.get(EntityKind::Run, &lease.run).await
-                            }).await.is_ok_and(|row| row.is_ok_and(|row| is_cancelled_run(row, &lease)));
-                            if cancel_seen {
-                                return Ok(None);
-                            }
-                            grace.bounded(exit_wait).await
-                        } => result,
-                    };
-                    if let Ok(Some(outcome)) = completion
-                        && (outcome.code.is_some() || outcome.signal.is_some())
-                    {
-                        // Its own write, so its own refusal receipt (#1020).
-                        renewal_result = grace
-                            .bounded(observe_not_started(confirm_original_completion(
-                                &deps, authority, &run, &lease, &evidence,
-                            )))
-                            .await
-                            .map(|(confirmed, not_started)| (confirmed.map(|()| false), not_started));
-                    }
-                }
-                match renewal_result {
-                    Ok((Ok(true), _)) => {
-                        grace.confirm_renewal(submitted);
-                        renewal.reset_after(RENEWAL_TICK);
-                    }
-                    Ok((Ok(false), _)) => {
-                        control.release_reap_admission();
-                        #[cfg(test)]
-                        control.observe_supervision(SupervisionEvent::OriginalExitConfirmed);
-                        renewing = false;
-                    }
-                    Ok((Err(RenewError::Store(StoreError::Backend(_))), true)) => {
-                        renewal.reset_at(grace.defer());
-                        #[cfg(test)]
-                        if exit.is_none() {
-                            control.observe_supervision(SupervisionEvent::LiveRefused(lease.clone(), grace.deadline));
-                        }
-                    }
-                    Ok((Err(error), _)) => {
-                        control.hold_reap_admission();
-                        #[cfg(test)]
-                        control.observe_supervision(SupervisionEvent::LiveTerminal(tokio::time::Instant::now()));
-                        renewal_failure = Some(error);
-                        break;
-                    }
-                    Err(expired) => {
-                        renewal_failure = Some(expired.into());
-                        break;
-                    }
-                }
-                continue;
-            }
-            item = supervised.handle.events.next() => item,
+            reaped = &mut reap => reaped,
         };
-        let Some(item) = item else {
-            ordinary_eof = true;
-            break;
-        };
-        match item {
-            Err(cause) if cause.is_unconfirmed_exit() => {
-                unconfirmed_exit = true;
-                #[cfg(test)]
-                {
-                    let observer = control
-                        .seams
-                        .ordinary_unconfirmed_exit
-                        .lock()
-                        .unwrap()
-                        .take();
-                    let barrier = control.seams.after_advisory.lock().unwrap().take();
-                    if let Some(observer) = observer {
-                        let proof = supervised.original_completion().expect("original child");
-                        observer(&lease, proof.identity(), supervised.original_exit());
-                    }
-                    if let Some(barrier) = barrier {
-                        match barrier.await {
-                            Ok(AdvisoryStop::Deadline) => {
-                                deadline.as_mut().reset(tokio::time::Instant::now());
-                            }
-                            Ok(AdvisoryStop::Stall) => {
-                                stalled.as_mut().reset(tokio::time::Instant::now());
-                            }
-                            Ok(AdvisoryStop::Cancel) | Err(_) => {}
-                        }
-                    }
-                }
-                break;
+        let reaped = reaped.map(|outcome| {
+            if ordinary_eof && reported_completion {
+                error = None;
             }
-            Err(cause) => {
-                error_kind = error_kind.or(Some(cause.kind));
-                error = Some(cause.to_string());
-                break;
-            }
-            Ok(event) => {
-                // Activity is an emitted adapter event, never bytes read from
-                // an unparsed pipe. It cannot extend the total run deadline.
-                stalled
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + stall_duration);
-                launched.observe(&event, &mut usage);
-                if event.error_kind.is_some() {
-                    error_kind = event.error_kind;
-                }
-                if event.kind == AgentEventKind::Done && event.tokens.is_some() {
-                    tokens = event.tokens;
-                }
-                if event.kind == AgentEventKind::Error {
-                    error = event
-                        .data
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
-                }
-                if event.kind == AgentEventKind::Done {
-                    reported_completion |= is_reported_completion(&agent.adapter, &event);
-                    result = event
-                        .data
-                        .get("result")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
-                }
-                let event = orch_domain::RunEvent {
-                    timestamp: event.timestamp,
-                    event_type: event.kind.to_run_event_type(),
-                    data: event.data,
-                };
-                // A line behind R37's cut has no number to show it under.
-                if let Some(seq) = collector.keep(event.clone())? {
-                    control
-                        .live
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(seq, &event);
-                }
-            }
-        }
-    }
-    // However the loop ended: what the adapter read after the last consumed
-    // event is part of this run's usage (ADR 0033).
-    launched.drain(&mut usage);
-    // Even an empty or dropped advisory must go through the original reaper.
-    // Keep its bounded wait running through deadline or cancellation.
-    #[cfg(test)]
-    if let Ok(proof) = supervised.original_completion() {
-        control.observe_supervision(SupervisionEvent::Reaping(
-            proof.identity().clone(),
-            tokio::time::Instant::now(),
-        ));
-        control.seams.renewal.reap_started(
-            proof.identity(),
-            proof.state(),
-            renewal_failure.as_ref(),
-            token.is_cancelled(),
-            deadline_status.is_some(),
-            error.is_some(),
-            unconfirmed_exit,
-        );
-    }
-    let reap = supervised.reap_outcome();
-    tokio::pin!(reap);
-    let reaped = tokio::select! {
-        biased;
-        _ = token.cancelled(), if unconfirmed_exit => {
-            #[cfg(test)]
-            control.observe_advisory_stop(AdvisoryStop::Cancel);
-            reap.await
-        },
-        _ = &mut deadline, if unconfirmed_exit => {
-            #[cfg(test)]
-            control.observe_advisory_stop(AdvisoryStop::Deadline);
-            deadline_status = Some(RunStatus::TimedOut);
-            error = Some("Agent execution timed out".into());
-            error_kind = Some(orch_domain::AdapterErrorKind::Timeout);
-            reap.await
-        }
-        _ = &mut stalled, if unconfirmed_exit => {
-            #[cfg(test)]
-            control.observe_advisory_stop(AdvisoryStop::Stall);
-            error = Some("Agent stalled (no events)".into());
-            reap.await
-        }
-        reaped = &mut reap => reaped,
-    };
-    let reaped = reaped.map(|outcome| {
-        if ordinary_eof && reported_completion {
-            error = None;
-        }
 
-        if unconfirmed_exit
-            && !token.is_cancelled()
-            && error.is_none()
-            && let Some(cause) = classify_shell_exit(outcome)
-        {
-            error_kind = error_kind.or(Some(cause.kind));
-            error = Some(cause.message);
-        }
-    });
-    control
-        .child_unreaped
-        .store(reaped.is_err(), Ordering::Relaxed);
-    // Without proof, the hold on this child's task and agent outlives its
-    // published supervision: record it first, so no claim falls between them.
-    let unresolved_recorded = if let Err(cleanup) = &reaped
-        && let Some(unresolved) = ReapUnresolved::of(cleanup)
-    {
-        continuations
-            .unproven
-            .lock()
-            .await
-            .push((lease.clone(), unresolved.clone()));
-        true
-    } else {
-        false
-    };
-    let stale_mail = matches!(
-        mail_failure,
-        Some(RenewError::Store(StoreError::StaleEpoch))
-    );
-    let stale_renewal = matches!(
-        renewal_failure,
-        Some(RenewError::Store(StoreError::StaleEpoch))
-    );
-    let mut withdrawn = false;
-    if let Some(failure) = mail_failure
-        && (!stale_mail || reaped.is_err())
-    {
-        let cleanup = reaped.err();
-        return Err(match failure {
-            RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
-            RenewError::Store(primary) => Error::Mail {
-                primary: Box::new(primary),
-                cleanup,
-            },
-        });
-    }
-    // An unresolved reap keeps the primary failure, even when R37 has
-    // released the lease. The cancelled row cannot establish child custody.
-    let classify_cancel = reaped.is_ok() && (stale_renewal || stale_mail);
-    let stopped_now = completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
-    let stop = after_reap(
-        reaped,
-        if classify_cancel {
-            None
-        } else {
-            renewal_failure
-        },
-        &error,
-        stopped_now && !classify_cancel,
-    );
-    // A custody-only result already protects the exact task and agent. Other
-    // unresolved results hold all claims when the publication is withdrawn.
-    supervision.transferred_to_unproven =
-        unresolved_recorded && matches!(stop, Some(Error::Reap { .. }));
-    drop(supervision);
-    if let Some(stop) = stop {
-        return Err(stop);
-    }
-    let ended_now = deps.clock.now_ms();
-    let ended_runtime = clock.elapsed().as_millis() as u64;
-    let completion_gate = if classify_cancel {
-        let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
-        let guard = tokio::time::timeout(GATE_WAIT, serial.clone().lock_owned())
-            .await
-            .map_err(|_| supervision_expired())?;
-        match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
-            Ok(true) => withdrawn = true,
-            Err(RenewError::Stopped) => return Err(Error::elapsed_stopped(error, None)),
-            Ok(false) | Err(RenewError::Store(_)) if stale_mail => {
-                return Err(Error::Mail {
-                    primary: Box::new(StoreError::StaleEpoch),
-                    cleanup: None,
-                });
-            }
-            Ok(false) | Err(RenewError::Store(_)) => return Err(StoreError::StaleEpoch.into()),
-        }
-        guard
-    } else if renewing {
-        // Keep the gate through the first completion effect. A proven refusal
-        // releases it during the wait so other workers can settle. The child
-        // is reaped, so waiting for the lock spends no grace (#935).
-        let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
-        let mut gate_wait = GATE_WAIT;
-        #[cfg(test)]
-        control.cut_grace(&mut grace);
-        loop {
-            grace
-                .bounded(tokio::time::sleep_until(grace.retry_at))
-                .await?;
-            #[cfg(test)]
-            if let Some(send) = control.seams.completion_waiting.lock().unwrap().take() {
-                let _ = send.send(());
-            }
-            let guard = grace.wait_for_gate(&serial, &mut gate_wait).await?;
-            let (confirmed, not_started) = grace
-                .bounded(async {
-                    #[cfg(test)]
-                    control
-                        .observe_supervision(SupervisionEvent::CompletionSubmitted(lease.clone()));
-                    observe_not_started(confirm_completion(
-                        &deps,
-                        authority.as_deref(),
-                        true,
-                        &run,
-                        &lease,
-                        evidence.as_ref(),
-                        &error,
-                    ))
-                    .await
-                })
-                .await?;
-            if matches!(confirmed, Err(Error::Store(StoreError::Backend(_)))) && not_started {
-                grace.defer();
-                #[cfg(test)]
-                control.observe_supervision(SupervisionEvent::CompletionRefused(lease.clone()));
-                continue;
-            }
-            if matches!(confirmed, Err(Error::Store(StoreError::StaleEpoch))) {
-                match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
-                    Ok(true) => {
-                        withdrawn = true;
-                        break guard;
-                    }
-                    Err(RenewError::Stopped) => return Err(Error::elapsed_stopped(error, None)),
-                    Ok(false) | Err(RenewError::Store(_)) => {}
-                }
-            }
-            confirmed?;
-            break guard;
-        }
-    } else {
-        let guard = serial.clone().lock_owned().await;
-        // Nothing here confirmed the lease under this gate, which a cancel
-        // also takes: none can commit from now on.
-        withdrawn = match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
-            Ok(cancelled) => cancelled,
-            // Renewal already confirmed completion before a later stop.
-            Err(RenewError::Stopped) => false,
-            Err(RenewError::Store(error)) => return Err(error.into()),
-        };
-        guard
-    };
-    let mut task = task;
-    task.attempts = running.attempt;
-    let status = if token.is_cancelled() || withdrawn {
-        RunStatus::Cancelled
-    } else if let Some(status) = deadline_status {
-        status
-    } else if error.is_some() {
-        RunStatus::Failed
-    } else {
-        RunStatus::Succeeded
-    };
-    let workspace = capability.lock().unwrap_or_else(|e| e.into_inner()).take();
-    #[cfg(test)]
-    let workspace = if deps.drop_completion_workspace {
-        None
-    } else {
-        workspace
-    };
-    // Capture the complete configured sequence before command execution, even
-    // when a later observation fails or only a fail-fast prefix is produced.
-    let captured = if status == RunStatus::Succeeded {
-        async {
-            #[cfg(test)]
+            if unconfirmed_exit
+                && !token.is_cancelled()
+                && error.is_none()
+                && let Some(cause) = classify_shell_exit(outcome)
             {
-                let fault = control.seams.criterion_capture_error.lock().unwrap().take();
-                if let Some(error) = fault {
-                    return Err(Error::Store(error));
-                }
-            }
-            super::completion::authorized(&deps, &run, &lease, "capture", &token)
-                .await
-                .map(|row| {
-                    let Entity::Task(task) = row.entity else {
-                        unreachable!()
-                    };
-                    task.review_criteria.unwrap_or_default()
-                })
-        }
-        .await
-    } else {
-        Ok(vec![])
-    };
-    let (configuration, capture_error) = match captured {
-        Ok(configuration) => (configuration, None),
-        // Retain only an unexecuted decision against the original typed claim
-        // configuration when current execution authority cannot be confirmed.
-        Err(error) => (
-            task.review_criteria.clone().unwrap_or_default(),
-            Some(error),
-        ),
-    };
-    let criteria = if let Some(error) = capture_error {
-        Err(error)
-    } else if status == RunStatus::Succeeded {
-        #[cfg(test)]
-        control.seam(|seams| &seams.criteria_before_run);
-        super::criteria::run(
-            &deps,
-            &run,
-            &lease,
-            workspace.as_ref(),
-            &control,
-            &mut collector,
-            &configuration,
-        )
-        .await
-    } else {
-        Ok(super::criteria::Report::none())
-    };
-    let (criteria, criteria_error) = match criteria {
-        Ok(report) => (report, None),
-        Err(error @ Error::Reap { .. }) => {
-            if classify_worker_failure(&error, false) == WorkerFailure::Fatal {
-                // Publish before returning the completion gate to a claimant.
-                control.hold_reap_admission();
-            }
-            return Err(error);
-        }
-        Err(primary) => (
-            super::criteria::Report::unexecuted(
-                configuration.clone(),
-                "Completion criteria not executed: authoritative observation failed.",
-            ),
-            Some(primary),
-        ),
-    };
-    let approve = selected.preapproval
-        && agent
-            .config
-            .approval_policy
-            .unwrap_or(deps.config.defaults.agent.approval_policy)
-            == ApprovalPolicy::Auto;
-    let may_complete = !criteria.configured || criteria.executed;
-    let effects = if let Some(primary) = criteria_error {
-        Err(primary)
-    } else if token.is_cancelled() {
-        Ok(super::completion::Effects {
-            branch: None,
-            approved: false,
-            remove: false,
-        })
-    } else if status == RunStatus::Succeeded && may_complete {
-        match workspace.as_ref() {
-            Some(capability) => {
-                super::completion::workspace(
-                    &deps, &run, &lease, capability, approve, &criteria, &control,
-                )
-                .await
-            }
-            None => Err(StoreError::StaleEpoch.into()),
-        }
-    } else {
-        Ok(super::completion::Effects {
-            branch: None,
-            approved: false,
-            remove: false,
-        })
-    };
-    let complete_approved = effects.as_ref().is_ok_and(|e| e.approved);
-    let remove_workspace = effects.as_ref().is_ok_and(|e| e.remove);
-    let completion_cancelled = !control.admit_completion();
-    let record = finish_record(
-        &deps,
-        &task,
-        &agent,
-        &lease,
-        Terminal {
-            status,
-            error,
-            result,
-            usage,
-            runtime_ms: ended_runtime,
-            now_ms: ended_now,
-            error_kind,
-            tokens,
-        },
-        if completion_cancelled && status != RunStatus::Cancelled {
-            Some(TaskStatus::Cancelled)
-        } else if status != RunStatus::Succeeded {
-            None
-        } else if token.is_cancelled() {
-            Some(TaskStatus::Cancelled)
-        } else if criteria.configured && !criteria.executed {
-            Some(TaskStatus::Review)
-        } else if criteria.passed && complete_approved {
-            Some(TaskStatus::Done)
-        } else if complete_approved {
-            None
-        } else {
-            Some(TaskStatus::Review)
-        },
-    )?;
-    let mut record = record;
-    record.policy.remove_workspace = remove_workspace;
-    if status == RunStatus::Succeeded {
-        use crate::container::finish_spool::port::{
-            CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext,
-        };
-        let observation = CriteriaObservation {
-            state: if completion_cancelled || token.is_cancelled() {
-                CriteriaState::Cancelled
-            } else if !criteria.results.is_empty() || (!criteria.configured && effects.is_ok()) {
-                CriteriaState::Observed
-            } else {
-                CriteriaState::Unexecuted
-            },
-            results: criteria
-                .results
-                .iter()
-                .map(|r| CriterionOutcome {
-                    criterion: r.criterion,
-                    passed: r.passed,
-                })
-                .collect(),
-        };
-        record.policy.decision = Some(if record.policy.completion_override.is_none() {
-            DecisionContext::Auto {
-                configuration,
-                observation,
-            }
-        } else {
-            DecisionContext::Criteria {
-                configuration,
-                observation,
+                error_kind = error_kind.or(Some(cause.kind));
+                error = Some(cause.message);
             }
         });
-    }
+        control
+            .child_unreaped
+            .store(reaped.is_err(), Ordering::Relaxed);
+        // Without proof, the hold on this child's task and agent outlives its
+        // published supervision: record it first, so no claim falls between them.
+        let unresolved_recorded = if let Err(cleanup) = &reaped
+            && let Some(unresolved) = ReapUnresolved::of(cleanup)
+        {
+            continuations
+                .unproven
+                .lock()
+                .await
+                .push((lease.clone(), unresolved.clone()));
+            true
+        } else {
+            false
+        };
+        let stale_mail = matches!(
+            mail_failure,
+            Some(RenewError::Store(StoreError::StaleEpoch))
+        );
+        let stale_renewal = matches!(
+            renewal_failure,
+            Some(RenewError::Store(StoreError::StaleEpoch))
+        );
+        let mut withdrawn = false;
+        if let Some(failure) = mail_failure
+            && (!stale_mail || reaped.is_err())
+        {
+            let cleanup = reaped.err();
+            return Err(match failure {
+                RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
+                RenewError::Store(primary) => Error::Mail {
+                    primary: Box::new(primary),
+                    cleanup,
+                },
+            });
+        }
+        // An unresolved reap keeps the primary failure, even when R37 has
+        // released the lease. The cancelled row cannot establish child custody.
+        let classify_cancel = reaped.is_ok() && (stale_renewal || stale_mail);
+        let stopped_now =
+            completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
+        let stop = after_reap(
+            reaped,
+            if classify_cancel {
+                None
+            } else {
+                renewal_failure
+            },
+            &error,
+            stopped_now && !classify_cancel,
+        );
+        // A custody-only result already protects the exact task and agent. Other
+        // unresolved results hold all claims when the publication is withdrawn.
+        supervision.transferred_to_unproven =
+            unresolved_recorded && matches!(stop, Some(Error::Reap { .. }));
+        drop(supervision);
+        if let Some(stop) = stop {
+            return Err(stop);
+        }
+        let ended_now = deps.clock.now_ms();
+        let ended_runtime = clock.elapsed().as_millis() as u64;
+        let completion_gate = if classify_cancel {
+            let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
+            let guard = tokio::time::timeout(GATE_WAIT, serial.clone().lock_owned())
+                .await
+                .map_err(|_| supervision_expired())?;
+            match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
+                Ok(true) => withdrawn = true,
+                Err(RenewError::Stopped) => return Err(Error::elapsed_stopped(error, None)),
+                Ok(false) | Err(RenewError::Store(_)) if stale_mail => {
+                    return Err(Error::Mail {
+                        primary: Box::new(StoreError::StaleEpoch),
+                        cleanup: None,
+                    });
+                }
+                Ok(false) | Err(RenewError::Store(_)) => return Err(StoreError::StaleEpoch.into()),
+            }
+            guard
+        } else if renewing {
+            // Keep the gate through the first completion effect. A proven refusal
+            // releases it during the wait so other workers can settle. The child
+            // is reaped, so waiting for the lock spends no grace (#935).
+            let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
+            let mut gate_wait = GATE_WAIT;
+            #[cfg(test)]
+            control.cut_grace(&mut grace);
+            loop {
+                grace
+                    .bounded(tokio::time::sleep_until(grace.retry_at))
+                    .await?;
+                #[cfg(test)]
+                if let Some(send) = control.seams.completion_waiting.lock().unwrap().take() {
+                    let _ = send.send(());
+                }
+                let guard = grace.wait_for_gate(&serial, &mut gate_wait).await?;
+                let (confirmed, not_started) = grace
+                    .bounded(async {
+                        #[cfg(test)]
+                        control.observe_supervision(SupervisionEvent::CompletionSubmitted(
+                            lease.clone(),
+                        ));
+                        observe_not_started(confirm_completion(
+                            &deps,
+                            authority.as_deref(),
+                            true,
+                            &run,
+                            &lease,
+                            evidence.as_ref(),
+                            &error,
+                        ))
+                        .await
+                    })
+                    .await?;
+                if matches!(confirmed, Err(Error::Store(StoreError::Backend(_)))) && not_started {
+                    grace.defer();
+                    #[cfg(test)]
+                    control.observe_supervision(SupervisionEvent::CompletionRefused(lease.clone()));
+                    continue;
+                }
+                if matches!(confirmed, Err(Error::Store(StoreError::StaleEpoch))) {
+                    match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
+                        Ok(true) => {
+                            withdrawn = true;
+                            break guard;
+                        }
+                        Err(RenewError::Stopped) => {
+                            return Err(Error::elapsed_stopped(error, None));
+                        }
+                        Ok(false) | Err(RenewError::Store(_)) => {}
+                    }
+                }
+                confirmed?;
+                break guard;
+            }
+        } else {
+            let guard = serial.clone().lock_owned().await;
+            // Nothing here confirmed the lease under this gate, which a cancel
+            // also takes: none can commit from now on.
+            withdrawn = match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await
+            {
+                Ok(cancelled) => cancelled,
+                // Renewal already confirmed completion before a later stop.
+                Err(RenewError::Stopped) => false,
+                Err(RenewError::Store(error)) => return Err(error.into()),
+            };
+            guard
+        };
+        let mut task = task;
+        task.attempts = running.attempt;
+        let status = if token.is_cancelled() || withdrawn {
+            RunStatus::Cancelled
+        } else if let Some(status) = deadline_status {
+            status
+        } else if error.is_some() {
+            RunStatus::Failed
+        } else {
+            RunStatus::Succeeded
+        };
+        let workspace = capability.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(test)]
+        let workspace = if deps.drop_completion_workspace {
+            None
+        } else {
+            workspace
+        };
+        // Capture the complete configured sequence before command execution, even
+        // when a later observation fails or only a fail-fast prefix is produced.
+        let captured = if status == RunStatus::Succeeded {
+            async {
+                #[cfg(test)]
+                {
+                    let fault = control.seams.criterion_capture_error.lock().unwrap().take();
+                    if let Some(error) = fault {
+                        return Err(Error::Store(error));
+                    }
+                }
+                super::completion::authorized(&deps, &run, &lease, "capture", &token)
+                    .await
+                    .map(|row| {
+                        let Entity::Task(task) = row.entity else {
+                            unreachable!()
+                        };
+                        task.review_criteria.unwrap_or_default()
+                    })
+            }
+            .await
+        } else {
+            Ok(vec![])
+        };
+        let (configuration, capture_error) = match captured {
+            Ok(configuration) => (configuration, None),
+            // Retain only an unexecuted decision against the original typed claim
+            // configuration when current execution authority cannot be confirmed.
+            Err(error) => (
+                task.review_criteria.clone().unwrap_or_default(),
+                Some(error),
+            ),
+        };
+        let criteria = if let Some(error) = capture_error {
+            Err(error)
+        } else if status == RunStatus::Succeeded {
+            #[cfg(test)]
+            control.seam(|seams| &seams.criteria_before_run);
+            super::criteria::run(
+                &deps,
+                &run,
+                &lease,
+                workspace.as_ref(),
+                &control,
+                &mut collector,
+                &configuration,
+            )
+            .await
+        } else {
+            Ok(super::criteria::Report::none())
+        };
+        let (criteria, criteria_error) = match criteria {
+            Ok(report) => (report, None),
+            Err(error @ Error::Reap { .. }) => {
+                if classify_worker_failure(&error, false) == WorkerFailure::Fatal {
+                    // Publish before returning the completion gate to a claimant.
+                    control.hold_reap_admission();
+                }
+                return Err(error);
+            }
+            Err(primary) => (
+                super::criteria::Report::unexecuted(
+                    configuration.clone(),
+                    "Completion criteria not executed: authoritative observation failed.",
+                ),
+                Some(primary),
+            ),
+        };
+        let approve = selected.preapproval
+            && agent
+                .config
+                .approval_policy
+                .unwrap_or(deps.config.defaults.agent.approval_policy)
+                == ApprovalPolicy::Auto;
+        let may_complete = !criteria.configured || criteria.executed;
+        let effects = if let Some(primary) = criteria_error {
+            Err(primary)
+        } else if token.is_cancelled() {
+            Ok(super::completion::Effects {
+                branch: None,
+                approved: false,
+                remove: false,
+            })
+        } else if status == RunStatus::Succeeded && may_complete {
+            match workspace.as_ref() {
+                Some(capability) => {
+                    super::completion::workspace(
+                        &deps, &run, &lease, capability, approve, &criteria, &control,
+                    )
+                    .await
+                }
+                None => Err(StoreError::StaleEpoch.into()),
+            }
+        } else {
+            Ok(super::completion::Effects {
+                branch: None,
+                approved: false,
+                remove: false,
+            })
+        };
+        let complete_approved = effects.as_ref().is_ok_and(|e| e.approved);
+        let remove_workspace = effects.as_ref().is_ok_and(|e| e.remove);
+        let completion_cancelled = !control.admit_completion();
+        let record = finish_record(
+            &deps,
+            &task,
+            &agent,
+            &lease,
+            Terminal {
+                status,
+                error,
+                result,
+                usage,
+                runtime_ms: ended_runtime,
+                now_ms: ended_now,
+                error_kind,
+                tokens,
+            },
+            if completion_cancelled && status != RunStatus::Cancelled {
+                Some(TaskStatus::Cancelled)
+            } else if status != RunStatus::Succeeded {
+                None
+            } else if token.is_cancelled() {
+                Some(TaskStatus::Cancelled)
+            } else if criteria.configured && !criteria.executed {
+                Some(TaskStatus::Review)
+            } else if criteria.passed && complete_approved {
+                Some(TaskStatus::Done)
+            } else if complete_approved {
+                None
+            } else {
+                Some(TaskStatus::Review)
+            },
+        )?;
+        let mut record = record;
+        record.policy.remove_workspace = remove_workspace;
+        if status == RunStatus::Succeeded {
+            use crate::container::finish_spool::port::{
+                CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext,
+            };
+            let observation = CriteriaObservation {
+                state: if completion_cancelled || token.is_cancelled() {
+                    CriteriaState::Cancelled
+                } else if !criteria.results.is_empty() || (!criteria.configured && effects.is_ok())
+                {
+                    CriteriaState::Observed
+                } else {
+                    CriteriaState::Unexecuted
+                },
+                results: criteria
+                    .results
+                    .iter()
+                    .map(|r| CriterionOutcome {
+                        criterion: r.criterion,
+                        passed: r.passed,
+                    })
+                    .collect(),
+            };
+            record.policy.decision = Some(if record.policy.completion_override.is_none() {
+                DecisionContext::Auto {
+                    configuration,
+                    observation,
+                }
+            } else {
+                DecisionContext::Criteria {
+                    configuration,
+                    observation,
+                }
+            });
+        }
+        Ok::<_, Error>((
+            collector,
+            lease,
+            effects,
+            record,
+            completion_gate,
+            withdrawn,
+        ))
+    };
+    let (collector, lease, effects, record, completion_gate, withdrawn) =
+        handovers.while_collecting(collecting).await?;
+    drop(handovers);
     let lease_task = lease.task.clone();
     #[cfg(test)]
     control

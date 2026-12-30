@@ -60,6 +60,41 @@ fn restore_parses_the_offline_forms_without_registering_a_daemon_operation() {
     assert!(crate::tree::Cli::try_parse_from(["orch", "db", "restore", "backup"]).is_err());
 }
 
+#[tokio::test]
+async fn offline_restore_refuses_explicit_agent_context_before_resolving_the_project() {
+    let root = tempfile::tempdir().expect("create a private restore fixture");
+    // The owner reaches project resolution and stops at the absent path,
+    // before the backend can open a data directory or probe a socket.
+    let project = root.path().join("project");
+    let DbSub::Restore(args) =
+        parse(&["backup", "--yes"]).expect("parse a valid offline restore request")
+    else {
+        panic!("expected restore");
+    };
+    let agent = crate::tree::Cli::try_parse_from(["orch", "--agent", "agt_demo"])
+        .expect("parse the explicit agent flag");
+    let owner = crate::tree::Cli::try_parse_from(["orch"]).expect("parse the owner context");
+
+    assert_eq!(
+        run(&agent, &args, &project).await,
+        ExitCode::from(2),
+        "the explicit agent must receive the owner-only refusal"
+    );
+    assert_eq!(
+        run(&owner, &args, &project).await,
+        ExitCode::from(1),
+        "the owner must reach the missing-project error"
+    );
+    assert_eq!(
+        root.path()
+            .read_dir()
+            .expect("inspect the restore fixture")
+            .count(),
+        0,
+        "neither invocation should create files or directories"
+    );
+}
+
 fn state(replaced: ReplacedState) -> Preview<'static> {
     Preview::State { replaced }
 }

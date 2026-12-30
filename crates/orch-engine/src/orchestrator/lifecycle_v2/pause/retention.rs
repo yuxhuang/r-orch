@@ -78,6 +78,13 @@ impl Fixture {
     }
 
     async fn with_sqlite(open: Option<recovery_fixture::OpenSqlite>) -> Self {
+        Self::with_retainer(open, super::super::assembly::retainer).await
+    }
+
+    async fn with_retainer(
+        open: Option<recovery_fixture::OpenSqlite>,
+        retainer: fn(recovery_fixture::SqliteStorage) -> super::super::coordinator::Retainer,
+    ) -> Self {
         let root = tempfile::tempdir().unwrap();
         orch_core::test_support::assert_hermetic(root.path());
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
@@ -126,7 +133,7 @@ impl Fixture {
         .await
         .unwrap();
         if let Some(store) = &sqlite {
-            runtime.retain_through(super::super::assembly::retainer((**store).clone()));
+            runtime.retain_through(retainer((**store).clone()));
         }
         let lifecycle = Lifecycle::over(runtime, authority.clone(), caller(), clock);
         let fixture = Self {
@@ -1413,12 +1420,19 @@ async fn p5_validation_outcomes_leave_the_collector_open() {
 async fn p7_abandoned_pause_retires_left_entries_before_shutdown() {
     for sqlite in [false, true] {
         for join_during_release in [false, true] {
-            let fixture = Fixture::new(sqlite).await;
+            // Joining an already-confirmed run drops its collector and leaves
+            // no release sample to hold. Keep this line until pause cuts it.
+            let fixture = Fixture::with_retainer(
+                sqlite.then_some(recovery_fixture::sqlite),
+                recovery_fixture::retain_until_sealed,
+            )
+            .await;
             let (run, mut collector) = fixture.start(FIRST).await;
             fixture.select(FIRST).await;
             assert_eq!(line(&mut collector, "kept across abandoned pause"), Some(1));
             if !join_during_release {
                 join_unreaped(&fixture).await;
+                assert_eq!(fixture.lifecycle.runtime().retained_runs().len(), 1);
             }
 
             let (sampled, reached) = tokio::sync::oneshot::channel();
