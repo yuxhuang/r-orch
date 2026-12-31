@@ -779,7 +779,7 @@ async fn a_shifted_retry_preserves_its_row_until_a_fresh_tick_can_claim() {
 }
 
 #[tokio::test]
-async fn a_competing_tick_keeps_the_single_seat_and_the_reopened_tick_rotates() {
+async fn a_competing_tick_keeps_the_single_seat_and_the_reopened_tick_picks_the_higher_scorer() {
     let project = Project::new().await;
     project.seed_second().await;
     within(project.runtime.write(
@@ -890,7 +890,8 @@ async fn a_competing_tick_keeps_the_single_seat_and_the_reopened_tick_rotates() 
     assert_eq!(launch.task, SECOND_TASK);
     assert!(!launch.observed);
     let active = rows(&handle).await;
-    assert_eq!(runs_of(&active, SECOND_TASK)[0].agent_id, SECOND_AGENT);
+    // After its one success the first agent scores 30, against 20 without history.
+    assert_eq!(runs_of(&active, SECOND_TASK)[0].agent_id, "agt_test1");
     assert_eq!(active.leases, 1);
     assert_eq!(reopened.start_keys(), 2);
     std::fs::write(reopened.root.path().join("release"), []).expect("release the next child");
