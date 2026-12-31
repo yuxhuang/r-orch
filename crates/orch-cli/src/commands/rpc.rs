@@ -7,11 +7,11 @@ pub mod write_reconciliation;
 
 use std::path::{Path, PathBuf};
 
-use orch_client::lane::Connection;
+use orch_client::lane::{Connection, Protocol};
 use orch_client::protocol3::call::{CancelError, OriginalOutcome};
 use orch_client::{ClientConfig, ClientError, NoDaemon};
 use orch_core::error::{Error, Result};
-use orch_proto::ops::Op;
+use orch_proto::ops::{Op, OpClass};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{Mutex, MutexGuard};
 
@@ -41,12 +41,16 @@ impl Rpc {
     }
 
     pub async fn request<A: Op>(&self, args: A) -> Result<A::Output> {
-        self.client
-            .lock()
-            .await
-            .request(args)
-            .await
-            .map_err(client_error)
+        let mut lane = self.client.lock().await;
+        let joined_write = lane.protocol() == Protocol::V3
+            && matches!(A::CLASS, OpClass::Mutate | OpClass::Destructive);
+        lane.request(args).await.map_err(|error| {
+            client_error(if joined_write {
+                write_reconciliation::joined_failure(error)
+            } else {
+                error
+            })
+        })
     }
 
     /// Convert a presentation/domain input to a closed, bounded protocol DTO
@@ -180,7 +184,227 @@ pub(crate) fn recover_client_error(error: &Error) -> Option<&ClientError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_proto::{error::NoDaemonDetail, ops::args};
+    use orch_client::protocol3::ordinary::OrdinarySession;
+    use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail};
+    use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
+    use orch_proto::handshake::{
+        Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, SessionMode, Welcome,
+    };
+    use orch_proto::ndjson::{FrameReader, write_frame};
+    use orch_proto::ops::args;
+    use serde_json::{Value, json};
+    use tokio::io::BufReader;
+
+    async fn scripted_request<A: Op>(
+        protocol: Protocol,
+        args: A,
+        reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
+    ) -> Result<A::Output> {
+        let root = tempfile::tempdir().expect("an invented project");
+        std::fs::create_dir(root.path().join(".orchestry")).expect("the fixture state directory");
+        let project =
+            orch_client::Project::discover(root.path(), None).expect("the fixture project");
+        let (client, peer) = tokio::io::duplex(8192);
+        let script = tokio::spawn(async move {
+            let (reader, mut writer) = tokio::io::split(peer);
+            let mut reader = FrameReader::new(BufReader::new(reader));
+            let hello: HelloFrame = serde_json::from_slice(
+                &reader
+                    .read_line(MAX_HANDSHAKE_BYTES)
+                    .await
+                    .expect("read the hello")
+                    .expect("one hello"),
+            )
+            .expect("decode the hello");
+            let welcome = Welcome {
+                protocol: hello.hello.protocol,
+                binary: orch_proto::bounded::BoundedString::new(orch_proto::BINARY_VERSION)
+                    .expect("the version fits"),
+                project_id: hello.hello.project_id,
+                project_root: hello.hello.project_root,
+                instance: "fixture-instance".try_into().expect("the instance fits"),
+                pid: 42,
+                compatible: true,
+                stop_state: None,
+            };
+            write_frame(
+                &mut writer,
+                &HandshakeReply::welcome(welcome),
+                MAX_HANDSHAKE_BYTES,
+            )
+            .await
+            .expect("write the welcome");
+            let line = reader
+                .read_line(MAX_FRAME_BYTES)
+                .await
+                .expect("read the request");
+            let request: Value =
+                serde_json::from_slice(&line.expect("one request")).expect("decode the request");
+            assert_eq!(request["req"]["op"], A::NAME);
+            let id = serde_json::from_value(request["id"].clone()).expect("request id");
+            if let Some(frame) = reply(id) {
+                write_frame(&mut writer, &frame, MAX_FRAME_BYTES)
+                    .await
+                    .expect("write the reply");
+                assert!(
+                    reader
+                        .read_line(MAX_FRAME_BYTES)
+                        .await
+                        .expect("read to EOF")
+                        .is_none()
+                );
+            }
+        });
+        let caller = Caller {
+            kind: CallerKind::Cli,
+            agent_id: None,
+            pid: None,
+        };
+        let lane = match protocol {
+            Protocol::V2 => Connection::from_v2(
+                orch_client::Client::from_stream(project, client, caller, SessionMode::Normal)
+                    .await
+                    .expect("connect the file lane"),
+            ),
+            Protocol::V3 => Connection::from_v3(
+                OrdinarySession::from_stream(project, client, caller, SessionMode::Normal)
+                    .await
+                    .expect("connect the joined lane"),
+            ),
+        };
+        let rpc = Rpc {
+            project_root: lane.project().root.clone(),
+            agent_id: None,
+            client: Mutex::new(lane),
+        };
+        let result = rpc.request(args).await;
+        drop(rpc);
+        script.await.expect("the peer saw one request");
+        result
+    }
+
+    fn context_write() -> args::ContextSetArgs {
+        arguments(json!({"key": "fixture-key", "value": "fixture-value"}))
+            .expect("valid context write")
+    }
+
+    fn fixture_error(id: RequestId, code: ErrorCode, execution: Execution, exit: i32) -> Value {
+        let mut body = ErrorBody::new(code, "fixture-private-message", execution)
+            .with_hint("fixture-private-hint");
+        body.exit_code = exit;
+        json!({"id": id, "err": body})
+    }
+
+    #[tokio::test]
+    async fn joined_write_diagnostics_preserve_execution_and_exit() {
+        for (code, execution, exit, expected) in [
+            (
+                ErrorCode::Overloaded,
+                Execution::NotExecuted,
+                7,
+                "Change was not executed.",
+            ),
+            (
+                ErrorCode::Overloaded,
+                Execution::Unknown,
+                7,
+                "The daemon could not establish whether the change ran.",
+            ),
+            (
+                ErrorCode::StorageUnavailable,
+                Execution::Unknown,
+                1,
+                "The daemon could not establish whether the change ran.",
+            ),
+            (
+                ErrorCode::General,
+                Execution::Completed,
+                6,
+                "Change committed. Its result is unavailable.",
+            ),
+        ] {
+            let failure = scripted_request(Protocol::V3, context_write(), move |id| {
+                Some(fixture_error(id, code, execution, exit))
+            })
+            .await
+            .expect_err("the write has no result");
+            let typed = recover_client_error(&failure).expect("typed CLI error");
+            assert!(matches!(typed, ClientError::Remote(body)
+                if body.code == code && body.execution == execution && body.hint.is_none()));
+            assert_eq!(typed.exit_code(), exit);
+            assert_eq!(typed.render(false), format!("  ✕ {expected}"));
+            assert_eq!(failure.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn joined_write_without_a_terminal_reply_remains_unknown_at_exit_seven() {
+        let args = args::ContextDeleteArgs {
+            key: "fixture-key".try_into().expect("valid key"),
+        };
+        let failure = scripted_request(Protocol::V3, args, |_| None)
+            .await
+            .expect_err("the peer dropped the reply");
+        let typed = recover_client_error(&failure).expect("typed CLI error");
+        assert!(matches!(typed, ClientError::Remote(body) if body.execution == Execution::Unknown));
+        assert_eq!(typed.exit_code(), 7);
+        assert_eq!(
+            typed.render(false),
+            "  ✕ Change outcome is unknown because no usable reply arrived."
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_writes_and_joined_reads_keep_their_diagnostics() {
+        let refusal = |id| {
+            Some(fixture_error(
+                id,
+                ErrorCode::Overloaded,
+                Execution::NotExecuted,
+                7,
+            ))
+        };
+        let write = scripted_request(Protocol::V2, context_write(), refusal).await;
+        let read = scripted_request(
+            Protocol::V3,
+            args::ContextGetArgs {
+                key: "fixture-key".try_into().expect("valid key"),
+            },
+            refusal,
+        )
+        .await;
+        for failure in [write, read] {
+            let error = failure.expect_err("a refusal");
+            let typed = recover_client_error(&error).expect("typed CLI error");
+            assert_eq!(typed.exit_code(), 7);
+            assert_eq!(
+                typed.render(false),
+                "  ✕ fixture-private-message\n    fixture-private-hint"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn joined_write_success_keeps_its_result() {
+        let result = scripted_request(Protocol::V3, context_write(), |id| {
+            Some(json!({
+                "id": id,
+                "ok": {
+                    "revision": 2,
+                    "key": "fixture-key",
+                    "value": "fixture-value",
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                },
+                "commit_seq": 7
+            }))
+        })
+        .await
+        .expect("the successful result");
+        let entry = result.expect("the retained entry");
+        assert_eq!(entry.key, "fixture-key");
+        assert_eq!(entry.value, "fixture-value");
+    }
 
     #[test]
     fn the_exit_boundary_recovers_the_original_typed_no_daemon_error() {
