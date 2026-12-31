@@ -1642,8 +1642,14 @@ clients <── WriteReceipt::wait() ──────────────�
   not implemented.
 - The writer cuts no bulk work to 1,000 rows or 20 ms and merges nothing (ADR 0017 decision 9): it only counts the actual
   rows and elapsed time (the `COMMIT` included) of each transaction, and the producer that owns the input owns the cut, the kept tail and the merge. The
-  event producer does this for run events (bullet "Event producer" above); pruning, expiry and the importer's chunks have
+  event producer does this for run events (bullet "Event producer" above); pruning and the importer's chunks have
   no producer yet, and nothing calls the event producer from the daemon.
+- The inactive SQLite expiry timer reads the last physical key for each project and family through
+  `RowExpiryStore::read_expiry_anchor`. Unsupported stores refuse this read. The timer admits it through the
+  same Stop fence as a page read. Each step reads up to 100 rows and writes through a separate Maintenance
+  transaction. The driver yields between steps and keeps the last committed position on refusal. A round ends
+  at the original upper bound even if that row disappears. The next period starts at completion. Restart
+  during a round repeats it from the beginning.
 - Nothing schedules a checkpoint. Automatic checkpointing is off, and there is no timer, no 64 MiB size trigger, no
   repeat while a backlog stays, no outcome record (R137), no commit-callback count of the backlog and no report of the
   backlog or the file's length (R126, `wal_bytes`, `orch db status`). A checkpoint runs only when a caller calls
