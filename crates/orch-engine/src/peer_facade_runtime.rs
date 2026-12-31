@@ -793,7 +793,7 @@ impl PeerRuns {
                 action: PeerAction::Terminal,
             })
             .await?;
-        apply_terminal_outcome(&mut record, &outcome, scheduling)?;
+        apply_terminal_outcome(&reservation.alias, &mut record, &outcome, scheduling)?;
         let (closure, close) = KnownPeerClosure::commit(
             self.storage.as_ref(),
             self.caller.clone(),
@@ -904,7 +904,38 @@ impl PeerRuns {
     }
 }
 
+/// Maximum per-field token count accepted from one peer run (10^12).
+/// Counts above this bound are treated as not reported (`None`) with a warning.
+/// The bound limits one run's contribution. An accepted count can still exceed
+/// the remaining capacity of a checked `i64` project total.
+const MAX_PEER_REPORTED_TOKENS_PER_FIELD: u64 = 1_000_000_000_000;
+
+/// Convert one peer-reported `TokenUsage` counter to a stored SQLite count.
+/// The unchanged wire format encodes absent and explicit zero identically as
+/// `0`, so zero stays unknown (`None`) without a warning. A count above
+/// [`MAX_PEER_REPORTED_TOKENS_PER_FIELD`] also counts as not reported (`None`)
+/// with one warning naming the peer, run, and field; sibling fields and
+/// settlement continue normally.
+fn positive_reported_count(peer: &str, run: &str, field: &'static str, count: u64) -> Option<i64> {
+    if count == 0 {
+        return None;
+    }
+    if count > MAX_PEER_REPORTED_TOKENS_PER_FIELD {
+        tracing::warn!(
+            peer = %peer,
+            run = %run,
+            field,
+            reported = count,
+            limit = MAX_PEER_REPORTED_TOKENS_PER_FIELD,
+            "peer-reported token count exceeds per-run plausibility limit; treating field as not reported"
+        );
+        return None;
+    }
+    i64::try_from(count).ok()
+}
+
 fn apply_terminal_outcome(
+    peer: &str,
     record: &mut FinishRecord,
     outcome: &RemoteOutcome,
     scheduling: &SchedulingConfig,
@@ -912,8 +943,43 @@ fn apply_terminal_outcome(
     let policy = &mut record.policy;
     let (run, result) = outcome.finish_fields(orch_core::clock::iso_from_epoch_ms(policy.now_ms));
     let changed_status = record.outcome.status != run.status;
+    let tokens = run.tokens;
     record.outcome = run;
     record.result = result.map(|result| result.summary);
+    // Persist positive peer-reported counts within the per-field plausibility
+    // limit from the challenged terminal outcome without inventing zeros for
+    // zero, absent, or out-of-range fields, without leaking
+    // `TokenUsage::total`, and without discarding already-observed usage when
+    // the wire outcome omits, zeroes, or exceeds the limit on a counter.
+    if let Some(tokens) = tokens {
+        for (field, destination, reported) in [
+            ("tokens_input", &mut record.usage.tokens_input, tokens.input),
+            (
+                "tokens_output",
+                &mut record.usage.tokens_output,
+                tokens.output,
+            ),
+            (
+                "tokens_reasoning",
+                &mut record.usage.tokens_reasoning,
+                tokens.reasoning,
+            ),
+            (
+                "tokens_cache_read",
+                &mut record.usage.tokens_cache_read,
+                tokens.cache_read,
+            ),
+            (
+                "tokens_cache_write",
+                &mut record.usage.tokens_cache_write,
+                tokens.cache_write,
+            ),
+        ] {
+            if let Some(count) = positive_reported_count(peer, &record.run, field, reported) {
+                *destination = Some(count);
+            }
+        }
+    }
 
     if outcome.requires_review() {
         policy.completion_override = Some(TaskStatus::Review);
@@ -972,5 +1038,356 @@ pub(crate) mod test_support {
             owner.attempted.lock().unwrap().contains_key(&key),
             owner.claiming.lock().unwrap().contains(&key),
         )
+    }
+    pub(crate) fn apply_terminal_outcome(
+        peer: &str,
+        record: &mut FinishRecord,
+        outcome: &RemoteOutcome,
+        scheduling: &SchedulingConfig,
+    ) -> Result<()> {
+        super::apply_terminal_outcome(peer, record, outcome, scheduling)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::finish_spool::port::{DecisionContext, FinishPolicy};
+    use orch_core::{RunUsage, store::finish::RunOutcome};
+    use orch_domain::{AdapterErrorKind, TokenUsage};
+
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<Mutex<Vec<BTreeMap<&'static str, String>>>>);
+
+    impl Warnings {
+        fn taken(&self) -> Vec<BTreeMap<&'static str, String>> {
+            std::mem::take(&mut *self.0.lock().expect("read warnings"))
+        }
+    }
+
+    impl tracing::Subscriber for Warnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(BTreeMap<&'static str, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name(), value.to_owned());
+                }
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    self.0.insert(field.name(), value.to_string());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            self.0.lock().expect("record warning").push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn seeded_record(usage: RunUsage) -> FinishRecord {
+        FinishRecord {
+            project: "peer-usage".into(),
+            run: "run_peer".into(),
+            task: "tsk_peer".into(),
+            agent: "agent@worker".into(),
+            lineage: "lineage".into(),
+            epoch: 1,
+            outcome: RunOutcome {
+                status: RunStatus::Succeeded,
+                finished_at: "2026-12-31T00:00:00Z".into(),
+                error: None,
+                error_kind: None,
+                tokens: None,
+            },
+            result: Some("unchallenged".into()),
+            usage,
+            last_event_number: None,
+            event_gaps: vec![],
+            policy: FinishPolicy {
+                decision: Some(DecisionContext::Ordinary),
+                attempt: 1,
+                max_attempts: 1,
+                task_autonomous: false,
+                remote_controlled: false,
+                approval_policy: None,
+                completion_override: None,
+                local_accounting: false,
+                runtime_ms: 0,
+                remove_workspace: false,
+                now_ms: 1_796_000_000_000,
+                retry: None,
+            },
+        }
+    }
+
+    #[test]
+    fn apply_terminal_outcome_maps_positive_counts_and_leaves_zero_absent_or_overflow_unknown() {
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+        let warnings = Warnings::default();
+        // With a second dispatcher registered, a callsite first reached on
+        // another test's thread is not cached as disabled for this one.
+        let _other = tracing::Dispatch::new(Warnings::default());
+        let _logs = tracing::subscriber::set_default(warnings.clone());
+
+        let empty_with_model = RunUsage {
+            model: Some("requested-model".into()),
+            ..RunUsage::default()
+        };
+
+        // Mixed positive (including the exact plausibility limit) and zero fields,
+        // with a non-matching wire `total`, emit no warning.
+        let reported = TokenUsage {
+            input: 42,
+            output: 0,
+            reasoning: 1,
+            total: 9_999,
+            cache_read: MAX_PEER_REPORTED_TOKENS_PER_FIELD,
+            cache_write: 0,
+        };
+        let mut record = seeded_record(empty_with_model.clone());
+        apply_terminal_outcome(
+            "worker",
+            &mut record,
+            &RemoteOutcome::Succeeded {
+                summary: "done".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(reported),
+            },
+            &scheduling,
+        )
+        .expect("mixed success applies");
+        assert_eq!(record.outcome.tokens, Some(reported));
+        assert_eq!(
+            record.usage,
+            RunUsage {
+                tokens_input: Some(42),
+                tokens_output: None,
+                tokens_reasoning: Some(1),
+                tokens_cache_read: Some(MAX_PEER_REPORTED_TOKENS_PER_FIELD as i64),
+                tokens_cache_write: None,
+                model: Some("requested-model".into()),
+                adapter_version: None,
+            }
+        );
+        assert!(warnings.taken().is_empty(), "in-limit counts warn nothing");
+
+        // Counts above the plausibility limit (limit + 1, i64::MAX, u64::MAX) stay
+        // unknown per field with one warning per over-limit field naming peer, run,
+        // and field while valid sibling counts persist.
+        for (input_val, output_val) in [
+            (MAX_PEER_REPORTED_TOKENS_PER_FIELD + 1, i64::MAX as u64),
+            ((i64::MAX as u64) + 1, u64::MAX),
+        ] {
+            let overflowing = TokenUsage {
+                input: input_val,
+                output: output_val,
+                reasoning: 17,
+                total: u64::MAX,
+                cache_read: 0,
+                cache_write: 3,
+            };
+            let mut record = seeded_record(empty_with_model.clone());
+            apply_terminal_outcome(
+                "worker",
+                &mut record,
+                &RemoteOutcome::Succeeded {
+                    summary: "done".into(),
+                    files_changed: vec![],
+                    branch: None,
+                    review_results: None,
+                    tokens: Some(overflowing),
+                },
+                &scheduling,
+            )
+            .expect("over-limit counts degrade per field to unknown");
+            assert_eq!(record.outcome.tokens, Some(overflowing));
+            assert_eq!(
+                record.usage,
+                RunUsage {
+                    tokens_input: None,
+                    tokens_output: None,
+                    tokens_reasoning: Some(17),
+                    tokens_cache_read: None,
+                    tokens_cache_write: Some(3),
+                    model: Some("requested-model".into()),
+                    adapter_version: None,
+                }
+            );
+            let emitted = warnings.taken();
+            assert_eq!(
+                emitted.len(),
+                2,
+                "one warning per over-limit field: {emitted:?}"
+            );
+            assert_eq!(emitted[0].get("peer").map(String::as_str), Some("worker"));
+            assert_eq!(emitted[0].get("run").map(String::as_str), Some("run_peer"));
+            assert_eq!(
+                emitted[0].get("field").map(String::as_str),
+                Some("tokens_input")
+            );
+            assert_eq!(
+                emitted[0].get("reported").map(String::as_str),
+                Some(input_val.to_string().as_str())
+            );
+            assert_eq!(emitted[1].get("peer").map(String::as_str), Some("worker"));
+            assert_eq!(emitted[1].get("run").map(String::as_str), Some("run_peer"));
+            assert_eq!(
+                emitted[1].get("field").map(String::as_str),
+                Some("tokens_output")
+            );
+            assert_eq!(
+                emitted[1].get("reported").map(String::as_str),
+                Some(output_val.to_string().as_str())
+            );
+        }
+
+        // All-zero counts with a positive `total` stay unknown across all five fields
+        // without warnings.
+        let zero_only = TokenUsage {
+            input: 0,
+            output: 0,
+            reasoning: 0,
+            total: 777,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        let mut record = seeded_record(empty_with_model.clone());
+        apply_terminal_outcome(
+            "worker",
+            &mut record,
+            &RemoteOutcome::Succeeded {
+                summary: "done".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(zero_only),
+            },
+            &scheduling,
+        )
+        .expect("all-zero counts apply as unknown");
+        assert_eq!(record.outcome.tokens, Some(zero_only));
+        assert_eq!(record.usage, empty_with_model);
+        assert!(warnings.taken().is_empty());
+
+        // Absent tokens and non-success outcomes leave unknown usage untouched.
+        for outcome in [
+            RemoteOutcome::Succeeded {
+                summary: "done".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: None,
+            },
+            RemoteOutcome::ReviewFailed {
+                summary: "review".into(),
+                review_results: vec![],
+            },
+            RemoteOutcome::IntegrationFailed {
+                summary: "integration".into(),
+                info: "conflict".into(),
+            },
+            RemoteOutcome::Failed {
+                error: "failed".into(),
+                error_kind: Some(AdapterErrorKind::Unknown),
+            },
+            RemoteOutcome::Cancelled {
+                reason: "stopped".into(),
+            },
+        ] {
+            let mut record = seeded_record(empty_with_model.clone());
+            apply_terminal_outcome("worker", &mut record, &outcome, &scheduling)
+                .expect("outcome without tokens applies");
+            assert_eq!(record.outcome.tokens, None);
+            assert_eq!(
+                record.usage, empty_with_model,
+                "unknown counts must stay unknown for {outcome:?}"
+            );
+        }
+        assert!(warnings.taken().is_empty());
+
+        // Prior observed usage survives absent, zero, or over-limit wire fields,
+        // while valid positive wire counts replace their matching counter.
+        let observed = RunUsage {
+            tokens_input: Some(11),
+            tokens_output: Some(7),
+            tokens_reasoning: Some(5),
+            tokens_cache_read: Some(3),
+            tokens_cache_write: Some(2),
+            model: Some("model-x".into()),
+            adapter_version: Some("cli-1.2.3".into()),
+        };
+        let mut record = seeded_record(observed.clone());
+        apply_terminal_outcome(
+            "worker",
+            &mut record,
+            &RemoteOutcome::Succeeded {
+                summary: "done".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: None,
+            },
+            &scheduling,
+        )
+        .expect("absent wire tokens preserve prior observed usage");
+        assert_eq!(record.usage, observed);
+        assert!(warnings.taken().is_empty());
+
+        let mut record = seeded_record(observed);
+        apply_terminal_outcome(
+            "worker",
+            &mut record,
+            &RemoteOutcome::Succeeded {
+                summary: "done".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(TokenUsage {
+                    input: 50,
+                    output: 0,
+                    reasoning: MAX_PEER_REPORTED_TOKENS_PER_FIELD + 1,
+                    total: 50,
+                    cache_read: 9,
+                    cache_write: 0,
+                }),
+            },
+            &scheduling,
+        )
+        .expect("positive wire tokens update matching fields without erasing others");
+        assert_eq!(
+            record.usage,
+            RunUsage {
+                tokens_input: Some(50),
+                tokens_output: Some(7),
+                tokens_reasoning: Some(5),
+                tokens_cache_read: Some(9),
+                tokens_cache_write: Some(2),
+                model: Some("model-x".into()),
+                adapter_version: Some("cli-1.2.3".into()),
+            }
+        );
+        let emitted = warnings.taken();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(
+            emitted[0].get("field").map(String::as_str),
+            Some("tokens_reasoning")
+        );
     }
 }
