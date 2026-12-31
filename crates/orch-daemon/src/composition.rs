@@ -23,9 +23,9 @@
 //! stop that no part's line shows is shown on the composer's own.
 //!
 //! The built runtime decides this start's dispatch state (R44) before preparing
-//! a transport. Under the Stop latch it installs the launch routes before
-//! activating the runtime. READY carries the state and its reason. A state that
-//! cannot be read or saved or a launch install that fails prevents READY.
+//! a transport. It installs the launch routes and starts the runtime's single
+//! maintenance owner before activation. READY carries the state and its reason
+//! and requires both successful installation and maintenance startup.
 //!
 //! An admitted Stop seals the built runtime before the locked step, so the
 //! writer's cutoff counts from T0 also while that state is still being saved
@@ -1373,7 +1373,7 @@ impl Startup {
             control,
             locks,
             (listener, front),
-            Arc::new(tests::IdleDisk),
+            Arc::new(tests::AmpleDisk),
             signals,
             publish,
             move |data, _events| build(data),
@@ -1966,7 +1966,7 @@ where
             return Err(failure);
         }
     };
-    let build_failure = dispatch.as_ref().err().map(ToString::to_string);
+    let mut build_failure = dispatch.as_ref().err().map(ToString::to_string);
     // Declared after `bound`, so an unwind drops it first.
     let mut composition = Composition::new(owner);
     composition.endpoint = bound.endpoint.clone();
@@ -2015,7 +2015,8 @@ where
     )
     .await;
     control.look(&mut signals);
-    let started = prepared.and_then(|dispatch| {
+    let started = async {
+        let dispatch = prepared?;
         control.step(|_, seen| {
             if !seen.fresh() {
                 return Err(Error::other(
@@ -2026,7 +2027,7 @@ where
             #[cfg(test)]
             Hooks::use_owner(&control.hooks.before_launch_install, owner);
             owner
-                .install_launches(disk)
+                .install_launches(disk.clone())
                 .map_err(|error| Error::other(format!("install native launch routes: {error}")))?;
             composition.install()
         })?;
@@ -2037,8 +2038,33 @@ where
             .lock()
             .expect("peer record")
             .push("install");
-        // Installing takes time, so activation observes again. A transport that
-        // is installed and never started is a safe exit.
+
+        control.look(&mut signals);
+        if !control.step(|_, seen| seen.fresh()) {
+            return Err(Error::other("native startup stopped before maintenance"));
+        }
+        control.reached("native maintenance startup");
+        let maintenance = control
+            .watched(
+                &mut signals,
+                control.until_cut(composition.owner().start_maintenance(disk)),
+            )
+            .await;
+        match maintenance {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                let error = format!("start native maintenance: {error}");
+                if control.t0().is_none() {
+                    build_failure = Some(error.clone());
+                }
+                return Err(Error::other(error));
+            }
+            None => return Err(Error::other("native startup stopped during maintenance")),
+        }
+
+        // Maintenance startup takes time, so activation observes again. An
+        // installed transport that never started is a safe exit.
+        control.look(&mut signals);
         if !control.book_step(|control, book, seen| control.activate(book, seen)) {
             return Err(Error::other("native startup stopped before activation"));
         }
@@ -2051,7 +2077,8 @@ where
             .expect("peer record")
             .push("start");
         Ok(dispatch)
-    });
+    }
+    .await;
     let admitted = match started {
         Ok(dispatch) => {
             #[cfg(test)]
@@ -2347,6 +2374,18 @@ mod tests {
     impl DiskProbe for IdleDisk {
         async fn space(&self, _: &Path) -> std::io::Result<FilesystemSpace> {
             panic!("startup and Stop must not sample launch disk space")
+        }
+    }
+
+    pub(super) struct AmpleDisk;
+
+    #[async_trait::async_trait]
+    impl DiskProbe for AmpleDisk {
+        async fn space(&self, _: &Path) -> std::io::Result<FilesystemSpace> {
+            Ok(FilesystemSpace {
+                available_bytes: 100 * 1024 * 1024 * 1024,
+                total_bytes: 200 * 1024 * 1024 * 1024,
+            })
         }
     }
 
@@ -7253,6 +7292,250 @@ mod tests {
 
     fn saved_row(fixture: &Fixture) -> Option<String> {
         database(fixture, dispatch_row)
+    }
+
+    const MAINTENANCE_DUE: i64 = 1_767_312_000_500;
+
+    struct MaintenanceClock(i64);
+
+    impl orch_core::clock::Clock for MaintenanceClock {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+
+        fn now_iso(&self) -> String {
+            orch_core::clock::iso_from_epoch_ms(self.0)
+        }
+    }
+
+    struct MaintenanceDisk {
+        data: PathBuf,
+        sampled: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl DiskProbe for MaintenanceDisk {
+        async fn space(&self, path: &Path) -> std::io::Result<FilesystemSpace> {
+            if path == self.data {
+                self.sampled.notify_one();
+            }
+            AmpleDisk.space(path).await
+        }
+    }
+
+    async fn seed_maintenance(fixture: &Fixture) {
+        use orch_core::storage::ContextEntry;
+        use orch_core::store::{Entity, Lane, StorageExt};
+        use orch_infra::sqlite::DueJob;
+
+        let data =
+            Arc::new(DataDir::acquire(&fixture.data, &fixture.holder).expect("fixture lock"));
+        let storage =
+            SqliteStorage::open(data, StorageOptions::default()).expect("fixture storage");
+        storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let stamp = orch_core::clock::iso_from_epoch_ms(MAINTENANCE_DUE - 10_000);
+                for (key, expires) in [
+                    ("expired", Some(MAINTENANCE_DUE - 501)),
+                    ("equal", Some(MAINTENANCE_DUE)),
+                    ("renewed", Some(MAINTENANCE_DUE + 60_000)),
+                    ("permanent", None),
+                ] {
+                    unit.create(Entity::Context(ContextEntry {
+                        key: key.into(),
+                        value: "synthetic note".into(),
+                        created_at: stamp.clone(),
+                        updated_at: stamp.clone(),
+                        ttl_ms: None,
+                        expires_at: expires.map(orch_core::clock::iso_from_epoch_ms),
+                    }))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("write the four context controls");
+        storage
+            .due_times(caller())
+            .expect("owner can see the maintenance deadline")
+            .save(DueJob::ExpireContext, MAINTENANCE_DUE)
+            .await
+            .expect("save the context expiry deadline before startup");
+        storage.close().await.expect("close the fixture writer");
+    }
+
+    fn expired_note_is_stored(connection: &ConnectionHandle<'_>) -> bool {
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM context_entries \
+                 WHERE project_id = 'synthetic-composer' AND key = 'expired')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the unfiltered context table")
+    }
+
+    fn stored_context_due(connection: &ConnectionHandle<'_>) -> String {
+        connection
+            .query_row(
+                "SELECT value FROM daemon_config \
+                 WHERE key = 'maintenance/context.expire/project/synthetic-composer'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the due time from disk")
+    }
+
+    #[tokio::test]
+    async fn maintenance_after_recovery_resumes_saved_context_due_and_deletes_the_raw_row() {
+        let fixture = Fixture::new();
+        seed_maintenance(&fixture).await;
+
+        for now in [MAINTENANCE_DUE - 500, MAINTENANCE_DUE] {
+            let disk = Arc::new(MaintenanceDisk {
+                data: fixture.data.clone(),
+                sampled: tokio::sync::Notify::new(),
+            });
+            let (entered, entered_check) = oneshot::channel();
+            let (release, released_check) = oneshot::channel();
+            let (owned, owned_data) = oneshot::channel();
+            let project = fixture.project.clone();
+            let mut front = fixture.front();
+            front.dispatch = Some(false);
+            let mut startup = Startup::begin_with_disk(
+                Arc::new(StopControl::new()),
+                fixture.locks(),
+                (fixture.listener(), front),
+                disk.clone(),
+                injected().1,
+                |_| Ok(()),
+                move |data, events| async move {
+                    owned
+                        .send(data.clone())
+                        .expect("test receives the data lock");
+                    NativeRuntime::build_checked_with_events(
+                        project.clone(),
+                        data,
+                        caller(),
+                        project.join("inert-image"),
+                        EnvSnapshot {
+                            base: vec![("HOME".into(), project.as_os_str().to_owned())],
+                            forced: vec![],
+                        },
+                        EngineSeams {
+                            clock: Arc::new(MaintenanceClock(now)),
+                            global_config_path: Some(project.join("global.yml")),
+                            claude_prompt_directory: Some(project.join("claude-prompts")),
+                            ..Default::default()
+                        },
+                        events,
+                        move |_| async move {
+                            entered
+                                .send(())
+                                .expect("test observes the pre-recovery check");
+                            released_check.await.expect("test permits recovery");
+                            Ok(())
+                        },
+                    )
+                    .await
+                },
+            );
+            within(entered_check).await.expect("before recovery");
+            let data = owned_data.await.expect("fixture data lock");
+            let raw = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("open the unfiltered fixture reader");
+            assert!(expired_note_is_stored(&raw));
+            pending(disk.sampled.notified()).await;
+            release.send(()).expect("permit recovery");
+            within(startup.wait_ready())
+                .await
+                .expect("ready after recovery");
+            if now < MAINTENANCE_DUE {
+                within(disk.sampled.notified()).await;
+                // Optimize is last in the first ordinary round. Once it has
+                // saved, context expiry would have run had its due been lost.
+                within(async {
+                    while !raw
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM daemon_config \
+                             WHERE key = 'maintenance/db.optimize')",
+                            [],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .expect("observe the first ordinary maintenance round")
+                    {
+                        sleep(POLL).await;
+                    }
+                })
+                .await;
+                assert!(expired_note_is_stored(&raw));
+                assert_eq!(stored_context_due(&raw), MAINTENANCE_DUE.to_string());
+            } else {
+                within(async {
+                    while expired_note_is_stored(&raw)
+                        || stored_context_due(&raw) == MAINTENANCE_DUE.to_string()
+                    {
+                        sleep(POLL).await;
+                    }
+                })
+                .await;
+                assert_eq!(
+                    stored_context_due(&raw),
+                    (MAINTENANCE_DUE + 1_000).to_string()
+                );
+            }
+            drop(raw);
+            drop(data);
+            startup.request_stop(Instant::now());
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+        }
+        database(&fixture, |connection| {
+            let kept: String = connection
+                .query_row(
+                    "SELECT group_concat(key, ',') FROM (SELECT key FROM context_entries \
+                     WHERE project_id = 'synthetic-composer' ORDER BY key)",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("read the stored context controls after Stop");
+            assert_eq!(kept, "equal,permanent,renewed");
+        });
+    }
+
+    #[tokio::test]
+    async fn maintenance_start_failure_refuses_ready_and_releases_the_directory() {
+        let fixture = Fixture::new();
+        seed_maintenance(&fixture).await;
+        database(&fixture, |connection| {
+            assert_eq!(
+                connection
+                    .execute(
+                        "UPDATE daemon_config SET value = 'bad due time' \
+                         WHERE key = 'maintenance/context.expire/project/synthetic-composer'",
+                        [],
+                    )
+                    .expect("damage just the fixture deadline"),
+                1
+            );
+        });
+
+        let project = fixture.project.clone();
+        let start = watched(&fixture, move |data| build(project, data, false));
+        let mut startup = start.startup;
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("damaged due time must refuse READY");
+        let error = error.to_string();
+        assert!(error.contains("start native maintenance"), "{error}");
+        assert!(error.contains("damaged maintenance due time"), "{error}");
+        assert_eq!(start.published.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            within(startup.wait_stopped()).await,
+            Err(StopFailure::Build(message)) if message.contains("start native maintenance")
+        ));
+        fixture.released().await;
+        fixture.assert_no_socket();
+        assert!(database(&fixture, expired_note_is_stored));
     }
 
     #[tokio::test]

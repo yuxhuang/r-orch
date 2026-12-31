@@ -1491,6 +1491,12 @@ pub struct NativeRuntime {
 }
 
 impl NativeRuntime {
+    /// Start this recovered runtime's single maintenance owner. The composer
+    /// supplies the disk probe and calls this before publishing READY.
+    pub async fn start_maintenance(&self, disk: Arc<dyn DiskProbe>) -> Result<()> {
+        self.inner.start_timers(disk).await
+    }
+
     /// Install one paired disk check before publishing either launch route.
     /// Until it succeeds on a runtime that serves the saved switch, a fresh
     /// [`Self::dispatch_remote`] start answers blocked, `not_installed`.
