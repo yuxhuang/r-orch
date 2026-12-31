@@ -5,7 +5,7 @@ mod evidence;
 pub(super) mod owner;
 mod replay;
 use super::permanent_failure;
-use crate::container::finish_spool::port::FinishRecord;
+use crate::container::finish_spool::port::{DecisionContext, FinishRecord};
 use crate::orchestrator::retry_deletion;
 use evidence::{Evidence, Staged};
 use orch_core::store::{
@@ -412,13 +412,27 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
                 ) {
                     return Err(invalid());
                 }
-                task.status = status;
+                // Ordered shutdown records a Cancelled run with an explicit
+                // failure decision for its local task. Use the recorded retry
+                // here as well as on restart, without resampling its timing.
+                task.status = if status == TaskStatus::Failed
+                    && r.outcome.status == RunStatus::Cancelled
+                    && matches!(r.policy.decision, Some(DecisionContext::ExplicitOverride))
+                    && r.policy.local_accounting
+                    && !r.policy.remote_controlled
+                    && r.policy.attempt < r.policy.max_attempts
+                    && r.policy.retry.is_some()
+                {
+                    TaskStatus::Retrying
+                } else {
+                    status
+                };
             }
             if let Some(decision) = &r.policy.decision
                 && let Some((configuration, observation)) = decision.criteria()
                 && r.outcome.status == RunStatus::Succeeded
             {
-                use crate::container::finish_spool::port::{CriteriaState, DecisionContext};
+                use crate::container::finish_spool::port::CriteriaState;
                 let same = task.review_criteria.as_deref().unwrap_or_default() == configuration;
                 if !same {
                     task.review_results = None;

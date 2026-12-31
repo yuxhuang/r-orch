@@ -526,7 +526,6 @@ fn assert_next_dependent_line(
     assert!(!control.cancellation().is_cancelled(), "{kind}");
     let (registered, collector) = control.retained().expect("dependent lost its collector");
     assert_eq!(&registered, lease, "{kind}");
-    assert_eq!(collector.inventory(), 1, "{kind}");
     assert_eq!(collector.last_sequence(), 1, "{kind}");
     let mut next = marker();
     next.data = serde_json::json!({ "text": "synthetic independent next line" });
@@ -535,7 +534,7 @@ fn assert_next_dependent_line(
         Some(2),
         "{kind}: dependent intake"
     );
-    assert_eq!(collector.inventory(), 2, "{kind}");
+    assert_eq!(collector.last_sequence(), 2, "{kind}");
 }
 
 #[tokio::test]

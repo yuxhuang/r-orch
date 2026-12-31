@@ -5,7 +5,7 @@ use super::*;
 use crate::container::held_launch::tests::{Seal, factory_for, real};
 use crate::orchestrator::lifecycle_v2::coordinator::{
     Dependencies,
-    tests::{entered_writer, hold_writer, retry_barrier_scene},
+    tests::{HeldFixtureProcess, entered_writer, hold_writer, retry_barrier_scene},
 };
 use orch_core::{
     clock::iso_from_epoch_ms,
@@ -104,6 +104,7 @@ impl Storage for Handed {
 
 struct Native {
     _seal: Seal,
+    held: Arc<HeldFixtureProcess>,
     handed: Arc<Handed>,
     fixture: diagnostic_fixture::Fixture,
     runtime: Arc<Runtime>,
@@ -151,7 +152,7 @@ impl Native {
             storage: store.clone(),
             caller: caller.clone(),
             scratch: fixture.scratch.clone(),
-            process: manager,
+            process: manager.clone(),
             factory,
             admission: Arc::new(NoopSpawnAdmission),
             workspace: ports.workspace,
@@ -180,6 +181,7 @@ impl Native {
         let runtime = Arc::new(runtime);
         Self {
             _seal: seal,
+            held: manager,
             handed,
             fixture,
             runtime,
@@ -191,6 +193,14 @@ impl Native {
     }
 
     async fn start(&self, task: &'static str) -> Lease {
+        self.start_command(
+            task,
+            format!("printf ready > {task}.ready; exec /bin/sleep 120"),
+        )
+        .await
+    }
+
+    async fn start_command(&self, task: &'static str, command: String) -> Lease {
         let agent = format!("{task}-agent");
         let agent_id = agent.clone();
         self.store
@@ -207,8 +217,7 @@ impl Native {
                 row.adapter = "shell".into();
                 row.status = AgentStatus::Idle;
                 row.current_task = None;
-                row.config.command =
-                    Some(format!("printf ready > {task}.ready; exec /bin/sleep 120"));
+                row.config.command = Some(command);
                 unit.create(Entity::Agent(Box::new(row)))?;
                 Ok(())
             })
@@ -268,6 +277,125 @@ impl Native {
             .await
             .expect("close the native test SQLite writer");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stop_retries_the_zero_exit_and_spools_the_resistant_worker() {
+    let native = Native::new().await;
+    let early = native
+        .start_command(
+            "early",
+            concat!(
+                "(trap '' TERM; : > early-member.ready; i=0; ",
+                "while [ ! -f early-member.release ] && [ $i -lt 600 ]; do ",
+                "/bin/sleep 0.05; i=$((i+1)); done; : > early-member.done) & ",
+                "trap 'printf term > early.term; exit 0' TERM; ",
+                "while [ ! -f early-member.ready ]; do /bin/sleep 0.05; done; ",
+                ": > early.ready; while :; do /bin/sleep 0.05; done",
+            )
+            .into(),
+        )
+        .await;
+    let late = native.start_command(
+        "late",
+        "trap 'printf term > late.term' TERM; : > late.ready; while :; do /bin/sleep 0.05; done".into(),
+    ).await;
+    let at = tokio::time::Instant::now();
+    let cutoff = at + Duration::from_secs(10);
+    native.store.set_write_drain_deadline(cutoff.into_std());
+    native.runtime.arm_worker_shutdown(cutoff, || {
+        native.held.begin_shutdown_grace_at(at.into_std());
+    });
+    let stop = native.runtime.shutdown();
+    tokio::pin!(stop);
+    let early_settlement = async {
+        loop {
+            let view = native
+                .store
+                .read(native.caller.clone())
+                .await
+                .expect("read SQLite");
+            if view
+                .read_retry(&early.task)
+                .await
+                .expect("read early retry")
+                .is_some()
+            {
+                assert!(
+                    !native
+                        .fixture
+                        .root
+                        .path()
+                        .join("early-member.done")
+                        .exists()
+                );
+                std::fs::write(native.fixture.root.path().join("early-member.release"), b"")
+                    .expect("release the test's descendant");
+                assert!(
+                    view.read_lease(&late.task)
+                        .await
+                        .expect("read late lease")
+                        .is_some()
+                );
+                assert!(
+                    view.read_retry(&late.task)
+                        .await
+                        .expect("read late retry")
+                        .is_none()
+                );
+                return;
+            }
+            drop(view);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut stop => panic!("stop returned before the resistant worker: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), early_settlement) => {
+            result.expect("zero exit settled as retry before cutoff");
+        }
+    }
+    let report = tokio::time::timeout_at(at + Duration::from_secs(19), stop)
+        .await
+        .expect("both original reaps and the finish owner joined");
+    assert!(tokio::time::Instant::now() >= cutoff);
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.finish.pending, 1);
+    assert_eq!(report.finish.unspooled, 0);
+    let root = native.fixture.root.path();
+    for name in ["early.term", "late.term"] {
+        assert_eq!(
+            std::fs::read(root.join(name)).expect("TERM acknowledged"),
+            b"term"
+        );
+    }
+    let view = native
+        .store
+        .read(native.caller.clone())
+        .await
+        .expect("read after cutoff");
+    let row = view
+        .get(EntityKind::Run, &early.run)
+        .await
+        .expect("run lookup")
+        .expect("early run");
+    assert!(matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Cancelled));
+    assert_eq!(
+        view.read_lease(&late.task).await.expect("late lease"),
+        Some(late)
+    );
+    assert!(
+        view.read_retry("late")
+            .await
+            .expect("read late retry")
+            .is_none()
+    );
+    drop(view);
+    native
+        .store
+        .close()
+        .await
+        .expect("close the fixture writer");
 }
 
 /// Executes the actual retention callback inside SQLite. Hold it before

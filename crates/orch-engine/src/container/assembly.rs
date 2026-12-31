@@ -216,6 +216,7 @@ pub(crate) struct Inactive {
     source: Arc<dyn ConfigStore>,
     scratch: Arc<super::RetryDiagnosticScratch>,
     work: Arc<SpawnWork>,
+    held: Arc<LinuxHeldProcessManager>,
     workspace: Arc<GitWorkspaceManager>,
     directory: Weak<DataDir>,
     staging: orch_infra::data_dir::staging::Staging,
@@ -2786,6 +2787,12 @@ impl NativeRuntime {
         if let Some(switch) = self.inner.switch.get() {
             switch.stop(admitted);
         }
+        self.inner.requests.close();
+        self.inner
+            .lifecycle
+            .arm_worker_shutdown(admitted + STOP_DRAIN, || {
+                self.inner.held.begin_shutdown_grace_at(admitted.into_std());
+            });
         self.inner.seal_admission();
         self.inner.storage.seal_backup_export();
     }
@@ -3257,9 +3264,9 @@ async fn build_gated(
     let sealed = Arc::new(AtomicBool::new(false));
     #[cfg(test)]
     let lifecycle_process: Arc<dyn orch_core::process::HeldProcessManager> =
-        process_override.unwrap_or(held);
+        process_override.unwrap_or_else(|| held.clone());
     #[cfg(not(test))]
-    let lifecycle_process = held;
+    let lifecycle_process = held.clone();
     let earlier_survivors = EarlierSurvivors::register(&authority);
     let lifecycle = Arc::new(
         Lifecycle::assemble(
@@ -3345,6 +3352,7 @@ async fn build_gated(
         source,
         scratch,
         work,
+        held,
         workspace,
         directory: Arc::downgrade(&data),
         staging,

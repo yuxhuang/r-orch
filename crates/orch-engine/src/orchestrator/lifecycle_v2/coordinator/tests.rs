@@ -10,10 +10,12 @@ use orch_core::store::{
 use orch_core::test_support::{FakeSkillLoader, FixedClock, SeqIdGenerator};
 use orch_infra::{
     process::{gate::SpawnWork, held::LinuxHeldProcessManager},
-    sqlite::{SqliteStorage, StorageOptions, WriteOutcome},
+    sqlite::{SqliteStorage, StorageOptions, WriteOutcome, test_support::OfflineDatabase},
     storage::v2::FileStorage,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) type HeldFixtureProcess = LinuxHeldProcessManager;
 
 /// The gated process manager, for a fixture in a file that may not name the
 /// concrete crate (ENGINE_INFRA_SITES).
