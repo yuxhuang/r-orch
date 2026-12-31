@@ -3701,6 +3701,124 @@ async fn an_explicit_override_skips_the_deadline_alone(storage: &dyn Storage) {
     assert!(claimable_state(storage).await.2.is_empty());
 }
 
+async fn claim_inline_retry_without_a_fact(storage: &dyn Storage, error: String) {
+    const TASK: &str = "tsk_inline";
+    const AGENT: &str = "agt_inline";
+    const RUN: &str = "run_inline";
+
+    seed(storage, vec![retrying(TASK)], vec![agent(AGENT)]).await;
+    let retry = retry_row(TASK, DUE, error);
+    put_retries(storage, vec![retry.clone()]).await;
+    {
+        let snapshot = storage
+            .read(caller())
+            .await
+            .expect("snapshot before the claim");
+        assert_eq!(
+            snapshot
+                .read_retry(TASK)
+                .await
+                .expect("read the seeded retry"),
+            Some(retry),
+            "the full diagnostic and deadline survived the seed commit"
+        );
+    }
+    let point = storage
+        .transaction(caller(), Lane::Entities, |unit| unit.retry_point(TASK))
+        .await
+        .expect("read the committed retry point in a writer unit");
+    assert_eq!(point, Some((DUE, None)), "the diagnostic is proved inline");
+
+    let desk = admit_as(
+        storage,
+        caller(),
+        AdmissionPolicy {
+            dispatch: false,
+            ..AdmissionPolicy::new()
+        },
+    );
+    let selection = choose(
+        &desk,
+        Request::Launch {
+            task_id: TASK.into(),
+            override_retry_wait: false,
+        },
+        DUE,
+    )
+    .await
+    .expect("the inline retry is due");
+    assert_eq!(chosen(&selection), (TASK, AGENT));
+    let ClaimAttempt::Claimed { run, lease, .. } = attempt(&desk, selection, RUN).await else {
+        panic!("the inline retry was not claimed");
+    };
+    let Entity::Run(claimed_run) = &run.entity else {
+        panic!("a claim returns its run");
+    };
+    assert_eq!(
+        (
+            claimed_run.id.as_str(),
+            claimed_run.task_id.as_str(),
+            claimed_run.agent_id.as_str()
+        ),
+        (RUN, TASK, AGENT)
+    );
+    assert_eq!(
+        (claimed_run.status, claimed_run.attempt),
+        (RunStatus::Preparing, 2)
+    );
+    assert_eq!(
+        (
+            lease.task.as_str(),
+            lease.agent.as_str(),
+            lease.run.as_str()
+        ),
+        (TASK, AGENT, RUN)
+    );
+
+    let snapshot = storage
+        .read(caller())
+        .await
+        .expect("snapshot after the claim");
+    assert_eq!(
+        snapshot
+            .get(EntityKind::Run, RUN)
+            .await
+            .expect("read the committed run"),
+        Some(*run)
+    );
+    assert_eq!(
+        snapshot
+            .read_lease(TASK)
+            .await
+            .expect("read the committed lease"),
+        Some(lease)
+    );
+    assert_eq!(
+        snapshot
+            .read_retry(TASK)
+            .await
+            .expect("check for the deleted retry"),
+        None
+    );
+    let attention = snapshot
+        .read_attention_page(AttentionFilter::All, None, 1)
+        .await
+        .expect("read attention after the claim");
+    assert_eq!(
+        attention.items.len(),
+        0,
+        "inline deletion writes zero facts"
+    );
+}
+
+async fn a_claim_deleting_a_proved_inline_retry_records_no_fact(storage: &dyn Storage) {
+    claim_inline_retry_without_a_fact(storage, "synthetic inline diagnostic".into()).await;
+}
+
+async fn a_claim_deleting_a_maximum_escaped_inline_retry_records_no_fact(storage: &dyn Storage) {
+    claim_inline_retry_without_a_fact(storage, "\0".repeat(INLINE_MAX)).await;
+}
+
 /// #876: a claim that deletes an unproved diagnostic reports it in its own unit,
 /// a unit that fails writes neither, and a diagnostic lost after the selection
 /// does not hold the task. The wait each claim applied is its report's gate.
@@ -5997,6 +6115,8 @@ on_both_stores!(
     an_overlapping_task_in_progress_beyond_the_first_page_refuses_the_claim,
     a_claim_rechecks_the_deadline_and_the_rules_in_its_unit,
     an_explicit_override_skips_the_deadline_alone,
+    a_claim_deleting_a_proved_inline_retry_records_no_fact,
+    a_claim_deleting_a_maximum_escaped_inline_retry_records_no_fact,
     a_claim_is_one_unit,
     a_claim_whose_answer_is_lost_is_settled_by_reading_the_rows,
     a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time,
