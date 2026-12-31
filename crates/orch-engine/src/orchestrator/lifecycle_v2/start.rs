@@ -1932,7 +1932,7 @@ fn planned_task(
     let selected = &request.selection;
     let origin = gate.origin;
     let same_request = match (&evidence.request, origin) {
-        (Request::Tick, Origin::Automatic) => !request.explicit,
+        (Request::Tick, Origin::Automatic | Origin::Owner | Origin::Batch(_)) => !request.explicit,
         (
             Request::Launch {
                 task_id,

@@ -5,6 +5,7 @@ use orch_core::{
     process::{
         EnvInheritance, HeldEntry, HeldSpawn, NoopSpawnAdmission, SpawnAdmission, StdioMode,
     },
+    scheduler::Request,
     store::{ReadSnapshot, WriteWork, retries::Retry},
     test_support::process::FakeHeldProcessManager,
 };
@@ -67,19 +68,45 @@ async fn seed(storage: &dyn Storage, status: TaskStatus, attempts: u32, retry: b
 }
 
 async fn plan_for_writer(fixture: &Fixture, writer_ms: i64, replaced_context: bool) -> Arc<Gate> {
+    gate_for_writer(
+        fixture,
+        writer_ms,
+        replaced_context,
+        Request::Launch {
+            task_id: "task".into(),
+            override_retry_wait: false,
+        },
+        Origin::Owner,
+        Origin::Owner,
+    )
+    .await
+}
+
+async fn gate_for_writer(
+    fixture: &Fixture,
+    writer_ms: i64,
+    replaced_context: bool,
+    request: Request,
+    planned_origin: Origin,
+    writer_origin: Origin,
+) -> Arc<Gate> {
     use crate::joined_controls::{Controls, Row};
     use crate::scheduler::{
         LegacyScheduler,
         stored::{AdmissionPolicy, AdmittedPlan, Pass, PlanInput, Provider},
     };
-    use orch_core::{scheduler::Request, test_support::clock::FixedClock};
+    use orch_core::test_support::clock::FixedClock;
 
     let owner = caller();
     let storage = fixture
         .sqlite
         .clone()
         .expect("the writer fixture is SQLite");
-    let provider = Provider::bind(Arc::new(storage), owner.clone(), AdmissionPolicy::new())
+    let policy = AdmissionPolicy {
+        dispatch: planned_origin == Origin::Automatic,
+        ..AdmissionPolicy::new()
+    };
+    let provider = Provider::bind(Arc::new(storage), owner.clone(), policy.clone())
         .expect("the fixture caller is the project owner");
     let skip = std::collections::BTreeSet::new();
     let AdmittedPlan::Proposed(evidence) = provider
@@ -87,12 +114,9 @@ async fn plan_for_writer(fixture: &Fixture, writer_ms: i64, replaced_context: bo
             LegacyScheduler,
             PlanInput {
                 caller: &owner,
-                request: Request::Launch {
-                    task_id: "task".into(),
-                    override_retry_wait: false,
-                },
+                request,
                 pass: &Pass {
-                    origin: Origin::Owner,
+                    origin: planned_origin,
                     controller: None,
                     below_disk_floor: false,
                     skip_tasks: &skip,
@@ -109,17 +133,20 @@ async fn plan_for_writer(fixture: &Fixture, writer_ms: i64, replaced_context: bo
     };
     if replaced_context {
         provider
-            .refresh(&owner, AdmissionPolicy::new())
+            .refresh(&owner, policy)
             .await
             .expect("replace the admitted context without changing its policy");
     }
     let controls = Arc::new(Controls::new(std::time::Instant::now));
     controls.step(|book, seen| book.activate(seen));
-    let launch =
-        Arc::new(Launch::open(controls, Origin::Owner, Row::Off).expect("owner launch log"));
+    let row = match writer_origin {
+        Origin::Automatic => Row::On,
+        Origin::Owner | Origin::Batch(_) => Row::Off,
+    };
+    let launch = Arc::new(Launch::open(controls, writer_origin, row).expect("launch log"));
     let gate = Gate::new(
         launch,
-        Origin::Owner,
+        writer_origin,
         Some(PlanFence::new(evidence, move |evidence| {
             provider.plan_context_is_current(evidence)
         })),
@@ -128,6 +155,112 @@ async fn plan_for_writer(fixture: &Fixture, writer_ms: i64, replaced_context: bo
     );
     gate.bind_preapproval(false);
     Arc::new(gate)
+}
+
+#[tokio::test]
+async fn tx1_reserves_a_nonexplicit_tick_from_each_admitted_origin() {
+    for origin in [Origin::Owner, Origin::Batch(7), Origin::Automatic] {
+        let fixture = Fixture::new("sqlite").await;
+        let storage = fixture.storage.as_ref();
+        seed(storage, TaskStatus::Todo, 0, false).await;
+        let gate = gate_for_writer(&fixture, 10_000, false, Request::Tick, origin, origin).await;
+        let answer = settled_prepare(storage, caller(), request(), Some(gate.clone()))
+            .await
+            .expect("writer answers the tick");
+        let Reserved::Prepared(staged) = answer else {
+            panic!("{origin:?} tick did not reserve a run");
+        };
+        let after = state(storage).await;
+        assert_eq!(
+            after.0,
+            [staged.0.clone(), staged.4.clone(), staged.1.clone()]
+        );
+        assert_eq!(after.1.as_slice(), std::slice::from_ref(&staged.2));
+        assert_eq!(after.2.as_slice(), std::slice::from_ref(&staged.3));
+        let replay = settled_prepare(storage, caller(), request(), Some(gate))
+            .await
+            .expect("the same tick's key replays");
+        assert!(matches!(replay, Reserved::Replay(Some(run)) if run == "run"));
+        assert_eq!(state(storage).await, after);
+    }
+}
+
+#[tokio::test]
+async fn tx1_records_tick_exhaustion_from_each_admitted_origin() {
+    for origin in [Origin::Batch(7), Origin::Owner, Origin::Automatic] {
+        let fixture = Fixture::new("sqlite").await;
+        let storage = fixture.storage.as_ref();
+        seed(storage, TaskStatus::Retrying, 3, true).await;
+        let gate = gate_for_writer(&fixture, 9_999, false, Request::Tick, origin, origin).await;
+        let before = state(storage).await;
+        let answer = settled_prepare(storage, caller(), request(), Some(gate))
+            .await
+            .expect("writer answers the exhausted tick");
+        assert!(
+            matches!(answer, Reserved::ExhaustionCommitted { events, .. }
+            if matches!(events.as_slice(), [orch_domain::OrchestratorEvent::TaskStatusChanged {
+                to: TaskStatus::Failed, ..
+            }])),
+            "{origin:?} tick did not record exhaustion"
+        );
+        let (records, leases, intents, retry, events) = state(storage).await;
+        let [task, agent] = records.as_slice() else {
+            panic!("exhaustion must leave only the task and agent");
+        };
+        assert!(matches!(&task.entity,
+            Entity::Task(task) if task.status == TaskStatus::Failed && task.attempts == 3));
+        assert_eq!(*agent, before.0[1]);
+        assert!(leases.is_empty() && intents.is_empty() && retry.is_none() && events.is_empty());
+        assert_no_tick_key(storage).await;
+    }
+}
+
+#[tokio::test]
+async fn tx1_refuses_tick_origin_mismatch_wrong_batch_and_explicit_mode() {
+    for (planned, writer, explicit) in [
+        (Origin::Owner, Origin::Automatic, false),
+        (Origin::Batch(7), Origin::Batch(8), false),
+        (Origin::Automatic, Origin::Automatic, true),
+        (Origin::Owner, Origin::Owner, true),
+        (Origin::Batch(7), Origin::Batch(7), true),
+    ] {
+        for (status, attempts, retry) in [
+            (TaskStatus::Todo, 0, false),
+            (TaskStatus::Retrying, 3, true),
+        ] {
+            let fixture = Fixture::new("sqlite").await;
+            let storage = fixture.storage.as_ref();
+            seed(storage, status, attempts, retry).await;
+            let gate =
+                gate_for_writer(&fixture, 10_000, false, Request::Tick, planned, writer).await;
+            let before = state(storage).await;
+            let mut start = request();
+            start.explicit = explicit;
+            let answer = settled_prepare(storage, caller(), start, Some(gate))
+                .await
+                .expect("writer answers the mismatched tick");
+            assert!(
+                matches!(answer, Reserved::Refused(Refusal::TaskUnavailable)),
+                "{planned:?} to {writer:?}, explicit={explicit}, status={status:?}"
+            );
+            assert_eq!(state(storage).await, before);
+            assert_no_tick_key(storage).await;
+        }
+    }
+}
+
+async fn assert_no_tick_key(storage: &dyn Storage) {
+    let request = request();
+    let replay = replay_start(
+        storage,
+        caller(),
+        request.key,
+        request.request_sha256,
+        10_000,
+    )
+    .await
+    .expect("the key lookup succeeds");
+    assert_eq!(replay, None);
 }
 
 #[tokio::test]
