@@ -1097,6 +1097,30 @@ mod tests {
         page.items
     }
 
+    /// Both disk subjects of the invented project have an open item that records
+    /// what [`Disk::low`] measures: 1 GiB free of 200 GiB, under a 5% floor.
+    async fn assert_both_disk_floor_items_open(storage: &SqliteStorage) {
+        let items = attention(storage, "").await;
+        for subject in [
+            DiskSubject::DataDirectory,
+            DiskSubject::ProjectWorkspaces {
+                project: caller().project,
+            },
+        ] {
+            let low = AttentionFacts::DiskFloor {
+                subject,
+                free_bytes: GIB,
+                floor_bytes: 10 * GIB,
+            };
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.resolution.is_none() && item.facts == low),
+                "no open disk floor item {low:?} in {items:?}"
+            );
+        }
+    }
+
     /// The saved due times of context expiry, message expiry and evaluation.
     async fn additional(due: &DueTimeStore) -> [Option<i64>; 3] {
         let saved = due.load().await.expect("the saved due times");
@@ -1225,7 +1249,8 @@ mod tests {
             let engine = runtime.inner.clone();
             let due = engine.storage.due_times(caller()).expect("owner due times");
             seed_rows(&engine.storage, "due").await;
-            start(&engine, &Disk::low(), &time).await;
+            let disk = Disk::low();
+            start(&engine, &disk, &time).await;
             let expiries = [at(1_000), at(30_000)];
             until("context and message expiry", async || {
                 row_due(&due).await == expiries
@@ -1233,6 +1258,25 @@ mod tests {
             .await;
             assert_eq!(contexts(&engine.storage).await, ["kept-due"]);
             assert_eq!(messages(&engine.storage).await, ["msg_kept-due"]);
+
+            // The low disk is witnessed before the clock can reach the prune:
+            // both filesystems measured and both items open.
+            until("the first attention evaluation", async || {
+                additional(&due).await[2] == at(30_000)
+            })
+            .await;
+            let mut measured: Vec<_> = disk
+                .asked()
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .expect("a measured path has a name")
+                        .to_owned()
+                })
+                .collect();
+            measured.sort();
+            assert_eq!(measured, [".orchestry", "data"]);
+            assert_both_disk_floor_items_open(&engine.storage).await;
 
             time.advance_to(PRUNE_AT - 1);
             two_ticks().await;
@@ -1273,7 +1317,10 @@ mod tests {
                     .expect("read the preserved run")
                     .is_some()
             );
-            drop((view, due, engine));
+            drop(view);
+            // Nothing resolved them: the prune ran while the disk was still low.
+            assert_both_disk_floor_items_open(&engine.storage).await;
+            drop((due, engine));
             stop(runtime).await;
         });
     }
