@@ -1374,12 +1374,19 @@ impl StopProgress {
         *self.step.lock().expect("native stop step") = step;
     }
 
-    fn note_unrecorded(&self, runs: impl IntoIterator<Item = String>, cause: Option<&str>) {
+    fn note_unrecorded(
+        &self,
+        runs: impl IntoIterator<Item = String>,
+        cause: Option<&str>,
+    ) -> Vec<String> {
         let mut recorded = self
             .unrecorded_runs
             .lock()
             .expect("native stop unrecorded runs");
-        recorded.extend(runs);
+        let new = runs
+            .into_iter()
+            .filter(|run| recorded.insert(run.clone()))
+            .collect();
         if let Some(cause) = cause {
             let mut slot = self
                 .unrecorded_cause
@@ -1389,6 +1396,7 @@ impl StopProgress {
                 *slot = Some(cause.to_owned());
             }
         }
+        new
     }
 
     fn format_unrecorded(&self) -> Option<String> {
@@ -3172,27 +3180,26 @@ impl NativeRuntime {
         };
         progress.reached("storage close");
         let close = if inner.event_custody {
+            // A collector may have ended by time since the cutoff scan.
+            record_open_collectors(&inner.lifecycle, &progress);
             let report = match custody_report {
                 Some(report) => Some(report),
-                None => {
-                    record_open_collectors(&inner.lifecycle, &progress);
-                    match (directory.data.clone(), inner.storage.custody_owner()) {
-                        (Some(data), Ok(owner)) => {
-                            let report = owner
-                                .stop(
-                                    data,
-                                    &[],
-                                    drain_by.into_std(),
-                                    custody_bound.into_std(),
-                                    None,
-                                )
-                                .await;
-                            log_and_record_custody_report(&report, &progress);
-                            Some(report)
-                        }
-                        _ => None,
+                None => match (directory.data.clone(), inner.storage.custody_owner()) {
+                    (Some(data), Ok(owner)) => {
+                        let report = owner
+                            .stop(
+                                data,
+                                &[],
+                                drain_by.into_std(),
+                                custody_bound.into_std(),
+                                None,
+                            )
+                            .await;
+                        log_and_record_custody_report(&report, &progress);
+                        Some(report)
                     }
-                }
+                    _ => None,
+                },
             };
             match report {
                 Some(mut report) => match report.close {
@@ -3214,12 +3221,13 @@ impl NativeRuntime {
         }
         progress.reached("staging");
         let staging = inner.staging.stop();
-        let storage = prune
-            .err()
-            .map(|error| error.to_string())
-            .or_else(|| progress.format_unrecorded())
-            .or_else(|| close.err().map(|error| error.to_string()))
-            .or_else(|| staging.err().map(|error| error.to_string()));
+        let storage = match (prune.err(), progress.format_unrecorded()) {
+            (Some(error), Some(output)) => Some(format!("{error}; {output}")),
+            (Some(error), None) => Some(error.to_string()),
+            (None, output) => output,
+        }
+        .or_else(|| close.err().map(|error| error.to_string()))
+        .or_else(|| staging.err().map(|error| error.to_string()));
         progress.reached("status reads");
         let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
         while reads.join_next().await.is_some() {}
@@ -3822,14 +3830,26 @@ impl Inactive {
 fn record_open_collectors(lifecycle: &Lifecycle, progress: &StopProgress) {
     let open = lifecycle.open_collected_runs();
     if !open.is_empty() {
-        for run in &open {
+        for run in progress.note_unrecorded(
+            open,
+            Some("collector drain left output possibly incomplete"),
+        ) {
             tracing::warn!(
                 run = %run,
-                "collector still open at ordered stop cutoff; output after cutoff may be missing"
+                "ordered stop may have missed output from the collector"
             );
         }
-        progress.note_unrecorded(open, Some("collector still open at the drain deadline"));
     }
+}
+
+#[cfg(test)]
+pub(crate) fn collector_stop_answer(
+    lifecycle: &Lifecycle,
+    report: Report,
+) -> std::result::Result<NativeShutdown, NativeStopError> {
+    let progress = StopProgress::default();
+    record_open_collectors(lifecycle, &progress);
+    NativeStopError::outcome(Some(report.into()), progress.format_unrecorded(), true)
 }
 
 fn log_and_record_custody_report(report: &StopReport, progress: &StopProgress) {

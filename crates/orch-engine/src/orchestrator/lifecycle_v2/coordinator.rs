@@ -1171,6 +1171,9 @@ pub(super) struct Runtime {
 #[derive(Default)]
 struct Continuations {
     controls: Controls,
+    /// Keep run IDs whose output reading expired during shutdown, even after
+    /// their collectors are removed from the worker table.
+    timed_out_output: std::sync::Mutex<BTreeSet<String>>,
     /// Makes a run's collector over the storage's retained writer (T16). Only
     /// an inactive composition sets it; without it a collector uses the port.
     retainer: std::sync::OnceLock<Retainer>,
@@ -2126,6 +2129,13 @@ impl Runtime {
     /// `retainer`. The first call decides.
     pub(super) fn retain_through(&self, retainer: Retainer) {
         let _ = self.continuations.retainer.set(retainer);
+    }
+    pub(super) fn timed_out_output(&self) -> BTreeSet<String> {
+        self.continuations
+            .timed_out_output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
     /// Stored receipts are read from `storage` past the writer's drain cutoff.
     /// The first call decides.
@@ -3290,6 +3300,7 @@ async fn execute(
     const STOP_OUTPUT_DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
     let mut shutdown_output_until = None;
     let mut shutdown_cutoff: Option<tokio::time::Instant> = None;
+    let mut output_drain_expired = false;
     let handovers = collector.share();
     let collecting = async {
         loop {
@@ -3317,12 +3328,14 @@ async fn execute(
                     continue;
                 },
                 _ = &mut deadline, if shutdown_output_until.is_none() => {
+                    output_drain_expired = control.shutdown_cutoff.get().is_some();
                     deadline_status = Some(RunStatus::TimedOut);
                     error = Some("Agent execution timed out".into());
                     error_kind = Some(orch_domain::AdapterErrorKind::Timeout);
                     break;
                 }
                 _ = &mut stalled, if shutdown_output_until.is_none() => {
+                    output_drain_expired = control.shutdown_cutoff.get().is_some();
                     error = Some("Agent stalled (no events)".into());
                     break;
                 }
@@ -3423,7 +3436,10 @@ async fn execute(
                 item = supervised.handle.events.next() => item,
                 () = async {
                     tokio::time::sleep_until(shutdown_output_until.expect("draining output")).await;
-                }, if shutdown_output_until.is_some() => break,
+                }, if shutdown_output_until.is_some() => {
+                    output_drain_expired = true;
+                    break;
+                },
             };
             let Some(item) = item else {
                 ordinary_eof = true;
@@ -3511,10 +3527,22 @@ async fn execute(
                     if shutdown_output_until
                         .is_some_and(|until| tokio::time::Instant::now() >= until)
                     {
+                        output_drain_expired = true;
                         break;
                     }
                 }
             }
+        }
+        // An Err item terminates the adapter stream as well (ExecuteHandle).
+        let output_stream_ended = ordinary_eof || stream_failed || unconfirmed_exit;
+        if output_drain_expired {
+            // The original reaper proves the leader exited. An inherited
+            // stream can still have producers, even after this run settles.
+            continuations
+                .timed_out_output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .insert(lease.run.clone());
         }
         // However the loop ended: what the adapter read after the last consumed
         // event is part of this run's usage (ADR 0033).
@@ -3909,9 +3937,11 @@ async fn execute(
                     .await?,
                 );
             }
-            // The adapter and any completion criteria are done producing output.
-            // Keep driving handovers below while workspace work settles.
-            collector.end_collection();
+            // Keep driving handovers below while workspace work settles. A
+            // time limit is insufficient evidence that the stream was drained.
+            if output_stream_ended {
+                collector.end_collection();
+            }
             let approve = selected.preapproval
                 && agent
                     .config
@@ -3939,7 +3969,7 @@ async fn execute(
         }
         .await;
         let effects = reaped_finish_handoff(&control, &finish, terminal.is_some(), effects)?;
-        if effects.is_err() {
+        if effects.is_err() && output_stream_ended {
             // Capture can fail before the normal EOF mark. The handoff has
             // ruled out an unreaped criterion, so no producer is still open.
             collector.end_collection();
