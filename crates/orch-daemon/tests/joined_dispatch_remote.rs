@@ -1316,8 +1316,9 @@ impl DiskProbe for AmpleDisk {
 }
 
 /// Publish the remote agent as online in the invented project's peer record.
-/// The returned publisher holds the health lease that keeps it online.
-async fn advertise_remote_agent(project: &Project) -> FileRemoteStore {
+/// The returned publisher holds the health lease that keeps it online, and the
+/// status is what the peer advertised.
+async fn advertise_remote_agent(project: &Project) -> (FileRemoteStore, RemoteStatus) {
     let paths = Paths::new(&project.project_root);
     // The directory calls a peer online only under a live project owner.
     fs::write(paths.lock_path(), std::process::id().to_string())
@@ -1348,22 +1349,23 @@ async fn advertise_remote_agent(project: &Project) -> FileRemoteStore {
         })
         .await
         .expect("register the invented peer");
+    let status = RemoteStatus {
+        alias: REMOTE_ALIAS.into(),
+        addr: "127.0.0.1:9".into(),
+        online: true,
+        last_seen: None,
+        last_error: None,
+        peer_name: Some("invented-worker".into()),
+        instance_id: Some(WORKER_INSTANCE.into()),
+        os: Some("linux".into()),
+        agents: vec![agent],
+        peer_version: None,
+        link_state: LinkState::Online,
+        next_retry_at: None,
+        attempts: 0,
+    };
     publisher
-        .write_status(&RemoteStatus {
-            alias: REMOTE_ALIAS.into(),
-            addr: "127.0.0.1:9".into(),
-            online: true,
-            last_seen: None,
-            last_error: None,
-            peer_name: Some("invented-worker".into()),
-            instance_id: Some(WORKER_INSTANCE.into()),
-            os: Some("linux".into()),
-            agents: vec![agent],
-            peer_version: None,
-            link_state: LinkState::Online,
-            next_retry_at: None,
-            attempts: 0,
-        })
+        .write_status(&status)
         .await
         .expect("publish the invented peer status");
 
@@ -1381,7 +1383,27 @@ async fn advertise_remote_agent(project: &Project) -> FileRemoteStore {
         ),
         "the invented remote agent is not dispatchable: {observed:?}"
     );
-    publisher
+    (publisher, status)
+}
+
+/// Report the invented peer's link ready to the runtime, as the transport does
+/// after its handshake. The built runtime takes liveness from this alone: the
+/// published record's online flag needs the 1.0 lock that it never holds.
+async fn report_link_ready(runtime: &NativeRuntime, status: &RemoteStatus) {
+    let owner = runtime.owner();
+    // The numbers are read before the registry, as a link attempt does.
+    let numbers = owner.link_numbers();
+    let registry = within(owner.remotes())
+        .await
+        .expect("read the invented peer registry");
+    let [config] = registry.as_slice() else {
+        panic!("expected the one invented peer");
+    };
+    let number = numbers.get(&config.alias).copied().unwrap_or(0);
+    let ticket = owner
+        .link_begin(config, number)
+        .expect("begin the invented link");
+    owner.link_ready(&ticket, status);
 }
 
 /// Records entry into the fixture bootstrap before it can send a hello.
@@ -1475,7 +1497,7 @@ impl BootstrapWitness {
 }
 
 /// The inactive runtime over an invented saved-off SQLite project, with the
-/// peer advertised and the recording link installed.
+/// peer advertised, the recording link installed and that link reported ready.
 struct Composed {
     runtime: NativeRuntime,
     /// A second handle on the runtime's database, to take snapshots from.
@@ -1541,7 +1563,7 @@ impl Composed {
         .await
         .expect("build the inactive runtime");
 
-        let publisher = advertise_remote_agent(&project).await;
+        let (publisher, status) = advertise_remote_agent(&project).await;
         let link = Arc::new(RecordingLink::default());
         let startup = within(PeerFacade::prepare(runtime.owner().as_ref()))
             .await
@@ -1550,6 +1572,7 @@ impl Composed {
         runtime
             .install_transport(link.clone(), link.clone(), Vec::new())
             .expect("install the recording link");
+        report_link_ready(&runtime, &status).await;
 
         let observer = SqliteStorage::open(data.clone(), StorageOptions::default())
             .expect("open a second handle for snapshots");
@@ -1713,6 +1736,48 @@ async fn ask_remote(composed: &Composed, key: &str) -> NativeRemoteOutcome {
     .expect("the remote entry returned an outcome")
 }
 
+/// Names an outcome with fixed words only, for a failure message. A blocked
+/// reason is shown only when it is one of the entry's own words, and nothing
+/// that an outcome carries besides it is shown.
+fn outcome_words(outcome: &NativeRemoteOutcome) -> (&'static str, &'static str) {
+    const BLOCKED: [&str; 18] = [
+        "approval",
+        "criteria",
+        "dependency",
+        "disk_floor",
+        "disk_unavailable",
+        "exhausted",
+        "goal",
+        "interrupted",
+        "not_installed",
+        "ownership_lost",
+        "recovery",
+        "remote",
+        "scope",
+        "seat_mismatch",
+        "shutting_down",
+        "switch_unreadable",
+        "switched_off",
+        "unavailable",
+    ];
+    match outcome {
+        NativeRemoteOutcome::Submitted { .. } => ("submitted", ""),
+        NativeRemoteOutcome::Held { .. } => ("held", ""),
+        NativeRemoteOutcome::Unsendable(_) => ("unsendable", ""),
+        NativeRemoteOutcome::Replay(_) => ("replay", ""),
+        NativeRemoteOutcome::Blocked(reason) => (
+            "blocked",
+            BLOCKED
+                .iter()
+                .copied()
+                .find(|word| word == reason)
+                .unwrap_or("unlisted"),
+        ),
+        NativeRemoteOutcome::Refused(_) => ("refused", ""),
+        NativeRemoteOutcome::Exhausted(_) => ("exhausted", ""),
+    }
+}
+
 async fn assert_no_remote_receipt(store: &SqliteStorage, key: &str) {
     // A receipt for this key with any live hash other than this probe gives a
     // conflict, so only New proves the key was left unused. Use the current
@@ -1751,7 +1816,8 @@ async fn claim_remote_once(composed: &Composed, key: &str) -> (String, RemoteSna
         ..
     } = outcome
     else {
-        panic!("expected a committed claim with a refused enqueue, got {outcome:?}");
+        let (kind, reason) = outcome_words(&outcome);
+        panic!("expected a committed claim with a refused enqueue, got {kind} {reason}");
     };
     assert_eq!(task, TASK);
     assert_eq!(agent, REMOTE_AGENT);
