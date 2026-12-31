@@ -71,7 +71,7 @@ use rusqlite::{DropBehavior, Transaction, hooks::Wal};
 use std::cell::RefCell;
 use std::ffi::c_int;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -880,6 +880,27 @@ impl Drop for EndSignal {
 
 type Job = Box<dyn FnOnce(&mut ConnectionHandle<'_>, &Gate) + Send>;
 type Settlement = Box<dyn FnOnce(WriteOutcome) + Send>;
+
+#[derive(Clone, Copy)]
+enum AdmissionKind {
+    Ordinary,
+    Custody,
+    Retained,
+}
+
+/// Only the writer or the deadline waiter can take the queued job. The queue
+/// owns it so closing the writer drops the job and disconnects the receipt.
+pub(in crate::sqlite) struct Withdrawal(Weak<Mutex<Option<Job>>>);
+
+impl Withdrawal {
+    pub(in crate::sqlite) fn withdraw(&self) -> bool {
+        self.0.upgrade().and_then(|job| take_job(&job)).is_some()
+    }
+}
+
+fn take_job(job: &Mutex<Option<Job>>) -> Option<Job> {
+    job.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
 #[cfg(feature = "test-support")]
 type BlobTurnObserver = mpsc::SyncSender<(&'static str, Duration)>;
 
@@ -991,9 +1012,14 @@ impl Drop for Admission {
 pub struct WriteReceipt<T> {
     response: mpsc::Receiver<Result<T>>,
     state: FailureState,
+    withdrawal: Option<Withdrawal>,
 }
 
 impl<T> WriteReceipt<T> {
+    pub(in crate::sqlite) fn take_withdrawal(&mut self) -> Option<Withdrawal> {
+        self.withdrawal.take()
+    }
+
     pub fn wait(self) -> Result<T> {
         self.response.recv().unwrap_or_else(|_| Err(self.dropped()))
     }
@@ -1423,23 +1449,36 @@ impl WriterHandle {
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
-        self.enqueue_transaction(lane, episode, work, after_first_check, false, None)
+        self.enqueue_transaction(
+            lane,
+            episode,
+            work,
+            after_first_check,
+            AdmissionKind::Ordinary,
+            None,
+        )
     }
 
-    /// Hand off attachment custody at settlement, before sending the receipt
-    /// or running another writer job.
-    pub(in crate::sqlite) fn submit_episode_with_settlement<T, F>(
+    /// A deadline-bound retained write can be withdrawn until the writer takes
+    /// its job. Any attachment custody follows the job through settlement.
+    pub(in crate::sqlite) fn submit_retained_episode<T, F>(
         &self,
         lane: Lane,
         episode: Episode,
         work: F,
-        settle: impl FnOnce(WriteOutcome) + Send + 'static,
+        withdraw_while_queued: bool,
+        settle: Option<Settlement>,
     ) -> Result<WriteReceipt<T>>
     where
         T: Send + 'static,
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
-        self.enqueue_transaction(lane, episode, work, || {}, false, Some(Box::new(settle)))
+        let kind = if withdraw_while_queued && lane != Lane::Claims && episode.deadline.is_some() {
+            AdmissionKind::Retained
+        } else {
+            AdmissionKind::Ordinary
+        };
+        self.enqueue_transaction(lane, episode, work, || {}, kind, settle)
     }
 
     /// Submit one claim-owned coverage unit on the cancel lane. The receipt
@@ -1453,8 +1492,14 @@ impl WriterHandle {
         F: FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
     {
         let episode = Episode::new(self.state.clone(), None);
-        let receipt =
-            self.enqueue_transaction(Lane::Entities, episode.clone(), work, || {}, true, None)?;
+        let receipt = self.enqueue_transaction(
+            Lane::Entities,
+            episode.clone(),
+            work,
+            || {},
+            AdmissionKind::Custody,
+            None,
+        )?;
         Ok((receipt, episode))
     }
 
@@ -1512,7 +1557,7 @@ impl WriterHandle {
                 Ok(ends)
             },
             || {},
-            false,
+            AdmissionKind::Ordinary,
             None,
         )
     }
@@ -1552,7 +1597,7 @@ impl WriterHandle {
                 result
             },
             || {},
-            false,
+            AdmissionKind::Ordinary,
             None,
         )
     }
@@ -1585,7 +1630,7 @@ impl WriterHandle {
                 run_blob_settlement(connection, gate, state, episode, &uncertain, work)
             },
             || {},
-            false,
+            AdmissionKind::Ordinary,
             None,
         )
     }
@@ -1618,7 +1663,7 @@ impl WriterHandle {
                 run_transaction(connection, gate, state, &replay, |tx| work(tx, settled))
             },
             || {},
-            false,
+            AdmissionKind::Ordinary,
             None,
         )
     }
@@ -1629,7 +1674,7 @@ impl WriterHandle {
         episode: Episode,
         work: F,
         after_first_check: impl FnOnce(),
-        custody: bool,
+        kind: AdmissionKind,
         settle: Option<Settlement>,
     ) -> Result<WriteReceipt<T>>
     where
@@ -1643,7 +1688,7 @@ impl WriterHandle {
                 run_transaction(connection, gate, state, episode, work)
             },
             after_first_check,
-            custody,
+            kind,
             settle,
         )
     }
@@ -1654,7 +1699,7 @@ impl WriterHandle {
         episode: Episode,
         work: F,
         after_first_check: impl FnOnce(),
-        custody: bool,
+        kind: AdmissionKind,
         settle: Option<Settlement>,
     ) -> Result<WriteReceipt<T>>
     where
@@ -1685,6 +1730,18 @@ impl WriterHandle {
             }
             let _ = response.send(result);
         });
+        let (job, withdrawal): (Job, _) = if matches!(kind, AdmissionKind::Retained) {
+            let slot = Arc::new(Mutex::new(Some(job)));
+            let withdrawal = Withdrawal(Arc::downgrade(&slot));
+            let job: Job = Box::new(move |connection, gate| {
+                if let Some(job) = take_job(&slot) {
+                    job(connection, gate);
+                }
+            });
+            (job, Some(withdrawal))
+        } else {
+            (job, None)
+        };
         let mut state = self
             .admission
             .shared
@@ -1710,7 +1767,8 @@ impl WriterHandle {
             state.continuation = Some(job);
         } else if !continuation && state.queue.admits(lane) {
             state.queue.push(lane, now, job)?;
-        } else if custody && !continuation && state.custody.is_none() {
+        } else if matches!(kind, AdmissionKind::Custody) && !continuation && state.custody.is_none()
+        {
             state.custody = Some((now, job));
             #[cfg(test)]
             self.admission.shared.available.notify_all();
@@ -1724,6 +1782,7 @@ impl WriterHandle {
         Ok(WriteReceipt {
             response: receiver,
             state: self.state.clone(),
+            withdrawal,
         })
     }
 

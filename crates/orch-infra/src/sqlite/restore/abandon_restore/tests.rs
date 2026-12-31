@@ -300,46 +300,335 @@ fn every_stop_of_a_swap_is_abandoned_to_the_replaced_state_unchanged() {
     }
 }
 
-#[test]
-fn an_abandonment_stopped_at_any_step_is_finished_by_running_it_again() {
-    for (index, (kind, live)) in SWAPS.into_iter().enumerate() {
-        // Stopping the abandonment of a whole swap leaves every layout of the
-        // way back. The first restore also starts from a marker with nothing
-        // moved and from the middle of the phase out.
-        let partial: &[usize] = if index == 0 { &[3, 10] } else { &[] };
-        for cut in partial.iter().map(|&cut| Some(cut)).chain([None]) {
-            let (result, trace) = Stopped::new(kind, live, cut).traced(None);
-            // Without this an abandonment that does nothing has no step to stop.
-            assert!(result.unwrap(), "{kind:?} {live:?}, cut {cut:?}");
-            let steps = trace.len();
-            for stop in 0..steps {
-                let case = format!("{kind:?} {live:?}, cut {cut:?}, stop {stop}");
-                let swapped = Stopped::new(kind, live, cut);
-                let (result, trace) = swapped.traced(Some(stop));
-                let error = result.expect_err(&case).to_string();
-                assert!(error.contains("synthetic stop"), "{case}: {error}");
-                assert_eq!(trace.len(), stop + 1, "{case}");
-                // Only the last step, the sync of its removal, has no marker.
-                let marked = swapped.marker_path().exists();
-                assert_eq!(marked, stop + 1 < steps, "{case}");
-                // Past the unlink the reversal is complete and not refused.
-                assert_eq!(error.contains("may not be durable"), !marked, "{case}");
-                assert_eq!(
-                    error.contains("the replaced state is back"),
-                    !marked,
-                    "{case}"
-                );
-                assert!(!error.contains("refused"), "{case}: {error}");
-                if marked && swapped.marker().direction == Direction::Back {
-                    let root = ConfinedDir::open(&swapped.root()).unwrap();
-                    let refused = admit(&root, Command::Continue).unwrap_err().to_string();
-                    assert!(refused.contains("--abandon"), "{case}: {refused}");
-                }
-                assert_eq!(swapped.abandon().unwrap(), marked, "{case}");
-                swapped.assert_restored(&case);
-            }
-        }
+/// An abandonment that the tests stop: the swap it undoes, and the step at
+/// which that swap had itself stopped.
+struct Interrupted {
+    kind: Kind,
+    live: &'static [&'static str],
+    cut: Option<usize>,
+    /// Every step of the whole abandonment, in order, as [`step_name`] has it.
+    steps: &'static [&'static str],
+}
+
+/// The traced step numbered `index` as it reads in a test name.
+fn step_name(index: usize, step: &str) -> String {
+    let step = step.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+    format!("at_{index:02}_{}", step.to_ascii_lowercase())
+}
+
+impl Interrupted {
+    fn swapped(&self) -> Stopped {
+        Stopped::new(self.kind, self.live, self.cut)
     }
+
+    fn case(&self) -> String {
+        format!("{:?} {:?}, cut {:?}", self.kind, self.live, self.cut)
+    }
+
+    /// Holds `steps` to what a whole abandonment does, so that none of them can
+    /// be left without its stop.
+    #[track_caller]
+    fn assert_lists_every_step(&self) {
+        let case = self.case();
+        let (result, trace) = self.swapped().traced(None);
+        // Without this an abandonment that does nothing has no step to stop.
+        assert!(result.expect(&case), "{case}");
+        let taken: Vec<String> = trace
+            .iter()
+            .enumerate()
+            .map(|(index, step)| step_name(index, step))
+            .collect();
+        assert_eq!(taken, self.steps, "{case}");
+    }
+
+    /// Stops the abandonment at the step `name`, and runs it again.
+    #[track_caller]
+    fn assert_finished_after_a_stop_at(&self, name: &str) {
+        let steps = self.steps.len();
+        let stop = self.steps.iter().position(|step| *step == name);
+        let stop = stop.expect("a listed step");
+        let case = format!("{}, stop {stop}", self.case());
+        let swapped = self.swapped();
+        let (result, trace) = swapped.traced(Some(stop));
+        let error = result.expect_err(&case).to_string();
+        assert!(error.contains("synthetic stop"), "{case}: {error}");
+        assert_eq!(trace.len(), stop + 1, "{case}");
+        assert_eq!(step_name(stop, &trace[stop]), name, "{case}");
+        // Only the last step, the sync of its removal, has no marker.
+        let marked = swapped.marker_path().exists();
+        assert_eq!(marked, stop + 1 < steps, "{case}");
+        // Past the unlink the reversal is complete and not refused.
+        assert_eq!(error.contains("may not be durable"), !marked, "{case}");
+        assert_eq!(
+            error.contains("the replaced state is back"),
+            !marked,
+            "{case}"
+        );
+        assert!(!error.contains("refused"), "{case}: {error}");
+        if marked && swapped.marker().direction == Direction::Back {
+            let root = ConfinedDir::open(&swapped.root()).expect(&case);
+            let refused = admit(&root, Command::Continue)
+                .expect_err(&case)
+                .to_string();
+            assert!(refused.contains("--abandon"), "{case}: {refused}");
+        }
+        assert_eq!(swapped.abandon().expect(&case), marked, "{case}");
+        swapped.assert_restored(&case);
+    }
+}
+
+/// One test for a stop at each step of one abandonment, named after the step and
+/// with a data directory of its own.
+macro_rules! stops {
+    ($module:ident, $kind:expr, $live:expr, $cut:expr, [$($step:ident),+ $(,)?]) => {
+        mod $module {
+            use super::*;
+
+            const ABANDONMENT: Interrupted = Interrupted {
+                kind: $kind,
+                live: $live,
+                cut: $cut,
+                steps: &[$(stringify!($step)),+],
+            };
+
+            #[test]
+            fn the_stops_listed_here_are_every_step_of_a_whole_abandonment() {
+                ABANDONMENT.assert_lists_every_step();
+            }
+
+            $(
+                #[test]
+                fn $step() {
+                    ABANDONMENT.assert_finished_after_a_stop_at(stringify!($step));
+                }
+            )+
+        }
+    };
+}
+
+/// Stopping the abandonment of a whole swap leaves every layout of the way back.
+/// The full restore of every member also starts from a marker with nothing moved
+/// and from the middle of the phase out.
+mod an_abandonment_stopped_at_any_step_is_finished_by_running_it_again {
+    use super::*;
+
+    stops!(
+        full_with_nothing_moved,
+        Kind::Full,
+        EVERY,
+        Some(3),
+        [
+            at_00_cleanup_sync_root,
+            at_01_cleanup_sync_root,
+            at_02_write_marker,
+            at_03_sync_file,
+            at_04_publish_marker,
+            at_05_sync_root,
+            at_06_sync_replaced,
+            at_07_sync_staging,
+            at_08_sync_root,
+            at_09_empty_staging,
+            at_10_remove_staging,
+            at_11_sync_root,
+            at_12_remove_replaced,
+            at_13_sync_backups,
+            at_14_remove_marker,
+            at_15_sync_root,
+        ]
+    );
+
+    stops!(
+        full_from_the_middle_of_the_phase_out,
+        Kind::Full,
+        EVERY,
+        Some(10),
+        [
+            at_00_cleanup_sync_root,
+            at_01_cleanup_sync_root,
+            at_02_write_marker,
+            at_03_sync_file,
+            at_04_publish_marker,
+            at_05_sync_root,
+            at_06_sync_replaced,
+            at_07_sync_staging,
+            at_08_sync_root,
+            at_09_undo_out_orch_db_wal,
+            at_10_sync_replaced,
+            at_11_sync_root,
+            at_12_undo_out_orch_db,
+            at_13_sync_replaced,
+            at_14_sync_root,
+            at_15_empty_staging,
+            at_16_remove_staging,
+            at_17_sync_root,
+            at_18_remove_replaced,
+            at_19_sync_backups,
+            at_20_remove_marker,
+            at_21_sync_root,
+        ]
+    );
+
+    stops!(
+        full_after_a_whole_swap,
+        Kind::Full,
+        EVERY,
+        None,
+        [
+            at_00_cleanup_sync_root,
+            at_01_cleanup_sync_root,
+            at_02_write_marker,
+            at_03_sync_file,
+            at_04_publish_marker,
+            at_05_sync_root,
+            at_06_sync_replaced,
+            at_07_sync_staging,
+            at_08_sync_root,
+            at_09_undo_in_generation,
+            at_10_sync_root,
+            at_11_sync_staging,
+            at_12_undo_in_spool,
+            at_13_sync_root,
+            at_14_sync_staging,
+            at_15_undo_in_repos,
+            at_16_sync_root,
+            at_17_sync_staging,
+            at_18_undo_in_blobs,
+            at_19_sync_root,
+            at_20_sync_staging,
+            at_21_undo_in_orch_db,
+            at_22_sync_root,
+            at_23_sync_staging,
+            at_24_undo_out_generation,
+            at_25_sync_replaced,
+            at_26_sync_root,
+            at_27_undo_out_spool,
+            at_28_sync_replaced,
+            at_29_sync_root,
+            at_30_undo_out_repos,
+            at_31_sync_replaced,
+            at_32_sync_root,
+            at_33_undo_out_blobs,
+            at_34_sync_replaced,
+            at_35_sync_root,
+            at_36_undo_out_orch_db_shm,
+            at_37_sync_replaced,
+            at_38_sync_root,
+            at_39_undo_out_orch_db_wal,
+            at_40_sync_replaced,
+            at_41_sync_root,
+            at_42_undo_out_orch_db,
+            at_43_sync_replaced,
+            at_44_sync_root,
+            at_45_empty_staging,
+            at_46_remove_staging,
+            at_47_sync_root,
+            at_48_remove_replaced,
+            at_49_sync_backups,
+            at_50_remove_marker,
+            at_51_sync_root,
+        ]
+    );
+
+    stops!(
+        database_only_after_a_whole_swap,
+        Kind::DatabaseOnly,
+        EVERY,
+        None,
+        [
+            at_00_cleanup_sync_root,
+            at_01_cleanup_sync_root,
+            at_02_write_marker,
+            at_03_sync_file,
+            at_04_publish_marker,
+            at_05_sync_root,
+            at_06_sync_replaced,
+            at_07_sync_staging,
+            at_08_sync_root,
+            at_09_undo_in_generation,
+            at_10_sync_root,
+            at_11_sync_staging,
+            at_12_undo_in_spool,
+            at_13_sync_root,
+            at_14_sync_staging,
+            at_15_undo_in_orch_db,
+            at_16_sync_root,
+            at_17_sync_staging,
+            at_18_undo_out_generation,
+            at_19_sync_replaced,
+            at_20_sync_root,
+            at_21_undo_out_spool,
+            at_22_sync_replaced,
+            at_23_sync_root,
+            at_24_undo_out_orch_db_shm,
+            at_25_sync_replaced,
+            at_26_sync_root,
+            at_27_undo_out_orch_db_wal,
+            at_28_sync_replaced,
+            at_29_sync_root,
+            at_30_undo_out_orch_db,
+            at_31_sync_replaced,
+            at_32_sync_root,
+            at_33_empty_staging,
+            at_34_remove_staging,
+            at_35_sync_root,
+            at_36_remove_replaced,
+            at_37_sync_backups,
+            at_38_remove_marker,
+            at_39_sync_root,
+        ]
+    );
+
+    stops!(
+        full_over_a_closed_state,
+        Kind::Full,
+        CLOSED,
+        None,
+        [
+            at_00_cleanup_sync_root,
+            at_01_cleanup_sync_root,
+            at_02_write_marker,
+            at_03_sync_file,
+            at_04_publish_marker,
+            at_05_sync_root,
+            at_06_sync_replaced,
+            at_07_sync_staging,
+            at_08_sync_root,
+            at_09_undo_in_generation,
+            at_10_sync_root,
+            at_11_sync_staging,
+            at_12_undo_in_spool,
+            at_13_sync_root,
+            at_14_sync_staging,
+            at_15_undo_in_repos,
+            at_16_sync_root,
+            at_17_sync_staging,
+            at_18_undo_in_blobs,
+            at_19_sync_root,
+            at_20_sync_staging,
+            at_21_undo_in_orch_db,
+            at_22_sync_root,
+            at_23_sync_staging,
+            at_24_undo_out_spool,
+            at_25_sync_replaced,
+            at_26_sync_root,
+            at_27_undo_out_repos,
+            at_28_sync_replaced,
+            at_29_sync_root,
+            at_30_undo_out_blobs,
+            at_31_sync_replaced,
+            at_32_sync_root,
+            at_33_undo_out_orch_db,
+            at_34_sync_replaced,
+            at_35_sync_root,
+            at_36_empty_staging,
+            at_37_remove_staging,
+            at_38_sync_root,
+            at_39_remove_replaced,
+            at_40_sync_backups,
+            at_41_remove_marker,
+            at_42_sync_root,
+        ]
+    );
 }
 
 #[test]
