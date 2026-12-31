@@ -306,6 +306,27 @@ fn native_expiry_page(
     }
 }
 
+/// The place of the last row of `family` in the view's project.
+fn native_expiry_anchor(
+    view: &ReadView<'_, '_>,
+    family: RowExpiryFamily,
+) -> Result<Option<RowExpiryCursor>> {
+    match family {
+        RowExpiryFamily::Context => cctg::NativeSql::new(
+            view.tx,
+            &view.shared.disk,
+            &view.caller.project,
+            None,
+            view.shared.clock.now_ms(),
+        )
+        .expiry_anchor()
+        .map_err(Into::into),
+        RowExpiryFamily::Message => {
+            MessageReader::new(view.tx, &view.caller.project, &view.shared.disk).expiry_anchor()
+        }
+    }
+}
+
 /// `(locators, hydrations)` of this thread's native pages of `family` since the
 /// last call.
 #[cfg(any(test, feature = "test-support"))]
@@ -361,6 +382,15 @@ impl store::expiry::RowExpiryStore for SqliteStorage {
             page
         };
         self.read_settled(caller, page).await
+    }
+
+    async fn read_expiry_anchor(
+        &self,
+        caller: Caller,
+        family: RowExpiryFamily,
+    ) -> store::Result<Option<RowExpiryCursor>> {
+        self.read_settled(caller, move |view| native_expiry_anchor(view, family))
+            .await
     }
 }
 
@@ -928,6 +958,109 @@ mod row_expiry_tests {
             }
         })
         .await
+    }
+
+    async fn anchor(
+        storage: &SqliteStorage,
+        project: &str,
+        family: RowExpiryFamily,
+    ) -> store::Result<Option<RowExpiryCursor>> {
+        storage.read_expiry_anchor(caller(project), family).await
+    }
+
+    #[tokio::test]
+    async fn an_anchor_is_the_last_row_of_the_walk_in_its_own_project() {
+        for family in FAMILIES {
+            let (_temp, storage) = one_reader(|_| {});
+            assert!(
+                anchor(&storage, PROJECT, family)
+                    .await
+                    .expect("an empty family")
+                    .is_none()
+            );
+            // Another project's rows, which sort behind every short id here.
+            let other = entity(family, "zzz", "synthetic");
+            storage
+                .transaction(caller("expiry-other"), Lane::Entities, move |unit| {
+                    unit.create(other).map(drop)
+                })
+                .await
+                .expect("seed the other project");
+            assert!(
+                anchor(&storage, PROJECT, family)
+                    .await
+                    .expect("still empty here")
+                    .is_none()
+            );
+
+            // Decoded ids would put both long ones ahead of "r1".
+            let long = ["a", "b"].map(|first| format!("{first}{}", "x".repeat(65_536)));
+            seed(
+                &storage,
+                ["r1", "r0"]
+                    .into_iter()
+                    .chain(long.iter().map(String::as_str))
+                    .map(|id| entity(family, id, "synthetic"))
+                    .collect(),
+            )
+            .await;
+            let mut walked = Vec::new();
+            let mut after = None;
+            loop {
+                let rows = page(&storage, PROJECT, family, after.as_ref(), 1)
+                    .await
+                    .expect("one row of the walk");
+                walked.extend(rows.rows.iter().map(|row| row.entity.id().to_owned()));
+                let Some(next) = rows.next else { break };
+                after = Some(next);
+            }
+            assert_eq!(walked[..2], ["r0", "r1"], "{family:?}");
+
+            let last = anchor(&storage, PROJECT, family)
+                .await
+                .expect("a read")
+                .expect("an anchor");
+            let at = after.expect("the place of the last row");
+            assert_eq!(last.project, PROJECT);
+            assert_eq!(last.family, family);
+            assert_eq!((last.form, &last.key), (at.form, &at.key), "{family:?}");
+            assert_eq!(last.form, 1);
+            assert_eq!(
+                last.key,
+                crate::blob::BlobHash::of(walked[3].as_bytes()).to_string()
+            );
+            storage.close().await.expect("close isolated storage");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anchor_whose_read_cannot_be_shown_to_end_is_an_error() {
+        for family in FAMILIES {
+            let (_temp, storage) = one_reader(|connection| {
+                connection
+                    .authorizer(Some(|context: AuthContext<'_>| match context.action {
+                        AuthAction::Transaction { operation }
+                            if !matches!(
+                                operation,
+                                TransactionOperation::Begin | TransactionOperation::Rollback
+                            ) =>
+                        {
+                            Authorization::Deny
+                        }
+                        _ => Authorization::Allow,
+                    }))
+                    .expect("refuse the reader's COMMIT");
+            });
+            // An empty family: the failure must not read as that.
+            assert!(
+                matches!(
+                    anchor(&storage, PROJECT, family).await,
+                    Err(StoreError::Backend(_))
+                ),
+                "{family:?}"
+            );
+            storage.close().await.expect("close isolated storage");
+        }
     }
 
     #[tokio::test]

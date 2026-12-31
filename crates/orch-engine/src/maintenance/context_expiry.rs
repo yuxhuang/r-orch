@@ -1,5 +1,6 @@
 //! Bounded expiry batches for maintenance and the inactive context sweep.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use orch_core::store::expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryStore};
@@ -7,10 +8,33 @@ use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Record, Result, Revision, Sort, Storage,
     StorageExt,
 };
+use sha2::{Digest, Sha256};
 
 use crate::NativeReadError;
 
 pub(super) const BATCH_SIZE: usize = 100;
+
+/// The longest id that the storage's physical scan orders by its own bytes. A
+/// longer one is ordered behind all of those, by its SHA-256 in hex.
+const PLAIN_ID_MAX_BYTES: usize = 64 * 1024;
+
+/// One walk of a family's rows, from the first one to the row that was last
+/// when the walk began.
+pub(super) struct Round {
+    /// Where the walk ends, inclusive, whether or not that row is still there.
+    anchor: RowExpiryCursor,
+    /// Where the next page starts; `None` is the first row.
+    after: Option<RowExpiryCursor>,
+}
+
+/// Where the row with `id` stands in the physical scan.
+fn place(id: &str) -> (i64, Cow<'_, str>) {
+    if id.len() <= PLAIN_ID_MAX_BYTES {
+        (0, id.into())
+    } else {
+        (1, format!("{:x}", Sha256::digest(id.as_bytes())).into())
+    }
+}
 
 /// Delete at most one batch in the caller's project. Expiry is compared as
 /// text, as in 1.0. A missing expiry or one equal to `now` is kept.
@@ -24,20 +48,20 @@ pub(crate) async fn expire(storage: &dyn Storage, caller: Caller, now: &str) -> 
     .await
 }
 
-/// [`expire`] over one page of the storage's physical scan, from `cursor`.
+/// [`expire`] over the next page of `round`, or of a new one.
 pub(super) async fn expire_scanned(
     storage: &dyn Storage,
     pages: &dyn RowExpiryStore,
     caller: Caller,
     now: &str,
-    cursor: &mut Option<RowExpiryCursor>,
+    round: &mut Option<Round>,
 ) -> Result<usize> {
     delete_expired_scanned(
         storage,
         pages,
         caller,
         RowExpiryFamily::Context,
-        cursor,
+        round,
         |entity| context_expired(entity, now),
     )
     .await
@@ -157,31 +181,50 @@ async fn delete_expired_batch(
         .map(|deleted| Some((found, deleted)))
 }
 
-/// One bounded pass of a timer. It reads at most [`BATCH_SIZE`] stored rows
-/// after `cursor`, expired or not, and deletes the expired ones among them.
-/// The page is answered once its read has ended, so the delete follows it.
+/// One step of a round. It reads at most [`BATCH_SIZE`] stored rows, expired or
+/// not, and deletes the expired ones among them that the round covers. The page
+/// is answered once its read has ended, so the delete follows it.
 ///
-/// `cursor` moves only when the pass has settled, so a failed read or write is
-/// tried again from the same place. A short page puts it back at the first row.
+/// Without a `round`, the step first reads where the new one ends. `round` is
+/// `None` again once the step has finished it, or found no row at all.
+///
+/// The round moves on only when the step has settled, so a failed read or write
+/// is tried again from the same place, with the same end.
 pub(super) async fn delete_expired_scanned(
     storage: &dyn Storage,
     pages: &dyn RowExpiryStore,
     caller: Caller,
     family: RowExpiryFamily,
-    cursor: &mut Option<RowExpiryCursor>,
+    round: &mut Option<Round>,
     is_expired: impl Fn(&Entity) -> bool + Send,
 ) -> Result<usize> {
     let kind = match family {
         RowExpiryFamily::Context => EntityKind::Context,
         RowExpiryFamily::Message => EntityKind::Message,
     };
+    let current = match round {
+        Some(current) => current,
+        None => {
+            let Some(anchor) = pages.read_expiry_anchor(caller.clone(), family).await? else {
+                return Ok(0);
+            };
+            round.insert(Round {
+                anchor,
+                after: None,
+            })
+        }
+    };
     let page = pages
-        .read_expiry_page(caller.clone(), family, cursor.as_ref(), BATCH_SIZE)
+        .read_expiry_page(caller.clone(), family, current.after.as_ref(), BATCH_SIZE)
         .await?;
+    let end = (current.anchor.form, current.anchor.key.as_str());
     let candidates: Vec<_> = page
         .rows
         .into_iter()
-        .filter(|row| is_expired(&row.entity))
+        .filter(|row| {
+            let (form, key) = place(row.entity.id());
+            (form, key.as_ref()) <= end && is_expired(&row.entity)
+        })
         .map(candidate)
         .collect();
     let deleted = if candidates.is_empty() {
@@ -189,7 +232,14 @@ pub(super) async fn delete_expired_scanned(
     } else {
         delete_unchanged(storage, caller, kind, candidates).await?
     };
-    *cursor = page.next;
+    // A short page has no continuation; a full one may already be at the end.
+    match page
+        .next
+        .filter(|next| (next.form, next.key.as_str()) < end)
+    {
+        Some(next) => current.after = Some(next),
+        None => *round = None,
+    }
     Ok(deleted)
 }
 
