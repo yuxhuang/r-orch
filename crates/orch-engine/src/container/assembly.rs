@@ -15527,9 +15527,9 @@ mod s3_ordered_stop_tests {
             StopPart::WriterLanes,
             StopPart::StorageClose,
         ];
-        let root = tempfile::tempdir().expect("create invented tempdir");
+        let root = tests::fixture_root();
         let data_path = root.path().join("data");
-        std::fs::create_dir_all(&data_path).expect("create data directory for hook");
+        ConfinedDir::create(&data_path).expect("create private data directory for hook");
         let fault_fired = Arc::new(AtomicBool::new(false));
         let fired = fault_fired.clone();
         hook_next_storage_close(&data_path, true, move |event| {
@@ -15584,9 +15584,9 @@ mod s3_ordered_stop_tests {
     /// owners-done / +12 s gate finish.
     #[tokio::test]
     async fn v4_stuck_drain_survivor_snapshot_reads_after_writer_end_before_close() {
-        let root = tempfile::tempdir().expect("create invented tempdir");
+        let root = tests::fixture_root();
         let data_path = root.path().join("data");
-        std::fs::create_dir_all(&data_path).expect("create data directory for hook");
+        ConfinedDir::create(&data_path).expect("create private data directory for hook");
         let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
         hook_next_storage_close(&data_path, false, move |event| {
             if matches!(event, StorageCloseEvent::Entered) {
