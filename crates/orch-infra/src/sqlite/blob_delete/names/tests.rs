@@ -2185,6 +2185,107 @@ async fn a_referenced_blob_is_never_deleted() {
 }
 
 #[tokio::test]
+async fn an_attachment_alone_keeps_a_blob_against_a_stale_delete() {
+    use crate::blob::{BlobError, DiskBlobStore};
+    use crate::sqlite::{Lane, SqliteStorage, StorageOptions, intents::Intents};
+    use orch_core::store::{Caller, Principal, intents::IntentPayload};
+    use std::time::Duration;
+
+    let (_root, data) = fixture();
+    let data = Arc::new(data);
+    let disk = DiskBlobStore::open(data.root()).expect("open invented objects");
+    let kept = b"named by an attachment that has no registration";
+    let named = disk.put(kept).expect("publish bytes to keep");
+    let orphan = disk.put(b"never named").expect("publish bytes to delete");
+    let caller = Caller {
+        project: "p".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let storage = SqliteStorage::open(Arc::clone(&data), StorageOptions::default())
+        .expect("open invented storage");
+    let writer = storage.blob_maintenance_writer();
+    let owner = caller.clone();
+    let through = writer
+        .submit(Lane::Maintenance, None, move |tx| {
+            // The other project's attachment is the only row naming these bytes:
+            // no registration and no indexed reference protects them.
+            tx.execute(
+                "INSERT INTO task_attachments VALUES('q','task','attachment',?1)",
+                [named.to_string()],
+            )?;
+            let mut intents = Intents::new(tx, &owner);
+            intents.add_intent(
+                &IntentPayload::BlobDelete {
+                    hash: named.to_string(),
+                },
+                1,
+            )?;
+            Ok(intents
+                .add_intent(
+                    &IntentPayload::BlobDelete {
+                        hash: orphan.to_string(),
+                    },
+                    1,
+                )?
+                .id)
+        })
+        .expect("admit the synthetic attachment and stale intents")
+        .wait()
+        .expect("commit the synthetic attachment and stale intents");
+    let other_names = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT (SELECT count(*) FROM blobs WHERE sha256=?1)
+                  + (SELECT count(*) FROM task_blob_refs WHERE sha256=?1)
+                  + (SELECT count(*) FROM entity_blob_refs WHERE sha256=?1)
+                  + (SELECT count(*) FROM retry_blob_refs WHERE sha256=?1)",
+            [named.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("count the other protections of the named bytes")
+    };
+    let before = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("read the arranged database");
+    assert_eq!(other_names(&before), 0);
+    drop(before);
+
+    let page = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let page = storage
+                .replay_pending_blob_page(caller.clone(), 0, through, 3)
+                .await
+                .expect("replay both pending deletions");
+            if !page.checking {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both stale intents settle");
+    assert_eq!((page.scanned, page.settled, page.next), (2, 2, None));
+    assert_eq!(
+        disk.get(&named).expect("the attached bytes stay"),
+        kept,
+        "the attachment alone keeps the exact bytes"
+    );
+    assert!(matches!(disk.get(&orphan), Err(BlobError::NotFound(_))));
+    assert_eq!(
+        storage
+            .highest_pending_intent(caller)
+            .await
+            .expect("read the pending bound"),
+        None
+    );
+    let after = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("read the settled database");
+    assert_eq!(other_names(&after), 0);
+    drop(after);
+    storage.close().await.expect("close the invented storage");
+}
+
+#[tokio::test]
 async fn a_lost_answer_keeps_the_exact_pending_hashes() {
     use crate::blob::DiskBlobStore;
     use crate::sqlite::blob_delete::sweep::{CheckedPage, GRACE_MS, retire_checked};
