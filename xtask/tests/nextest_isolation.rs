@@ -412,10 +412,9 @@ const LEDGER: &[(&str, Verdict)] = &[
     (
         JOINED_STOP,
         Verdict::Scoped(
-            "ten stop, event-read and export tests each call the shared open helper once on \
-             their own private temporary directory, and one holds a checked build over its \
-             own. Both builder sites reach the production boot UUID and uptime reads used \
-             for elapsed time",
+            "stop, event-read, export and worker grace tests open only individual private \
+             temporary directories. One stop test holds a checked build over its directory. \
+             Both builder sites reach the production boot UUID and uptime reads used for elapsed time",
         ),
     ),
     (
@@ -1445,6 +1444,7 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 &found,
                 &[
                     ("open(root.path()).await", 12),
+                    ("let runtime = open_with_worker(", 1),
                     ("NativeRuntime::build(", 1),
                     ("NativeRuntime::build_checked(", 1),
                 ],

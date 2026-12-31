@@ -545,6 +545,7 @@ impl PositionWatch {
                 let jobs = cancels.iter().map(|(task, control)| {
                     let phase = control.phase.try_lock().map_or("locked", |p| match *p {
                         ControlPhase::Open => "open",
+                        ControlPhase::Reaped => "reaped",
                         ControlPhase::Cancelled => "cancelled",
                         ControlPhase::Completing => "completing",
                     });

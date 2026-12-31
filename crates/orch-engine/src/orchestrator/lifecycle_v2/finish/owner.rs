@@ -143,10 +143,15 @@ struct Volatile {
     // the durable pending intent itself belongs to the recovery owner.
     start_intent: Option<Intent>,
     disposition: Option<Disposition>,
-    published: bool,
+    publication: Option<std::result::Result<(), SpoolError>>,
     // The admitted worker owns the only strong reference, including while it
     // waits for serial. Its exit makes retained records eligible for recovery.
     submitter: Weak<()>,
+}
+impl Volatile {
+    fn published(&self) -> bool {
+        self.publication == Some(Ok(()))
+    }
 }
 struct Parked {
     kind: Disposition,
@@ -249,9 +254,9 @@ impl State {
     fn unspooled(&self, v: &Volatile) -> bool {
         let key = budget_key(&v.record);
         if let Some(spent) = self.exhausted.get(&key) {
-            !v.published || spent.record != v.record || !self.durable_spent.contains(&key)
+            !v.published() || spent.record != v.record || !self.durable_spent.contains(&key)
         } else {
-            !v.published
+            !v.published()
         }
     }
 
@@ -346,6 +351,8 @@ pub(in crate::orchestrator::lifecycle_v2) struct Owner {
     capacity: Arc<Semaphore>,
     workers: Mutex<Workers>,
     stopping: tokio::sync::watch::Sender<bool>,
+    // Armed before drain, so a retry already asleep sees the same deadline.
+    writer_cutoff: tokio::sync::watch::Sender<Option<Instant>>,
 }
 impl Owner {
     pub(in crate::orchestrator::lifecycle_v2) fn new(
@@ -373,6 +380,7 @@ impl Owner {
                 tasks: JoinSet::new(),
             }),
             stopping: tokio::sync::watch::channel(false).0,
+            writer_cutoff: tokio::sync::watch::channel(None).0,
         })
     }
     pub(in crate::orchestrator::lifecycle_v2) fn new_runtime(
@@ -400,6 +408,11 @@ impl Owner {
         if let Some(observer) = self.finish_observer.lock().unwrap().as_ref() {
             observer(event());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn hold_serial(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.serial.lock().await
     }
 
     pub(in crate::orchestrator::lifecycle_v2) async fn workspace_intent(
@@ -481,7 +494,7 @@ impl Owner {
         let state = self.state.lock().await;
         state.report.active == 1
             && state.volatile.get(&record.run).is_some_and(|pending| {
-                pending.record == *record && pending.published && pending.disposition.is_none()
+                pending.record == *record && pending.published() && pending.disposition.is_none()
             })
             && !state.workspace_intents.contains_key(&record.run)
     }
@@ -535,7 +548,8 @@ impl Owner {
         if !record.event_gaps.is_empty() {
             return Err(Failure::Invalid);
         }
-        self.submit_inner(record, None, start_intent).await
+        self.submit_inner(record, None, None, start_intent, None)
+            .await
     }
 
     #[cfg(test)]
@@ -557,14 +571,48 @@ impl Owner {
             .await
     }
 
+    pub(in crate::orchestrator::lifecycle_v2) fn arm_shutdown(&self, cutoff: Instant) {
+        self.writer_cutoff.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(cutoff);
+            true
+        });
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) fn writer_closed(&self) -> bool {
+        self.writer_cutoff
+            .borrow()
+            .is_some_and(|end| Instant::now() >= end)
+    }
+
+    fn shutdown_cutoff(&self) -> Option<Instant> {
+        *self.writer_cutoff.borrow()
+    }
+
     /// The ended/reaped supervisor's gate must survive the worker and its waiter.
+    #[cfg(test)]
     pub(in crate::orchestrator::lifecycle_v2) async fn submit_collected_gated(
         self: &Arc<Self>,
         record: FinishRecord,
         collector: super::collector::Collector,
         gate: &Arc<FinishGate>,
     ) -> OwnedResult<Disposition> {
-        self.submit_inner(record, Some((collector, gate.clone())), None)
+        self.submit_inner(record, Some(collector), Some(gate.clone()), None, None)
+            .await
+            .map(|answer| answer.disposition)
+    }
+
+    pub(in crate::orchestrator::lifecycle_v2) async fn submit_reaped(
+        self: &Arc<Self>,
+        record: FinishRecord,
+        collector: super::collector::Collector,
+        gate: Option<Arc<FinishGate>>,
+        transition: Arc<Mutex<()>>,
+    ) -> OwnedResult<Disposition> {
+        let transition = gate.is_none().then_some(transition);
+        self.submit_inner(record, Some(collector), gate, None, transition)
             .await
             .map(|answer| answer.disposition)
     }
@@ -572,13 +620,13 @@ impl Owner {
     async fn submit_inner(
         self: &Arc<Self>,
         mut record: FinishRecord,
-        collected: Option<(super::collector::Collector, Arc<FinishGate>)>,
+        collector: Option<super::collector::Collector>,
+        gate: Option<Arc<FinishGate>>,
         start_intent: Option<Intent>,
+        transition: Option<Arc<Mutex<()>>>,
     ) -> OwnedResult<Settlement> {
-        let (collector, gate) = match collected {
-            Some((collector, gate)) => (collector, Some(gate)),
-            None => (super::collector::Collector::default(), None),
-        };
+        let reaped = collector.is_some();
+        let collector = collector.unwrap_or_default();
         self.state.lock().await.used = true;
         replay::bound_summary(&mut record.result);
         // Only a stored record may lack decision provenance: absence is the
@@ -608,14 +656,14 @@ impl Owner {
             Ok(permit) => permit,
             Err(_) => {
                 return self
-                    .retain_rejected(record, collector, start_intent, Failure::Full)
+                    .retain_rejected(record, collector, start_intent, reaped, Failure::Full)
                     .await;
             }
         };
         let mut workers = self.workers.lock().await;
         if workers.closed {
             return self
-                .retain_rejected(record, collector, start_intent, Failure::Stopped)
+                .retain_rejected(record, collector, start_intent, reaped, Failure::Stopped)
                 .await;
         }
         while let Some(result) = workers.tasks.try_join_next() {
@@ -636,7 +684,7 @@ impl Owner {
                 // not queue a worker that can outlive its record's retirement.
                 drop(state);
                 return self
-                    .retain_rejected(record, collector, start_intent, Failure::Full)
+                    .retain_rejected(record, collector, start_intent, reaped, Failure::Full)
                     .await;
             }
             state
@@ -646,7 +694,7 @@ impl Owner {
                     record: record.clone(),
                     start_intent,
                     disposition: None,
-                    published: false,
+                    publication: None,
                     submitter: Arc::downgrade(&submitter),
                 });
             state.report.active += 1;
@@ -660,13 +708,41 @@ impl Owner {
         let (send, receive) = oneshot::channel();
         workers.tasks.spawn(async move {
             let _permit = permit;
-            let _serial = owner.serial.lock().await;
+            let mut serial = if transition.is_some() {
+                None
+            } else if reaped {
+                let mut cutoff = owner.writer_cutoff.subscribe();
+                tokio::select! {
+                    biased;
+                    _ = cutoff.wait_for(Option::is_some) => None,
+                    serial = owner.serial.lock() => Some(serial),
+                }
+            } else {
+                Some(owner.serial.lock().await)
+            };
             // Release ownership before unlocking serial, including on unwind.
-            let _submitter = submitter;
-            if !collector
-                .drain(owner.storage.as_ref(), owner.caller.clone(), &mut record)
-                .await
-            {
+            let active_submitter = submitter;
+            let drained = if owner.writer_closed() {
+                // Wait for an already submitted flush before preserving the
+                // remaining event ranges. The writer accepts nothing new now.
+                collector.flushed().await;
+                collector.capture_loss(&mut record);
+                true
+            } else {
+                let tail = collector.share();
+                let drained = collector
+                    .drain(owner.storage.as_ref(), owner.caller.clone(), &mut record)
+                    .await;
+                // The admitted flush has answered. After Stop, preserve any
+                // remaining unsent ranges in the finish itself.
+                if !drained && owner.shutdown_cutoff().is_some() {
+                    tail.capture_loss(&mut record);
+                    true
+                } else {
+                    drained
+                }
+            };
+            if !drained {
                 // Unconfirmed: the record stays unpublished and the run owned.
                 let mut state = owner.state.lock().await;
                 state.report.active -= 1;
@@ -679,14 +755,46 @@ impl Owner {
                 let mut state = owner.state.lock().await;
                 state
                     .unsettled
-                    .retain(|held| !Arc::ptr_eq(held, &_submitter));
+                    .retain(|held| !Arc::ptr_eq(held, &active_submitter));
                 state
                     .volatile
                     .get_mut(&record.run)
                     .expect("admitted record")
                     .record = record.clone();
             }
-            let result = owner.live(record, gate.as_deref()).await;
+            let publication_attempted =
+                reaped && (owner.shutdown_cutoff().is_some() || transition.is_some());
+            if publication_attempted {
+                // Neither finish lock may delay durable custody after Stop.
+                let _ = owner.publish_record(&record).await;
+            }
+            let late_gate = if let Some(transition) = transition {
+                let mut cutoff = owner.writer_cutoff.subscribe();
+                let gate_or_cutoff = tokio::select! {
+                    biased;
+                    armed = cutoff.wait_for(Option::is_some) => {
+                        let end = *armed.expect("the finish owner keeps the cutoff sender");
+                        Err(end.expect("Stop armed"))
+                    },
+                    gate = FinishGate::acquire(transition.clone()) => Ok(gate),
+                };
+                match gate_or_cutoff {
+                    Ok(gate) => Some(gate),
+                    Err(end) => FinishGate::before(transition, end).await,
+                }
+            } else {
+                None
+            };
+            if serial.is_none() {
+                serial = Some(owner.serial.lock().await);
+            }
+            let result = owner
+                .live(
+                    record,
+                    gate.as_deref().or(late_gate.as_ref()),
+                    publication_attempted,
+                )
+                .await;
             let mut state = owner.state.lock().await;
             state.report.active -= 1;
             if let Err(error) = result {
@@ -694,6 +802,8 @@ impl Owner {
                 // A spent budget parks this finish alone (E456).
                 state.report.recovery_required |= error != Failure::RetrySpent;
             }
+            drop(active_submitter);
+            drop(serial);
             let _ = send.send(result);
         });
         drop(workers);
@@ -705,6 +815,7 @@ impl Owner {
         mut record: FinishRecord,
         collector: super::collector::Collector,
         start_intent: Option<Intent>,
+        reaped: bool,
         failure: Failure,
     ) -> OwnedResult<Settlement> {
         collector.flushed().await;
@@ -716,25 +827,36 @@ impl Owner {
         {
             return Err(Failure::Spool(SpoolError::Conflict));
         }
-        let pending = state
-            .volatile
-            .entry(record.run.clone())
-            .or_insert(Volatile {
-                record,
+        let publishing = Arc::new(());
+        let mut publish = false;
+        let pending = state.volatile.entry(record.run.clone()).or_insert_with(|| {
+            publish = reaped && self.shutdown_cutoff().is_some();
+            Volatile {
+                record: record.clone(),
                 start_intent,
                 disposition: None,
-                published: false,
-                submitter: Weak::new(),
-            });
+                publication: None,
+                submitter: if publish {
+                    Arc::downgrade(&publishing)
+                } else {
+                    Weak::new()
+                },
+            }
+        });
         // The refused finish drops its collector, and with it the lines no
         // claim holds yet: with no confirmed settlement the run stays owned.
-        if owes && pending.submitter.strong_count() == 0 {
+        if owes && !publish && pending.submitter.strong_count() == 0 {
             let held = Arc::new(());
             pending.submitter = Arc::downgrade(&held);
             state.unsettled.push(held);
         }
         state.report.recovery_required = true;
         state.report.last_error = Some(failure);
+        drop(state);
+        if publish {
+            let _ = self.publish_record(&record).await;
+        }
+        drop(publishing);
         Err(failure)
     }
 
@@ -796,15 +918,14 @@ impl Owner {
             state.report.removed = state.report.removed.saturating_add(1);
         }
         state.volatile.remove(&record.run);
-        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+        state.report.unspooled = state.volatile.values().filter(|v| !v.published()).count();
         Ok(())
     }
 
-    async fn publish_record(&self, record: &FinishRecord) -> bool {
+    async fn publish_record(&self, record: &FinishRecord) -> std::result::Result<(), SpoolError> {
         let publication = self.spool.persist(record.clone()).await;
-        let published = publication.is_ok();
         #[cfg(test)]
-        if published {
+        if publication.is_ok() {
             self.observe_finish(|| FinishEvent::Published(record.clone()));
         }
         let mut state = self.state.lock().await;
@@ -815,15 +936,16 @@ impl Owner {
             .volatile
             .get_mut(&record.run)
             .expect("owned record")
-            .published = published;
-        state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
-        published
+            .publication = Some(publication);
+        state.report.unspooled = state.volatile.values().filter(|v| !v.published()).count();
+        publication
     }
 
     async fn live(
         &self,
         record: FinishRecord,
         gate: Option<&FinishGate>,
+        publication_attempted: bool,
     ) -> OwnedResult<Settlement> {
         let previous = self
             .state
@@ -841,20 +963,35 @@ impl Owner {
                 record: record.clone(),
                 start_intent: None,
                 disposition: previous,
-                published: false,
+                publication: None,
                 submitter: Weak::new(),
             });
-        let published = if previous.is_none() {
-            // Drain publication before authoritative exact lookup, even when
-            // the publication result is ambiguous. A known settlement already
-            // drained publication and can retry only the exact acknowledgement.
-            self.publish_record(&record).await
-        } else {
+        let initially_published = if previous.is_some() {
+            // A known settlement can retry only the exact acknowledgement.
             false
+        } else if publication_attempted {
+            self.state.lock().await.volatile[&record.run].published()
+        } else {
+            // Drain publication before authoritative exact lookup, even when
+            // the publication result is ambiguous.
+            self.publish_record(&record).await.is_ok()
         };
+        let mut handed_off_at_cutoff = false;
         let settlement = match previous {
             Some(d) => d.into(), // never resubmit a known committed finish
-            None => self.apply(&record, gate).await?,
+            None => match self.apply(&record, gate).await {
+                Err(Failure::Stopped) if self.writer_closed() => {
+                    // A retry can have changed the exact record's sync result.
+                    // Only a synced file is sufficient to hand off to restart.
+                    self.state.lock().await.volatile[&record.run]
+                        .publication
+                        .ok_or(Failure::Stopped)?
+                        .map_err(Failure::Spool)?;
+                    handed_off_at_cutoff = true;
+                    Disposition::RecoveryRequired.into()
+                }
+                result => result?,
+            },
         };
         let disposition = settlement.disposition;
         if matches!(
@@ -877,8 +1014,9 @@ impl Owner {
             let mut state = self.state.lock().await;
             state.report.counter_exhausted |= disposition == Disposition::CounterExhausted;
             state.report.recovery_required |= disposition == Disposition::RecoveryRequired;
-            // A synced parked file owns the recovery facts after this point.
-            if published {
+            // Ordinary parking retains a volatile record if its first sync
+            // failed. At the cutoff the last confirmed sync governs custody.
+            if initially_published || handed_off_at_cutoff {
                 state.volatile.remove(&record.run);
             }
         }
@@ -976,6 +1114,9 @@ impl Owner {
         record: &FinishRecord,
         gate: Option<&FinishGate>,
     ) -> OwnedResult<Settlement> {
+        if self.writer_closed() {
+            return Err(Failure::Stopped);
+        }
         if gate.is_none() && !record.event_gaps.is_empty() {
             return Err(Failure::Invalid);
         }
@@ -1020,7 +1161,7 @@ impl Owner {
         loop {
             // A stop may end a retry episode only between settled submissions.
             // Publication has settled and its record remains recoverable.
-            if *self.stopping.borrow() {
+            if *self.stopping.borrow() || self.writer_closed() {
                 return Err(Failure::Stopped);
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
@@ -1031,6 +1172,9 @@ impl Owner {
             // The snapshot and writer submission share the coordinator gate.
             // The original record remains the key for publication and ack.
             let prepared = self.prepare_submission(record).await;
+            if self.writer_closed() {
+                return Err(Failure::Stopped);
+            }
             let result = match prepared {
                 Err(error) => Err(error),
                 Ok(submission) if closing => close_ended_with_start(
@@ -1158,15 +1302,23 @@ impl Owner {
             let end = deadline.expect("retry answer established a deadline");
             let next = (Instant::now() + interval).min(end);
             let mut stopping = self.stopping.subscribe();
-            if *stopping.borrow() {
+            let mut cutoff = self.writer_cutoff.subscribe();
+            loop {
+                let writer_end = *cutoff.borrow_and_update();
+                if *stopping.borrow() || writer_end.is_some_and(|end| Instant::now() >= end) {
+                    return Err(Failure::Stopped);
+                }
+                tokio::select! {
+                    biased;
+                    _ = stopping.changed() => return Err(Failure::Stopped),
+                    _ = cutoff.changed() => continue,
+                    _ = tokio::time::sleep_until(next.min(writer_end.unwrap_or(next))) => break,
+                }
+            }
+            if self.writer_closed() {
                 return Err(Failure::Stopped);
             }
-            tokio::select! {
-                biased;
-                _ = stopping.changed() => return Err(Failure::Stopped),
-                _ = tokio::time::sleep_until(next) => {}
-            }
-            if deadline.is_some_and(|end| Instant::now() >= end) {
+            if Instant::now() >= end {
                 return Err(self.spend(key, record, closing).await);
             }
             // Retry a failed publication while the logical finish is still
@@ -1177,17 +1329,9 @@ impl Owner {
                 .await
                 .volatile
                 .get(&record.run)
-                .is_some_and(|v| !v.published);
+                .is_some_and(|v| !v.published());
             if retry_publication {
-                let result = self.spool.persist(record.clone()).await;
-                let mut state = self.state.lock().await;
-                if let Some(v) = state.volatile.get_mut(&record.run) {
-                    v.published = result.is_ok();
-                }
-                if let Err(error) = result {
-                    state.report.last_error = Some(Failure::Spool(error));
-                }
-                state.report.unspooled = state.volatile.values().filter(|v| !v.published).count();
+                let _ = self.publish_record(record).await;
             }
             interval = (interval * 2).min(Duration::from_secs(2));
         }
@@ -1616,14 +1760,14 @@ impl Owner {
                 .values()
                 .filter(|v| {
                     v.submitter.strong_count() == 0
-                        && !v.published
+                        && !v.published()
                         && state.exhausted.contains_key(&budget_key(&v.record))
                 })
                 .map(|v| v.record.clone())
                 .collect()
         };
         for record in unpublished {
-            self.publish_record(&record).await;
+            let _ = self.publish_record(&record).await;
         }
         let held: Vec<_> = self.state.lock().await.settled.keys().cloned().collect();
         for run in held {
@@ -1642,7 +1786,7 @@ impl Owner {
                 .collect()
         };
         for record in retry {
-            match self.live(record, Some(gate)).await {
+            match self.live(record, Some(gate), false).await {
                 Err(Failure::RetrySpent) => {}
                 answer => {
                     answer?;
@@ -1679,9 +1823,22 @@ impl Owner {
                     Ok(selected) => {
                         let answer = match selected.record() {
                             StoredFinish::V2(record) if record.project == self.caller.project => {
-                                self.apply(record, Some(gate))
+                                // An armed finish may publish while this pass
+                                // holds the transition gate it still needs.
+                                let submitting = self
+                                    .state
+                                    .lock()
                                     .await
-                                    .map(|answer| answer.disposition)
+                                    .volatile
+                                    .get(&record.run)
+                                    .is_some_and(|v| v.submitter.strong_count() != 0);
+                                if submitting {
+                                    Ok(Disposition::RecoveryRequired)
+                                } else {
+                                    self.apply(record, Some(gate))
+                                        .await
+                                        .map(|answer| answer.disposition)
+                                }
                             }
                             StoredFinish::Damaged => Ok(Disposition::Closed),
                             StoredFinish::Legacy {
@@ -1720,7 +1877,7 @@ impl Owner {
                                         .is_some_and(|spent| &spent.record == record.as_ref());
                                     let published =
                                         state.volatile.get(&record.run).is_none_or(|v| {
-                                            v.published && &v.record == record.as_ref()
+                                            v.published() && &v.record == record.as_ref()
                                         });
                                     if exact && published {
                                         seen.insert(key);
@@ -1824,7 +1981,7 @@ impl Owner {
                 if v.disposition.is_some() {
                     continue;
                 }
-                if !v.published {
+                if !v.published() {
                     unsafe_runs.push(id.clone());
                 } else if state.exhausted.contains_key(&budget_key(&v.record)) {
                     spent.push(v.record.clone());
@@ -2291,7 +2448,7 @@ mod rejection_tests {
                     .volatile
                     .get(&record.run)
                     .expect("AU2 retains exact unresolved custody");
-                assert!(retained.published && retained.disposition.is_none());
+                assert!(retained.published() && retained.disposition.is_none());
                 assert_eq!(retained.record, record);
             }
             assert_eq!(owner.apply(&record, None).await, Err(Failure::RetrySpent));

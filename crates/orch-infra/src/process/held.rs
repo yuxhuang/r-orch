@@ -11,7 +11,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,9 +19,9 @@ use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use orch_core::error::{Error, Result};
 use orch_core::process::{
-    EnvInheritance, ExitOutcome, ExitSignal, HeldChild, HeldEntry, HeldOwner, HeldProcessManager,
-    HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessStart, REMOTE_ENV_PASSTHROUGH,
-    SpawnReservation, SpawnedChild, StdioMode, secret_env_names,
+    DEFAULT_KILL_GRACE, EnvInheritance, ExitOutcome, ExitSignal, HeldChild, HeldEntry, HeldOwner,
+    HeldProcessManager, HeldSpawn, IdentifiedStop, ProcessIdentity, ProcessStart,
+    REMOTE_ENV_PASSTHROUGH, SpawnReservation, SpawnedChild, StdioMode, secret_env_names,
 };
 use orch_core::process::{ProcessManager, Signal};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -444,6 +444,10 @@ pub struct LinuxHeldProcessManager {
     children: Registry,
     capacity: usize,
     reap_return: Duration,
+    /// The one absolute cutoff of an ordered shutdown, shared with every
+    /// child's reaper. Unset until [`Self::begin_shutdown_grace`].
+    shutdown: Arc<OnceLock<Instant>>,
+    shutdown_grace: Duration,
     /// The test seam for a launch's whole-reply deadline, independent of the
     /// production bootstrap windows.
     #[cfg(any(test, feature = "test-support"))]
@@ -555,6 +559,8 @@ impl LinuxHeldProcessManager {
             children: Arc::default(),
             capacity,
             reap_return: REAP_RETURN,
+            shutdown: Arc::default(),
+            shutdown_grace: DEFAULT_KILL_GRACE,
             #[cfg(any(test, feature = "test-support"))]
             launch_deadline: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -577,6 +583,41 @@ impl LinuxHeldProcessManager {
     #[must_use]
     pub fn with_reap_return(mut self, bound: Duration) -> Self {
         self.reap_return = bound;
+        self
+    }
+
+    /// Start the grace of an ordered shutdown and return its absolute cutoff,
+    /// [`DEFAULT_KILL_GRACE`] from the first call. A later call returns the same
+    /// instant and never extends it. Nothing calls this unless a shutdown opts
+    /// in; without it a seal or an abort kills at once.
+    ///
+    /// Each released child's reaper sends TERM to its own process group, and
+    /// until the cutoff neither a seal of the [`SpawnWork`] nor an abort (a
+    /// [`ReleasedChildGuard`] drop, abort or proof request) kills it. At the
+    /// cutoff the reaper kills the group and waits for the child. A child that
+    /// is not released is ended at once, and no child is released afterwards.
+    /// An explicit stop or signal for a child still acts as before; a stop can
+    /// bring its kill forward and never past the cutoff.
+    ///
+    /// The caller arms this before it seals or aborts for the same shutdown:
+    /// a trigger the reaper acts on first kills at once. Waits keep their own
+    /// bounds, so an abort made during the grace can return [`ReapUnresolved`]
+    /// while the child is still ending.
+    pub fn begin_shutdown_grace(&self) -> Instant {
+        self.begin_shutdown_grace_at(Instant::now())
+    }
+
+    /// Use the owner's admission instant so the process and writer cutoffs
+    /// stay aligned even if observing the stop takes time.
+    pub fn begin_shutdown_grace_at(&self, admitted: Instant) -> Instant {
+        *self.shutdown.get_or_init(|| admitted + self.shutdown_grace)
+    }
+
+    /// A shorter grace for fixtures. It changes only the cutoff's distance.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_shutdown_grace(mut self, grace: Duration) -> Self {
+        self.shutdown_grace = grace;
         self
     }
 
@@ -669,6 +710,7 @@ pub enum Completion {
 pub struct OriginalCompletion {
     identity: ProcessIdentity,
     rx: watch::Receiver<Completion>,
+    signalled_by_shutdown: Arc<AtomicBool>,
 }
 impl OriginalCompletion {
     pub fn identity(&self) -> &ProcessIdentity {
@@ -679,6 +721,12 @@ impl OriginalCompletion {
     /// without publishing is [`Completion::Lost`], never `Pending`.
     pub fn state(&self) -> Completion {
         proof_state(&self.rx)
+    }
+
+    /// Whether ordered shutdown signalled this exact child before its reap.
+    pub fn signalled_by_shutdown(&self) -> bool {
+        matches!(self.state(), Completion::Reaped(_))
+            && self.signalled_by_shutdown.load(Ordering::Acquire)
     }
 
     /// Wait for the proof for at most `bound`. It returns
@@ -1463,11 +1511,22 @@ struct Control {
     completion: watch::Receiver<Completion>,
     identity: Mutex<Option<ProcessIdentity>>,
     reap_return: Duration,
+    /// The manager's ordered-shutdown cutoff, once one has begun.
+    shutdown: Arc<OnceLock<Instant>>,
+    signalled_by_shutdown: Arc<AtomicBool>,
     /// Set when a caller was returned [`ReapUnresolved`]. It is never cleared:
     /// the registry entry goes when the reaper has its proof.
     unresolved: AtomicBool,
 }
 impl Control {
+    fn original_completion(&self, identity: &ProcessIdentity) -> OriginalCompletion {
+        OriginalCompletion {
+            identity: identity.clone(),
+            rx: self.completion.clone(),
+            signalled_by_shutdown: self.signalled_by_shutdown.clone(),
+        }
+    }
+
     fn request_signal(&self, signal: Signal) -> bool {
         let _transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         if self.signal_closed.load(Ordering::SeqCst) || self.exit.try_get().is_some() {
@@ -1502,8 +1561,13 @@ impl Control {
         let _transition = self.transition.lock().unwrap_or_else(|e| e.into_inner());
         self.aborted.store(true, Ordering::SeqCst);
     }
+    /// Whether a seal, an abort or a shutdown ends an unreleased child. For a
+    /// released one a shutdown's grace overrides this: see the reaper's loop.
     fn check(&self, work: &SpawnWork) -> Result<()> {
-        if self.aborted.load(Ordering::SeqCst) || work.is_sealed() {
+        if self.aborted.load(Ordering::SeqCst)
+            || work.is_sealed()
+            || (self.shutdown.get().is_some() && !self.released.load(Ordering::SeqCst))
+        {
             Err(Error::other("held launch cancelled"))
         } else {
             Ok(())
@@ -1650,6 +1714,8 @@ impl LinuxHeldProcessManager {
             completion,
             identity: Mutex::new(None),
             reap_return: self.reap_return,
+            shutdown: self.shutdown.clone(),
+            signalled_by_shutdown: Arc::default(),
             unresolved: AtomicBool::new(false),
         });
         let mut cancel = CancelOnDrop(Some(control.clone()));
@@ -1813,10 +1879,7 @@ impl LinuxHeldProcessManager {
                             {
                                 let _ = send.send(File::from(input));
                             }
-                            faults.record(OriginalCompletion {
-                                identity: owner.identity.clone(),
-                                rx: thread_control.completion.clone(),
-                            });
+                            faults.record(thread_control.original_completion(&owner.identity));
                         }
                         children
                             .lock()
@@ -1877,7 +1940,22 @@ impl LinuxHeldProcessManager {
                         return;
                     }
                 };
+                // Both calls hold the transition lock while checking and
+                // closing signal admission on the original child's exit.
+                let observe_exit = |child: &mut Child| {
+                    let result = child.try_wait();
+                    if !matches!(result, Ok(None)) {
+                        thread_control.signal_closed.store(true, Ordering::SeqCst);
+                        thread_control
+                            .signal
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                    }
+                    result
+                };
                 let mut term_deadline = None;
+                let mut shutdown_term_sent = false;
                 let status = loop {
                     #[cfg(any(test, feature = "test-support"))]
                     faults.pause(SettleStage::WhileLive);
@@ -1916,22 +1994,70 @@ impl LinuxHeldProcessManager {
                         term_deadline =
                             Some(term_deadline.map_or(end, |old: Instant| old.min(end)));
                     }
-                    if term_deadline.is_some_and(|end| Instant::now() >= end) {
+                    let stop_expired = term_deadline.is_some_and(|end| Instant::now() >= end);
+                    if stop_expired {
                         thread_control.cancel();
                     }
-                    if thread_control.check(&work).is_err() {
-                        {
-                            let _transition = thread_control
-                                .transition
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
+                    // Decided under the transition lock, so a release is wholly
+                    // before this (the child gets the grace) or is refused.
+                    let (kill, shutdown_kill) = {
+                        let _transition = thread_control
+                            .transition
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        // The triggers are read before the cutoff. A shutdown
+                        // arms its grace before it seals or aborts, so whoever
+                        // sees either of those sees the grace too.
+                        let cancelled = thread_control.check(&work).is_err();
+                        let (kill, shutdown_kill) = match thread_control.shutdown.get() {
+                            Some(&cutoff) if thread_control.released.load(Ordering::SeqCst) => {
+                                let cutoff_reached = Instant::now() >= cutoff;
+                                let shutdown_kill = cutoff_reached && !stop_expired;
+                                // An already ended child keeps its independent
+                                // outcome. Check just before this stop signals.
+                                if !shutdown_term_sent || shutdown_kill {
+                                    match observe_exit(&mut child) {
+                                        Ok(None) => {}
+                                        Ok(Some(status)) => break Ok(status),
+                                        Err(error) => break Err(error),
+                                    }
+                                }
+                                if !shutdown_term_sent {
+                                    shutdown_term_sent = true;
+                                    let sent = signal_child(
+                                        &child,
+                                        Signal::Term,
+                                        #[cfg(any(test, feature = "test-support"))]
+                                        &faults,
+                                    );
+                                    thread_control
+                                        .signalled_by_shutdown
+                                        .store(sent, Ordering::Release);
+                                }
+                                let cutoff_reached = Instant::now() >= cutoff;
+                                (
+                                    stop_expired || cutoff_reached,
+                                    cutoff_reached && !stop_expired,
+                                )
+                            }
+                            _ => (cancelled, false),
+                        };
+                        if kill {
                             thread_control.signal_closed.store(true, Ordering::SeqCst);
                         }
-                        kill_owned(
+                        (kill, shutdown_kill)
+                    };
+                    if kill {
+                        let sent = kill_owned(
                             &mut child,
                             #[cfg(any(test, feature = "test-support"))]
                             &faults,
                         );
+                        if shutdown_kill && sent {
+                            thread_control
+                                .signalled_by_shutdown
+                                .store(true, Ordering::Release);
+                        }
                         break child.wait();
                     }
                     let waited = {
@@ -1939,16 +2065,7 @@ impl LinuxHeldProcessManager {
                             .transition
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        let result = child.try_wait();
-                        if !matches!(result, Ok(None)) {
-                            thread_control.signal_closed.store(true, Ordering::SeqCst);
-                            thread_control
-                                .signal
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .take();
-                        }
-                        result
+                        observe_exit(&mut child)
                     };
                     match waited {
                         Ok(Some(status)) => break Ok(status),
@@ -2177,10 +2294,7 @@ async fn definitive_within(
     identity: &ProcessIdentity,
     bound: Duration,
 ) -> std::result::Result<ExitOutcome, ReapUnresolved> {
-    let completion = OriginalCompletion {
-        identity: identity.clone(),
-        rx: control.completion.clone(),
-    };
+    let completion = control.original_completion(identity);
     let deadline = tokio::time::Instant::now() + bound;
     let state = match tokio::time::timeout_at(deadline, control.exit.wait()).await {
         // Affirmed: the definitive proof is published before it, or never.
@@ -2218,10 +2332,7 @@ impl ReleasedChildGuard {
     /// The definitive completion of this exact child. Its evidence is the
     /// native reaper's, never a reread of the number.
     pub fn completion(&self) -> Result<OriginalCompletion> {
-        Ok(OriginalCompletion {
-            identity: self.identity.clone(),
-            rx: self.control()?.completion.clone(),
-        })
+        Ok(self.control()?.original_completion(&self.identity))
     }
 
     /// Ask the native reaper to stop the child, then wait for its definitive
@@ -2318,7 +2429,7 @@ fn signal_child(
     child: &Child,
     signal: Signal,
     #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults,
-) {
+) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     faults.signals.fetch_add(1, Ordering::SeqCst);
     let signal = match signal {
@@ -2328,9 +2439,8 @@ fn signal_child(
         Signal::Hup => nix::sys::signal::Signal::SIGHUP,
     };
     let pid = child.id() as i32;
-    if nix::sys::signal::kill(nix::unistd::Pid::from_raw(-pid), signal).is_err() {
-        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
-    }
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(-pid), signal).is_ok()
+        || nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal).is_ok()
 }
 
 /// The answer of a native launch thread to its caller.
@@ -2499,16 +2609,20 @@ fn outcome(status: std::process::ExitStatus) -> ExitOutcome {
         signal: status.signal(),
     }
 }
-fn kill_owned(child: &mut Child, #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults) {
+fn kill_owned(
+    child: &mut Child,
+    #[cfg(any(test, feature = "test-support"))] faults: &ReapFaults,
+) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     faults.signals.fetch_add(1, Ordering::SeqCst);
     // The worker owns the unreaped Child. Its PID cannot be reused before wait.
     let pid = child.id() as i32;
-    let _ = nix::sys::signal::kill(
+    let group = nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(-pid),
         nix::sys::signal::Signal::SIGKILL,
     );
-    let _ = child.kill();
+    let leader = child.kill();
+    group.is_ok() || leader.is_ok()
 }
 
 struct Owner {
@@ -2545,6 +2659,7 @@ impl HeldOwner for Owner {
         let control = self.control.clone();
         let _transition = control.transition.lock().unwrap_or_else(|e| e.into_inner());
         if self.control.aborted.load(Ordering::SeqCst)
+            || self.control.shutdown.get().is_some()
             || self.work.is_sealed()
             || self.try_exit().is_some()
             || kernel_start(self.identity.pid)?.as_ref() != Some(&self.identity.start)
@@ -4668,6 +4783,8 @@ for phase in ['setup','held','recorded']:
             completion,
             identity: Mutex::new(Some(identity.clone())),
             reap_return: Duration::from_millis(200),
+            shutdown: Arc::default(),
+            signalled_by_shutdown: Arc::default(),
             unresolved: AtomicBool::new(false),
         });
         let guard = ReleasedChildGuard {
@@ -4719,6 +4836,7 @@ for phase in ['setup','held','recorded']:
         let proof = OriginalCompletion {
             identity: identity.clone(),
             rx: receiver,
+            signalled_by_shutdown: Arc::default(),
         };
         assert_eq!(proof.state(), Completion::Pending);
         drop(sender);
@@ -4732,6 +4850,7 @@ for phase in ['setup','held','recorded']:
         let proof = OriginalCompletion {
             identity,
             rx: receiver,
+            signalled_by_shutdown: Arc::default(),
         };
         let outcome = ExitOutcome {
             code: Some(0),
@@ -4922,6 +5041,7 @@ for phase in ['setup','held','recorded']:
         faults.record(OriginalCompletion {
             identity: identity.clone(),
             rx: receiver,
+            signalled_by_shutdown: Arc::default(),
         });
         let work = SpawnWork::default();
         assert!(work.is_idle());
@@ -6025,6 +6145,305 @@ for phase in ['setup','held','recorded']:
 
     /// A launch that fails before the spawn is `NeverLaunched` in its record,
     /// and an answered launch leaves the record naming the delivered child.
+    /// A released shell that notes each TERM and keeps running for up to 30 s.
+    /// Its `<name>-ready` file says the trap is in place.
+    fn resists(name: &str) -> String {
+        format!(
+            "trap 'printf t >> {name}-term' TERM; : > {name}-ready; i=0; \
+             while [ $i -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done"
+        )
+    }
+
+    /// Far enough off that an assertion made before it did not wait for it, and
+    /// near enough for a failed fixture's teardown to reach it.
+    const LATE_CUTOFF: Duration = Duration::from_secs(15);
+    const PROMPT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn the_shutdown_grace_is_one_ten_second_cutoff_that_a_second_call_keeps() {
+        let work = Arc::new(SpawnWork::default());
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work, 1).unwrap();
+        let before = Instant::now();
+        let cutoff = manager.begin_shutdown_grace();
+        let after = Instant::now();
+        assert!(cutoff >= before + Duration::from_secs(10));
+        assert!(cutoff <= after + Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(manager.begin_shutdown_grace(), cutoff);
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_terms_every_released_group_at_once_and_kills_at_ten_seconds() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2).unwrap();
+        cleanup.watch(&manager);
+        // The first child has a group member of its own that notes its TERM.
+        let with_member = format!("( {} ) & {}", resists("member"), resists("first"));
+        let (first, _first_child) = released_sleeper(&manager, root.path(), &with_member).await;
+        let (second, _second_child) =
+            released_sleeper(&manager, root.path(), &resists("second")).await;
+        let names = ["first", "member", "second"];
+        until("the traps", || {
+            names
+                .iter()
+                .all(|name| root.path().join(format!("{name}-ready")).exists())
+        })
+        .await;
+        let cutoff = manager.begin_shutdown_grace();
+        work.seal();
+        until("a TERM for every process", || {
+            names
+                .iter()
+                .all(|name| root.path().join(format!("{name}-term")).exists())
+        })
+        .await;
+        assert!(Instant::now() < cutoff - PROMPT);
+        let proofs = [first.completion().unwrap(), second.completion().unwrap()];
+        for proof in &proofs {
+            assert_eq!(proof.state(), Completion::Pending);
+        }
+        for proof in proofs {
+            let state = proof.wait_within(TEARDOWN).await;
+            assert!(Instant::now() >= cutoff, "killed before the cutoff");
+            assert_eq!(
+                state,
+                Completion::Reaped(ExitOutcome {
+                    code: None,
+                    signal: Some(9)
+                })
+            );
+        }
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 2);
+        first.disarm();
+        second.disarm();
+    }
+
+    #[tokio::test]
+    async fn an_abort_during_the_shutdown_grace_stays_quiet_until_the_cutoff() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_shutdown_grace(Duration::from_secs(3));
+        cleanup.watch(&manager);
+        let (guard, child) = released_sleeper(&manager, root.path(), &resists("only")).await;
+        let identity = guard.completion().unwrap().identity().clone();
+        until("the trap", || root.path().join("only-ready").exists()).await;
+        let cutoff = manager.begin_shutdown_grace();
+        // The abort cancels and, at its own bound, has no proof.
+        let early = guard.prove_reap_within(Duration::from_millis(500)).await;
+        assert!(ReapUnresolved::of(&early.unwrap_err()).is_some());
+        assert_eq!(manager.unresolved_reaps(), vec![identity.clone()]);
+        // Dropping the cleanup owner is the other abort.
+        drop(guard);
+        until("the TERM", || root.path().join("only-term").exists()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(Instant::now() < cutoff);
+        assert_eq!(child.exit.try_get(), None);
+        assert_eq!(
+            manager.observe(identity.pid).unwrap(),
+            Some(identity.start.clone())
+        );
+        let again = manager.retain_child(&identity).unwrap();
+        let outcome = within("the proof", again.prove_reap()).await.unwrap();
+        assert!(Instant::now() >= cutoff, "killed before the cutoff");
+        assert_eq!(outcome.signal, Some(9));
+        within("admission to return", work.wait_idle()).await;
+    }
+
+    #[tokio::test]
+    async fn a_seal_during_the_shutdown_grace_stays_quiet_until_the_cutoff() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_shutdown_grace(Duration::from_secs(2));
+        cleanup.watch(&manager);
+        let (guard, child) = released_sleeper(&manager, root.path(), &resists("only")).await;
+        until("the trap", || root.path().join("only-ready").exists()).await;
+        let cutoff = manager.begin_shutdown_grace();
+        work.seal();
+        until("the TERM", || root.path().join("only-term").exists()).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(Instant::now() < cutoff);
+        assert_eq!(child.exit.try_get(), None);
+        let outcome = within("the exit", child.exit.wait()).await;
+        assert!(Instant::now() >= cutoff, "killed before the cutoff");
+        assert_eq!(outcome.signal, Some(9));
+        guard.disarm();
+    }
+
+    #[tokio::test]
+    async fn a_child_that_ends_on_the_shutdown_term_is_reaped_with_its_own_failure_at_once() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_shutdown_grace(LATE_CUTOFF);
+        cleanup.watch(&manager);
+        let script = "trap 'exit 7' TERM; : > ready; i=0; \
+                      while [ $i -lt 600 ]; do /bin/sleep 0.05; i=$((i+1)); done";
+        let (guard, child) = released_sleeper(&manager, root.path(), script).await;
+        until("the trap", || root.path().join("ready").exists()).await;
+        let cutoff = manager.begin_shutdown_grace();
+        work.seal();
+        let outcome = within("the exit", child.exit.wait()).await;
+        assert!(Instant::now() < cutoff - PROMPT);
+        assert_eq!(outcome.code, Some(7));
+        assert_eq!(
+            guard.completion().unwrap().state(),
+            Completion::Reaped(outcome)
+        );
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 1);
+        guard.disarm();
+    }
+
+    #[tokio::test]
+    async fn an_explicit_stop_during_the_shutdown_grace_cannot_move_the_cutoff_later() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_shutdown_grace(Duration::from_secs(2));
+        cleanup.watch(&manager);
+        let (guard, child) = released_sleeper(&manager, root.path(), &resists("only")).await;
+        let identity = guard.completion().unwrap().identity().clone();
+        until("the trap", || root.path().join("only-ready").exists()).await;
+        let cutoff = manager.begin_shutdown_grace();
+        let stopped = within(
+            "the stop",
+            manager.stop_identified(&identity, Duration::from_secs(60)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped, IdentifiedStop::Stopped);
+        assert!(Instant::now() >= cutoff);
+        assert!(Instant::now() < cutoff + PROMPT);
+        assert_eq!(child.exit.try_get().unwrap().signal, Some(9));
+        guard.disarm();
+    }
+
+    #[tokio::test]
+    async fn an_explicit_stop_during_the_shutdown_grace_keeps_its_shorter_deadline() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_shutdown_grace(LATE_CUTOFF);
+        cleanup.watch(&manager);
+        let (guard, child) = released_sleeper(&manager, root.path(), &resists("only")).await;
+        let identity = guard.completion().unwrap().identity().clone();
+        until("the trap", || root.path().join("only-ready").exists()).await;
+        let cutoff = manager.begin_shutdown_grace();
+        work.seal();
+        let stopped = within(
+            "the stop",
+            manager.stop_identified(&identity, Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped, IdentifiedStop::Stopped);
+        assert!(Instant::now() < cutoff - PROMPT);
+        assert_eq!(child.exit.try_get().unwrap().signal, Some(9));
+        guard.disarm();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_ends_an_unreleased_child_at_once_and_releases_no_other() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 2)
+            .unwrap()
+            .with_shutdown_grace(LATE_CUTOFF);
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let args = ["-c".into(), "printf ran > ran".into()];
+        // The first child's reaper is held before it can look, so only the
+        // release's own check stands between the shutdown and the child.
+        faults.pause_settle(SettleStage::WhileLive);
+        let racing = spawn(&manager, root.path(), "/bin/sh", &args, StdioMode::Ignore)
+            .await
+            .unwrap();
+        until("the held reaper", || {
+            faults.settle_paused_at() == Some(SettleStage::WhileLive)
+        })
+        .await;
+        let waiting = spawn(&manager, root.path(), "/bin/sh", &args, StdioMode::Ignore)
+            .await
+            .unwrap();
+        let waiting_identity = waiting.identity().clone();
+        let cutoff = manager.begin_shutdown_grace();
+        assert!(racing.release().is_err());
+        faults.resume_reap();
+        until("both reaps", || work.is_idle()).await;
+        assert!(Instant::now() < cutoff - PROMPT);
+        assert!(manager.observe(waiting_identity.pid).unwrap().is_none());
+        assert!(waiting.release().is_err());
+        assert_eq!(manager.slots.available_permits(), 2);
+        // A launch after the shutdown began creates no child, sealed or not.
+        assert!(!work.is_sealed());
+        let started = manager.reap_faults().unproved().len();
+        assert!(
+            spawn(&manager, root.path(), "/bin/sh", &args, StdioMode::Ignore)
+                .await
+                .is_err()
+        );
+        assert_eq!(manager.reap_faults().unproved().len(), started);
+        assert!(!root.path().join("ran").exists());
+    }
+
+    #[tokio::test]
+    async fn an_inconclusive_wait_during_the_shutdown_grace_keeps_the_child_owned() {
+        let mut root = tempfile::tempdir().unwrap();
+        let work = Arc::new(SpawnWork::default());
+        let cleanup = ReapOnFailure::new(&work, &mut root);
+        let root = cleanup.root();
+        let manager = LinuxHeldProcessManager::new(&fixture(), None, work.clone(), 1)
+            .unwrap()
+            .with_shutdown_grace(LATE_CUTOFF);
+        cleanup.watch(&manager);
+        let faults = manager.reap_faults();
+        let _release = ReleaseOnFailure(faults.clone());
+        let script = ": > ready; exec /bin/sleep 20";
+        let (guard, child) = released_sleeper(&manager, root.path(), script).await;
+        until("the child", || root.path().join("ready").exists()).await;
+        faults.inject_inconclusive_wait();
+        manager.begin_shutdown_grace();
+        work.seal();
+        until("the inconclusive observation", || {
+            faults.inconclusive_wait_seen()
+        })
+        .await;
+        let proof = guard.completion().unwrap();
+        assert_eq!(proof.state(), Completion::Pending);
+        assert_eq!(child.exit.try_get(), Some(ExitOutcome::default()));
+        assert!(!work.is_idle());
+        assert_eq!(manager.slots.available_permits(), 0);
+        faults.resume_reap();
+        let outcome = within("the proof", guard.prove_reap()).await.unwrap();
+        assert_eq!(outcome.signal, Some(15));
+        within("admission to return", work.wait_idle()).await;
+        assert_eq!(manager.slots.available_permits(), 1);
+    }
+
     #[tokio::test]
     async fn a_launch_record_tells_no_child_from_a_delivered_one() {
         let mut root = tempfile::tempdir().unwrap();

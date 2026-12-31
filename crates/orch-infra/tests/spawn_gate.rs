@@ -1027,7 +1027,7 @@ const JOINED_RUNTIME_OBSERVATIONS: &[(&str, &str, &str, usize, usize)] = &[
     ),
     (
         "orch-engine/src/container/assembly/stop_tests.rs",
-        "async fn open(root: &Path) -> NativeRuntime",
+        "async fn open_runtime(root: &Path, owner: Caller, image: PathBuf, env: EnvSnapshot,) -> NativeRuntime",
         "NativeRuntime::build(",
         1,
         1,

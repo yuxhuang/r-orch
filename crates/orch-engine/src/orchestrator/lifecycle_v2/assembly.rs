@@ -840,6 +840,10 @@ impl Lifecycle {
     pub(crate) fn close_cancel_stops(&self) {
         self.stops.close();
     }
+
+    pub(crate) fn arm_worker_shutdown(&self, cutoff: tokio::time::Instant, arm: impl FnOnce()) {
+        self.inner.arm_worker_shutdown(cutoff, arm);
+    }
     /// Settle the exact retained execution before opening its final unit.
     pub(crate) async fn stop_agent(
         &self,

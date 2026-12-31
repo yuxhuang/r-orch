@@ -409,25 +409,29 @@ mod tests {
     }
 
     async fn seed(runtime: &NativeRuntime, process: bool) {
+        seed_identity(runtime, process.then(|| (PID, START.to_owned()))).await;
+    }
+
+    async fn seed_identity(runtime: &NativeRuntime, identity: Option<(u32, String)>) {
         runtime
             .inner
             .storage
             .transaction(caller(), Lane::Entities, move |unit| {
                 let mut task = make_task();
                 task.id = TASK.into();
-                task.status = if process {
+                task.status = if identity.is_some() {
                     TaskStatus::InProgress
                 } else {
                     TaskStatus::Todo
                 };
                 unit.create(Entity::Task(Box::new(task)))?;
-                if process {
+                if let Some((pid, start)) = identity {
                     let mut agent = make_agent();
                     agent.id = AGENT.into();
                     agent.status = AgentStatus::Running;
                     agent.current_task = Some(TASK.into());
                     unit.create(Entity::Agent(Box::new(agent)))?;
-                    insert_run(unit, FIRST, PID, START)?;
+                    insert_run(unit, FIRST, pid, &start)?;
                 }
                 Ok(())
             })
@@ -812,6 +816,82 @@ mod tests {
         ));
         assert!(exit.is_closed());
         assert_eq!(pending(&runtime).await, id);
+    }
+
+    #[tokio::test]
+    async fn a_committed_cancel_keeps_its_shorter_stop_during_shutdown_grace() {
+        use orch_core::process::{
+            EnvInheritance, HeldEntry, NoopSpawnAdmission, SpawnAdmission, StdioMode,
+        };
+
+        let root = tempfile::tempdir().expect("invented project");
+        let path = root.path();
+        let runtime = super::super::stop_tests::open_with_worker(path, caller()).await;
+        let args = [
+            "-c".to_owned(),
+            "trap 'printf t >> term' TERM; : > ready; while :; do /bin/sleep 0.05; done".to_owned(),
+        ];
+        let held = runtime
+            .inner
+            .held
+            .spawn_held(
+                NoopSpawnAdmission.reserve().await,
+                HeldSpawn {
+                    command: "/bin/sh",
+                    args: &args,
+                    entry: HeldEntry::SharedRoot(path),
+                    env: Default::default(),
+                    stdin: StdioMode::Ignore,
+                    inherit_env: EnvInheritance::Full,
+                },
+            )
+            .await
+            .expect("held fake worker");
+        let identity = held.identity().clone();
+        let guard = runtime
+            .inner
+            .held
+            .retain_child(&identity)
+            .expect("original custody");
+        seed_identity(
+            &runtime,
+            Some((identity.pid, identity.start.as_str().to_owned())),
+        )
+        .await;
+        let child = held.release().expect("release fake worker");
+        let wait_for = |name| async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !path.join(name).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("fake worker signal marker");
+        };
+        wait_for("ready").await;
+        let cancel = begin(&runtime, "cancelled".into());
+        wait_for("term").await;
+        let at = tokio::time::Instant::now();
+        runtime.stop_seal()(at);
+        assert!(matches!(
+            answered(cancel).await,
+            TaskCancelled::StopUnconfirmed
+        ));
+        let id = pending(&runtime).await;
+        assert!(child.exit.try_get().is_none());
+        let exit = tokio::time::timeout(Duration::from_secs(8), child.exit.wait())
+            .await
+            .expect("identified stop reaped before the shutdown cutoff");
+        assert_eq!(exit.signal, Some(9));
+        assert_eq!(pending(&runtime).await, id);
+        guard.disarm();
+        let report = runtime
+            .stop_admitted(at)
+            .wait()
+            .await
+            .clone()
+            .expect("ordered stop");
+        assert_eq!(report.failed, 0);
     }
 
     #[tokio::test]

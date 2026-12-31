@@ -630,6 +630,193 @@ impl FinishSpool for FaultSpool {
     }
 }
 use crate::container::finish_spool::port as port_result;
+
+#[tokio::test]
+async fn shutdown_after_the_writer_cutoff_spools_retry_and_exhaustion_for_reopen() {
+    use crate::orchestrator::lifecycle_v2::finish::collector::Collector;
+    use orch_core::store::StorageExt;
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::StorageOptions;
+
+    let root = tempfile::tempdir().expect("invented project");
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic".into(),
+    };
+    let path = root.path().join("data");
+    let data = Arc::new(DataDir::acquire(&path, &holder).expect("data dir"));
+    let sqlite = Arc::new(
+        SqliteStorage::open(data.clone(), StorageOptions::default()).expect("SQLite fixture"),
+    );
+    let retry = seed(sqlite.as_ref()).await;
+    let mut exhausted = super::tests::seed_for(
+        sqlite.as_ref(),
+        "p",
+        "run_spent",
+        "task_spent",
+        "agent_spent",
+    )
+    .await;
+    sqlite
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit
+                .get(EntityKind::Task, "task_spent")?
+                .expect("exhausted task");
+            let Entity::Task(mut task) = row.entity else {
+                panic!("task row")
+            };
+            task.max_attempts = task.attempts;
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("set attempt cap");
+    exhausted.policy.max_attempts = exhausted.policy.attempt;
+    exhausted.policy.retry = None;
+
+    let spool = crate::container::finish_spool::open(data.clone())
+        .await
+        .expect("finish spool");
+    let owner = Owner::new(
+        sqlite.clone(),
+        spool.clone(),
+        caller(),
+        retry.lineage.clone(),
+    );
+    let cutoff = tokio::time::Instant::now();
+    sqlite.set_write_drain_deadline(cutoff.into_std());
+    owner.arm_shutdown(cutoff);
+    let serial = Arc::new(tokio::sync::Mutex::new(()));
+    for record in [&retry, &exhausted] {
+        assert_eq!(
+            owner
+                .submit_reaped(record.clone(), Collector::default(), None, serial.clone())
+                .await,
+            Ok(Disposition::RecoveryRequired)
+        );
+        let snapshot = sqlite
+            .read(caller())
+            .await
+            .expect("read after writer cutoff");
+        assert!(
+            snapshot
+                .read_lease(&record.task)
+                .await
+                .expect("lease")
+                .is_some()
+        );
+    }
+    assert_eq!(
+        spool
+            .traverse(&FinishTraversal::default())
+            .await
+            .expect("spool inventory")
+            .pending,
+        2
+    );
+    let report = owner.shutdown().await.expect("spool handoff");
+    assert_eq!(report.unspooled, 0);
+    drop(owner);
+    drop(spool);
+    sqlite.close().await.expect("close original owner");
+    drop(sqlite);
+    drop(data);
+
+    let data = Arc::new(DataDir::acquire(&path, &holder).expect("reacquire data dir"));
+    let sqlite = Arc::new(
+        SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("reopen SQLite fixture"),
+    );
+    let spool = crate::container::finish_spool::open(data)
+        .await
+        .expect("reopen spool");
+    let owner = Owner::new(sqlite.clone(), spool.clone(), caller(), retry.lineage);
+    owner
+        .recover()
+        .await
+        .expect("replay both retained finishes");
+    let snapshot = sqlite.read(caller()).await.expect("read reap settlements");
+    for (task, status) in [
+        ("task", TaskStatus::Retrying),
+        ("task_spent", TaskStatus::Failed),
+    ] {
+        let row = snapshot
+            .get(EntityKind::Task, task)
+            .await
+            .expect("task lookup")
+            .expect("task");
+        let Entity::Task(row) = row.entity else {
+            panic!("task row")
+        };
+        assert_eq!(row.status, status);
+        assert!(snapshot.read_lease(task).await.expect("lease").is_none());
+    }
+    assert_eq!(
+        snapshot
+            .read_retry("task")
+            .await
+            .expect("retry")
+            .expect("retry row")
+            .attempt,
+        2
+    );
+    assert!(
+        snapshot
+            .read_retry("task_spent")
+            .await
+            .expect("retry")
+            .is_none()
+    );
+    assert_eq!(snapshot.read_totals().await.expect("totals").runs, 2);
+    drop(snapshot);
+    assert_eq!(
+        spool
+            .traverse(&FinishTraversal::default())
+            .await
+            .expect("spool inventory")
+            .pending,
+        0
+    );
+    owner.shutdown().await.expect("recovered owner ends");
+    sqlite.close().await.expect("close recovered SQLite");
+}
+
+#[tokio::test]
+async fn shutdown_refuses_to_report_an_unsynced_finish_as_retained() {
+    use crate::orchestrator::lifecycle_v2::finish::collector::Collector;
+
+    let f = Fixture::new("memory").await;
+    let record = seed(f.storage.as_ref()).await;
+    let spool = Arc::new(FaultSpool {
+        inner: spool(&f).await,
+        publication: 1,
+        persist_calls: AtomicUsize::new(0),
+        exact_fail: AtomicUsize::new(0),
+    });
+    let owner = Owner::new(
+        f.storage.clone(),
+        spool.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    let serial = Arc::new(tokio::sync::Mutex::new(()));
+    let run = record.run.clone();
+    let cutoff = tokio::time::Instant::now();
+    owner.arm_shutdown(cutoff);
+    assert_eq!(
+        owner
+            .submit_reaped(record, Collector::default(), None, serial)
+            .await,
+        Err(Failure::Spool(SpoolError::Unavailable))
+    );
+    assert_eq!(spool.persist_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(owner.unsafe_finishes().await, vec![run]);
+    assert_eq!(owner.shutdown().await.expect("workers joined").unspooled, 1);
+}
+
 #[tokio::test]
 async fn failed_publication_and_lost_response_still_commit_and_retire_exactly_once() {
     for kind in ["memory", "file", "sqlite"] {
@@ -4051,4 +4238,358 @@ async fn uncertain_intent_only_finish_requires_the_exact_completed_row() {
         }
         sql.close().await.expect("close SQLite");
     }
+}
+
+/// One claim's custody whose flush answers when the test says so.
+struct GatedCustody {
+    high: u64,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    confirms: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::orchestrator::collect::custody::ClaimCustody for GatedCustody {
+    fn number(&mut self) -> Option<u64> {
+        self.high += 1;
+        Some(self.high)
+    }
+
+    fn submit(
+        &mut self,
+        _: crate::orchestrator::collect::custody::Handover,
+    ) -> std::result::Result<(), Box<crate::orchestrator::collect::custody::Refused>> {
+        Ok(())
+    }
+
+    fn seal(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn settled(&mut self) -> Result<()> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        if self.confirms {
+            Ok(())
+        } else {
+            Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic writer refusal",
+            )))
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cutoff {
+    Passed,
+    DuringFlush,
+    Open,
+}
+
+/// An ordinary finish that already holds its gate, over one retained line that
+/// no flush has confirmed yet.
+async fn gated_finish_over_unsettled_custody(cutoff: Cutoff, confirms: bool, publication: usize) {
+    use crate::orchestrator::collect::custody::{CustodyBudget, CustodyInventory};
+    use crate::orchestrator::lifecycle_v2::coordinator::FinishGate;
+    use crate::orchestrator::lifecycle_v2::finish::collector::Collector;
+    use orch_core::store::{events::EventGap, leases::Lease};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::StorageOptions;
+
+    let root = tempfile::tempdir().expect("invented project");
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic".into(),
+    };
+    let path = root.path().join("data");
+    let data = Arc::new(DataDir::acquire(&path, &holder).expect("data dir"));
+    let sqlite = Arc::new(
+        SqliteStorage::open(data.clone(), StorageOptions::default()).expect("SQLite fixture"),
+    );
+    let record = seed(sqlite.as_ref()).await;
+    let spool = Arc::new(FaultSpool {
+        inner: crate::container::finish_spool::open(data.clone())
+            .await
+            .expect("finish spool"),
+        publication,
+        persist_calls: AtomicUsize::new(0),
+        exact_fail: AtomicUsize::new(0),
+    });
+    let owner = Owner::new(
+        sqlite.clone(),
+        spool.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    let published = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = published.clone();
+    *owner.finish_observer.lock().expect("observe finish") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            observed.lock().expect("published records").push(record);
+        }
+    }));
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let lease = Lease {
+        task: record.task.clone(),
+        agent: record.agent.clone(),
+        run: record.run.clone(),
+        lineage: record.lineage.clone(),
+        epoch: record.epoch,
+        expires_at: 0,
+    };
+    let mut collector = Collector::retaining(
+        CustodyInventory::new(
+            &caller(),
+            &lease,
+            &CustodyBudget::default(),
+            0,
+            Box::new(GatedCustody {
+                high: 0,
+                entered: entered.clone(),
+                release: release.clone(),
+                confirms,
+            }),
+        ),
+        0,
+    );
+    collector
+        .push(orch_domain::RunEvent {
+            timestamp: "2026-01-01T00:00:00.000Z".into(),
+            event_type: orch_domain::RunEventType::AgentOutput,
+            data: serde_json::json!({ "text": "synthetic line" }),
+        })
+        .expect("retain one line");
+
+    let arm = || {
+        let now = tokio::time::Instant::now();
+        sqlite.set_write_drain_deadline(now.into_std());
+        owner.arm_shutdown(now);
+    };
+    if cutoff == Cutoff::Passed {
+        arm();
+        // A flush offered past the cutoff would be refused at once.
+        release.notify_one();
+    }
+    let gate = Arc::new(FinishGate::for_test().await);
+    let worker = owner.clone();
+    let submitted = record.clone();
+    let finish = tokio::spawn(async move {
+        worker
+            .submit_collected_gated(submitted, collector, &gate)
+            .await
+    });
+    // Past the cutoff no new flush is admitted, so there is none to wait for.
+    if cutoff != Cutoff::Passed {
+        tokio::time::timeout(std::time::Duration::from_secs(30), entered.notified())
+            .await
+            .expect("the retained flush is admitted");
+        if cutoff == Cutoff::DuringFlush {
+            arm();
+            assert!(!finish.is_finished(), "the admitted flush keeps its answer");
+        }
+        release.notify_one();
+    }
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), finish)
+        .await
+        .expect("the finish ends")
+        .expect("the finish waiter joins");
+
+    if cutoff == Cutoff::Open {
+        assert_eq!(outcome, Err(Failure::Storage));
+        assert_eq!(spool.persist_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            owner.unsafe_finishes().await,
+            std::slice::from_ref(&record.run)
+        );
+        owner.shutdown().await.expect("the finish owner joins");
+        sqlite.close().await.expect("close private writer");
+        return;
+    }
+    if publication == 1 {
+        assert_eq!(outcome, Err(Failure::Spool(SpoolError::Unavailable)));
+        assert_eq!(spool.persist_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            owner.unsafe_finishes().await,
+            std::slice::from_ref(&record.run)
+        );
+        let report = owner.shutdown().await.expect("the finish owner joins");
+        assert_eq!(report.unspooled, 1);
+        sqlite.close().await.expect("close private writer");
+        return;
+    }
+
+    assert_eq!(outcome, Ok(Disposition::RecoveryRequired));
+    let lost = if confirms { vec![] } else { vec![(0, 1)] };
+    let exact = {
+        let published = published.lock().expect("published records");
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].last_event_number, Some(1));
+        assert_eq!(published[0].event_gaps, lost);
+        published[0].clone()
+    };
+    assert!(
+        spool
+            .select_exact(exact)
+            .await
+            .expect("read the exact record with confirmed losses")
+            .is_some()
+    );
+    assert!(owner.unsafe_finishes().await.is_empty());
+    let report = owner.shutdown().await.expect("the finish owner joins");
+    assert_eq!((report.pending, report.unspooled), (1, 0));
+    drop(owner);
+    drop(spool);
+    sqlite.close().await.expect("close original writer");
+    drop(sqlite);
+    drop(data);
+
+    let data = Arc::new(DataDir::acquire(&path, &holder).expect("reacquire data dir"));
+    let sqlite = Arc::new(
+        SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("reopen SQLite fixture"),
+    );
+    let spool = crate::container::finish_spool::open(data)
+        .await
+        .expect("reopen spool");
+    let owner = Owner::new(sqlite.clone(), spool, caller(), record.lineage.clone());
+    owner.recover().await.expect("apply the retained finish");
+    let view = sqlite.read(caller()).await.expect("read recovered rows");
+    assert_eq!(
+        view.read_event_gaps(&record.run).await.expect("gap rows"),
+        lost.iter()
+            .map(|&(after_seq, dropped)| EventGap { after_seq, dropped })
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(view.read_lease(&record.task).await.expect("lease"), None);
+    assert_eq!(view.read_totals().await.expect("totals").runs, 1);
+    drop(view);
+    owner.shutdown().await.expect("recovered owner ends");
+    sqlite.close().await.expect("close recovered SQLite");
+}
+
+#[tokio::test]
+async fn gated_finish_after_the_writer_cutoff_spools_unconfirmed_custody_as_loss() {
+    gated_finish_over_unsettled_custody(Cutoff::Passed, false, 0).await;
+}
+
+#[tokio::test]
+async fn gated_finish_spools_the_loss_of_a_flush_refused_across_the_cutoff() {
+    gated_finish_over_unsettled_custody(Cutoff::DuringFlush, false, 0).await;
+}
+
+#[tokio::test]
+async fn gated_finish_counts_no_loss_for_a_flush_confirmed_across_the_cutoff() {
+    gated_finish_over_unsettled_custody(Cutoff::DuringFlush, true, 0).await;
+}
+
+#[tokio::test]
+async fn gated_finish_names_the_run_when_its_cutoff_sync_fails() {
+    gated_finish_over_unsettled_custody(Cutoff::DuringFlush, false, 1).await;
+}
+
+#[tokio::test]
+async fn gated_finish_keeps_unconfirmed_custody_unpublished_while_the_writer_is_open() {
+    gated_finish_over_unsettled_custody(Cutoff::Open, false, 0).await;
+}
+
+#[tokio::test]
+async fn armed_gated_finish_spools_before_the_finish_serial_releases() {
+    use super::collector::Collector;
+    use crate::orchestrator::lifecycle_v2::coordinator::FinishGate;
+    use orch_infra::sqlite::{StorageOptions, test_support::OfflineDatabase};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let fixture = Fixture::new("sqlite").await;
+    let record = seed(fixture.storage.as_ref()).await;
+    let spool = spool(&fixture).await;
+    let owner = Owner::new(
+        fixture.storage.clone(),
+        spool.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    let (published, observed) = tokio::sync::oneshot::channel();
+    let published = std::sync::Mutex::new(Some(published));
+    *owner.finish_observer.lock().expect("observe publication") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event
+            && let Some(published) = published.lock().expect("one publication witness").take()
+        {
+            let _ = published.send(record);
+        }
+    }));
+    let serial = owner.hold_serial().await;
+    let sqlite = fixture.sqlite.as_ref().expect("SQLite fixture").clone();
+    let gate = Arc::new(FinishGate::for_test().await);
+    let submit = owner.submit_collected_gated(record.clone(), Collector::default(), &gate);
+    tokio::pin!(submit);
+    assert!(
+        futures::poll!(&mut submit).is_pending(),
+        "admit a reaped finish before arming"
+    );
+    let cutoff = Instant::now();
+    sqlite.set_write_drain_deadline(cutoff.into_std());
+    owner.arm_shutdown(cutoff);
+    let publication = tokio::select! {
+        result = &mut submit => panic!("finish returned with serial held: {result:?}"),
+        publication = tokio::time::timeout(Duration::from_secs(5), observed) => publication,
+    };
+    let exact = spool
+        .select_exact(record.clone())
+        .await
+        .expect("read exact spool");
+    drop(serial);
+    assert_eq!(submit.await, Ok(Disposition::RecoveryRequired));
+    assert_eq!(
+        publication
+            .expect("sync before serial releases")
+            .expect("published"),
+        record
+    );
+    assert!(exact.is_some());
+    owner.shutdown().await.expect("finish owner joins");
+    let offline = OfflineDatabase::close(sqlite)
+        .await
+        .expect("close original writer");
+    let (sqlite, _) = offline
+        .reopen(StorageOptions::default())
+        .expect("reopen fixture");
+    let next = Owner::new(
+        Arc::new(sqlite.clone()),
+        spool.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    next.recover().await.expect("apply the synced finish");
+    spool
+        .persist(record.clone())
+        .await
+        .expect("redeliver the same finish");
+    next.recover()
+        .await
+        .expect("recognize the committed finish");
+    assert!(
+        next.recover()
+            .await
+            .expect("verify the empty spool")
+            .claims_allowed()
+    );
+    let view = sqlite.read(caller()).await.expect("read replayed finish");
+    assert_eq!(view.read_totals().await.expect("exact accounting").runs, 1);
+    assert_eq!(
+        view.read_lease(&record.task).await.expect("released lease"),
+        None
+    );
+    assert_eq!(
+        view.read_run_usage(&record.run).await.expect("saved usage"),
+        Some(record.usage),
+    );
+    drop(view);
+    next.shutdown().await.expect("restart owner joins");
+    sqlite.close().await.expect("close reopened writer");
 }

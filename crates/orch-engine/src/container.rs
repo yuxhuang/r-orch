@@ -4478,9 +4478,17 @@ pub(crate) mod held_launch {
         /// Like [`Self::reap`], returning the definitive same-child exit for
         /// callers whose advisory stream did not confirm the exit.
         pub(crate) async fn reap_outcome(self) -> Result<orch_core::process::ExitOutcome> {
-            self.cleanup
-                .prove_reap_within(self.cleanup.return_bound())
-                .await
+            let bound = self.cleanup.return_bound();
+            self.reap_outcome_within(bound).await
+        }
+
+        /// Consume the adapter and keep its original cleanup until the
+        /// ordered stop's remaining reap window ends.
+        pub(crate) async fn reap_outcome_within(
+            self,
+            bound: Duration,
+        ) -> Result<orch_core::process::ExitOutcome> {
+            self.cleanup.prove_reap_within(bound).await
         }
     }
     #[cfg(test)]

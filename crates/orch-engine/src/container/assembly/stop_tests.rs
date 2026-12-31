@@ -94,24 +94,110 @@ fn caller() -> Caller {
 }
 
 async fn open(root: &Path) -> NativeRuntime {
-    std::fs::create_dir(root.join(".orchestry")).unwrap();
     let image = root.join("unused-held-image");
     std::fs::write(&image, b"#!/bin/sh\nexit 127\n").unwrap();
     std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let data = Arc::new(DataDir::acquire(&root.join("data"), &tests::holder()).unwrap());
-    NativeRuntime::build(
-        root.to_path_buf(),
-        data,
+    open_runtime(
+        root,
         caller(),
         image,
         EnvSnapshot {
             base: vec![("HOME".into(), root.as_os_str().into())],
             forced: vec![],
         },
+    )
+    .await
+}
+
+pub(super) async fn open_with_worker(root: &Path, owner: Caller) -> NativeRuntime {
+    open_runtime(root, owner, tests::image(root), tests::environment(root)).await
+}
+
+async fn open_runtime(
+    root: &Path,
+    owner: Caller,
+    image: PathBuf,
+    env: EnvSnapshot,
+) -> NativeRuntime {
+    std::fs::create_dir(root.join(".orchestry")).expect("invented project state");
+    let data = Arc::new(DataDir::acquire(&root.join("data"), &tests::holder()).unwrap());
+    NativeRuntime::build(
+        root.to_path_buf(),
+        data,
+        owner,
+        image,
+        env,
         super::tests::seams(root),
     )
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn admission_close_terms_the_released_child_before_the_spawn_seal() {
+    use orch_core::process::{
+        EnvInheritance, HeldEntry, HeldProcessManager, HeldSpawn, NoopSpawnAdmission,
+        SpawnAdmission, StdioMode,
+    };
+    let root = tempfile::tempdir().expect("invented project");
+    let path = root.path();
+    let runtime = open_with_worker(path, caller()).await;
+    let args = [
+        "-c".to_owned(),
+        "trap 'printf term > term; exit 0' TERM; : > ready; while :; do /bin/sleep 0.05; done"
+            .to_owned(),
+    ];
+    let child = runtime
+        .inner
+        .held
+        .spawn_held(
+            NoopSpawnAdmission.reserve().await,
+            HeldSpawn {
+                command: "/bin/sh",
+                args: &args,
+                entry: HeldEntry::SharedRoot(path),
+                env: Default::default(),
+                stdin: StdioMode::Ignore,
+                inherit_env: EnvInheritance::Full,
+            },
+        )
+        .await
+        .expect("held fake worker");
+    let guard = runtime
+        .inner
+        .held
+        .retain_child(child.identity())
+        .expect("original custody");
+    let child = child.release().expect("release fake worker");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !path.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("fake worker installed its trap");
+    let at = tokio::time::Instant::now();
+    runtime.stop_seal()(at);
+    assert!(
+        !runtime.inner.work.is_sealed(),
+        "transport drain has not started"
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), child.exit.wait())
+        .await
+        .expect("TERM precedes spawn sealing");
+    assert_eq!(exit.code, Some(0));
+    assert_eq!(
+        std::fs::read(path.join("term")).expect("TERM acknowledgement"),
+        b"term"
+    );
+    guard.disarm();
+    let report = runtime
+        .stop_admitted(at)
+        .wait()
+        .await
+        .clone()
+        .expect("ordered stop");
+    assert_eq!(report.failed, 0);
 }
 
 pub(super) struct CancelPhase {
@@ -2377,5 +2463,11 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
             panic!("closure of storage must remain a backend error");
         };
         assert_eq!(joined.to_string(), standalone.to_string());
+    }
+}
+
+impl Inactive {
+    pub(crate) fn held_for_worker_stop_test(&self) -> &LinuxHeldProcessManager {
+        &self.held
     }
 }

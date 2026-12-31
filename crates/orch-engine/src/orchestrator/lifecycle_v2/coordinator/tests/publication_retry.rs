@@ -2,12 +2,22 @@ use super::*;
 use crate::container::finish_spool::port::{
     FinishTraversal, SelectedFinish, Selection, SpoolError, StoredFinish, TraversalStep,
 };
-use crate::orchestrator::lifecycle_v2::finish::{disposal_record_for, disposal_test_spool};
+use crate::orchestrator::lifecycle_v2::finish::{
+    disposal_record_for, disposal_test_spool, tests::seed,
+};
 
 struct Writer {
     inner: Arc<dyn Storage>,
     refuse: AtomicBool,
     submissions: AtomicUsize,
+    retry_hold: Option<RetryHold>,
+}
+
+#[derive(Default)]
+struct RetryHold {
+    refused: AtomicUsize,
+    retry: tokio::sync::Notify,
+    release: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -34,9 +44,22 @@ impl Storage for Writer {
     ) -> orch_core::store::Result<()> {
         self.submissions.fetch_add(1, Ordering::SeqCst);
         if self.refuse.load(Ordering::SeqCst) {
-            return Err(StoreError::Backend(orch_core::Error::other(
-                "synthetic noncommit",
-            )));
+            let failure = StoreError::Backend(orch_core::Error::other("synthetic noncommit"));
+            if let Some(hold) = &self.retry_hold
+                && lane == Lane::Entities
+                && hold.refused.fetch_add(1, Ordering::SeqCst) == 1
+            {
+                // The real writer takes this retry. Keep the outcome from
+                // its caller until the test lets the admitted attempt return.
+                let answer = self
+                    .inner
+                    .write_daemon_owned(caller, lane, Box::new(move |_| Err(failure)), evidence)
+                    .await;
+                hold.retry.notify_one();
+                hold.release.notified().await;
+                return answer;
+            }
+            return Err(failure);
         }
         self.inner
             .write_daemon_owned(caller, lane, work, evidence)
@@ -48,6 +71,7 @@ struct Spool {
     inner: Arc<dyn FinishSpool>,
     parked: String,
     refuse_publication: AtomicBool,
+    refuse_first: bool,
     publications: AtomicUsize,
     held: Arc<AckHold>,
 }
@@ -93,8 +117,9 @@ impl Spool {
 impl FinishSpool for Spool {
     async fn persist(&self, record: FinishRecord) -> spool_port::Result<()> {
         if record.run == self.parked {
-            self.publications.fetch_add(1, Ordering::SeqCst);
-            if self.refuse_publication.load(Ordering::SeqCst) {
+            let attempt = self.publications.fetch_add(1, Ordering::SeqCst);
+            if (self.refuse_first && attempt == 0) || self.refuse_publication.load(Ordering::SeqCst)
+            {
                 return Err(SpoolError::Unavailable);
             }
         }
@@ -174,6 +199,7 @@ async fn independent_publication(kind: &str, (held, parked): (&str, &str), repla
         inner: disposal_test_spool(&fixture).await,
         parked: parked.run.clone(),
         refuse_publication: true.into(),
+        refuse_first: false,
         publications: 0.into(),
         held: Arc::new(AckHold {
             run: held.run.clone(),
@@ -185,6 +211,7 @@ async fn independent_publication(kind: &str, (held, parked): (&str, &str), repla
         inner: fixture.storage.clone(),
         refuse: false.into(),
         submissions: 0.into(),
+        retry_hold: None,
     });
     let mut deps = cascade_dependencies(&fixture, project.path()).await;
     deps.storage = writer.clone();
@@ -315,4 +342,999 @@ async fn independent_publication(kind: &str, (held, parked): (&str, &str), repla
     if let Some(sqlite) = &fixture.sqlite {
         sqlite.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stop_publishes_a_late_reap_while_an_ordinary_retry_owns_the_gate() {
+    stop_with_retained_retry(CompetingReap::AtCutoff).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stop_publishes_a_reap_waiting_to_confirm_completion() {
+    stop_with_retained_retry(CompetingReap::BeforeConfirmation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stop_publishes_a_confirmed_reap_waiting_for_the_gate() {
+    stop_with_retained_retry(CompetingReap::AfterConfirmation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stop_publishes_a_reap_waiting_for_stale_renewal_proof() {
+    stop_with_retained_retry(CompetingReap::StaleRenewal).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordered_stop_publishes_a_reap_after_arming_and_before_writer_close() {
+    stop_with_retained_retry(CompetingReap::AfterArm).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompetingReap {
+    AtCutoff,
+    AfterArm,
+    BeforeConfirmation,
+    AfterConfirmation,
+    StaleRenewal,
+}
+
+async fn stop_with_retained_retry(reap: CompetingReap) {
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use orch_core::adapter::AdapterError;
+    use tokio::time::{Instant, sleep_until, timeout, timeout_at};
+
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let root = fixture.root.path();
+    let (writer_send, writer_receive) = oneshot::channel();
+    *fixture
+        .probe
+        .install
+        .lock()
+        .expect("install fixture wrapper") = Some(Box::new(move |deps, spool| {
+        let writer = Arc::new(Writer {
+            inner: deps.storage.clone(),
+            refuse: false.into(),
+            submissions: 0.into(),
+            retry_hold: Some(RetryHold::default()),
+        });
+        deps.storage = writer.clone();
+        assert!(writer_send.send((writer, spool.clone())).is_ok());
+        spool
+    }));
+    let (owner, _) = fixture.build(None).await;
+    seed_bound_children(owner.storage.as_ref()).await;
+    let (writer, spool) = writer_receive.await.expect("fixture writer and spool");
+    let finish = at_bound_runtime(&owner.lifecycle, &fixture.probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(send.send(runtime.finish.clone()).is_ok());
+        })
+    })
+    .await;
+    let (published, mut finishes) = tokio::sync::mpsc::unbounded_channel();
+    *finish
+        .finish_observer
+        .lock()
+        .expect("install spool observer") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            let _ = published.send(record);
+        }
+    }));
+
+    let a = owner
+        .lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("start synthetic worker A");
+    marker(root, "original.ready", b"ready").await;
+    let before_arm = matches!(
+        reap,
+        CompetingReap::BeforeConfirmation
+            | CompetingReap::AfterConfirmation
+            | CompetingReap::StaleRenewal
+    );
+    let early_reap = if before_arm {
+        let (stream, receive) = oneshot::channel();
+        let (waiting, waited) = oneshot::channel();
+        let (events, observed) = tokio::sync::mpsc::unbounded_channel();
+        fixture
+            .probe
+            .controls
+            .lock()
+            .expect("install B's control")
+            .insert(
+                COMPETING_TASK.into(),
+                Box::new(move |control| {
+                    if reap == CompetingReap::StaleRenewal {
+                        control
+                            .seams
+                            .reaped_stale_renewal
+                            .store(true, Ordering::Relaxed);
+                    }
+                    *control
+                        .seams
+                        .ordinary_stream_failure
+                        .lock()
+                        .expect("hold B's stream") = Some(receive);
+                    *control
+                        .seams
+                        .completion_waiting
+                        .lock()
+                        .expect("observe B's gate wait") = Some(waiting);
+                    *control
+                        .seams
+                        .supervision_events
+                        .lock()
+                        .expect("observe B's renewal") = Some(events);
+                }),
+            );
+        Some((stream, waited, observed))
+    } else {
+        None
+    };
+    let b = owner
+        .lifecycle
+        .dispatch(child_request(COMPETING_TASK))
+        .await
+        .expect("start synthetic worker B");
+    marker(root, "competitor.ready", b"ready").await;
+    let early_reap = if let Some((stream, waited, mut observed)) = early_reap {
+        if reap == CompetingReap::AfterConfirmation {
+            std::fs::write(root.join("competitor.exit"), [])
+                .expect("B exits with its stream pending");
+            timeout(HANG_GUARD, async {
+                while !matches!(
+                    observed.recv().await.expect("B's supervision event"),
+                    SupervisionEvent::OriginalExitConfirmed
+                ) {}
+            })
+            .await
+            .expect("live renewal confirms B's original exit");
+        }
+        Some((stream, waited))
+    } else {
+        None
+    };
+    writer.refuse.store(true, Ordering::SeqCst);
+    std::fs::write(root.join("original.exit"), []).expect("let A finish normally");
+    let a_record = timeout(HANG_GUARD, finishes.recv())
+        .await
+        .expect("A publishes")
+        .expect("observe the first record");
+    assert_eq!(a_record.task, ORIGINAL_TASK);
+
+    let hold = writer.retry_hold.as_ref().expect("retry barrier");
+    timeout(HANG_GUARD, hold.retry.notified())
+        .await
+        .expect("A retries while holding the transition gate");
+    if let Some((stream, waited)) = early_reap {
+        // BeforeConfirmation leaves B's original child alive until the
+        // collector enters reap, so live renewal cannot confirm that exit.
+        stream
+            .send(AdapterError::new("synthetic B stream failure", None))
+            .expect("release B's stream error");
+        let reached = timeout(HANG_GUARD, waited).await;
+        if !matches!(reached, Ok(Ok(()))) {
+            hold.release.notify_one();
+            panic!("B did not reach its ordinary gate wait: {reached:?}");
+        }
+    }
+    let at = Instant::now();
+    let cutoff = at + Duration::from_secs(10);
+    owner.storage.set_write_drain_deadline(cutoff.into_std());
+    // The synthetic child exits on a marker at the same boundary at which the
+    // real reaper escalates. The existing combined test exercises that signal.
+    owner.lifecycle.arm_worker_shutdown(cutoff, || {});
+    let (report, b_record) = {
+        let stop = owner.lifecycle.shutdown();
+        tokio::pin!(stop);
+        let publication = async {
+            if reap == CompetingReap::AtCutoff {
+                sleep_until(cutoff).await;
+            }
+            if !before_arm {
+                std::fs::write(root.join("competitor.exit"), []).expect("let B reap after arming");
+            }
+            let record = finishes.recv().await.expect("observe B's durable record");
+            let exact = spool
+                .select_exact(record.clone())
+                .await
+                .expect("read B's synced record while A is retained");
+            assert!(exact.is_some());
+            record
+        };
+        let publication_deadline = if reap == CompetingReap::AtCutoff {
+            cutoff + Duration::from_secs(5)
+        } else {
+            cutoff
+        };
+        let b_record = tokio::select! {
+            result = &mut stop => panic!("Stop returned before the pending attempt: {result:?}"),
+            result = timeout_at(publication_deadline, publication) => result,
+        };
+        sleep_until(cutoff).await;
+        // Always let the admitted attempt settle, even if the durable-first
+        // assertion is red. A test must not leave the owner's attempt blocked.
+        hold.release.notify_one();
+        let report = timeout_at(at + Duration::from_secs(19), stop)
+            .await
+            .expect("Stop joins by its existing bound");
+        let b_record = b_record.expect("B must sync while A still holds the transition gate");
+        (report, b_record)
+    };
+    assert_eq!(b_record.task, COMPETING_TASK);
+    if before_arm {
+        assert_eq!(b_record.outcome.status, RunStatus::Failed);
+        assert_eq!(
+            b_record.outcome.error.as_deref(),
+            Some("synthetic B stream failure")
+        );
+    }
+    assert_eq!(hold.refused.load(Ordering::SeqCst), 2);
+    if reap == CompetingReap::StaleRenewal {
+        let outcome = b.wait().await.expect("B's terminal outcome");
+        assert!(
+            matches!(
+                outcome.0.as_ref(),
+                Err(Error::Completion {
+                    primary,
+                    finish: Disposition::RecoveryRequired,
+                    cleanup: None,
+                }) if matches!(primary.as_ref(), Error::Store(StoreError::StaleEpoch))
+            ),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(!report.finishes_unsettled(), "{report:?}");
+        drop(b);
+    }
+    let finish_report = finish.report().await;
+    assert_eq!((finish_report.pending, finish_report.unspooled), (2, 0));
+    assert_eq!(finish_report.retry_spent, 0);
+    let before_restart = owner.storage.read(caller()).await.expect("read at Stop");
+    for record in [&a_record, &b_record] {
+        assert!(
+            before_restart
+                .read_lease(&record.task)
+                .await
+                .expect("read lease at Stop")
+                .is_some()
+        );
+        assert!(
+            spool
+                .select_exact(record.clone())
+                .await
+                .expect("check the synced finish")
+                .is_some()
+        );
+    }
+    drop(before_restart);
+    drop(a);
+    drop(finish);
+    drop(writer);
+
+    let sql = owner.storage.as_ref().clone();
+    drop(owner);
+    replay_spooled_finishes(sql, spool, &[a_record, b_record]).await;
+}
+
+async fn replay_spooled_finishes(
+    sql: SqliteStorage,
+    spool: Arc<dyn FinishSpool>,
+    records: &[FinishRecord],
+) {
+    let offline = OfflineDatabase::close(sql)
+        .await
+        .expect("close the original writer");
+    let (sql, _) = offline
+        .reopen(StorageOptions::default())
+        .expect("reopen the original synthetic database");
+    let next = Owner::new(
+        Arc::new(sql.clone()),
+        spool.clone(),
+        caller(),
+        records[0].lineage.clone(),
+    );
+    next.recover().await.expect("apply the retained finishes");
+    assert!(
+        next.recover()
+            .await
+            .expect("verify the empty spool")
+            .claims_allowed()
+    );
+    let view = sql
+        .read(caller())
+        .await
+        .expect("read the recovered project");
+    let totals = view.read_totals().await.expect("read recovered accounting");
+    assert_eq!(totals.runs, records.len() as u64);
+    for record in records {
+        assert_eq!(
+            view.read_lease(&record.task).await.expect("read lease"),
+            None
+        );
+        assert_eq!(
+            view.read_run_usage(&record.run)
+                .await
+                .expect("read finished usage"),
+            Some(record.usage.clone())
+        );
+        let run = view
+            .get(EntityKind::Run, &record.run)
+            .await
+            .expect("read recovered run")
+            .expect("run exists");
+        assert!(matches!(
+            run.entity,
+            Entity::Run(run)
+                if run.status == record.outcome.status && run.error == record.outcome.error
+        ));
+        // R129 must also recognize the already committed record.
+        spool
+            .persist(record.clone())
+            .await
+            .expect("redeliver the same record");
+    }
+    drop(view);
+    next.recover()
+        .await
+        .expect("recognize already applied finishes");
+    assert!(
+        next.recover()
+            .await
+            .expect("verify both files retired")
+            .claims_allowed()
+    );
+    let view = sql
+        .read(caller())
+        .await
+        .expect("read after duplicate replay");
+    assert_eq!(
+        view.read_totals().await.expect("read replay accounting"),
+        totals
+    );
+    drop(view);
+    next.shutdown().await.expect("stop the recovery owner");
+    drop(next);
+    sql.close().await.expect("close the reopened writer");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaped_completion_crossing_the_writer_cutoff_in_criteria_replays_once() {
+    completion_crossing_cutoff(CompletionStage::Criteria).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaped_completion_crossing_the_writer_cutoff_in_workspace_replays_once() {
+    completion_crossing_cutoff(CompletionStage::Workspace).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reaped_completion_with_confirmation_refused_at_cutoff_replays_once() {
+    completion_crossing_cutoff(CompletionStage::Confirmation).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionStage {
+    Criteria,
+    Workspace,
+    Confirmation,
+}
+
+async fn completion_crossing_cutoff(stage: CompletionStage) {
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use tokio::time::{Instant, timeout};
+
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let root = fixture.root.path();
+    let (spool_send, spool_receive) = oneshot::channel();
+    *fixture.probe.install.lock().expect("observe spool") = Some(Box::new(move |_, spool| {
+        assert!(spool_send.send(spool.clone()).is_ok());
+        spool
+    }));
+    let (reached, waiting) = oneshot::channel();
+    let (release, proceed) = oneshot::channel();
+    let (stream, stream_error) = oneshot::channel();
+    fixture
+        .probe
+        .controls
+        .lock()
+        .expect("install completion barrier")
+        .insert(
+            ORIGINAL_TASK.into(),
+            Box::new(move |control| {
+                let seam = match stage {
+                    CompletionStage::Criteria => &control.seams.before_completion_criteria,
+                    CompletionStage::Workspace => &control.seams.before_completion_workspace,
+                    CompletionStage::Confirmation => {
+                        *control
+                            .seams
+                            .ordinary_stream_failure
+                            .lock()
+                            .expect("hold stream") = Some(stream_error);
+                        &control.seams.before_reaped_confirmation
+                    }
+                };
+                *seam.lock().expect("hold completion stage") = Some((reached, proceed));
+            }),
+        );
+    let (owner, _) = fixture.build(None).await;
+    let spool = spool_receive.await.expect("fixture spool");
+    seed_bound_children(owner.storage.as_ref()).await;
+    let finish = at_bound_runtime(&owner.lifecycle, &fixture.probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(send.send(runtime.finish.clone()).is_ok());
+        })
+    })
+    .await;
+    let (published, mut records) = tokio::sync::mpsc::unbounded_channel();
+    *finish.finish_observer.lock().expect("observe publication") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            let _ = published.send(record);
+        }
+    }));
+    let job = owner
+        .lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("start synthetic child");
+    marker(root, "original.ready", b"ready").await;
+    if stage == CompletionStage::Confirmation {
+        stream
+            .send(orch_core::adapter::AdapterError::new(
+                "synthetic stream failure",
+                None,
+            ))
+            .expect("end the stream and let the original child be reaped");
+    } else {
+        std::fs::write(root.join("original.exit"), []).expect("let the child finish");
+    }
+    timeout(HANG_GUARD, waiting)
+        .await
+        .expect("completion reaches its selected stage")
+        .expect("completion stage is held");
+
+    // Jump to the drain deadline while holding the selected stage. Arm the
+    // finish owner without handing this already-gated caller a cutoff.
+    let cutoff = Instant::now();
+    owner.storage.set_write_drain_deadline(cutoff.into_std());
+    finish.arm_shutdown(cutoff);
+    release.send(()).expect("resume completion after cutoff");
+    let report = timeout(HANG_GUARD, owner.lifecycle.drain())
+        .await
+        .expect("join completion");
+    let completion = job.wait().await.expect("worker completion");
+    if stage == CompletionStage::Confirmation {
+        assert!(
+            matches!(
+                completion.0.as_ref(),
+                Err(Error::Completion {
+                    primary,
+                    finish: Disposition::RecoveryRequired,
+                    cleanup: None,
+                }) if matches!(primary.as_ref(), Error::Store(StoreError::Backend(_)))
+            ),
+            "{completion:?}"
+        );
+    } else {
+        assert!(!report.finishes_unsettled(), "{report:?}");
+        assert!(!completion.failed(), "{completion:?}");
+    }
+    let record = timeout(HANG_GUARD, records.recv())
+        .await
+        .expect("spool publication")
+        .expect("record");
+    assert_eq!(record.task, ORIGINAL_TASK);
+    if stage == CompletionStage::Confirmation {
+        assert_eq!(record.outcome.status, RunStatus::Failed);
+        assert_eq!(
+            record.outcome.error.as_deref(),
+            Some("synthetic stream failure")
+        );
+    } else {
+        assert_eq!(record.outcome.status, RunStatus::Succeeded);
+    }
+    assert!(
+        spool
+            .select_exact(record.clone())
+            .await
+            .expect("read exact spool")
+            .is_some()
+    );
+    let sql = owner.storage.as_ref().clone();
+    let view = sql.read(caller()).await.expect("read before restart");
+    assert!(
+        view.read_lease(ORIGINAL_TASK)
+            .await
+            .expect("read held lease")
+            .is_some()
+    );
+    assert_eq!(
+        view.read_totals().await.expect("unsettled accounting").runs,
+        0
+    );
+    drop(view);
+    drop(finish);
+    drop(owner);
+    replay_spooled_finishes(sql, spool, &[record]).await;
+}
+
+#[tokio::test]
+async fn ordered_stop_uses_the_successful_second_sync() {
+    last_sync_before_cutoff(false).await;
+}
+
+#[tokio::test]
+async fn ordered_stop_names_the_run_when_its_second_sync_also_fails() {
+    last_sync_before_cutoff(true).await;
+}
+
+async fn last_sync_before_cutoff(second_sync_fails: bool) {
+    use tokio::time::{Instant, sleep_until, timeout};
+
+    let fixture = Fixture::new("sqlite").await;
+    let record = seed(fixture.storage.as_ref()).await;
+    let spool = Arc::new(Spool {
+        inner: disposal_test_spool(&fixture).await,
+        parked: record.run.clone(),
+        refuse_publication: second_sync_fails.into(),
+        refuse_first: true,
+        publications: 0.into(),
+        held: Arc::new(AckHold {
+            run: "unrelated".into(),
+            refuse: false.into(),
+            attempts: 0.into(),
+        }),
+    });
+    let writer = Arc::new(Writer {
+        inner: fixture.storage.clone(),
+        refuse: true.into(),
+        submissions: 0.into(),
+        retry_hold: Some(RetryHold::default()),
+    });
+    let owner = Owner::new(
+        writer.clone(),
+        spool.clone(),
+        caller(),
+        record.lineage.clone(),
+    );
+    let held = writer.retry_hold.as_ref().expect("retry barrier");
+    let worker = owner.clone();
+    let submitted = record.clone();
+    let finish = tokio::spawn(async move { worker.submit(submitted).await });
+
+    timeout(HANG_GUARD, held.retry.notified())
+        .await
+        .expect("second sync has settled before the next writer attempt");
+    assert_eq!(spool.publications.load(Ordering::SeqCst), 2);
+    let cutoff = Instant::now() + Duration::from_millis(50);
+    owner.arm_shutdown(cutoff);
+    sleep_until(cutoff).await;
+    assert!(
+        !finish.is_finished(),
+        "cutoff must wait for the admitted attempt"
+    );
+    held.release.notify_one();
+    let outcome = timeout(HANG_GUARD, finish)
+        .await
+        .expect("finish stops retrying at cutoff")
+        .expect("finish waiter joins");
+    let report = owner.shutdown().await.expect("the finish owner joins");
+    if second_sync_fails {
+        assert_eq!(outcome, Err(FinishFailure::Spool(SpoolError::Unavailable)));
+        assert_eq!(report.unspooled, 1);
+        assert_eq!(
+            report.last_error,
+            Some(FinishFailure::Spool(SpoolError::Unavailable))
+        );
+        assert_eq!(owner.unsafe_finishes().await, [record.run]);
+    } else {
+        assert_eq!(outcome, Ok(Disposition::RecoveryRequired));
+        assert_eq!((report.pending, report.unspooled), (1, 0));
+        assert!(!matches!(report.last_error, Some(FinishFailure::Spool(_))));
+        assert!(owner.unsafe_finishes().await.is_empty());
+    }
+    assert_eq!(spool.publications.load(Ordering::SeqCst), 2);
+    fixture
+        .sqlite
+        .expect("SQLite fixture")
+        .close()
+        .await
+        .expect("close private writer");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkerStop {
+    Term143,
+    Term1,
+    TermAfterResult,
+    KillAtCutoff,
+    FailedBeforeTerm,
+}
+
+impl WorkerStop {
+    fn script(self) -> &'static str {
+        match self {
+            Self::Term143 => "trap 'exit 143' TERM",
+            Self::Term1 => "trap 'exit 1' TERM",
+            Self::TermAfterResult => {
+                r#"trap 'printf "%s\n" "{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"synthetic result\"}"; exit 143' TERM"#
+            }
+            Self::KillAtCutoff => "trap '' TERM",
+            Self::FailedBeforeTerm => r#"trap 'exit 0' TERM"#,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionFault {
+    None,
+    Capture,
+    CaptureAndFinish,
+}
+
+const CAPTURE_REFUSAL: &str = "synthetic completion capture refusal";
+
+async fn check_ordered_worker_stop(case: WorkerStop, fault: CompletionFault) {
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use orch_core::process::ExitOutcome;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::time::{Instant, timeout};
+
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let root = fixture.root.path();
+    let program = root.join("claude");
+    std::fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\n/bin/cat >/dev/null\n{}\nprintf ready > \"$HOME/stop.ready\"\nwhile :; do\n    [ ! -f \"$HOME/fail.now\" ] || exit 7\n    /bin/sleep 0.04\ndone\n",
+            case.script()
+        ),
+    )
+    .expect("write fake agent");
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+        .expect("make fake agent executable");
+    let (spool_send, spool_receive) = oneshot::channel();
+    *fixture.probe.install.lock().expect("observe the spool") = Some(Box::new(move |_, spool| {
+        assert!(spool_send.send(spool.clone()).is_ok());
+        spool
+    }));
+    let (owner, _) = fixture.build(None).await;
+    let spool = spool_receive.await.expect("fixture spool");
+    seed_bound_children(owner.storage.as_ref()).await;
+    if fault != CompletionFault::None {
+        fixture
+            .probe
+            .controls
+            .lock()
+            .expect("install capture fault")
+            .insert(
+                ORIGINAL_TASK.into(),
+                Box::new(|control| {
+                    *control
+                        .seams
+                        .criterion_capture_error
+                        .lock()
+                        .expect("inject capture refusal") = Some(StoreError::Backend(
+                        orch_core::Error::other(CAPTURE_REFUSAL),
+                    ));
+                }),
+            );
+    }
+    let request = child_request(ORIGINAL_TASK);
+    owner
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let row = unit.get(EntityKind::Agent, &request.agent)?.expect("agent");
+            let Entity::Agent(mut agent) = row.entity else {
+                panic!("agent row");
+            };
+            agent.adapter = "claude".into();
+            agent.config.command = None;
+            unit.update(Entity::Agent(agent), row.revision)?;
+            if case == WorkerStop::Term1 {
+                let row = unit.get(EntityKind::Task, ORIGINAL_TASK)?.expect("task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("task row");
+                };
+                task.max_attempts = 1;
+                unit.update(Entity::Task(task), row.revision)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("configure the invented worker");
+    let finish = at_bound_runtime(&owner.lifecycle, &fixture.probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(send.send(runtime.finish.clone()).is_ok());
+        })
+    })
+    .await;
+    let (published, mut records) = tokio::sync::mpsc::unbounded_channel();
+    *finish.finish_observer.lock().expect("observe finish") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            let _ = published.send(record);
+        }
+    }));
+
+    let job = owner
+        .lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("start fake agent");
+    let outcome = job.wait();
+    tokio::pin!(outcome);
+    tokio::select! {
+        () = marker(root, "stop.ready", b"ready") => {},
+        result = &mut outcome => panic!("the fake agent did not reach its trap: {result:?}"),
+    }
+    let manager = owner.held_for_worker_stop_test();
+    let faults = manager.reap_faults();
+    let identity = faults
+        .release_frames()
+        .into_iter()
+        .next()
+        .expect("released fake agent");
+    let guard = manager
+        .retain_child(&identity)
+        .expect("retain original child");
+    let completion = guard.completion().expect("read original proof");
+    guard.disarm();
+    if fault == CompletionFault::CaptureAndFinish {
+        finish
+            .shutdown()
+            .await
+            .expect("close the finish owner before submission");
+    }
+    if case == WorkerStop::FailedBeforeTerm {
+        faults.pause_settle(SettleStage::BeforeProof);
+        std::fs::write(root.join("fail.now"), []).expect("fail before stop");
+        timeout(HANG_GUARD, async {
+            while faults.settle_paused_at() != Some(SettleStage::BeforeProof) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the independent failure was reaped before Stop");
+    }
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    owner.storage.set_write_drain_deadline(cutoff.into_std());
+    owner.lifecycle.arm_worker_shutdown(cutoff, || {
+        assert_eq!(
+            manager.begin_shutdown_grace_at((cutoff - Duration::from_secs(10)).into_std()),
+            cutoff.into_std()
+        );
+    });
+    faults.resume_reap();
+    let report = timeout(Duration::from_secs(19), owner.lifecycle.shutdown())
+        .await
+        .expect("Stop joins the original worker");
+    let outcome = outcome.await.expect("worker terminal outcome");
+    let capture_refused = |error: &Error| matches!(error, Error::Store(StoreError::Backend(error)) if error.to_string() == CAPTURE_REFUSAL);
+    match fault {
+        CompletionFault::None => assert!(!outcome.failed(), "{outcome:?}"),
+        CompletionFault::Capture => assert!(
+            matches!(outcome.0.as_ref(), Err(Error::Completion {
+                primary, finish: Disposition::Committed, cleanup: None,
+            }) if capture_refused(primary)),
+            "{outcome:?}"
+        ),
+        CompletionFault::CaptureAndFinish => {
+            assert!(
+                matches!(outcome.0.as_ref(), Err(Error::Finish {
+                    failure: FinishFailure::Stopped, primary: Some(primary),
+                }) if capture_refused(primary)),
+                "{outcome:?}"
+            );
+            assert!(report.finishes_unsettled(), "{report:?}");
+            assert_eq!(report.failed(), 1, "{report:?}");
+            let record = timeout(HANG_GUARD, records.recv())
+                .await
+                .expect("refused finish publishes")
+                .expect("published finish");
+            assert_eq!(record.outcome.status, RunStatus::Succeeded);
+            assert_eq!(record.result.as_deref(), Some("synthetic result"));
+            assert!(
+                spool
+                    .select_exact(record.clone())
+                    .await
+                    .expect("read refused finish from disk")
+                    .is_some()
+            );
+            drop(finish);
+            let sql = owner.storage.as_ref().clone();
+            drop(owner);
+            replay_spooled_finishes(sql, spool, &[record]).await;
+            return;
+        }
+    }
+    assert_eq!(
+        report.failed(),
+        usize::from(fault != CompletionFault::None),
+        "{report:?}"
+    );
+    assert_eq!(
+        report.finishes_unsettled(),
+        fault != CompletionFault::None,
+        "{report:?}"
+    );
+    if fault == CompletionFault::Capture {
+        let finish_report = finish.report().await;
+        assert_eq!((finish_report.pending, finish_report.unspooled), (0, 0));
+    }
+    let record = timeout(HANG_GUARD, records.recv())
+        .await
+        .expect("finish published before the test bound")
+        .expect("published finish");
+    let (run_status, task_status, code, signal) = match case {
+        WorkerStop::Term143 => (RunStatus::Cancelled, TaskStatus::Retrying, Some(143), None),
+        WorkerStop::Term1 => (RunStatus::Cancelled, TaskStatus::Failed, Some(1), None),
+        WorkerStop::TermAfterResult => (RunStatus::Succeeded, TaskStatus::Review, Some(143), None),
+        WorkerStop::KillAtCutoff => (RunStatus::Cancelled, TaskStatus::Retrying, None, Some(9)),
+        WorkerStop::FailedBeforeTerm => (RunStatus::Failed, TaskStatus::Retrying, Some(7), None),
+    };
+    assert_eq!(
+        completion.state(),
+        Proof::Reaped(ExitOutcome { code, signal })
+    );
+    assert_eq!(
+        record.outcome.status, run_status,
+        "published terminal status"
+    );
+    match case {
+        WorkerStop::TermAfterResult => {
+            assert_eq!(record.result.as_deref(), Some("synthetic result"));
+            assert_eq!(record.outcome.error, None);
+        }
+        WorkerStop::FailedBeforeTerm => {
+            assert_eq!(faults.signals_sent(), 0);
+            assert!(
+                record
+                    .outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("code 7")),
+                "keep the independent failure's diagnostic: {:?}",
+                record.outcome.error
+            );
+        }
+        _ => assert_eq!(
+            record.outcome.error.as_deref(),
+            Some("Agent interrupted by daemon shutdown")
+        ),
+    }
+
+    drop(finish);
+    let sql = owner.storage.as_ref().clone();
+    if case == WorkerStop::KillAtCutoff {
+        let before_restart = sql.read(caller()).await.expect("read stopped project");
+        assert!(
+            before_restart
+                .read_lease(ORIGINAL_TASK)
+                .await
+                .expect("read lease")
+                .is_some()
+        );
+        assert!(
+            spool
+                .select_exact(record.clone())
+                .await
+                .expect("find synced finish")
+                .is_some()
+        );
+        drop(before_restart);
+        drop(owner);
+        let offline = OfflineDatabase::close(sql)
+            .await
+            .expect("close original writer");
+        let (sql, _) = offline
+            .reopen(StorageOptions::default())
+            .expect("reopen synthetic database");
+        let next = Owner::new(
+            Arc::new(sql.clone()),
+            spool,
+            caller(),
+            record.lineage.clone(),
+        );
+        let applied = next.recover().await.expect("apply synced finish");
+        assert!(!applied.recovery_required, "{applied:?}");
+        assert_worker_stop_rows(&sql, &record, run_status, task_status).await;
+        // The pass that consumes a file changes the inventory. A fresh
+        // traversal establishes that the spool has reached a stable state.
+        let stable = next.recover().await.expect("verify the empty spool");
+        assert!(stable.claims_allowed(), "{stable:?}");
+        sql.close().await.expect("close reopened writer");
+    } else {
+        assert_worker_stop_rows(&sql, &record, run_status, task_status).await;
+        drop(sql);
+        drop(spool);
+        fixture.close(owner).await;
+    }
+}
+
+async fn assert_worker_stop_rows(
+    sql: &SqliteStorage,
+    record: &FinishRecord,
+    run_status: RunStatus,
+    task_status: TaskStatus,
+) {
+    let view = sql.read(caller()).await.expect("read settled project");
+    let run = view
+        .get(EntityKind::Run, &record.run)
+        .await
+        .expect("read run")
+        .expect("run");
+    let Entity::Run(run) = run.entity else {
+        panic!("expected a run row");
+    };
+    assert_eq!(run.status, run_status);
+    assert_eq!(run.error, record.outcome.error);
+    assert_eq!(
+        view.read_run_result(&record.run)
+            .await
+            .expect("read saved result")
+            .map(|result| result.summary),
+        record.result
+    );
+    let task = view
+        .get(EntityKind::Task, ORIGINAL_TASK)
+        .await
+        .expect("read task")
+        .expect("task");
+    assert!(matches!(task.entity, Entity::Task(task) if task.status == task_status));
+    let retry = view.read_retry(ORIGINAL_TASK).await.expect("read retry");
+    assert_eq!(
+        retry.as_ref().map(|retry| retry.attempt),
+        (task_status == TaskStatus::Retrying).then_some(2)
+    );
+    assert_eq!(
+        retry.map(|retry| retry.due_at),
+        record.policy.retry.as_ref().map(|retry| retry.due_at_ms)
+    );
+    assert_eq!(
+        view.read_lease(ORIGINAL_TASK).await.expect("read lease"),
+        None
+    );
+    assert_eq!(view.read_totals().await.expect("read accounting").runs, 1);
+}
+
+#[tokio::test]
+async fn stop_term_exit_143_cancels_the_run_and_retries_the_task() {
+    check_ordered_worker_stop(WorkerStop::Term143, CompletionFault::None).await;
+}
+
+#[tokio::test]
+async fn stop_term_exit_1_cancels_the_run_and_fails_the_exhausted_task() {
+    check_ordered_worker_stop(WorkerStop::Term1, CompletionFault::None).await;
+}
+
+#[tokio::test]
+async fn stop_term_keeps_the_workers_own_finished_result() {
+    check_ordered_worker_stop(WorkerStop::TermAfterResult, CompletionFault::None).await;
+}
+
+#[tokio::test]
+async fn stop_term_reports_completion_failure_with_committed_finish() {
+    check_ordered_worker_stop(WorkerStop::TermAfterResult, CompletionFault::Capture).await;
+}
+
+#[tokio::test]
+async fn stop_term_keeps_completion_failure_when_finish_submission_fails() {
+    check_ordered_worker_stop(
+        WorkerStop::TermAfterResult,
+        CompletionFault::CaptureAndFinish,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn stop_kill_at_cutoff_spools_a_cancelled_run_and_replays_the_failure_policy() {
+    check_ordered_worker_stop(WorkerStop::KillAtCutoff, CompletionFault::None).await;
+}
+
+#[tokio::test]
+async fn stop_keeps_a_failure_reaped_before_term() {
+    check_ordered_worker_stop(WorkerStop::FailedBeforeTerm, CompletionFault::None).await;
 }
