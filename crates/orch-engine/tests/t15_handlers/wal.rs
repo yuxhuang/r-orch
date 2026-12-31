@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::clock::Clock;
+use orch_core::store::request_keys::RequestScope;
 use orch_core::store::wal::{CheckpointCall, WalStore};
 use orch_core::store::{self, Lane, StorageExt, StoreError};
 use orch_engine::maintenance::driver::Driver;
@@ -17,13 +18,14 @@ use orch_engine::maintenance::jobs::wal::SIZE_TRIGGER_BYTES;
 use orch_engine::maintenance::timer::Job;
 use orch_infra::sqlite::test_support::CommitFault;
 use orch_infra::sqlite::{ConnectionRole, DueJob, DueTimeStore, Synchronous, open_connection};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::support::*;
 
 const PERIOD: i64 = 5 * MINUTE;
 const RETRY: Duration = Duration::from_secs(1);
+const CHECKPOINT_LIMIT: Duration = Duration::from_secs(30);
 
 /// The one saved due time is five minutes from a call that ended after `from`.
 fn assert_next_timer(wired: &Wired, from: i64) {
@@ -674,6 +676,203 @@ async fn the_log_is_sampled_and_called_while_the_writer_holds_a_transaction() {
     );
     release.send(()).unwrap();
     writer.await.unwrap().unwrap();
+}
+
+/// The database file, which only a checkpoint writes. Reading it releases this
+/// process's locks on it, which no other process here needs.
+fn main_file(real: &Real) -> Vec<u8> {
+    std::fs::read(real.database()).expect("read the test database bytes")
+}
+
+fn log_file_length(real: &Real) -> u64 {
+    let mut path = real.database().into_os_string();
+    path.push("-wal");
+    std::fs::metadata(path).expect("stat the test WAL").len()
+}
+
+#[tokio::test]
+async fn commits_of_the_storage_writer_past_the_default_threshold_run_no_checkpoint() {
+    let real = Real::new();
+    real.settle_log().await;
+    let before = main_file(&real);
+    // One bounded commit, well past the 1000 frames at which SQLite checkpoints
+    // by default. Waiting for an exact backlog would not end if commits copied it.
+    real.expired_large_keys(200).await;
+
+    assert!(main_file(&real) == before, "a commit ran a checkpoint");
+    assert!(real.frames() > 1_000, "{}", real.frames());
+    let call = tokio::time::timeout(CHECKPOINT_LIMIT, real.storage.checkpoint_wal(owner()))
+        .await
+        .expect("the explicit checkpoint must return")
+        .expect("call the explicit checkpoint");
+    assert!(matches!(call, CheckpointCall::Succeeded(_)), "{call:?}");
+    assert!(
+        main_file(&real) != before,
+        "the observation sees no checkpoint"
+    );
+}
+
+#[tokio::test]
+async fn checkpoints_run_on_their_own_connection() {
+    let real = Real::new();
+    tokio::time::timeout(CHECKPOINT_LIMIT, real.settle_log())
+        .await
+        .expect("settle the initial WAL before seeding");
+    let before = main_file(&real);
+    // One commit with a fixed payload budget of 12 × 64 KiB.
+    tokio::time::timeout(CHECKPOINT_LIMIT, real.expired_large_keys(12))
+        .await
+        .expect("commit the bounded checkpoint seed");
+    let committed = real.frames();
+    assert!(committed > 0, "the checkpoint seed left no backlog");
+    assert!(
+        main_file(&real) == before,
+        "the seed commit ran a checkpoint"
+    );
+
+    // Hold the writer after a real write, while also offering work to each lane.
+    let (entered, inside) = oneshot::channel();
+    let (release, held) = mpsc::channel::<()>();
+    let storage = real.storage.clone();
+    let writer = tokio::spawn(async move {
+        storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                let scope = RequestScope::of(unit.caller(), "held-write-0000000")?;
+                unit.store_request_key(&scope, "task.update", &"a".repeat(64), "held", T0)?;
+                entered.send(()).expect("signal that the held write ran");
+                // Dropping the sender on test failure also releases the writer.
+                let _ = held.recv_timeout(2 * CHECKPOINT_LIMIT);
+                Ok(())
+            })
+            .await
+    });
+    tokio::time::timeout(CHECKPOINT_LIMIT, inside)
+        .await
+        .expect("the writer must enter its transaction")
+        .expect("the writer must signal after writing");
+    let waiting: Vec<_> = [
+        Lane::Claims,
+        Lane::Entities,
+        Lane::Events,
+        Lane::Maintenance,
+    ]
+    .into_iter()
+    .map(|lane| {
+        let storage = real.storage.clone();
+        tokio::spawn(async move { storage.transaction(owner(), lane, |_| Ok(())).await })
+    })
+    .collect();
+    // Give the submitted tasks a chance to run. An unfinished task says
+    // nothing about whether its request has reached a lane.
+    tokio::task::yield_now().await;
+
+    let call = tokio::time::timeout(CHECKPOINT_LIMIT, real.storage.checkpoint_wal(owner()))
+        .await
+        .expect("the call waited for the held writer")
+        .expect("call the checkpoint while the writer is held");
+    let CheckpointCall::Succeeded(facts) = call else {
+        panic!("{call:?}");
+    };
+    assert_eq!(
+        (facts.after.log, facts.after.copied),
+        (committed, committed)
+    );
+    assert!(main_file(&real) != before);
+    assert!(!writer.is_finished(), "the writer still holds it");
+    assert!(waiting.iter().all(|request| !request.is_finished()));
+    release.send(()).expect("release the held writer");
+    tokio::time::timeout(CHECKPOINT_LIMIT, async {
+        writer
+            .await
+            .expect("join the writer")
+            .expect("commit the held write");
+        for request in waiting {
+            request
+                .await
+                .expect("join a submitted request")
+                .expect("finish the submitted request");
+        }
+    })
+    .await
+    .expect("the writer and submitted requests must finish after release");
+
+    // A connection is opened for the call, and opening refuses a database with
+    // a second link. The writer, open already, commits on; its connection is not
+    // used in place of the refused one.
+    let link = real.root.path().join("second-link");
+    std::fs::hard_link(real.database(), &link).expect("add the test database's second link");
+    tokio::time::timeout(CHECKPOINT_LIMIT, real.keys(12, 1, T0))
+        .await
+        .expect("the open writer must commit with the second link present");
+    let uncopied = real.frames();
+    assert!(uncopied > 0);
+    let before = main_file(&real);
+    let call = tokio::time::timeout(CHECKPOINT_LIMIT, real.storage.checkpoint_wal(owner()))
+        .await
+        .expect("the refused checkpoint must return")
+        .expect("ask for a checkpoint with the second link present");
+    assert_eq!(call, CheckpointCall::Failed);
+    assert!(main_file(&real) == before);
+    assert_eq!(real.frames(), uncopied);
+    std::fs::remove_file(&link).expect("remove the test database's second link");
+    let call = tokio::time::timeout(CHECKPOINT_LIMIT, real.storage.checkpoint_wal(owner()))
+        .await
+        .expect("the recovery checkpoint must return")
+        .expect("ask for a checkpoint after removing the second link");
+    assert!(matches!(call, CheckpointCall::Succeeded(_)), "{call:?}");
+    assert_eq!(real.frames(), 0);
+}
+
+#[tokio::test]
+async fn the_backlog_is_zero_after_a_complete_checkpoint_while_the_file_keeps_its_length() {
+    let real = Real::new();
+    let before = main_file(&real);
+    // Same bounded seed as the size-trigger test below: one commit with
+    // 1,100 × 64 KiB of result data.
+    tokio::time::timeout(CHECKPOINT_LIMIT, real.expired_large_keys(1_100))
+        .await
+        .expect("commit the bounded large WAL seed");
+    let backlog = real.frames();
+    assert!(
+        backlog >= TRIGGER_FRAMES,
+        "initial backlog: {backlog} frames"
+    );
+    assert!(
+        main_file(&real) == before,
+        "the seed commit ran a checkpoint"
+    );
+    let length = log_file_length(&real);
+    let call = tokio::time::timeout(CHECKPOINT_LIMIT, real.storage.checkpoint_wal(owner()))
+        .await
+        .expect("the large WAL checkpoint must return")
+        .expect("call the large WAL checkpoint");
+    assert!(matches!(call, CheckpointCall::Succeeded(_)), "{call:?}");
+    assert_eq!(real.frames(), 0);
+    assert_eq!(log_file_length(&real), length);
+    assert!(length > SIZE_TRIGGER_BYTES, "{length}");
+
+    // The length alone starts no size call.
+    let wired = Wired::new(&real, BTreeMap::new());
+    wired
+        .drive([(Job::CheckpointWal, T0 + DAY)], async {
+            until("three looks", || wired.log.sampled() >= 3).await;
+        })
+        .await;
+    assert!(lock(&wired.log.calls).is_empty());
+    assert!(
+        lock(&wired.log.samples)
+            .iter()
+            .all(|&(_, bytes)| bytes == Some(0))
+    );
+
+    // The next write starts the log again: a few frames in a file that is
+    // still as long.
+    tokio::time::timeout(CHECKPOINT_LIMIT, real.keys(1_100, 1, T0))
+        .await
+        .expect("commit one fresh key after the complete checkpoint");
+    let frames = real.frames();
+    assert!((1..100).contains(&frames), "{frames}");
+    assert_eq!(log_file_length(&real), length);
 }
 
 #[tokio::test]

@@ -65,6 +65,51 @@ fn every_writing_connection_reads_back_its_sync_settings() {
 }
 
 #[test]
+fn the_writer_never_checkpoints_in_a_commit() {
+    let temp = tempfile::tempdir().expect("create the writer test directory");
+    let data = DataDir::acquire(&temp.path().join("data"), &holder())
+        .expect("acquire the test data directory");
+    let writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the test writer");
+    writer
+        .execute_batch(
+            "CREATE TABLE sample(body BLOB NOT NULL) STRICT; PRAGMA wal_checkpoint(TRUNCATE)",
+        )
+        .expect("create the sample table and empty the WAL");
+    // Only a checkpoint writes the database file of a WAL database. Reading it
+    // releases this process's locks on it, which no other process here needs.
+    let main_file = || std::fs::read(data.database_path()).expect("read the test database bytes");
+    let log_length = || {
+        std::fs::metadata(temp.path().join("data").join("orch.db-wal"))
+            .expect("stat the test WAL")
+            .len()
+    };
+    // SQLite's default is to checkpoint in the commit that reaches 1000 frames.
+    let commit_past_the_default = || {
+        for _ in 0..3 {
+            writer
+                .execute_batch(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+                     INSERT INTO sample SELECT zeroblob(4000) FROM n",
+                )
+                .expect("commit one batch of 500 sample rows");
+        }
+    };
+
+    let before = main_file();
+    commit_past_the_default();
+    assert!(main_file() == before, "a commit ran a checkpoint");
+    assert!(log_length() > 1500 * 4096, "{}", log_length());
+
+    // The same commits do change the file once the default is back.
+    writer
+        .pragma_update(None, "wal_autocheckpoint", 1000)
+        .expect("restore the default auto-checkpoint threshold for the control");
+    commit_past_the_default();
+    assert!(main_file() != before, "the observation sees no checkpoint");
+}
+
+#[test]
 fn read_connections_cannot_write() {
     let temp = tempfile::tempdir().unwrap();
     let data = DataDir::acquire(&temp.path().join("data"), &holder()).unwrap();

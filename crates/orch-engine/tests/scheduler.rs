@@ -222,7 +222,12 @@ fn only_todo_and_retrying_tasks_are_candidates() {
         ("tsk_failed", TaskStatus::Failed),
         ("tsk_cancelled", TaskStatus::Cancelled),
     ] {
-        tasks.push(Task { status, ..task(id) });
+        let mut candidate = Task { status, ..task(id) };
+        // Give the todo explicit precedence in this eligibility check.
+        if status == TaskStatus::Todo {
+            candidate.priority = 2;
+        }
+        tasks.push(candidate);
     }
     assert_eq!(order_of(tasks), ["tsk_todo", "tsk_retrying"]);
 }

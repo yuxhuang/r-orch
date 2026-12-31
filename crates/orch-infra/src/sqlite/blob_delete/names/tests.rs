@@ -2063,6 +2063,128 @@ async fn a_new_name_in_every_table_keeps_the_object() {
 }
 
 #[tokio::test]
+async fn a_referenced_blob_is_never_deleted() {
+    use crate::blob::{BlobError, DiskBlobStore};
+    use crate::sqlite::{Lane, SqliteStorage, StorageOptions, intents::Intents};
+    use orch_core::store::{Caller, Principal, intents::IntentPayload};
+    use std::time::Duration;
+
+    let (_root, data) = fixture();
+    let data = Arc::new(data);
+    let disk = DiskBlobStore::open(data.root()).expect("open invented objects");
+    let kept = b"named by another project after retirement";
+    let named = disk.put(kept).expect("publish bytes to keep");
+    let orphan = disk.put(b"still unnamed").expect("publish bytes to delete");
+    let caller = Caller {
+        project: "p".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let storage = SqliteStorage::open(Arc::clone(&data), StorageOptions::default())
+        .expect("open invented storage");
+    let writer = storage.blob_maintenance_writer();
+    let owner = caller.clone();
+    let through = writer
+        .submit(Lane::Maintenance, None, move |tx| {
+            // Model two retired registrations whose intent has yet to be performed.
+            let mut intents = Intents::new(tx, &owner);
+            intents.add_intent(
+                &IntentPayload::BlobDelete {
+                    hash: named.to_string(),
+                },
+                1,
+            )?;
+            Ok(intents
+                .add_intent(
+                    &IntentPayload::BlobDelete {
+                        hash: orphan.to_string(),
+                    },
+                    1,
+                )?
+                .id)
+        })
+        .expect("admit synthetic pending intents")
+        .wait()
+        .expect("commit synthetic pending intents");
+
+    let mut reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open the old fixture reader");
+    let old = reader.transaction().expect("pin a pre-name snapshot");
+    let attachments = |db: &rusqlite::Connection| {
+        db.query_row(
+            "SELECT count(*) FROM task_attachments WHERE project_id='q' AND sha256=?1",
+            [named.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("read the named attachment count")
+    };
+    assert_eq!(attachments(&old), 0);
+    writer
+        .submit(Lane::Maintenance, None, move |tx| {
+            BlobReferences::register_published(tx, "q", &named, kept.len() as i64, 2)
+                .expect("register the other project's published bytes");
+            tx.execute(
+                "INSERT INTO task_attachments VALUES('q','task','attachment',?1)",
+                [named.to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("admit the other project's name")
+        .wait()
+        .expect("commit the other project's name");
+    let fresh = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open a fresh fixture reader");
+    assert_eq!(attachments(&fresh), 1);
+    drop(fresh);
+
+    let page = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let page = storage
+                .replay_pending_blob_page(caller.clone(), 0, through, 3)
+                .await
+                .expect("replay both pending deletions");
+            if !page.checking {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both intents settle while the old snapshot stays open");
+    assert_eq!((page.scanned, page.settled, page.next), (2, 2, None));
+    assert_eq!(attachments(&old), 0);
+    assert_eq!(disk.get(&named).expect("the referenced bytes stay"), kept);
+    assert!(matches!(disk.get(&orphan), Err(BlobError::NotFound(_))));
+    drop(old);
+    drop(reader);
+    drop(disk);
+    storage.close().await.expect("close the invented storage");
+    drop(storage);
+
+    let reopened = SqliteStorage::open(Arc::clone(&data), StorageOptions::default())
+        .expect("reopen the same invented database");
+    assert_eq!(
+        reopened
+            .highest_pending_intent(caller)
+            .await
+            .expect("read the reopened pending bound"),
+        None
+    );
+    let reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("read the reopened database");
+    assert_eq!(attachments(&reader), 1);
+    let disk = DiskBlobStore::open(data.root()).expect("reopen the invented objects");
+    assert_eq!(
+        disk.get(&named)
+            .expect("the referenced bytes survive reopen"),
+        kept
+    );
+    assert!(matches!(disk.get(&orphan), Err(BlobError::NotFound(_))));
+    reopened.close().await.expect("close reopened storage");
+}
+
+#[tokio::test]
 async fn a_lost_answer_keeps_the_exact_pending_hashes() {
     use crate::blob::DiskBlobStore;
     use crate::sqlite::blob_delete::sweep::{CheckedPage, GRACE_MS, retire_checked};

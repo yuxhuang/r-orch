@@ -356,6 +356,9 @@ async fn seed_retries(storage: &dyn Storage) {
                 let mut task = make_task();
                 task.id = id.into();
                 task.status = status;
+                if status == Todo {
+                    task.priority = 2;
+                }
                 task.attempts = u32::from(status == Retrying);
                 unit.create(Entity::Task(Box::new(task)))?;
             }
@@ -417,9 +420,9 @@ async fn retry_tick_view(storage: &dyn Storage, now_ms: i64) -> SchedulerView {
 
 // A retry is held back only while the tick time is earlier than its deadline.
 // One unconsumed retry is ticked at its deadline, one millisecond before it
-// after the wall clock stepped back, and at its deadline again. The expected
-// assignments are written out: dispatch follows stored task position and the
-// agents are taken in their stored order.
+// after the wall clock stepped back, and at its deadline again. The todo
+// control has higher priority. Due retries and agents follow their respective
+// stored order.
 async fn a_retry_deadline_decides_dispatch_across_a_wall_clock_rollback(storage: &dyn Storage) {
     seed_retries(storage).await;
     let before = stored_retries(storage).await;

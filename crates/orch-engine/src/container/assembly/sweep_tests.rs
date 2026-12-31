@@ -1,5 +1,5 @@
 //! `Job::SweepBlobs` over synthetic SQLite storage. Every data directory, row
-//! and file here is made by the test, and nothing performs an intent.
+//! and file here is made by the test. The job leaves intents for storage replay.
 
 use std::{
     fs::{self, File},
@@ -19,7 +19,7 @@ use orch_core::{
     test_support::{assert_hermetic, make_task},
 };
 use orch_infra::{
-    blob::{BlobHash, DiskBlobStore},
+    blob::{BlobError, BlobHash, DiskBlobStore},
     data_dir::{DataDir, Holder, LockKind},
     sqlite::{
         ConnectionHandle, ConnectionRole, StorageOptions, Synchronous, open_connection,
@@ -139,7 +139,7 @@ impl Rig {
         }
     }
 
-    /// Stop the daemon and start another over the same directory and clock.
+    /// Close and reopen SQLite in this process with the same directory and clock.
     async fn restart(self) -> Self {
         let Self {
             storage,
@@ -332,8 +332,12 @@ async fn retry_at(jobs: &WithSweep<'_>, sweeper: &ObservedSweep) -> i64 {
 }
 
 #[tokio::test]
-async fn an_object_is_retired_seven_days_after_its_last_name_and_its_file_stays() {
+async fn unreferenced_blob_is_deleted_after_seven_days() {
     let rig = Rig::new();
+    let dropped = "d".repeat(65_537).into_bytes();
+    let kept = "k".repeat(65_537).into_bytes();
+    let object = BlobHash::of(&dropped);
+    let named = BlobHash::of(&kept);
     rig.create_task("tsk_dropped", "d").await;
     rig.create_task("tsk_kept", "k").await;
     let sweeper = rig.sweeper();
@@ -345,27 +349,76 @@ async fn an_object_is_retired_seven_days_after_its_last_name_and_its_file_stays(
     let unnamed = T0 + DAY;
     rig.at(unnamed);
     assert_eq!(due(&jobs, &sweeper).await, unnamed + DAY);
-    let hash = rig.hash_where("SELECT sha256 FROM blobs WHERE unreferenced_since IS NOT NULL");
+    assert_eq!(
+        rig.marks().into_iter().flatten().collect::<Vec<_>>(),
+        [unnamed]
+    );
+    let hash = object.to_string();
+    assert_eq!(
+        rig.hash_where("SELECT sha256 FROM blobs WHERE unreferenced_since IS NOT NULL"),
+        hash
+    );
+    let disk = DiskBlobStore::open(rig.data.root()).expect("open the fixture object store");
 
     rig.at(unnamed + WEEK - 1);
     due(&jobs, &sweeper).await;
+    assert!(
+        rig.pending().await.is_empty(),
+        "no deletion before seven days"
+    );
     assert_eq!(rig.marks().len(), 2);
-    assert!(rig.pending().await.is_empty());
+    assert_eq!(disk.get(&object).expect("bytes through grace"), dropped);
 
     rig.at(unnamed + WEEK);
     assert_eq!(due(&jobs, &sweeper).await, unnamed + WEEK + DAY);
     assert_eq!(rig.marks(), [None]);
     assert_eq!(rig.pending().await, std::slice::from_ref(&hash));
     // The intent is pending: nothing performed it and the object is whole.
-    let disk = DiskBlobStore::open(rig.data.root()).unwrap();
-    let object: BlobHash = hash.parse().unwrap();
-    assert_eq!(disk.get(&object).unwrap(), "d".repeat(65_537).into_bytes());
+    assert_eq!(
+        disk.get(&object).expect("sweep only queued deletion"),
+        dropped
+    );
 
     // A later sweep adds no second intent and still performs none.
-    rig.at(unnamed + 2 * WEEK);
+    rig.at(unnamed + WEEK + 1);
     due(&jobs, &sweeper).await;
-    assert_eq!(rig.pending().await, [hash]);
+    assert_eq!(rig.pending().await, std::slice::from_ref(&hash));
     assert!(disk.get(&object).is_ok());
+    drop(disk);
+    drop(sweeper);
+
+    let rig = rig.restart().await;
+    assert_eq!(rig.pending().await, [hash]);
+    let through = rig
+        .storage
+        .highest_pending_intent(owner())
+        .await
+        .expect("read the reopened pending bound")
+        .expect("the sweep queued one deletion");
+    let page = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let page = rig
+                .storage
+                .replay_pending_blob_page(owner(), 0, through, rig.clock.now_ms())
+                .await
+                .expect("replay the sweep's deletion");
+            if !page.checking {
+                break page;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the deletion settles");
+    assert_eq!((page.scanned, page.settled, page.next), (1, 1, None));
+    assert!(rig.pending().await.is_empty());
+    let disk = DiskBlobStore::open(rig.data.root()).expect("open the reopened object store");
+    assert!(matches!(disk.get(&object), Err(BlobError::NotFound(_))));
+    assert_eq!(disk.get(&named).expect("the named object stays"), kept);
+    assert_eq!(
+        rig.hash_where("SELECT sha256 FROM blobs"),
+        named.to_string()
+    );
 }
 
 #[tokio::test]
