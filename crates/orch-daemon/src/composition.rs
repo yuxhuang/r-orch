@@ -30,6 +30,12 @@
 //! An admitted Stop seals the built runtime before the locked step, so the
 //! writer's cutoff counts from T0 also while that state is still being saved
 //! (R139).
+//!
+//! When opted in for automatic dispatch, the composer starts and wakes the
+//! runtime's retained automatic loop once after READY publication succeeds
+//! and before handing waiting sessions over, unless a Stop or ownership loss
+//! is already visible. A failure there unwinds through the existing owner
+//! without serving requests.
 
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
@@ -542,6 +548,16 @@ impl Composition {
         self.transport.as_mut().expect("prepared transport").start();
     }
 
+    /// The retained engine loop is admitted once, only after successful
+    /// publication and before serving requests. It rechecks the saved row, disk
+    /// and fences on each round and is drained with the engine's other
+    /// transitions.
+    fn start_automatic(&self) -> Result<()> {
+        self.owner()
+            .start_automatic_dispatch()
+            .map_err(|error| Error::other(format!("start native automatic dispatch: {error}")))
+    }
+
     async fn shutdown(
         mut self,
         admitted: Instant,
@@ -669,6 +685,8 @@ pub(crate) struct StopControl {
     observers: Observers,
     /// From the use of the READY permit until the publication has ended.
     publishing: AtomicBool,
+    /// Opt-in automatic-loop start after publication and before serving.
+    automatic: bool,
     /// Irreversible ordinary ownership, established before ordinary removal.
     ordinary: AtomicBool,
     /// The first build reading is staged independently of publication. The
@@ -733,6 +751,7 @@ impl StopControl {
             server: OnceLock::new(),
             observers: Observers::default(),
             publishing: AtomicBool::new(false),
+            automatic: false,
             ordinary: AtomicBool::new(false),
             source: OnceLock::new(),
             #[cfg(test)]
@@ -1249,6 +1268,10 @@ struct Hooks {
     before_launch_install: Mutex<Option<UseOwner>>,
     /// Between the activation and the use of the READY permit.
     before_ready: Mutex<Option<Pause>>,
+    /// After READY publication succeeds and before automatic-loop admission.
+    before_automatic: Mutex<Option<Pause>>,
+    /// After admission succeeds and immediately before starting the automatic loop.
+    before_automatic_start: Mutex<Option<UseOwner>>,
     /// A write to enter through the started runtime, before the ready receipt.
     after_start: Mutex<Option<StartWrite>>,
     /// After the owner takes over from the transport join and owns its stop.
@@ -2092,9 +2115,41 @@ where
                 let publish = move || publish(dispatch);
                 match publish_ready(&control, &bound.custody, &mut signals, publish).await {
                     Ok(()) => {
-                        bound.hand_over(composition.owner());
-                        let _ = ready.send(Ok(()));
-                        control.watched(&mut signals, control.admitted()).await
+                        #[cfg(test)]
+                        Hooks::pause(&control.hooks.before_automatic, None).await;
+                        let automatic = if control.automatic {
+                            control.look(&mut signals);
+                            if control.step(|_, seen| seen.fresh()) {
+                                #[cfg(test)]
+                                Hooks::use_owner(
+                                    &control.hooks.before_automatic_start,
+                                    composition.owner(),
+                                );
+                                #[cfg(test)]
+                                control
+                                    .hooks
+                                    .peers
+                                    .lock()
+                                    .expect("peer record")
+                                    .push("automatic");
+                                composition.start_automatic()
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            Ok(())
+                        };
+                        match automatic {
+                            Ok(()) => {
+                                bound.hand_over(composition.owner());
+                                let _ = ready.send(Ok(()));
+                                control.watched(&mut signals, control.admitted()).await
+                            }
+                            Err(error) => {
+                                let _ = ready.send(Err(error));
+                                control.admit(Instant::now())
+                            }
+                        }
                     }
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -8888,5 +8943,486 @@ mod tests {
         // Late binding after Stop seals immediately.
         let late = bind_startup_discovery(&control, &snapshot, root.path(), Some(&socket));
         assert!(late.spawn_work().is_sealed());
+    }
+
+    #[tokio::test]
+    async fn automatic_loop_starts_once_after_publication_and_before_serving() {
+        let fixture = Fixture::new();
+        let marker = fixture.mark_launches();
+        let project = fixture.project.clone();
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let control = Arc::new(StopControl {
+            automatic: true,
+            ..StopControl::new()
+        });
+        let owner_order = order.clone();
+        let owner_peers = control.clone();
+        *control.hooks.with_owner.lock().expect("owner hook") = Some(Box::new(move |owner| {
+            assert_eq!(
+                *owner_peers.hooks.peers.lock().expect("peer record"),
+                ["prepare", "install", "start"]
+            );
+            assert!(matches!(
+                owner.install_launches(Arc::new(IdleDisk)),
+                Err(LaunchError::Runtime(NativeReadError::NotPermitted))
+            ));
+            owner_order.lock().expect("order").push("before_publish");
+        }));
+
+        let automatic_order = order.clone();
+        *control
+            .hooks
+            .before_automatic_start
+            .lock()
+            .expect("before automatic hook") = Some(Box::new(move |_| {
+            automatic_order
+                .lock()
+                .expect("order")
+                .push("before_automatic");
+        }));
+
+        let publish_order = order.clone();
+        let publish_control = control.clone();
+        let publish = move |dispatch: StartupDispatch| {
+            assert!(!dispatch.enabled, "fresh project stays saved off");
+            assert_eq!(
+                *publish_control.hooks.peers.lock().expect("peer record"),
+                ["prepare", "install", "start"]
+            );
+            publish_order.lock().expect("order").push("publish");
+            Ok(())
+        };
+
+        let serve_order = order.clone();
+        let disk = Arc::new(MaintenanceDisk {
+            data: fixture.data.clone(),
+            sampled: tokio::sync::Notify::new(),
+        });
+        let mut front = fixture.front();
+        front.serve = Box::new(move |owner, stop| {
+            assert_eq!(
+                *stop.hooks.peers.lock().expect("peer record"),
+                ["prepare", "install", "start", "automatic"]
+            );
+            assert!(
+                matches!(
+                    owner.start_automatic_dispatch(),
+                    Err(LaunchError::Runtime(NativeReadError::NotPermitted))
+                ),
+                "composer already started the automatic loop once before serving"
+            );
+            serve_order.lock().expect("order").push("serve");
+            None
+        });
+
+        let mut startup = Startup::begin_with_disk(
+            control.clone(),
+            fixture.locks(),
+            (fixture.listener(), front),
+            disk.clone(),
+            injected().1,
+            publish,
+            move |data, _| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("automatic composition reaches READY");
+        within(disk.sampled.notified()).await;
+        assert_eq!(
+            *order.lock().expect("order"),
+            ["before_publish", "publish", "before_automatic", "serve"]
+        );
+        assert_eq!(
+            *control.hooks.peers.lock().expect("peer record"),
+            ["prepare", "install", "start", "automatic"]
+        );
+        assert!(
+            !marker.try_exists().expect("check inert marker"),
+            "saved-off automatic start must not launch"
+        );
+
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        fixture.assert_no_socket();
+        assert!(
+            !fixture
+                .status()
+                .try_exists()
+                .expect("peer status removed on stop")
+        );
+        assert!(!marker.try_exists().expect("check inert marker after stop"));
+    }
+
+    #[tokio::test]
+    async fn default_composition_does_not_start_the_automatic_loop() {
+        let fixture = Fixture::new();
+        let marker = fixture.mark_launches();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new());
+        let served = Arc::new(AtomicBool::new(false));
+        let served_flag = served.clone();
+        let mut front = fixture.front();
+        front.serve = Box::new(move |owner, stop| {
+            assert_eq!(
+                *stop.hooks.peers.lock().expect("peer record"),
+                ["prepare", "install", "start"]
+            );
+            owner
+                .start_automatic_dispatch()
+                .expect("default composition leaves the automatic slot open");
+            assert!(matches!(
+                owner.start_automatic_dispatch(),
+                Err(LaunchError::Runtime(NativeReadError::NotPermitted))
+            ));
+            served_flag.store(true, Ordering::SeqCst);
+            None
+        });
+
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |_| Ok(()),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("default composition reaches READY");
+        assert!(served.load(Ordering::SeqCst));
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert!(!marker.try_exists().expect("inert marker absent"));
+    }
+
+    #[tokio::test]
+    async fn pending_stop_or_loss_before_automatic_handoff_skips_loop_start() {
+        for source in [Source::Signal, Source::Owner, Source::Loss] {
+            let fixture = Fixture::new();
+            let marker = fixture.mark_launches();
+            let project = fixture.project.clone();
+            let (signal, signals) = injected();
+            let control = Arc::new(StopControl {
+                automatic: true,
+                ..StopControl::new()
+            });
+            let (arrived, paused) = oneshot::channel();
+            let (resume, resumed) = oneshot::channel();
+            *control
+                .hooks
+                .before_automatic
+                .lock()
+                .expect("before_automatic hook") = Some((arrived, resumed));
+            *control
+                .hooks
+                .before_automatic_start
+                .lock()
+                .expect("before_automatic_start hook") = Some(Box::new(|_| {
+                panic!("pending Stop or ownership loss must skip automatic start")
+            }));
+
+            let startup = Startup::begin(
+                control.clone(),
+                fixture.locks(),
+                fixture.listener(),
+                fixture.front(),
+                signals,
+                |_| Ok(()),
+                move |data| build(project, data, false),
+            );
+            within(paused)
+                .await
+                .expect("paused right after publication");
+            let (driver, _waiter) = raise(source, startup, &signal);
+            resume.send(()).expect("resume after Stop or loss");
+            assert_clean(&joined(driver).await);
+            assert_eq!(
+                *control.hooks.peers.lock().expect("peer record"),
+                ["prepare", "install", "start"],
+                "{source:?}"
+            );
+            fixture.released().await;
+            fixture.assert_no_socket();
+            assert!(!marker.try_exists().expect("inert marker absent"));
+        }
+
+        // E605: Stop arriving during a held READY publication waits for
+        // publication to end before Accepted, and still prevents automatic start.
+        let fixture = Fixture::new();
+        let marker = fixture.mark_launches();
+        let project = fixture.project.clone();
+        let (entered, entry) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let control = Arc::new(StopControl {
+            automatic: true,
+            ..StopControl::new()
+        });
+        *control
+            .hooks
+            .before_automatic_start
+            .lock()
+            .expect("before_automatic_start hook") = Some(Box::new(|_| {
+            panic!("Stop during held publication must prevent automatic start")
+        }));
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            move |_| {
+                entered.send(()).expect("report held publication");
+                blocked
+                    .recv_timeout(PROOF_BOUND)
+                    .expect("release held publication");
+                Ok(())
+            },
+            move |data| build(project, data, false),
+        );
+        within(entry).await.expect("publication began");
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        within(startup.control.admitted()).await;
+        assert!(
+            quiet(&mut stop).await,
+            "E605: no Accepted while READY publication runs"
+        );
+        release.send(()).expect("release publication");
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Completed));
+        assert!(rest(&mut stop).await.is_empty());
+        assert_clean(within(startup.wait_stopped()).await);
+        assert_eq!(
+            *control.hooks.peers.lock().expect("peer record"),
+            ["prepare", "install", "start"]
+        );
+        fixture.released().await;
+        fixture.assert_no_socket();
+        assert!(!marker.try_exists().expect("inert marker absent"));
+    }
+
+    #[tokio::test]
+    async fn automatic_start_failure_and_raced_stop_unwind_without_serving() {
+        // Failing control 1: occupied automatic slot returns NotPermitted,
+        // skips serving, and unwinds cleanly through the existing owner.
+        {
+            let fixture = Fixture::new();
+            let marker = fixture.mark_launches();
+            let project = fixture.project.clone();
+            let control = Arc::new(StopControl {
+                automatic: true,
+                ..StopControl::new()
+            });
+            *control
+                .hooks
+                .before_automatic_start
+                .lock()
+                .expect("before_automatic_start hook") = Some(Box::new(|owner| {
+                owner
+                    .start_automatic_dispatch()
+                    .expect("occupy the automatic loop slot as a failing control");
+            }));
+            let mut front = fixture.front();
+            front.serve = Box::new(|_, _| panic!("failed automatic start must not serve"));
+            let mut startup = Startup::begin(
+                control,
+                fixture.locks(),
+                fixture.listener(),
+                front,
+                injected().1,
+                |_| Ok(()),
+                move |data| build(project, data, false),
+            );
+            let error = within(startup.wait_ready())
+                .await
+                .expect_err("duplicate automatic loop start fails");
+            assert!(
+                error
+                    .to_string()
+                    .contains("start native automatic dispatch"),
+                "{error}"
+            );
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            fixture.assert_no_socket();
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("peer status removed on failure unwind")
+            );
+            assert!(!marker.try_exists().expect("inert marker absent"));
+        }
+
+        // Failing control 2: Stop races after seen.fresh() and seals the
+        // runtime before start_automatic_dispatch enters the request gate.
+        {
+            let fixture = Fixture::new();
+            let marker = fixture.mark_launches();
+            let project = fixture.project.clone();
+            let control = Arc::new(StopControl {
+                automatic: true,
+                ..StopControl::new()
+            });
+            let race_control = control.clone();
+            *control
+                .hooks
+                .before_automatic_start
+                .lock()
+                .expect("before_automatic_start hook") = Some(Box::new(move |_| {
+                race_control.admit(Instant::now());
+            }));
+            let mut front = fixture.front();
+            front.serve = Box::new(|_, _| panic!("raced Stop at automatic start must not serve"));
+            let mut startup = Startup::begin(
+                control,
+                fixture.locks(),
+                fixture.listener(),
+                front,
+                injected().1,
+                |_| Ok(()),
+                move |data| build(project, data, false),
+            );
+            let error = within(startup.wait_ready())
+                .await
+                .expect_err("raced seal refuses automatic loop start");
+            assert!(
+                error
+                    .to_string()
+                    .contains("start native automatic dispatch"),
+                "{error}"
+            );
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            fixture.assert_no_socket();
+            assert!(
+                !fixture
+                    .status()
+                    .try_exists()
+                    .expect("peer status removed after raced stop")
+            );
+            assert!(!marker.try_exists().expect("inert marker absent"));
+        }
+
+        // Direct seam controls: uninstalled and sealed runtimes refuse start.
+        {
+            let fixture = Fixture::new();
+            let data = Arc::new(fixture.locks().data);
+            let runtime = build(fixture.project.clone(), data, false)
+                .await
+                .expect("build inactive runtime");
+            assert!(matches!(
+                runtime.start_automatic_dispatch(),
+                Err(LaunchError::NotInstalled)
+            ));
+            let controls = Arc::new(Controls::new(std::time::Instant::now));
+            runtime
+                .serve_dispatch(controls, false, Some(false), None)
+                .await
+                .expect("serve saved off");
+            runtime
+                .install_launches(Arc::new(IdleDisk))
+                .expect("install launches");
+            runtime.seal(Instant::now());
+            assert!(matches!(
+                runtime.start_automatic_dispatch(),
+                Err(LaunchError::Runtime(NativeReadError::Stopping))
+            ));
+            runtime
+                .stop()
+                .wait()
+                .await
+                .as_ref()
+                .expect("close runtime cleanly");
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_saved_off_and_default_off_keep_automatic_ticks_idle() {
+        let fixture = saved_off().await;
+        let marker = fixture.mark_launches();
+        // Seed an import-origin saved off row so automatic start and explicit
+        // `--dispatch off` stay observably distinct while both keep ticks idle.
+        database(&fixture, |connection| {
+            connection
+                .execute(
+                    "INSERT OR REPLACE INTO daemon_config (key, value, revision) \
+                     VALUES ('dispatch-reason', 'import', 1)",
+                    [],
+                )
+                .expect("seed import-origin saved off row");
+        });
+
+        for (requested, expected_reason, expected_origin) in [
+            (None, DispatchReason::Import, Some("import")),
+            (Some(false), DispatchReason::Override, None),
+            (None, DispatchReason::Saved, None),
+        ] {
+            let project = fixture.project.clone();
+            let control = Arc::new(StopControl {
+                automatic: true,
+                ..StopControl::new()
+            });
+            let mut front = fixture.front();
+            front.dispatch = requested;
+            let (sent, published) = std::sync::mpsc::channel();
+            let mut startup = Startup::begin(
+                control.clone(),
+                fixture.locks(),
+                fixture.listener(),
+                front,
+                injected().1,
+                move |dispatch| {
+                    sent.send(dispatch).expect("record published dispatch");
+                    Ok(())
+                },
+                move |data| build(project, data, false),
+            );
+            within(startup.wait_ready())
+                .await
+                .expect("saved-off automatic start reaches READY");
+            let seen = published
+                .try_recv()
+                .expect("published startup dispatch decision");
+            assert!(!seen.enabled);
+            assert_eq!(seen.reason, expected_reason);
+            assert_eq!(
+                *control.hooks.peers.lock().expect("peer record"),
+                ["prepare", "install", "start", "automatic"]
+            );
+            sleep(QUIET).await;
+            assert!(
+                !marker.try_exists().expect("check inert marker"),
+                "saved-off automatic loop must stay idle ({expected_reason:?})"
+            );
+            startup.request_stop(Instant::now());
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+            let origin: Option<String> = database(&fixture, |connection| {
+                connection
+                    .query_row(
+                        "SELECT (SELECT value FROM daemon_config WHERE key = 'dispatch-reason')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .expect("read dispatch origin")
+            });
+            assert_eq!(origin.as_deref(), expected_origin);
+            let counts: (i64, i64) = database(&fixture, |connection| {
+                let runs: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM runs", [], |row| row.get(0))
+                    .expect("count runs");
+                let leases: i64 = connection
+                    .query_row("SELECT COUNT(*) FROM leases", [], |row| row.get(0))
+                    .expect("count leases");
+                (runs, leases)
+            });
+            assert_eq!(counts, (0, 0), "no claims or leases on saved-off ticks");
+        }
     }
 }

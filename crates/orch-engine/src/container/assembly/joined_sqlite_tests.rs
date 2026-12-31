@@ -1232,6 +1232,15 @@ const SITES: &[(&str, &[&str])] = &[
             GUARD,
         ],
     ),
+    // The inactive automatic-loop handoff: definition, uncalled composer and guard.
+    (
+        "start_automatic_dispatch",
+        &[
+            "orch-engine/src/container/assembly/saved_dispatch.rs",
+            "orch-daemon/src/composition.rs",
+            GUARD,
+        ],
+    ),
 ];
 
 /// Fewer sources than this means the inventory lost part of the tree.
@@ -1366,6 +1375,11 @@ fn the_reachability_guard_notices_each_way_in_and_only_whole_words() {
             "orch-engine/src/container/finish_spool.rs",
             "fn f() { build_inactive_sqlite(); }",
         ),
+        (
+            "start_automatic_dispatch",
+            "orch-daemon/src/lifecycle.rs",
+            "fn start(runtime: &Runtime) { let _ = runtime.start_automatic_dispatch(); }",
+        ),
     ] {
         assert!(
             with(file, added).contains(way),
@@ -1374,6 +1388,7 @@ fn the_reachability_guard_notices_each_way_in_and_only_whole_words() {
     }
     let others = "struct NativeRuntimePorts; fn build_without_native_facades() {} \
                   fn build() {} fn build_inactive_sqlite_rows() {} \
-                  struct JoinedRequestHandles; fn joined_request_handle_rows() {}";
+                  struct JoinedRequestHandles; fn joined_request_handle_rows() {} \
+                  fn start_automatic_dispatch_rows() {}";
     assert!(with(lock, others).is_empty(), "another word was counted");
 }

@@ -587,7 +587,7 @@ impl Owner {
             .is_some_and(|end| Instant::now() >= end)
     }
 
-    fn shutdown_cutoff(&self) -> Option<Instant> {
+    pub(in crate::orchestrator::lifecycle_v2) fn shutdown_cutoff(&self) -> Option<Instant> {
         *self.writer_cutoff.borrow()
     }
 

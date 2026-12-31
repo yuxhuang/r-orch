@@ -3166,21 +3166,14 @@ async fn execute(
     let acknowledgement = if graced {
         #[cfg(test)]
         control.cut_grace(&mut grace);
-        match grace.bounded(write).await {
-            Ok(result) => result,
-            Err(expired) => {
-                let reaped = supervised.reap().await;
-                control
-                    .child_unreaped
-                    .store(reaped.is_err(), Ordering::Relaxed);
-                return Err(after_reap(reaped, Some(expired.into()), &None, false)
-                    .expect("expired supervision always fails"));
-            }
-        }
+        grace.bounded(write).await
     } else {
-        write.await
+        Ok(write.await)
     };
-    let mail_failure = acknowledgement.err();
+    let (mail_failure, mail_wait_expired) = match acknowledgement {
+        Ok(result) => (result.err(), None),
+        Err(expired) => (None, Some(expired)),
+    };
     if mail_failure.is_some() {
         // The acknowledgement refused a released child. Stop it before
         // asking the writer why, and never return to event collection.
@@ -3242,7 +3235,7 @@ async fn execute(
     let handovers = collector.share();
     let collecting = async {
         loop {
-            if mail_failure.is_some() {
+            if mail_failure.is_some() || mail_wait_expired.is_some() {
                 break;
             }
             let item = tokio::select! {
@@ -3488,8 +3481,9 @@ async fn execute(
         }
         // Later transport or lifecycle polling cannot extend the time spent
         // waiting for proof into the stop's final storage-close window.
+        let mail_wait_failed = mail_wait_expired.is_some();
         let reap = async {
-            if let Some(cutoff) = control.shutdown_cutoff.get() {
+            if !mail_wait_failed && let Some(cutoff) = control.shutdown_cutoff.get() {
                 let until = *cutoff + STOP_REAP_WINDOW;
                 supervised
                     .reap_outcome_within(
@@ -3524,6 +3518,14 @@ async fn execute(
             }
             reaped = &mut reap => reaped,
         };
+        // Preserve the acknowledgement waiter's original reap failure and
+        // custody. Only a proven exit can enter the finish handoff below.
+        let (reaped, mail_wait_expired) = match (reaped, mail_wait_expired) {
+            (Err(cleanup), Some(expired)) => {
+                return Err(reap_failure(Some(expired), None, cleanup));
+            }
+            other => other,
+        };
         let reaped = if let Some(unresolved) = reaped.as_ref().err().and_then(ReapUnresolved::of)
             && let Some(cutoff) = control.shutdown_cutoff.get()
         {
@@ -3541,6 +3543,9 @@ async fn execute(
         // otherwise participate in the older collector's error fallback.
         let completed_by_provider =
             reported_completion || (agent.adapter == "pi" && result.is_some());
+        // A failed mail acknowledgement skips collection, so only the reaper
+        // saw how this child ended.
+        let mail_failed = mail_failure.is_some() || mail_wait_expired.is_some();
         let reaped = reaped.map(|outcome| {
             if (reported_completion && ordinary_eof)
                 || (completed_by_provider && signalled_by_shutdown && !stream_failed)
@@ -3548,7 +3553,9 @@ async fn execute(
                 error = None;
             }
 
-            if (unconfirmed_exit || (shutdown_output_until.is_some() && !completed_by_provider))
+            if (unconfirmed_exit
+                || mail_failed
+                || (shutdown_output_until.is_some() && !completed_by_provider))
                 && !token.is_cancelled()
                 && error.is_none()
                 && let Some(cause) = classify_shell_exit(outcome)
@@ -3595,24 +3602,16 @@ async fn execute(
         #[cfg(test)]
         let stale_renewal =
             stale_renewal || control.seams.reaped_stale_renewal.load(Ordering::Relaxed);
-        let mut withdrawn = false;
-        if let Some(failure) = mail_failure
-            && (!stale_mail || reaped.is_err())
-        {
-            let cleanup = reaped.err();
-            return Err(match failure {
-                RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
-                RenewError::Store(primary) => Error::Mail {
-                    primary: Box::new(primary),
-                    cleanup,
-                },
-            });
-        }
-        // An unresolved reap keeps the primary failure, even when R37 has
-        // released the lease. The cancelled row cannot establish child custody.
         let classify_cancel = reaped.is_ok() && (stale_renewal || stale_mail);
-        let stopped_now =
-            completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
+        if reaped.is_err()
+            && let Some(failure) = mail_failure
+        {
+            return Err(completion_mail_error(failure, reaped.err()));
+        }
+        let stopped_now = mail_wait_expired.is_none()
+            && (mail_failure.is_none() || classify_cancel)
+            && completion_stopped(renewal_failure.is_some(), renewing, authority.as_deref());
+        let unproven = reaped.is_err();
         let stop = after_reap(
             reaped,
             if classify_cancel {
@@ -3628,178 +3627,200 @@ async fn execute(
         supervision.transferred_to_unproven =
             unresolved_recorded && matches!(stop, Some(Error::Reap { .. }));
         drop(supervision);
-        if let Some(stop) = stop {
-            return Err(stop);
+        if unproven {
+            return Err(stop.expect("an unproven reap always fails"));
         }
+
         let ended_now = deps.clock.now_ms();
         let ended_runtime = clock.elapsed().as_millis() as u64;
-        let mut confirmation_error = None;
-        let completion_gate = if control.shutdown_cutoff.get().is_some() {
-            None
-        } else if classify_cancel {
-            let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
-            #[cfg(test)]
-            control.observe_completion_wait();
-            let guard = tokio::select! {
-                biased;
-                () = control.shutdown_armed.cancelled() => None,
-                guard = tokio::time::timeout(GATE_WAIT, serial.clone().lock_owned()) => {
-                    Some(guard.map_err(|_| supervision_expired())?)
-                }
-            };
-            let stale = || {
-                if stale_mail {
-                    Error::Mail {
-                        primary: Box::new(StoreError::StaleEpoch),
-                        cleanup: None,
-                    }
-                } else {
-                    StoreError::StaleEpoch.into()
-                }
-            };
-            if guard.is_some() {
-                match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
-                    Ok(true) => withdrawn = true,
-                    Err(RenewError::Stopped) => return Err(Error::elapsed_stopped(error, None)),
-                    Err(RenewError::Store(StoreError::Backend(_))) if finish.writer_closed() => {
-                        confirmation_error = Some(stale());
-                    }
-                    Ok(false) | Err(RenewError::Store(_)) => return Err(stale()),
-                }
+        let mut withdrawn = false;
+        let mut completion_gate = None;
+        let mut terminal = None;
+        let mut configuration = None;
+        let mut criteria = None;
+        let terminal_status = |withdrawn: bool| {
+            let interrupted_by_shutdown = !completed_by_provider
+                && !token.is_cancelled()
+                && !withdrawn
+                && signalled_by_shutdown
+                && control.admit_completion();
+            let status = if interrupted_by_shutdown || token.is_cancelled() || withdrawn {
+                RunStatus::Cancelled
+            } else if let Some(status) = deadline_status {
+                status
+            } else if error.is_some() {
+                RunStatus::Failed
             } else {
-                // Stop won the wait. Replay still tests the exact lease and
-                // this worker cannot treat an unproven cancel as its result.
-                confirmation_error = Some(stale());
-            }
-            guard
-        } else if renewing {
-            // Keep the gate through the first completion effect. A proven refusal
-            // releases it during the wait so other workers can settle. The child
-            // is reaped, so waiting for the lock spends no grace (#935).
-            let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
-            let mut gate_wait = GATE_WAIT;
-            #[cfg(test)]
-            control.cut_grace(&mut grace);
-            loop {
-                // Only the wait before submission can yield to Stop. Once
-                // the confirmation starts, keep its answer as usual.
-                let guard = tokio::select! {
-                    biased;
-                    () = control.shutdown_armed.cancelled() => break None,
-                    result = async {
-                        grace.bounded(tokio::time::sleep_until(grace.retry_at)).await?;
-                        #[cfg(test)]
-                        control.observe_completion_wait();
-                        grace.wait_for_gate(&serial, &mut gate_wait).await
-                    } => result?,
-                };
-                let (confirmed, not_started) = grace
-                    .bounded(async {
-                        #[cfg(test)]
-                        Control::start_barrier(&control.seams.before_reaped_confirmation).await;
-                        #[cfg(test)]
-                        control.observe_supervision(SupervisionEvent::CompletionSubmitted(
-                            lease.clone(),
-                        ));
-                        observe_not_started(confirm_completion(
-                            &deps,
-                            authority.as_deref(),
-                            true,
-                            &run,
-                            &lease,
-                            evidence.as_ref(),
-                            &error,
-                        ))
-                        .await
-                    })
-                    .await?;
-                if matches!(confirmed, Err(Error::Store(StoreError::Backend(_)))) && not_started {
-                    grace.defer();
-                    #[cfg(test)]
-                    control.observe_supervision(SupervisionEvent::CompletionRefused(lease.clone()));
-                    continue;
-                }
-                if matches!(confirmed, Err(Error::Store(StoreError::StaleEpoch))) {
-                    match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
-                        Ok(true) => {
-                            withdrawn = true;
-                            break Some(guard);
-                        }
-                        Err(RenewError::Stopped) => {
-                            return Err(Error::elapsed_stopped(error, None));
-                        }
-                        Ok(false) | Err(RenewError::Store(_)) => {}
-                    }
-                }
-                if matches!(confirmed, Err(Error::Store(StoreError::Backend(_))))
-                    && finish.writer_closed()
-                {
-                    confirmation_error = confirmed.err();
-                } else {
-                    confirmed?;
-                }
-                break Some(guard);
-            }
-        } else {
-            #[cfg(test)]
-            control.observe_completion_wait();
-            let guard = tokio::select! {
-                biased;
-                () = control.shutdown_armed.cancelled() => None,
-                guard = serial.clone().lock_owned() => Some(guard),
+                RunStatus::Succeeded
             };
-            if guard.is_some() {
-                // Nothing here confirmed the lease under this gate, which a cancel
-                // also takes: none can commit from now on.
-                withdrawn =
-                    match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
-                        Ok(cancelled) => cancelled,
-                        // Renewal already confirmed completion before a later stop.
-                        Err(RenewError::Stopped) => false,
-                        Err(RenewError::Store(error @ StoreError::Backend(_)))
-                            if finish.writer_closed() =>
-                        {
-                            confirmation_error = Some(error.into());
-                            false
-                        }
-                        Err(RenewError::Store(error)) => return Err(error.into()),
-                    };
+            (status, interrupted_by_shutdown)
+        };
+
+        // Once reaped, every fallible step before construction reports through
+        // the same handoff decision. A proof failure never authorizes effects.
+        let effects = async {
+            if let Some(expired) = mail_wait_expired {
+                return Err(expired.into());
             }
-            guard
-        };
-        let mut task = task;
-        task.attempts = running.attempt;
-        let interrupted_by_shutdown = !completed_by_provider
-            && !token.is_cancelled()
-            && !withdrawn
-            && signalled_by_shutdown
-            && control.admit_completion();
-        let status = if interrupted_by_shutdown {
-            error = Some("Agent interrupted by daemon shutdown".into());
-            error_kind = None;
-            RunStatus::Cancelled
-        } else if token.is_cancelled() || withdrawn {
-            RunStatus::Cancelled
-        } else if let Some(status) = deadline_status {
-            status
-        } else if error.is_some() {
-            RunStatus::Failed
-        } else {
-            RunStatus::Succeeded
-        };
-        let workspace = capability.lock().unwrap_or_else(|e| e.into_inner()).take();
-        #[cfg(test)]
-        let workspace = if deps.drop_completion_workspace {
-            None
-        } else {
-            workspace
-        };
-        // Capture the complete configured sequence before command execution, even
-        // when a later observation fails or only a fail-fast prefix is produced.
-        let captured = if let Some(error) = confirmation_error {
-            Err(error)
-        } else if status == RunStatus::Succeeded {
-            async {
+            if let Some(failure) = mail_failure
+                && !stale_mail
+            {
+                return Err(completion_mail_error(failure, None));
+            }
+            if let Some(stop) = stop {
+                return Err(stop);
+            }
+            completion_gate =
+                if classify_cancel {
+                    let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
+                    #[cfg(test)]
+                    control.observe_completion_wait();
+                    let guard = tokio::select! {
+                        biased;
+                        () = control.shutdown_armed.cancelled() => None,
+                        guard = tokio::time::timeout(GATE_WAIT, serial.clone().lock_owned()) => {
+                            Some(guard.map_err(|_| supervision_expired())?)
+                        }
+                    };
+                    let stale = || {
+                        if stale_mail {
+                            Error::Mail {
+                                primary: Box::new(StoreError::StaleEpoch),
+                                cleanup: None,
+                            }
+                        } else {
+                            StoreError::StaleEpoch.into()
+                        }
+                    };
+                    // A cancelled row is proof only if the same session confirms it.
+                    if guard.is_none() {
+                        return Err(stale());
+                    }
+                    match cancelled_by_task(&deps, authority.as_deref(), &lease, &control).await {
+                        Ok(true) => withdrawn = true,
+                        Err(RenewError::Stopped) => {
+                            return Err(Error::elapsed_stopped(error.clone(), None));
+                        }
+                        Ok(false) | Err(RenewError::Store(_)) => return Err(stale()),
+                    }
+                    guard
+                } else if control.shutdown_cutoff.get().is_some() {
+                    None
+                } else if renewing {
+                    // Keep the gate through the first completion effect. A proven refusal
+                    // releases it during the wait so other workers can settle. The child
+                    // is reaped, so waiting for the lock spends no grace (#935).
+                    let _waiting = AwaitingGate::enter(&continuations.completions_waiting);
+                    let mut gate_wait = GATE_WAIT;
+                    #[cfg(test)]
+                    control.cut_grace(&mut grace);
+                    let mut refused = None;
+                    loop {
+                        // Only the wait before submission can yield to Stop. Once
+                        // the confirmation starts, keep its answer as usual.
+                        let guard = tokio::select! {
+                            biased;
+                            () = control.shutdown_armed.cancelled() => {
+                                if let Some(error) = refused {
+                                    return Err(error);
+                                }
+                                break None;
+                            }
+                            result = async {
+                                grace.bounded(tokio::time::sleep_until(grace.retry_at)).await?;
+                                #[cfg(test)]
+                                control.observe_completion_wait();
+                                grace.wait_for_gate(&serial, &mut gate_wait).await
+                            } => result?,
+                        };
+                        let (confirmed, not_started) = grace
+                            .bounded(async {
+                                #[cfg(test)]
+                                Control::start_barrier(&control.seams.before_reaped_confirmation)
+                                    .await;
+                                #[cfg(test)]
+                                control.observe_supervision(SupervisionEvent::CompletionSubmitted(
+                                    lease.clone(),
+                                ));
+                                observe_not_started(confirm_completion(
+                                    &deps,
+                                    authority.as_deref(),
+                                    true,
+                                    &run,
+                                    &lease,
+                                    evidence.as_ref(),
+                                    &error,
+                                ))
+                                .await
+                            })
+                            .await?;
+                        let confirmed = match confirmed {
+                            Err(error @ Error::Store(StoreError::Backend(_))) if not_started => {
+                                if finish.shutdown_cutoff().is_some() {
+                                    return Err(error);
+                                }
+                                refused = Some(error);
+                                grace.defer();
+                                #[cfg(test)]
+                                control.observe_supervision(SupervisionEvent::CompletionRefused(
+                                    lease.clone(),
+                                ));
+                                continue;
+                            }
+                            other => other,
+                        };
+                        if matches!(confirmed, Err(Error::Store(StoreError::StaleEpoch))) {
+                            match cancelled_by_task(&deps, authority.as_deref(), &lease, &control)
+                                .await
+                            {
+                                Ok(true) => {
+                                    withdrawn = true;
+                                    break Some(guard);
+                                }
+                                Err(RenewError::Stopped) => {
+                                    return Err(Error::elapsed_stopped(error.clone(), None));
+                                }
+                                Ok(false) | Err(RenewError::Store(_)) => {}
+                            }
+                        }
+                        confirmed?;
+                        break Some(guard);
+                    }
+                } else {
+                    #[cfg(test)]
+                    control.observe_completion_wait();
+                    let guard = tokio::select! {
+                        biased;
+                        () = control.shutdown_armed.cancelled() => None,
+                        guard = serial.clone().lock_owned() => Some(guard),
+                    };
+                    if guard.is_some() {
+                        // Nothing here confirmed the lease under this gate, which a cancel
+                        // also takes: none can commit from now on.
+                        withdrawn =
+                            match cancelled_by_task(&deps, authority.as_deref(), &lease, &control)
+                                .await
+                            {
+                                Ok(cancelled) => cancelled,
+                                // Renewal already confirmed completion before a later stop.
+                                Err(RenewError::Stopped) => false,
+                                Err(RenewError::Store(error)) => return Err(error.into()),
+                            };
+                    }
+                    guard
+                };
+            let status = terminal_status(withdrawn);
+            terminal = Some(status);
+            let workspace = capability.lock().unwrap_or_else(|e| e.into_inner()).take();
+            #[cfg(test)]
+            let workspace = if deps.drop_completion_workspace {
+                None
+            } else {
+                workspace
+            };
+            if status.0 == RunStatus::Succeeded {
+                // Capture the full configured sequence, including when only a
+                // fail-fast prefix is later observed.
                 #[cfg(test)]
                 {
                     let fault = control.seams.criterion_capture_error.lock().unwrap().take();
@@ -3807,99 +3828,81 @@ async fn execute(
                         return Err(Error::Store(error));
                     }
                 }
-                super::completion::authorized(&deps, &run, &lease, "capture", &token)
-                    .await
-                    .map(|row| {
-                        let Entity::Task(task) = row.entity else {
-                            unreachable!()
-                        };
-                        task.review_criteria.unwrap_or_default()
-                    })
+                let row =
+                    super::completion::authorized(&deps, &run, &lease, "capture", &token).await?;
+                let Entity::Task(task) = row.entity else {
+                    unreachable!()
+                };
+                let configured = configuration.insert(task.review_criteria.unwrap_or_default());
+                #[cfg(test)]
+                Control::start_barrier(&control.seams.before_completion_criteria).await;
+                #[cfg(test)]
+                control.seam(|seams| &seams.criteria_before_run);
+                criteria = Some(
+                    super::criteria::run(
+                        &deps,
+                        &run,
+                        &lease,
+                        workspace.as_ref(),
+                        &control,
+                        &mut collector,
+                        configured,
+                    )
+                    .await?,
+                );
             }
-            .await
-        } else {
-            Ok(vec![])
-        };
-        let (configuration, capture_error) = match captured {
-            Ok(configuration) => (configuration, None),
-            // Retain only an unexecuted decision against the original typed claim
-            // configuration when current execution authority cannot be confirmed.
-            Err(error) => (
-                task.review_criteria.clone().unwrap_or_default(),
-                Some(error),
-            ),
-        };
-        let criteria = if let Some(error) = capture_error {
-            Err(error)
-        } else if status == RunStatus::Succeeded {
-            #[cfg(test)]
-            Control::start_barrier(&control.seams.before_completion_criteria).await;
-            #[cfg(test)]
-            control.seam(|seams| &seams.criteria_before_run);
-            super::criteria::run(
-                &deps,
-                &run,
-                &lease,
-                workspace.as_ref(),
-                &control,
-                &mut collector,
-                &configuration,
-            )
-            .await
-        } else {
-            Ok(super::criteria::Report::none())
-        };
-        let (criteria, criteria_error) = match criteria {
-            Ok(report) => (report, None),
-            Err(error @ Error::Reap { .. }) => {
-                if classify_worker_failure(&error, false) == WorkerFailure::Fatal {
-                    // Publish before returning the completion gate to a claimant.
-                    control.hold_reap_admission();
-                }
-                return Err(error);
+            let approve = selected.preapproval
+                && agent
+                    .config
+                    .approval_policy
+                    .unwrap_or(deps.config.defaults.agent.approval_policy)
+                    == ApprovalPolicy::Auto;
+            if !token.is_cancelled()
+                && let Some(criteria) = criteria.as_ref()
+                && (!criteria.configured || criteria.executed)
+            {
+                #[cfg(test)]
+                Control::start_barrier(&control.seams.before_completion_workspace).await;
+                let workspace = workspace.as_ref().ok_or(StoreError::StaleEpoch)?;
+                super::completion::workspace(
+                    &deps, &run, &lease, workspace, approve, criteria, &control,
+                )
+                .await
+            } else {
+                Ok(super::completion::Effects {
+                    branch: None,
+                    approved: false,
+                    remove: false,
+                })
             }
-            Err(primary) => (
+        }
+        .await;
+        let effects = reaped_finish_handoff(&control, &finish, terminal.is_some(), effects)?;
+        let (status, interrupted_by_shutdown) =
+            terminal.unwrap_or_else(|| terminal_status(withdrawn));
+        if interrupted_by_shutdown {
+            error = Some("Agent interrupted by daemon shutdown".into());
+            error_kind = None;
+        }
+        let mut task = task;
+        task.attempts = running.attempt;
+        let configuration = configuration.unwrap_or_else(|| {
+            if status == RunStatus::Succeeded {
+                task.review_criteria.clone().unwrap_or_default()
+            } else {
+                vec![]
+            }
+        });
+        let criteria = criteria.unwrap_or_else(|| {
+            if status == RunStatus::Succeeded {
                 super::criteria::Report::unexecuted(
                     configuration.clone(),
                     "Completion criteria not executed: authoritative observation failed.",
-                ),
-                Some(primary),
-            ),
-        };
-        let approve = selected.preapproval
-            && agent
-                .config
-                .approval_policy
-                .unwrap_or(deps.config.defaults.agent.approval_policy)
-                == ApprovalPolicy::Auto;
-        let may_complete = !criteria.configured || criteria.executed;
-        let effects = if let Some(primary) = criteria_error {
-            Err(primary)
-        } else if token.is_cancelled() {
-            Ok(super::completion::Effects {
-                branch: None,
-                approved: false,
-                remove: false,
-            })
-        } else if status == RunStatus::Succeeded && may_complete {
-            #[cfg(test)]
-            Control::start_barrier(&control.seams.before_completion_workspace).await;
-            match workspace.as_ref() {
-                Some(capability) => {
-                    super::completion::workspace(
-                        &deps, &run, &lease, capability, approve, &criteria, &control,
-                    )
-                    .await
-                }
-                None => Err(StoreError::StaleEpoch.into()),
+                )
+            } else {
+                super::criteria::Report::none()
             }
-        } else {
-            Ok(super::completion::Effects {
-                branch: None,
-                approved: false,
-                remove: false,
-            })
-        };
+        });
         let complete_approved = effects.as_ref().is_ok_and(|e| e.approved);
         let remove_workspace = effects.as_ref().is_ok_and(|e| e.remove);
         let completion_cancelled = !control.admit_completion();
@@ -4088,6 +4091,42 @@ async fn settle_completed_reaped(
         return Ok(Outcome::Finished(Disposition::Committed));
     }
     completion_outcome(effects, settled)
+}
+
+fn completion_mail_error(failure: RenewError, cleanup: Option<orch_core::Error>) -> Error {
+    match failure {
+        RenewError::Stopped => Error::elapsed_stopped(None, cleanup),
+        RenewError::Store(primary) => Error::Mail {
+            primary: Box::new(primary),
+            cleanup,
+        },
+    }
+}
+
+fn reaped_finish_handoff(
+    control: &Control,
+    finish: &Owner,
+    completion_started: bool,
+    effects: Result<super::completion::Effects>,
+) -> Result<Result<super::completion::Effects>> {
+    match effects {
+        // A criterion can have an unproven child of its own. Keep its claim hold
+        // ahead of the gate release, even though the original worker was reaped.
+        Err(error @ Error::Reap { .. }) => {
+            if classify_worker_failure(&error, false) == WorkerFailure::Fatal {
+                control.hold_reap_admission();
+            }
+            Err(error)
+        }
+        Err(error)
+            if !completion_started
+                && control.shutdown_cutoff.get().is_none()
+                && finish.shutdown_cutoff().is_none() =>
+        {
+            Err(error)
+        }
+        effects => Ok(effects),
+    }
 }
 
 fn completion_outcome(

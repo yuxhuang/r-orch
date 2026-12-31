@@ -12,6 +12,8 @@ use orch_infra::sqlite::{
 };
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::NativeReadError;
+use super::launches::LaunchError;
 use super::switch_writer::{Activation, Ended, Installed, SettledSwitch, StartChoice, SwitchPort};
 
 use crate::maintenance::dispatch::{self, DataOrigin, SavedDispatch, StartupDispatch};
@@ -126,6 +128,23 @@ impl super::NativeRuntime {
                 Err(StartupSaveError::Undecided(error))
             }
         }
+    }
+
+    /// Start the installed automatic launch loop once and wake it once, under
+    /// the request gate. Inactive: nothing in production calls it.
+    pub fn start_automatic_dispatch(&self) -> std::result::Result<(), LaunchError> {
+        self.request_owner().admit(|owner| {
+            if owner
+                .switch_book
+                .get()
+                .is_some_and(|controls| controls.step(|_, seen| !seen.fresh()))
+            {
+                return Err(NativeReadError::Stopping.into());
+            }
+            owner.start_automatic()?;
+            owner.wake_automatic();
+            Ok(())
+        })?
     }
 
     async fn decide_dispatch(
