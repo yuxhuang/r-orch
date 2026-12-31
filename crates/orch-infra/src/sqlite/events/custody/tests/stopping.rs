@@ -6,8 +6,8 @@
 mod timing;
 
 use super::super::stop::{
-    BeforeStep, Recovery, RecoveryProbe, StopReport, StopTiming, recover, recover_stop_record,
-    recover_with, stop, stop_with,
+    BeforeStep, RecoverError, Recovery, RecoveryProbe, StopReport, StopTiming, recover,
+    recover_stop_record, recover_with, stop, stop_with,
 };
 use super::*;
 use crate::data_dir::stop_record::{self, RetireError, RetireStep, Step, StopRange};
@@ -671,6 +671,38 @@ fn retirement_failures_preserve_exactly_once_gap_recovery() {
         assert_eq!(start(&fx).written, 0);
         assert_eq!(record_bytes(&fx), None);
         assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    }
+}
+
+#[test]
+fn typed_retirement_reread_refusals_refuse_recovery() {
+    use crate::data_dir::confined::ConfinedError;
+    use crate::data_dir::stop_record::StopRecordError;
+
+    let mut recovery = Recovery {
+        record: None,
+        removed: 0,
+        written: 1,
+        retired: false,
+        retire_error: None,
+    };
+    let name = "events-at-stop";
+    for refusal in [
+        ConfinedError::InvalidName(name.into()),
+        ConfinedError::Symlink(name.into()),
+        ConfinedError::WrongType(name.into()),
+        ConfinedError::HardLink(name.into()),
+    ] {
+        let expected = std::mem::discriminant(&refusal);
+        let retirement = Err(RetireError::Check(StopRecordError::Read(refusal)));
+        let result = recovery.record_retirement(retirement);
+        assert!(matches!(
+            result,
+            Err(RecoverError::Record(StopRecordError::Read(error)))
+                if std::mem::discriminant(&error) == expected
+        ));
+        assert!(!recovery.retired);
+        assert!(recovery.retire_error.is_none());
     }
 }
 

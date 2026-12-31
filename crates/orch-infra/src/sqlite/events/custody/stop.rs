@@ -15,7 +15,10 @@ use tokio::sync::oneshot;
 
 use super::{Custody, Span, settlement, stale};
 use crate::data_dir::DataDir;
-use crate::data_dir::stop_record::{self, Step, StopRange, StopRecord, StopRecordError};
+use crate::data_dir::confined::ConfinedError;
+use crate::data_dir::stop_record::{
+    self, RetireError, Step, StopRange, StopRecord, StopRecordError,
+};
 use crate::sqlite::events::producer::EventProducer;
 use crate::sqlite::writer::WriterEnded;
 use crate::sqlite::{
@@ -344,6 +347,24 @@ pub(super) struct Recovery {
     pub(super) retire_error: Option<stop_record::RetireError>,
 }
 
+impl Recovery {
+    pub(super) fn record_retirement(
+        &mut self,
+        result: std::result::Result<bool, RetireError>,
+    ) -> std::result::Result<(), RecoverError> {
+        match result {
+            Ok(retired) => self.retired = retired,
+            // Coverage is durable. Ordinary verification I/O can be retried.
+            Err(error @ RetireError::Check(StopRecordError::Read(ConfinedError::Io(_))))
+            | Err(error @ (RetireError::Unlink(_) | RetireError::SyncDir(_))) => {
+                self.retire_error = Some(error);
+            }
+            Err(RetireError::Check(error)) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
 /// The start after a stop, after migrations and before any number is given.
 pub(super) fn recover_stop_record(data: &DataDir) -> std::result::Result<Recovery, RecoverError> {
     let mut conn = open_connection(data, ConnectionRole::Writer, Synchronous::Full)?;
@@ -422,21 +443,13 @@ pub(super) fn recover_with(
     // that added nothing syncs nothing, and the rows it found may come from a
     // weaker commit: they are durable once a checkpoint has copied the whole log.
     if full && (written > 0 || copied_all(data)?) {
-        match stop_record::retire(
+        let retirement = stop_record::retire(
             data.root(),
             record,
             #[cfg(test)]
             probe.before_retire.unwrap_or(&|_| Ok(())),
-        ) {
-            Ok(retired) => recovery.retired = retired,
-            Err(stop_record::RetireError::Check(error))
-                if !matches!(error, StopRecordError::Read(_)) =>
-            {
-                return Err(error.into());
-            }
-            // The coverage is durable. Leave verification I/O and retirement failures to retry.
-            Err(error) => recovery.retire_error = Some(error),
-        }
+        );
+        recovery.record_retirement(retirement)?;
     }
     Ok(recovery)
 }
