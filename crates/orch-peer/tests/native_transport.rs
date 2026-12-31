@@ -97,8 +97,8 @@ impl PeerFacade for Owner {
     async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
         Ok(None)
     }
-    async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<()> {
-        Ok(())
+    async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<bool> {
+        Ok(true)
     }
     fn offline(&self, _: &str) {}
     fn now_ms(&self) -> i64 {
@@ -2584,7 +2584,7 @@ mod r39 {
             &self,
             expected: &RemoteConfig,
             status: &RemoteStatus,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.inner.publish_status(expected, status).await
         }
         fn offline(&self, alias: &str) {

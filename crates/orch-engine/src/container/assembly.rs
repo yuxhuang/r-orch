@@ -13804,11 +13804,11 @@ pub(crate) mod native_facade {
             &self,
             expected: &RemoteConfig,
             status: &RemoteStatus,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.metadata
                 .publish_registered_status(expected, status)
                 .await
-                .map(|_| ())
+                .map(|outcome| outcome == orch_infra::storage::remote::Publication::Published)
         }
         fn offline(&self, alias: &str) {
             self.metadata.mark_link_offline(alias);
@@ -14658,6 +14658,60 @@ pub(crate) mod native_facade {
                 facade.peer.prepare().await.unwrap().is_empty(),
                 "metadata cannot invent native execution authority"
             );
+        }
+
+        #[tokio::test]
+        async fn native_facade_reports_a_revoked_publication_under_a_current_ticket() {
+            let (_temp, facade) = fixture().await;
+            let first = RemoteConfig {
+                alias: "worker".into(),
+                addr: "127.0.0.1:1".into(),
+                added_at: "2020-01-01T00:00:00.000Z".into(),
+            };
+            facade.metadata.add(first.clone()).await.unwrap();
+            let status = RemoteStatus {
+                alias: first.alias.clone(),
+                addr: first.addr.clone(),
+                online: true,
+                last_seen: None,
+                last_error: None,
+                peer_name: None,
+                instance_id: None,
+                os: None,
+                agents: vec![],
+                peer_version: None,
+                link_state: Default::default(),
+                next_retry_at: None,
+                attempts: 0,
+            };
+            let number = facade.link_numbers().get("worker").copied().unwrap_or(0);
+            facade.remotes().await.expect("observed registry");
+            let ticket = facade
+                .link_begin(&first, number)
+                .expect("a registration under its own number");
+            assert!(
+                facade
+                    .publish_status(&first, &status)
+                    .await
+                    .expect("publication")
+            );
+
+            // The registry changes before the link manager reads it again.
+            facade.metadata.remove("worker").await.expect("remove");
+            let mut replacement = first.clone();
+            replacement.addr = "127.0.0.1:2".into();
+            facade.metadata.add(replacement).await.expect("add");
+            assert!(
+                !facade
+                    .publish_status(&first, &status)
+                    .await
+                    .expect("a revoked publication is not an error")
+            );
+
+            // The alias table has not seen the change and would still take
+            // this ticket, so only the answer above keeps the link unready.
+            facade.link_ready(&ticket, &status);
+            assert!(facade.link_online("worker"));
         }
 
         #[tokio::test]

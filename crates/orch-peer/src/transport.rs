@@ -228,12 +228,12 @@ impl LinkContext {
         &self,
         config: &RemoteConfig,
         status: &RemoteStatus,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match &self.services {
             Services::Legacy(ctx) => ctx
                 .ordered(true, ctx.store.publish_registered_status(config, status))
                 .await
-                .map(|_| ()),
+                .map(|outcome| outcome == orch_infra::storage::remote::Publication::Published),
             Services::Native(owner) => owner.publish_status(config, status).await,
         }
     }

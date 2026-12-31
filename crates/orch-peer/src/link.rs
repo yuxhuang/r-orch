@@ -1387,7 +1387,8 @@ async fn persist_status(ctx: &LinkContext, config: &RemoteConfig, status: &Remot
     if let Err(error) = &published {
         ctx.status_error(&status.alias, error);
     }
-    published.is_ok()
+    // A revoked publication wrote nothing: not published, and not an error.
+    matches!(published, Ok(true))
 }
 
 /// Publish a connected link's status. Once the link has passed its Pong fence,
@@ -4401,6 +4402,7 @@ mod tests {
             number: AtomicU64,
             published: AtomicUsize,
             refuse_publish: AtomicBool,
+            revoke_publish: AtomicBool,
             panic_publish: AtomicBool,
             events: Mutex<Vec<String>>,
         }
@@ -4450,7 +4452,7 @@ mod tests {
             async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
                 Ok(None)
             }
-            async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<()> {
+            async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<bool> {
                 assert!(
                     !self.panic_publish.load(Ordering::SeqCst),
                     "scripted session panic"
@@ -4459,13 +4461,15 @@ mod tests {
                 if self.refuse_publish.load(Ordering::SeqCst) {
                     return Err(Error::other("status write refused"));
                 }
-                Ok(())
+                Ok(!self.revoke_publish.load(Ordering::SeqCst))
             }
             fn offline(&self, _: &str) {}
             fn now_ms(&self) -> i64 {
                 0
             }
-            fn report_error(&self, _: &str, _: &str) {}
+            fn report_error(&self, error: &str, _: &str) {
+                self.note(format!("error {error}"));
+            }
             async fn outbox(&self, _: &str) -> Result<Vec<Message>> {
                 Ok(vec![])
             }
@@ -4595,6 +4599,26 @@ mod tests {
             assert!(!saw(&owner, "ready"));
 
             owner.refuse_publish.store(false, Ordering::SeqCst);
+            until("ready once published", || saw(&owner, "ready")).await;
+        }
+
+        #[tokio::test]
+        async fn a_revoked_status_publication_is_neither_ready_nor_an_error() {
+            let (listener, owner, ctx) = peer().await;
+            owner.revoke_publish.store(true, Ordering::SeqCst);
+            let _link = link(&owner, &ctx);
+            let mut read = synced(&listener).await;
+            write_frame(read.get_mut(), &Frame::Pong)
+                .await
+                .expect("pong");
+            // Past the publications of the handshake, the fence and a poll.
+            until("further publications", || {
+                owner.published.load(Ordering::SeqCst) >= 4
+            })
+            .await;
+            assert_eq!(owner.events(), ["begin 0"], "not ready, no error");
+
+            owner.revoke_publish.store(false, Ordering::SeqCst);
             until("ready once published", || saw(&owner, "ready")).await;
         }
 

@@ -71,7 +71,9 @@ pub trait PeerFacade: Send + Sync {
     async fn read_status(&self, alias: &str) -> Result<Option<RemoteStatus>>;
     /// Publish only while the exact registration still exists. A removed or
     /// replaced registration must never regain health from an old link.
-    async fn publish_status(&self, expected: &RemoteConfig, status: &RemoteStatus) -> Result<()>;
+    /// `false` when the registration no longer matched and nothing was
+    /// published; that is not an error.
+    async fn publish_status(&self, expected: &RemoteConfig, status: &RemoteStatus) -> Result<bool>;
     /// Revoke this link's display health promptly, including task abort/drop.
     fn offline(&self, alias: &str);
     fn now_ms(&self) -> i64;
