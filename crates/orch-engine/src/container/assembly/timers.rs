@@ -563,7 +563,7 @@ impl Timers {
 impl Inactive {
     /// Start this runtime's maintenance timer, with `disk` measuring for the
     /// attention evaluation. It opens the one expiry writer of the runtime's
-    /// authority, so a second start is refused. Inactive: only tests call it.
+    /// authority, so a second start is refused.
     pub(super) async fn start_timers(&self, disk: Arc<dyn DiskProbe>) -> Result<()> {
         let due = self
             .storage
@@ -590,6 +590,9 @@ impl Inactive {
         let handover = self.timers.handover.clone();
         if handover.stop.is_cancelled() || self.work.is_sealed() {
             return Err(Error::other("inactive runtime is stopping"));
+        }
+        if driver.is_some() {
+            return Err(Error::other("maintenance is already started"));
         }
         let data = self
             .directory
@@ -3218,25 +3221,22 @@ mod tests {
             assert!(due.load().await.unwrap().is_empty());
 
             let disk: Arc<Disk> = Arc::default();
-            engine
-                .start_timers(disk.clone())
+            runtime
+                .start_maintenance(disk.clone())
                 .await
                 .expect("a first start");
-            assert!(engine.start_timers(disk.clone()).await.is_err());
-            loop {
-                let stored = due.load().await.unwrap();
-                let view = engine.storage.read(caller()).await.unwrap();
-                let expiry = view.read_expiry_job().await.unwrap();
-                if stored.len() == STORED.len() && expiry.is_some_and(|job| job.due_at.is_some()) {
-                    break;
-                }
-                drop(view);
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            assert!(runtime.start_maintenance(disk.clone()).await.is_err());
+            until("every maintenance job saves a due time", async || {
+                let stored = due.load().await.expect("read the stored job times");
+                let view = engine.storage.read(caller()).await.expect("read expiry");
+                let expiry = view.read_expiry_job().await.expect("read the expiry job");
+                stored.len() == STORED.len() && expiry.is_some_and(|job| job.due_at.is_some())
+            })
+            .await;
 
             engine.timers.close();
             engine.timers.settled().await;
-            assert!(engine.start_timers(disk).await.is_err());
+            assert!(runtime.start_maintenance(disk).await.is_err());
             assert_eq!(runs(&engine.storage).await, before);
             Box::pin(runtime.shutdown()).await;
         });
