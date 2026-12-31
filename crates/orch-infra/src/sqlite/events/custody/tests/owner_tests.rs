@@ -146,7 +146,7 @@ async fn claims_and_numbers_racing_the_cutoff_are_captured_or_refused() {
             .is_err(),
         "loss beyond the cutoff is refused"
     );
-    let report = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    let report = owner.stop(fx.data.clone(), &[], soon(), soon(), None).await;
     assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
 }
 
@@ -183,7 +183,7 @@ async fn stop_after_pruning(removed: u64, missing_suffix: bool) {
     }
     drop(claim);
 
-    let report = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    let report = owner.stop(fx.data.clone(), &[], soon(), soon(), None).await;
     assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
     let expected: &[(&str, &str, u64, u64)] = if missing_suffix {
         &[("p", "run", 4, 5)]
@@ -346,7 +346,7 @@ async fn admitted_prune_during_stop(confirm_late: bool) {
         .expect("the eligible batch was admitted");
 
     storage.seal_event_prune(&caller.project);
-    let mut stopping = std::pin::pin!(owner.stop(fx.data.clone(), &tails, soon(), soon()));
+    let mut stopping = std::pin::pin!(owner.stop(fx.data.clone(), &tails, soon(), soon(), None));
     assert!(matches!(
         poll_fn(|cx| Poll::Ready(stopping.as_mut().poll(cx))).await,
         Poll::Pending
@@ -463,7 +463,9 @@ async fn stop_merges_overlapping_tails_and_names_unknown_or_invalid_runs() {
         range("run", MAX_STORED, u64::MAX),
     ];
     for _ in 0..2 {
-        let report = owner.stop(fx.data.clone(), &tails, soon(), soon()).await;
+        let report = owner
+            .stop(fx.data.clone(), &tails, soon(), soon(), None)
+            .await;
         assert!(report.closed, "{report:?}");
         assert_eq!(
             report.unrecorded,
@@ -501,7 +503,9 @@ async fn repeated_stop_accounts_for_a_dropped_claim_after_the_writer_ends() {
     let (release, receipt) = hold(&writer);
 
     let now = std::time::Instant::now();
-    let first = owner.stop(fx.data.clone(), &[], now, now + SHORT).await;
+    let first = owner
+        .stop(fx.data.clone(), &[], now, now + SHORT, None)
+        .await;
     assert!(!first.closed);
     assert!(first.recorded.is_empty());
     assert_eq!(
@@ -514,10 +518,10 @@ async fn repeated_stop_accounts_for_a_dropped_claim_after_the_writer_ends() {
         .await
         .expect("join the writer receipt")
         .expect("the held writer finishes");
-    let second = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    let second = owner.stop(fx.data.clone(), &[], soon(), soon(), None).await;
     assert!(second.closed && second.unrecorded.is_empty(), "{second:?}");
     assert_eq!(ranges(&second.recorded), [("p", "run", 1, 1)]);
-    let third = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    let third = owner.stop(fx.data.clone(), &[], soon(), soon(), None).await;
     assert!(third.closed && third.unrecorded.is_empty(), "{third:?}");
     let recovered = recover_stop_record(&fx.data).expect("recover the publication");
     assert_eq!((recovered.written, recovered.retired), (1, true));

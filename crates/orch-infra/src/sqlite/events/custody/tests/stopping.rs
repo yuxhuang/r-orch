@@ -3,8 +3,10 @@
 //! database or in the record file; nothing here waits for a sleep to prove an
 //! order.
 
+mod timing;
+
 use super::super::stop::{
-    BeforeStep, Recovery, StopReport, recover, recover_stop_record, stop, stop_with,
+    BeforeStep, Recovery, StopReport, StopTiming, recover, recover_stop_record, stop, stop_with,
 };
 use super::*;
 use crate::data_dir::stop_record::{self, Step, StopRange};
@@ -12,6 +14,7 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Instant;
+use tokio::sync::oneshot;
 
 /// Long enough for every step of a stop that nothing holds back.
 pub(super) const AMPLE: Duration = Duration::from_secs(10);
@@ -43,8 +46,11 @@ pub(super) async fn halt(
                 .collect()
         },
         fx.data.clone(),
-        now + drain,
-        now + bound,
+        StopTiming {
+            drain: now + drain,
+            bound: now + bound,
+            reads_done: None,
+        },
     );
     tokio::time::timeout(WATCHDOG, stopping)
         .await
@@ -59,6 +65,7 @@ async fn halt_with(
     claims: &mut [Custody],
     bound: Duration,
     before: BeforeStep,
+    reads_done: Option<(Instant, oneshot::Receiver<()>)>,
 ) -> StopReport {
     let now = Instant::now();
     let stopping = stop_with(
@@ -71,8 +78,11 @@ async fn halt_with(
                 .collect()
         },
         fx.data.clone(),
-        now + SHORT,
-        now + bound,
+        StopTiming {
+            drain: now + SHORT,
+            bound: now + bound,
+            reads_done,
+        },
         before,
     );
     tokio::time::timeout(WATCHDOG, stopping)
@@ -722,7 +732,21 @@ async fn a_publication_that_outlives_its_stop_is_not_overwritten_by_a_repeated_s
         Ok(())
     });
     damage(&fx, "other-run");
-    let first = halt_with(&fx, &storage, &producer, &mut claims, SHORT * 10, before).await;
+    let (_reads_finished, reads_done) = oneshot::channel();
+    let first = tokio::time::timeout(
+        SHORT * 20,
+        halt_with(
+            &fx,
+            &storage,
+            &producer,
+            &mut claims,
+            SHORT * 10,
+            before,
+            Some((Instant::now() + AMPLE, reads_done)),
+        ),
+    )
+    .await
+    .expect("unanswered publication does not wait for reads");
     entered
         .recv_timeout(WATCHDOG)
         .expect("the first publication is held");
@@ -775,7 +799,7 @@ async fn a_failed_publication_is_reported_and_a_second_stop_records_it() {
                 Ok(())
             }
         });
-        let report = halt_with(&fx, &storage, &producer, &mut claims, AMPLE, before).await;
+        let report = halt_with(&fx, &storage, &producer, &mut claims, AMPLE, before, None).await;
         assert!(report.recorded.is_empty(), "{step:?}");
         assert_eq!(report.unrecorded, named(&[("p", "run")]), "{step:?}");
         let cause = report.cause.unwrap();

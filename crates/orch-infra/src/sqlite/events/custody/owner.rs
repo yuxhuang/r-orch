@@ -9,12 +9,14 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use orch_core::store::events::{EventGap, SequencedEvent};
 use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Result, StoreError};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use super::{Claim, Custody, Envelope, MAX_STORED, Span, settlement, stop};
@@ -67,6 +69,7 @@ pub struct CustodyOwner {
     writer: WriterHandle,
     options: EventProducerOptions,
     registry: Mutex<Registry>,
+    stop_started: AtomicBool,
 }
 
 impl CustodyOwner {
@@ -84,6 +87,7 @@ impl CustodyOwner {
             writer,
             options,
             registry: Mutex::default(),
+            stop_started: AtomicBool::new(false),
         })
     }
 
@@ -147,22 +151,31 @@ impl CustodyOwner {
 
     /// Stop this owner's storage in order, recording missing event numbers
     /// before giving up the storage. `data` is the directory of this storage.
-    /// The caller keeps it alive for publication, including across a retry.
+    /// The caller keeps it alive for publication and starts retries after the
+    /// previous stop answers.
     /// Tail ranges must name numbers given by the engine after custody.
+    /// On the first stop, wait after answered publication for the reads and
+    /// owners to finish, up to their deadline and the stop bound. Pass `None`
+    /// when they are already done. A dropped signal waits for the deadline.
     pub async fn stop(
         &self,
         data: Arc<DataDir>,
         tails: &[StopRange],
         drain: Instant,
         bound: Instant,
+        reads_done: Option<(Instant, oneshot::Receiver<()>)>,
     ) -> stop::StopReport {
+        let first_stop = !self.stop_started.swap(true, Ordering::Relaxed);
         stop::stop(
             &self.storage,
             &self.producer,
             |report| self.cutoff(tails, report),
             data,
-            drain,
-            bound,
+            stop::StopTiming {
+                drain,
+                bound,
+                reads_done: reads_done.filter(|_| first_stop),
+            },
         )
         .await
     }
