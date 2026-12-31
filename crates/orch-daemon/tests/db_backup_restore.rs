@@ -3,20 +3,24 @@
 //! invented project in a temporary directory. No daemon runs and nothing is
 //! dispatched. Linux, as the listener observation is.
 //!
-//! The expected database is derived from the backup's own database and the
-//! restore rules, never from the restored one. Only the values the restore makes
-//! up (lineage, generation and its stamp time) are read from its outcome or
-//! bounded by the clock.
+//! Rows, schema and blobs are taken from the source before the backup, and the
+//! backup is held to them. The expected database is derived from that source and
+//! the restore rules, never from the restored one. Only the values the restore
+//! makes up (lineage, generation and its stamp time) are read from its outcome
+//! or bounded by the clock.
 #![cfg(target_os = "linux")]
 
 use orch_core::clock::iso_from_epoch_ms;
+use orch_core::store::finish::{RunFinish, RunOutcome, TaskFinish, TotalsDelta};
 use orch_core::store::intents::IntentPayload;
-use orch_core::store::leases::restart::PeerReservation;
+use orch_core::store::leases::restart::{PeerReservation, ReservationClose};
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
 use orch_core::store::retries::Retry;
-use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, StoreError};
+use orch_core::store::{
+    Caller, Entity, EntityKind, Lane, Principal, Record, StorageExt, StoreError,
+};
 use orch_daemon::{OfflinePlace, RestoreOutcome, RestoreRequest, restore_offline};
-use orch_domain::Run;
+use orch_domain::{Run, RunStatus, TaskStatus};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{
     ConnectionHandle, ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions,
@@ -187,9 +191,17 @@ fn read(conn: &ConnectionHandle<'_>) -> Database {
         if key.is_empty() {
             key = columns.clone();
         }
+        // `quote` ends a text at its first NUL, so such a text is read as the
+        // hex of all its bytes.
         let select = columns
             .iter()
-            .map(|c| format!("typeof(\"{c}\")||':'||quote(\"{c}\")"))
+            .map(|c| {
+                format!(
+                    "typeof(\"{c}\")||':'||CASE WHEN typeof(\"{c}\")='text'
+                     AND instr(CAST(\"{c}\" AS BLOB),x'00')>0 THEN hex(\"{c}\")
+                     ELSE quote(\"{c}\") END"
+                )
+            })
             .collect::<Vec<_>>()
             .join(",");
         let mut statement = conn
@@ -310,20 +322,24 @@ impl Project {
     }
 
     /// A restore refuses to replace a database with an open peer reservation,
-    /// so the live one is closed after the backup, which keeps its open row.
+    /// so the live open one is closed after the backup, which keeps it open.
     fn close_reservation(&self) {
         let data = DataDir::acquire(&self.data(), &holder()).expect("the data directory");
         let conn =
             open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).expect("a writer");
         let closed = conn
-            .execute("UPDATE peer_reservations SET state='closed'", [])
+            .execute(
+                "UPDATE peer_reservations SET state='closed' WHERE state<>'closed'",
+                [],
+            )
             .expect("the synthetic closure");
         assert_eq!(closed, 1);
     }
 
     /// Two leased attempts, one local with its restart binding and one of a peer
-    /// with its open reservation, beside a large unleased task, two pending
-    /// intents and dispatch saved on.
+    /// with its open reservation, beside a finished peer attempt with its closed
+    /// reservation, a large unleased task, two pending intents and dispatch
+    /// saved on.
     async fn new() -> Self {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let base = temp.path().canonicalize().expect("its canonical path");
@@ -359,6 +375,7 @@ impl Project {
                 unit.create(agent("agt_local", "tsk_local"))?;
                 unit.create(task("tsk_peer", "", "in_progress", Some("agt_peer")))?;
                 unit.create(task("tsk_big", &"a".repeat(BIG), "todo", None))?;
+                unit.create(task("tsk_done", "", "in_progress", Some("agt_done")))?;
 
                 let mut claim = |id: &str, task: &str, agent: &str| -> Result<Lease, StoreError> {
                     match unit.allocate_claimed_run(run(id, task, agent), NOW)? {
@@ -368,8 +385,60 @@ impl Project {
                 };
                 let local = claim("run_local", "tsk_local", "agt_local")?;
                 let peer = claim("run_peer", "tsk_peer", "agt_peer")?;
+                let done = claim("run_done", "tsk_done", "agt_done")?;
 
                 let session = unit.begin_restart_session()?;
+                // The earlier attempt: reserved, finished and closed by the
+                // product's own writers, so the backup holds a closed row.
+                let finished = PeerReservation {
+                    lease: done.clone(),
+                    session: session.sequence,
+                    controller_id: "synthetic-controller".into(),
+                    alias: "synthetic-done-peer".into(),
+                    execution_key: "synthetic-done-execution".into(),
+                };
+                unit.reserve_peer(&session, &finished)?;
+                let Some(Record {
+                    entity: Entity::Task(mut next),
+                    revision,
+                    ..
+                }) = unit.get(EntityKind::Task, "tsk_done")?
+                else {
+                    panic!("the finished task is missing");
+                };
+                next.status = TaskStatus::Done;
+                let closed = unit.close_peer(
+                    &session,
+                    &finished,
+                    &RunFinish {
+                        run: done.run,
+                        lineage: done.lineage,
+                        epoch: done.epoch,
+                        outcome: RunOutcome {
+                            status: RunStatus::Succeeded,
+                            finished_at: STAMP.into(),
+                            error: None,
+                            error_kind: None,
+                            tokens: None,
+                        },
+                        usage: Default::default(),
+                        result: None,
+                        task: Some(TaskFinish {
+                            next: *next,
+                            expected: revision,
+                        }),
+                        agent: None,
+                        retry: None,
+                        totals: TotalsDelta {
+                            runs: 1,
+                            tasks_completed: 1,
+                            ..Default::default()
+                        },
+                        remove_workspace: false,
+                    },
+                    NOW,
+                )?;
+                assert!(matches!(closed, ReservationClose::Settled(_)), "{closed:?}");
                 unit.reserve_peer(
                     &session,
                     &PeerReservation {
@@ -437,6 +506,16 @@ impl Project {
     }
 }
 
+/// The peer reservation of `task`, which has exactly one.
+fn reservation_of<'a>(database: &'a Database, task: &str) -> &'a Row {
+    let mut found = database.tables["peer_reservations"]
+        .values()
+        .filter(|row| row["task_id"] == text(task));
+    let row = found.next().expect("a reservation");
+    assert!(found.next().is_none(), "two reservations of {task}");
+    row
+}
+
 /// The one row of `table` whose columns hold these values.
 fn row<'a>(database: &'a mut Database, table: &str, wanted: &[(&str, String)]) -> &'a mut Row {
     let mut found = database
@@ -489,16 +568,16 @@ fn detail(
     set(target, "detail_sha256", text(&hex(stored.as_bytes())));
 }
 
-/// What a restore may change in `backup`, by the rules of R77, R100, R41, R44
-/// and E854, and nothing else.
+/// What a restore may change in the `source` of its backup, by the rules of R77,
+/// R100, R41, R44 and E854, and nothing else.
 fn expected(
-    backup: &Database,
+    source: &Database,
     restored: &Database,
     lineage: &str,
     generation: &str,
     at: i64,
 ) -> Database {
-    let mut expected = backup.clone();
+    let mut expected = source.clone();
     let key = |key: &str| [("key", text(key))];
 
     let stored = row(&mut expected, "daemon_config", &key("lineage"));
@@ -614,6 +693,14 @@ async fn backup_then_restore_round_trips_database_blobs_and_repos() {
     let project = Project::new().await;
     let data = project.data();
 
+    // The source as it stands before anything copies it.
+    let source = project.live();
+    let source_blobs = blobs(&data.join("blobs"));
+    assert!(!source_blobs.is_empty(), "no blob in the source");
+    let finished_reservation = reservation_of(&source, "tsk_done").clone();
+    assert_eq!(finished_reservation["state"], text("closed"));
+    assert_ne!(reservation_of(&source, "tsk_peer")["state"], text("closed"));
+
     let (storage, lock) = project.open();
     let worker = storage.clone();
     let made = tokio::task::spawn_blocking(move || {
@@ -634,11 +721,20 @@ async fn backup_then_restore_round_trips_database_blobs_and_repos() {
     storage.close().await.expect("a closed storage");
     drop(lock);
 
-    let baseline = read_copy(&backup, &project.base.join("read-backup"));
-    let saved_blobs = blobs(&backup.join("blobs"));
+    let saved = read_copy(&backup, &project.base.join("read-backup"));
+    assert_eq!(saved.version, source.version);
+    assert_eq!(saved.schema, source.schema);
+    // Both directions, table by table, so a failure names one.
+    assert_eq!(
+        saved.tables.keys().collect::<Vec<_>>(),
+        source.tables.keys().collect::<Vec<_>>()
+    );
+    for (name, table) in &source.tables {
+        assert_eq!(&saved.tables[name], table, "{name} in the backup");
+    }
+    assert_eq!(blobs(&backup.join("blobs")), source_blobs);
     let replaced_blobs = blobs(&data.join("blobs"));
-    assert!(!saved_blobs.is_empty(), "no blob was backed up");
-    assert!(replaced_blobs.len() > saved_blobs.len(), "no later blob");
+    assert!(replaced_blobs.len() > source_blobs.len(), "no later blob");
     assert_eq!(tree(&backup.join("repos")), BTreeMap::new());
 
     let open = project.live();
@@ -657,7 +753,7 @@ async fn backup_then_restore_round_trips_database_blobs_and_repos() {
             .values()
             .any(|row| row["id"] == text("tsk_later"))
     };
-    assert!(later(&replaced) && !later(&baseline));
+    assert!(later(&replaced) && !later(&source));
 
     let started = now_ms();
     let outcome = project.restore(&backup).await;
@@ -677,7 +773,12 @@ async fn backup_then_restore_round_trips_database_blobs_and_repos() {
         "the stamp {at} is outside {started}..={finished}"
     );
 
-    let expected = expected(&baseline, &restored, &lineage, &generation, at);
+    assert_eq!(
+        reservation_of(&restored, "tsk_done"),
+        &finished_reservation,
+        "an already closed reservation is kept byte for byte"
+    );
+    let expected = expected(&source, &restored, &lineage, &generation, at);
     assert_eq!(restored.version, expected.version);
     assert_eq!(restored.schema, expected.schema);
     // Both directions, table by table, so a failure names one.
@@ -689,7 +790,7 @@ async fn backup_then_restore_round_trips_database_blobs_and_repos() {
         assert_eq!(&restored.tables[name], table, "{name}");
     }
 
-    assert_eq!(blobs(&data.join("blobs")), saved_blobs);
+    assert_eq!(blobs(&data.join("blobs")), source_blobs);
     assert_eq!(tree(&data.join("repos")), BTreeMap::new());
     // Taking the data directory's lock makes empty directories, so no file is
     // what empty means.

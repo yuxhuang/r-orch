@@ -7,7 +7,7 @@
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::retries::Retry;
 use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, StoreError};
-use orch_daemon::{OfflinePlace, RestoreOutcome, RestoreRequest, restore_offline};
+use orch_daemon::{OfflinePlace, RestoreOutcome, RestorePreview, RestoreRequest, restore_offline};
 use orch_domain::Run;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{
@@ -181,9 +181,17 @@ fn rows(conn: &ConnectionHandle<'_>) -> Rows {
         .into_iter()
         .map(|table| {
             let columns = texts(&format!("SELECT name FROM pragma_table_info('{table}')"));
+            // `quote` ends a text at its first NUL, so such a text is read as
+            // the hex of all its bytes.
             let row = columns
                 .iter()
-                .map(|c| format!("'{c}='||typeof(\"{c}\")||':'||quote(\"{c}\")"))
+                .map(|c| {
+                    format!(
+                        "'{c}='||typeof(\"{c}\")||':'||CASE WHEN typeof(\"{c}\")='text'
+                         AND instr(CAST(\"{c}\" AS BLOB),x'00')>0 THEN hex(\"{c}\")
+                         ELSE quote(\"{c}\") END"
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("||'|'||");
             let mut found = texts(&format!("SELECT {row} FROM \"{table}\""));
@@ -294,7 +302,8 @@ impl Project {
         self.data().join("backups").join(made)
     }
 
-    async fn restore(&self, backup: &Path, answer: bool) -> RestoreOutcome {
+    /// The outcome, and how many times the owner was asked.
+    async fn restore(&self, backup: &Path, answer: bool) -> (RestoreOutcome, usize) {
         let place = OfflinePlace {
             project: self.base.join("project"),
             data_home: self.base.join("home"),
@@ -306,11 +315,19 @@ impl Project {
             backup: backup.to_owned(),
             yes: false,
         };
-        restore_offline(place, request, &mut |_| Ok(answer)).await
+        let mut questions = 0;
+        let outcome = restore_offline(place, request, &mut |preview| {
+            if matches!(preview, RestorePreview::Question) {
+                questions += 1;
+            }
+            Ok(answer)
+        })
+        .await;
+        (outcome, questions)
     }
 
     async fn restored(&self, backup: &Path) -> RestoreOutcome {
-        let outcome = self.restore(backup, true).await;
+        let (outcome, _) = self.restore(backup, true).await;
         assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
         outcome
     }
@@ -334,13 +351,30 @@ impl Project {
 async fn no_lineage_and_epoch_pair_is_reused_after_restore() {
     let project = Project::new().await;
     let (backup, first, second) = project.claimed_twice().await;
+    // The copy ID that a start publishes, so that a decline has a file to keep.
+    let open = project.open();
+    open.storage
+        .ensure_generation(caller())
+        .await
+        .expect("the copy ID");
+    open.close().await;
+    let file = project.data().join("generation");
+    let held = fs::read(&file).expect("the generation file");
+    assert_eq!(held.len(), GENERATION.len());
 
     let before = project.rows();
-    let declined = project.restore(&backup, false).await;
+    let (declined, questions) = project.restore(&backup, false).await;
+    assert_eq!(questions, 1, "{}", declined.detail);
     assert_eq!(declined.exit_code, 1, "{}", declined.detail);
+    assert_eq!(declined.detail, "the restore was not confirmed");
     assert_eq!(declined.lineage, None);
     assert_eq!(declined.generation, None);
     assert_eq!(project.rows(), before, "a declined restore changes no row");
+    assert_eq!(
+        fs::read(&file).expect("the generation file"),
+        held,
+        "a declined restore leaves the generation file"
+    );
 
     let mut granted = vec![first.clone(), second.clone()];
     let mut generations = Vec::new();
