@@ -2169,7 +2169,7 @@ async fn ordered_stop_seals_the_original_collectors_pending_fragment() {
         let mut stopping = pin!(owner.stop(data.clone(), &[], deadline, deadline));
         assert!(futures::poll!(stopping.as_mut()).is_pending());
         assert!(
-            matches!(collector.keep(marker()), Err(StoreError::CounterExhausted)),
+            matches!(collector.keep(marker()), Ok(None)),
             "the original claim must stop numbering before the drain"
         );
         assert_eq!(collector.last_sequence(), 2);

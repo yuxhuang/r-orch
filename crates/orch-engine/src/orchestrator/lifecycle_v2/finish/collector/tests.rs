@@ -182,6 +182,164 @@ async fn a_collector_refuses_past_the_largest_storable_number_and_keeps_what_it_
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_late_line_after_custody_stops_leaves_the_child_to_reap_normally() {
+    use crate::orchestrator::collect::custody::{ClaimCustody, CustodyBudget, Handover, Refused};
+    use crate::orchestrator::lifecycle_v2::coordinator::tests::gated_processes;
+    use orch_core::process::{ExitState, SpawnOptions, StdioMode};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // The ordered owner is a separate slice. Model its numbering cutoff
+    // through the same port the collector uses.
+    struct Numbering {
+        stopped: Arc<AtomicBool>,
+        high: u64,
+    }
+
+    #[async_trait::async_trait]
+    impl ClaimCustody for Numbering {
+        fn number(&mut self) -> Option<u64> {
+            if self.stopped.load(Ordering::Relaxed) {
+                return None;
+            }
+            self.high += 1;
+            Some(self.high)
+        }
+
+        fn submit(&mut self, _: Handover) -> std::result::Result<(), Box<Refused>> {
+            panic!("this test does not drive handover")
+        }
+
+        fn seal(&mut self) -> Result<()> {
+            panic!("the fixture models the owner's cutoff, outside the collector")
+        }
+
+        async fn settled(&mut self) -> Result<()> {
+            panic!("this test does not settle the inventory")
+        }
+    }
+
+    let root = tempfile::tempdir().expect("synthetic project");
+    orch_core::test_support::assert_hermetic(root.path());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let lease = Lease {
+        task: "task".into(),
+        agent: "agent".into(),
+        run: "run".into(),
+        lineage: "synthetic".into(),
+        epoch: 1,
+        expires_at: 0,
+    };
+    let mut collector = Collector::retaining(
+        CustodyInventory::new(
+            &caller(),
+            &lease,
+            &CustodyBudget::default(),
+            0,
+            Box::new(Numbering {
+                stopped: stopped.clone(),
+                high: 0,
+            }),
+        ),
+        0,
+    );
+    let child = gated_processes()
+        .spawn(
+            "/usr/bin/env",
+            &[
+                "-i".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf 'early\\n'; read -r release && printf 'late\\n'".into(),
+            ],
+            SpawnOptions {
+                cwd: root.path().into(),
+                stdin: StdioMode::Pipe,
+                ..Default::default()
+            },
+        )
+        .expect("start a synthetic output child");
+    let mut stdin = child.stdin.expect("piped stdin");
+    let mut output_lines = BufReader::new(child.stdout.expect("piped stdout")).lines();
+    let collect_and_reap = async {
+        let early = output_lines
+            .next_line()
+            .await
+            .expect("read early output")
+            .expect("child emits before waiting");
+        assert_eq!(early, "early");
+        // A scheduling stall between this line's timestamp and the due check
+        // would hand it over, which the fixture does not drive.
+        tokio::time::pause();
+        let first = collector.keep(output(&early));
+        tokio::time::resume();
+        assert_eq!(first?, Some(1));
+        assert_eq!(child.exit.state(), ExitState::Pending);
+
+        stopped.store(true, Ordering::Relaxed);
+        stdin
+            .write_all(b"release\n")
+            .await
+            .expect("release the child");
+        let late = output_lines
+            .next_line()
+            .await
+            .expect("read late output")
+            .expect("child emits after the seal");
+        assert_eq!(late, "late");
+        let number = collector.keep(output(&late))?;
+        assert_eq!(output_lines.next_line().await.expect("read EOF"), None);
+        Ok::<_, StoreError>((number, child.exit.wait().await))
+    };
+    let (number, exit) = tokio::time::timeout(WAIT, collect_and_reap)
+        .await
+        .expect("collect and reap within the fixture bound")
+        .expect("stopped custody must let the collector reach the reap");
+    assert_eq!(number, None);
+    assert!(exit.success(), "original child exit: {exit:?}");
+    assert_eq!(collector.last_sequence(), 1);
+    assert_eq!(collector.inventory(), 1);
+}
+
+#[tokio::test]
+async fn an_open_retained_claim_at_the_sequence_limit_still_reports_exhaustion() {
+    let fixture = Fixture::new("sqlite").await;
+    let mut record = seed(fixture.storage.as_ref()).await;
+    let lease = fixture
+        .storage
+        .read(caller())
+        .await
+        .expect("open a snapshot")
+        .read_lease(&record.task)
+        .await
+        .expect("read the run's lease")
+        .expect("the seeded run owns its claim");
+    let sqlite = fixture.sqlite.as_ref().expect("SQLite fixture");
+    let retainer = super::super::super::assembly::retainer(sqlite.clone());
+    let mut collector = retainer(&caller(), &lease, MAX - 1).expect("open event custody");
+    assert_eq!(
+        collector
+            .keep(numbered(MAX).event)
+            .expect("use the final number"),
+        Some(MAX)
+    );
+    assert!(matches!(
+        collector.keep(output("past the limit")),
+        Err(StoreError::CounterExhausted)
+    ));
+    assert_eq!(collector.last_sequence(), MAX);
+    collector
+        .drain(fixture.storage.as_ref(), caller(), &mut record)
+        .await;
+    assert_eq!(record.last_event_number, Some(MAX));
+    assert_eq!(
+        stored(fixture.storage.as_ref(), &record.run, MAX - 1).await,
+        (vec![numbered(MAX)], vec![])
+    );
+    sqlite.close().await.expect("close storage");
+}
+
 /// The drain's COMMIT answers unknown. The numbers given at handover are the
 /// only ones used: stored once when it committed, one gap when it did not, and
 /// a counter resumed afterwards continues above them.

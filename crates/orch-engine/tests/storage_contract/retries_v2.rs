@@ -6,6 +6,7 @@
 )]
 
 use crate::v2_operations::Fixture;
+use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::{leases::*, retries::*, *};
 
 const P: &str = "proj";
@@ -766,6 +767,93 @@ pub async fn a_restore_keeps_every_retry_row(fixture: Fixture) {
     assert_eq!(again, expected);
 }
 
+pub(crate) async fn retry_point_classifies_persisted_diagnostics_in_the_writer_unit(
+    fixture: Fixture,
+) {
+    let s = fixture.storage.as_ref();
+    let vectors = [
+        ("empty", 10, String::new(), 0, None),
+        ("short", 20, "retry later".into(), 11, None),
+        (
+            "below",
+            30,
+            format!("{}a", "é".repeat(32_767)),
+            65_535,
+            None,
+        ),
+        ("exact", 40, "é".repeat(32_768), 65_536, None),
+        (
+            "above",
+            50,
+            format!("{}!", "é".repeat(32_768)),
+            65_537,
+            Some(DiagnosticClass::UnverifiedExternal),
+        ),
+        ("nul", 60, "\0".repeat(65_536), 65_536, None),
+    ];
+    let committed: Vec<_> = vectors
+        .into_iter()
+        .map(|(task, deadline, error, bytes, class)| {
+            assert_eq!(error.len(), bytes, "{task} fixture byte count");
+            (
+                Retry {
+                    error,
+                    ..retry(task, 1, deadline)
+                },
+                deadline,
+                class,
+            )
+        })
+        .collect();
+    put(
+        s,
+        P,
+        committed.iter().map(|(row, _, _)| row.clone()).collect(),
+    )
+    .await;
+    let other = retry("above", 2, 700);
+    put(s, "other", vec![other.clone()]).await;
+
+    let rows = committed.clone();
+    s.transaction(caller(P), Lane::Entities, move |u| {
+        assert_eq!(u.retry_point("missing")?, None);
+        for (row, deadline, class) in &rows {
+            assert_eq!(
+                u.retry_point(&row.task)?,
+                Some((*deadline, *class)),
+                "{} point after commit",
+                row.task
+            );
+            assert_eq!(u.get_retry(&row.task)?.as_ref(), Some(row));
+        }
+        Ok(())
+    })
+    .await
+    .expect("read committed retry points and whole rows in the first project");
+
+    let other_in_writer = other.clone();
+    s.transaction(caller("other"), Lane::Entities, move |u| {
+        assert_eq!(u.retry_point("above")?, Some((700, None)));
+        assert_eq!(u.retry_point("exact")?, None);
+        assert_eq!(u.get_retry("above")?, Some(other_in_writer));
+        Ok(())
+    })
+    .await
+    .expect("read committed retry points and whole row in the second project");
+
+    let view = open_snapshot(s, "committed point vectors").await;
+    for (row, _, _) in &committed {
+        assert_eq!(
+            view.read_retry(&row.task)
+                .await
+                .expect("read a complete committed retry from a fresh snapshot")
+                .as_ref(),
+            Some(row)
+        );
+    }
+    assert_eq!(get(s, "other", "above").await, Some(other));
+}
+
 // No run or task entity exists: the retry owns the complete diagnostic.
 pub async fn retry_whole_text_round_trips_at_the_utf8_boundary_without_a_run(fixture: Fixture) {
     // Model two enqueue calls; the production caller remains T12's responsibility.
@@ -936,6 +1024,16 @@ macro_rules! retry_suite {
                     }
                 };
             }
+            macro_rules! point_case {
+                (file_retries_v2) => {
+                    case!(retry_point_classifies_persisted_diagnostics_in_the_writer_unit);
+                };
+                (sqlite_retries_v2) => {
+                    case!(retry_point_classifies_persisted_diagnostics_in_the_writer_unit);
+                };
+                ($_other:ident) => {};
+            }
+            point_case!($module);
             case!(retry_chunked_text_survives_restore_without_a_run);
             case!(retry_whole_text_round_trips_at_the_utf8_boundary_without_a_run);
             case!(retry_whole_text_replacement_rolls_back_and_snapshots_keep_original);

@@ -410,7 +410,7 @@ impl Collector {
     ) -> Result<()> {
         self.keep(event).map(|_| ())
     }
-    /// The line's number, or `None` behind the cut.
+    /// The line's number, or `None` behind a cut or after custody stops intake.
     pub(in crate::orchestrator::lifecycle_v2) fn keep(
         &mut self,
         event: orch_domain::RunEvent,
@@ -431,7 +431,12 @@ impl Collector {
                 .inventory
                 .try_lock()
                 .map_err(|_| StoreError::Unrepresentable)?;
-            claim.last = inventory.keep(event)?;
+            claim.last = match inventory.keep(event) {
+                // A stopped owner refuses numbering even below the ceiling.
+                // Keep reading the child so supervision can reap it normally.
+                Err(StoreError::CounterExhausted) if claim.last < MAX_SEQUENCE => return Ok(None),
+                result => result?,
+            };
             claim.changed.notify_one();
             return Ok(Some(claim.last));
         }
