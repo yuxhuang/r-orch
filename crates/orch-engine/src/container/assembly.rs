@@ -15451,6 +15451,37 @@ mod s3_ordered_stop_tests {
     use std::time::Duration;
     use tokio::time::Instant;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_stop_does_not_name_durable_eof_while_finish_waits_at_cutoff() {
+        use crate::orchestrator::lifecycle_v2::assembly::held_durable_eof;
+
+        let (_root, owner, job, resume) = held_durable_eof(|owner| {
+            owner.install_event_custody().expect("install custody");
+        })
+        .await;
+        let storage = owner.storage.clone();
+        let runtime = NativeRuntime {
+            inner: Arc::new(owner),
+            retained_drain: Default::default(),
+        };
+        let admitted = Instant::now();
+        let mut stop = runtime.stop_admitted(admitted);
+        assert!(
+            storage
+                .writer_ended_by((admitted + STOP_CUSTODY_BOUND).into_std())
+                .await
+        );
+        drop(storage);
+        resume
+            .send(())
+            .expect("release finish after the stop cutoff");
+        stop.wait()
+            .await
+            .as_ref()
+            .expect("durable EOF leaves the ordered stop complete");
+        assert!(!job.wait().await.expect("joined worker").failed());
+    }
+
     fn caller() -> Caller {
         Caller {
             project: "p".into(),

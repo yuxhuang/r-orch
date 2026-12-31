@@ -134,6 +134,9 @@ pub(super) fn retainer(storage: SqliteStorage) -> coordinator::Retainer {
     )
 }
 
+#[cfg(test)]
+pub(crate) use super::coordinator::tests::held_durable_eof;
+
 pub(crate) struct Lifecycle {
     inner: Arc<coordinator::Runtime>,
     cancellation: Arc<cancel::Transaction>,
@@ -1003,7 +1006,7 @@ impl Lifecycle {
             .inner
             .retained_runs()
             .into_iter()
-            .filter(|(_, collector)| !collector.released() || collector.refused_after_cutoff())
+            .filter(|(_, collector)| collector.output_may_be_lost_at_cutoff())
             .map(|(lease, _)| lease.run)
             .collect();
         runs.sort();
@@ -2635,9 +2638,12 @@ mod s3_tail_prune_tests {
         let racing_pass = storage
             .begin_event_prune(caller())
             .expect("begin racing prune pass");
+        let (submitted, release_receipt) = racing_pass.hold_next_receipt();
         let racing_prune = tokio::spawn(racing_pass.run_at(CUTOFF, Some(90), None, None, false));
-        // Let select_prunable finish and queue the prune batch on the writer.
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::timeout(WATCHDOG, submitted)
+            .await
+            .expect("prune admission before watchdog")
+            .expect("prune batch enqueued behind the held writer");
 
         let report = {
             let owner = storage.custody_owner().expect("open custody owner");
@@ -2673,9 +2679,13 @@ mod s3_tail_prune_tests {
 
             release_tx.send(()).expect("release held writer");
             writer_hold.await.expect("join writer hold");
-            let _ = tokio::time::timeout(WATCHDOG, racing_prune)
+            release_receipt.send(()).expect("release prune receipt");
+            let (runs, events, _) = tokio::time::timeout(WATCHDOG, racing_prune)
                 .await
-                .expect("racing prune finishes before watchdog");
+                .expect("racing prune finishes before watchdog")
+                .expect("join racing prune task")
+                .expect("admitted prune transaction completes");
+            assert_eq!((runs, events), (0, 0), "captured tail survives pruning");
 
             tokio::time::timeout(WATCHDOG, stopping)
                 .await
@@ -2834,7 +2844,11 @@ mod s3_tail_prune_tests {
                 .expect("post-cutoff keep"),
             None
         );
-        assert!(before_cut.refused_after_cutoff());
+        before_cut.end_collection();
+        assert!(
+            before_cut.output_may_be_lost_at_cutoff(),
+            "a refused line still counts after collection ends"
+        );
 
         // Post-cutoff entry into abandoned-release tail is fenced and gets Ok(None).
         cut_after.give_up();

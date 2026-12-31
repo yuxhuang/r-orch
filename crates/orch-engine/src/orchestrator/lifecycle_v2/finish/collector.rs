@@ -83,6 +83,8 @@ struct Held {
     tail: Option<Arc<dyn TailExclusion>>,
     /// Stop cutoff ran and froze abandoned-release tail entry and advancement.
     tail_stopped: bool,
+    /// The coordinator has handed off the last producer of this run's output.
+    collection_ended: bool,
     /// At least one line arrived after custody cutoff and received no number.
     refused_after_cutoff: bool,
     /// Native file output, or the numbered tail once the SQLite claim is cut.
@@ -440,6 +442,7 @@ impl Collector {
                 tail,
                 tail_stopped: false,
                 refused_after_cutoff: false,
+                collection_ended: false,
                 numbers,
                 rows: VecDeque::new(),
                 offered: None,
@@ -699,10 +702,17 @@ impl Collector {
     pub(in crate::orchestrator::lifecycle_v2) fn released(&self) -> bool {
         matches!(self.held().intake, Intake::Released)
     }
-    /// Whether this collector had output refused after Stop cutoff.
-    pub(in crate::orchestrator::lifecycle_v2) fn refused_after_cutoff(&self) -> bool {
-        self.held().refused_after_cutoff
+    /// Collection can end while the finish still holds the run's lease.
+    pub(in crate::orchestrator::lifecycle_v2) fn end_collection(&self) {
+        self.held().collection_ended = true;
     }
+
+    /// Numbered output is accounted for separately by ordered custody.
+    pub(in crate::orchestrator::lifecycle_v2) fn output_may_be_lost_at_cutoff(&self) -> bool {
+        let held = self.held();
+        !held.collection_ended || held.refused_after_cutoff
+    }
+
     /// Whether a retained claim still lacks a confirmed row or gap for a line
     /// of this run. A finish may not release the run before it has one.
     pub(in crate::orchestrator::lifecycle_v2) fn owes_settlement(&self) -> bool {

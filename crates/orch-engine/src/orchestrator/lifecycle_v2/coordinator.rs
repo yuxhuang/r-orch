@@ -3909,6 +3909,9 @@ async fn execute(
                     .await?,
                 );
             }
+            // The adapter and any completion criteria are done producing output.
+            // Keep driving handovers below while workspace work settles.
+            collector.end_collection();
             let approve = selected.preapproval
                 && agent
                     .config
