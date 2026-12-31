@@ -528,6 +528,34 @@ pub(crate) mod typed {
         }
     }
 }
+/// A peer phase that ended in a refused enqueue with its claim on record:
+/// the typed [`crate::peer_facade::runtime::Error::Unsent`], carrying the
+/// lease of the claim it moved.
+///
+/// That error is made at one site (`peer_facade_runtime.rs`,
+/// `claim_gated`), only after the claims transaction answered `Created` and
+/// the reservation passed `valid()`, matched the request and was recorded
+/// under the key. The task, Run, lease, request key and original reservation
+/// are committed in that one unit, the key can never be claimed again, and
+/// nothing was sent: the reservation stays held for recovery. Such a refusal
+/// is no failed duty of the stop. The lease must still name what it moved,
+/// with a lineage and an epoch only a backend issues; an `Unsent` without
+/// them is not a recorded claim and fails like any other phase error.
+fn accounted_refusal(phase: &crate::peer_facade::runtime::JoinedPhase) -> bool {
+    match phase {
+        Ok(phase) => match phase.as_ref() {
+            Err(crate::peer_facade::runtime::Error::Unsent { lease, .. }) => {
+                !lease.task.is_empty()
+                    && !lease.run.is_empty()
+                    && !lease.agent.is_empty()
+                    && !lease.lineage.is_empty()
+                    && lease.epoch >= 1
+            }
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
 #[derive(Debug)]
 pub(crate) struct Report(
     coordinator::Report,
@@ -558,6 +586,9 @@ impl Report {
     pub(crate) fn into_workspace_outstanding(self) -> Vec<String> {
         self.4
     }
+    /// Lifecycle, peer and message phases that ended in a typed failure, and
+    /// the transport cleanups that failed. A refused enqueue with its claim
+    /// on record is not one of them ([`accounted_refusal`]).
     pub(crate) fn failed(&self) -> usize {
         self.0.failed
             + self
@@ -571,12 +602,30 @@ impl Report {
             + self
                 .1
                 .iter()
-                .filter(|result| match result {
-                    Ok(phase) => phase.is_err(),
-                    Err(_) => true,
+                .filter(|result| {
+                    !accounted_refusal(result)
+                        && match result {
+                            Ok(phase) => phase.is_err(),
+                            Err(_) => true,
+                        }
                 })
                 .count()
             + self.3.len()
+    }
+    /// The peer phases that ended in a refused enqueue with their claim on
+    /// record: counted on their own, as a Blocked start is, and kept in this
+    /// report for whoever reads the phases.
+    #[cfg(test)]
+    pub(crate) fn refused_sends(&self) -> usize {
+        self.1
+            .iter()
+            .filter(|result| accounted_refusal(result))
+            .count()
+    }
+    /// The peer phases this report holds, as `shutdown` joined them.
+    #[cfg(test)]
+    pub(crate) fn peer_phases(&self) -> &[crate::peer_facade::runtime::JoinedPhase] {
+        &self.1
     }
     pub(crate) fn completed(&self) -> usize {
         self.0.completed
@@ -602,6 +651,9 @@ impl Report {
 #[cfg(test)]
 mod report_tests {
     use super::Report;
+    use crate::peer_facade::runtime;
+    use orch_core::store::{StoreError, leases::Lease};
+    use std::sync::Arc;
 
     /// Over made-up counts: which shares a stop may not call done.
     #[test]
@@ -649,6 +701,153 @@ mod report_tests {
                 "{name}"
             );
         }
+    }
+
+    /// A lease as a backend issues one for a committed remote claim.
+    fn lease() -> Lease {
+        Lease {
+            task: "tsk_a".into(),
+            agent: "w-agent".into(),
+            run: "run_a".into(),
+            lineage: "fake-lineage-1".into(),
+            epoch: 1,
+            expires_at: 1_000,
+        }
+    }
+    /// A peer phase that ended in a refused enqueue carrying `lease`.
+    fn unsent(lease: Lease) -> runtime::JoinedPhase {
+        Ok(Arc::new(Err(runtime::Error::Unsent {
+            lease: Box::new(lease),
+            reason: "enqueue failed".into(),
+        })))
+    }
+    fn peer(error: runtime::Error) -> runtime::JoinedPhase {
+        Ok(Arc::new(Err(error)))
+    }
+    /// A join whose task never answered, as `shutdown` retains one.
+    async fn lost_join() -> runtime::JoinedPhase {
+        let task = tokio::spawn(async {});
+        task.abort();
+        Err(Arc::new(
+            task.await.expect_err("an aborted task has no result"),
+        ))
+    }
+    async fn report_with(peer: Vec<runtime::JoinedPhase>) -> Report {
+        let mut report = Report::workspace_pending(vec![]);
+        report.include_peer(peer);
+        report
+    }
+
+    /// The one refusal that is no failed duty: a typed Unsent whose lease
+    /// names the claim it moved counts on its own, stays in the report, and
+    /// leaves the stop at no failure. Two such refusals count as two.
+    #[tokio::test]
+    async fn a_refused_enqueue_with_its_claim_on_record_counts_on_its_own_and_not_as_failed() {
+        let report = report_with(vec![unsent(lease()), unsent(lease())]).await;
+        assert_eq!(report.failed(), 0);
+        assert_eq!(report.refused_sends(), 2);
+        assert_eq!(report.1.len(), 2, "both refusals stay in the report");
+        assert!(
+            report.1.iter().all(|phase| matches!(
+                phase,
+                Ok(phase) if matches!(
+                    phase.as_ref(),
+                    Err(runtime::Error::Unsent { lease, .. }) if lease.run == "run_a"
+                )
+            )),
+            "{:?}",
+            report.1
+        );
+        assert!(!report.runs_unsettled() && !report.finishes_unsettled());
+    }
+
+    /// An Unsent whose lease is not a recorded claim: nothing names the task,
+    /// Run or agent it moved, or the lineage and epoch were never issued.
+    /// Each fails like any other phase error and is not counted apart.
+    #[test]
+    fn an_unsent_whose_lease_is_not_a_recorded_claim_still_fails() {
+        type Break = fn(&mut Lease);
+        let cases: [(&str, Break); 5] = [
+            ("no task", |lease| lease.task.clear()),
+            ("no run", |lease| lease.run.clear()),
+            ("no agent", |lease| lease.agent.clear()),
+            ("no lineage", |lease| lease.lineage.clear()),
+            ("epoch never issued", |lease| lease.epoch = 0),
+        ];
+        for (name, break_lease) in cases {
+            let mut broken = lease();
+            break_lease(&mut broken);
+            let mut report = Report::workspace_pending(vec![]);
+            report.include_peer(vec![unsent(broken)]);
+            assert_eq!(report.failed(), 1, "{name}");
+            assert_eq!(report.refused_sends(), 0, "{name}");
+        }
+    }
+
+    /// Everything else a peer phase can end in still fails the stop, each on
+    /// its own: a successful phase does not, and the typed errors and a lost
+    /// join do.
+    #[tokio::test]
+    async fn every_other_peer_phase_error_and_a_lost_join_still_fail_on_their_own() {
+        let cases: Vec<(&str, runtime::JoinedPhase)> = vec![
+            ("an association", peer(runtime::Error::Association)),
+            ("stopped", peer(runtime::Error::Stopped)),
+            ("unknown", peer(runtime::Error::Unknown)),
+            ("an elapsed stop", peer(runtime::Error::ElapsedStopped)),
+            (
+                "a store error",
+                peer(runtime::Error::Store(StoreError::StaleEpoch)),
+            ),
+            (
+                "a transport error",
+                peer(runtime::Error::Transport(orch_core::Error::other(
+                    "the link is gone",
+                ))),
+            ),
+            ("a lost join", lost_join().await),
+        ];
+        for (name, phase) in cases {
+            let report = report_with(vec![phase]).await;
+            assert_eq!((report.failed(), report.refused_sends()), (1, 0), "{name}");
+        }
+        let report = report_with(vec![Ok(Arc::new(Ok(runtime::Phase::Submitted)))]).await;
+        assert_eq!((report.failed(), report.refused_sends()), (0, 0));
+    }
+
+    /// A refused enqueue beside a failure elsewhere: the stop still counts
+    /// that failure, and the refusal is still counted apart and still present.
+    #[tokio::test]
+    async fn a_refused_enqueue_beside_any_other_failure_still_fails_the_stop() {
+        type Add = fn(&mut Report);
+        let cases: [(&str, Add); 4] = [
+            ("a failed lifecycle phase", |r| r.0.failed = 1),
+            ("another peer phase's error", |r| {
+                r.include_peer(vec![peer(runtime::Error::Association)])
+            }),
+            ("a message phase error", |r| {
+                r.include_messages(vec![Ok(Arc::new(Err(StoreError::StaleEpoch)))])
+            }),
+            ("a failed transport cleanup", |r| {
+                r.include_cleanup(vec![Arc::new(
+                    crate::peer_facade::PeerWorkerCleanupFailure::Operation(
+                        orch_core::Error::other("the listener ended with a failure"),
+                    ),
+                )])
+            }),
+        ];
+        for (name, add) in cases {
+            let mut report = report_with(vec![unsent(lease())]).await;
+            add(&mut report);
+            assert_eq!(report.failed(), 1, "{name}");
+            assert_eq!(report.refused_sends(), 1, "{name}");
+        }
+        let beside = vec![unsent(lease()), lost_join().await];
+        let report = report_with(beside).await;
+        assert_eq!((report.failed(), report.refused_sends()), (1, 1));
+        // A refusal does not settle what the stop still owes.
+        let mut report = report_with(vec![unsent(lease())]).await;
+        report.0.restart_remaining = 1;
+        assert!(report.runs_unsettled() && report.failed() == 0);
     }
 }
 
