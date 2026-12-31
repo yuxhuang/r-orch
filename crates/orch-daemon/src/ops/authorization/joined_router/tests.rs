@@ -11,7 +11,7 @@ use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt
 use orch_engine::container::commit::{CommitRecord, Publication};
 use orch_engine::events::EventSubscription;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
-use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_infra::sqlite::{EventPrunePass, SqliteStorage, StorageOptions};
 use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::FileRemoteStore;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -353,6 +353,13 @@ impl Refusing {
             .clone()
     }
 
+    pub(super) fn below_disk_floor(root: &std::path::Path) -> Self {
+        Self {
+            disk_below_floor: true,
+            ..with_database(root)
+        }
+    }
+
     fn refuse<T: Send + 'static>(
         &self,
         call: &'static str,
@@ -406,6 +413,11 @@ impl LogSource for EventSubscription {
 }
 
 impl Runtime for Refusing {
+    fn begin_event_prune(&self, _caller: Caller) -> Result<EventPrunePass, NativeReadError> {
+        self.note("begin_event_prune");
+        Err(NativeReadError::Stopping)
+    }
+
     type LogStream = EventSubscription;
 
     fn follow_events(&self, _caller: &Caller) -> Result<Self::LogStream, NativeReadError> {

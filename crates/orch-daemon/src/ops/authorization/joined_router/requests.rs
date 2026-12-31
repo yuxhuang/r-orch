@@ -507,12 +507,13 @@ mod database_tests {
         VerifyOptions, open_connection,
     };
     use orch_proto::handshake::{CallerKind, SessionMode};
+    use orch_proto::v3::db_prune::DbPruneArgs;
     use orch_proto::v3::db_query::{MAX_RESULT_BYTES, QueryRefusal};
     use orch_proto::v3::response::ErrFrame3;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     use super::super::super::db_query::reply::{Encoding, query_error};
-    use super::super::tests::{Refusing, daemon_over, owner_of};
+    use super::super::tests::{Refusing, daemon_over, frame, owner_of, terminal};
     use super::*;
     use crate::ops::authorization::tests::{session, task, worker};
     use crate::session::joined::Requests as _;
@@ -584,6 +585,79 @@ mod database_tests {
             assert_eq!(error.code, ErrorCode::ShuttingDown);
             assert!(daemon.observations.lock().expect("observations").is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn both_db_prune_modes_reach_handoff_when_disk_floor_refuses_task_create() {
+        const DRY_RUN: &[u8] =
+            br#"{"id":4,"req":{"op":"db.prune","args":{"dry_run":true,"older_than":180}}}"#;
+        const APPLY: &[u8] =
+            br#"{"id":5,"req":{"op":"db.prune","args":{"dry_run":false,"older_than":400}}}"#;
+
+        let root = tempfile::tempdir().expect("a new invented project");
+        let project = root.path().to_str().expect("the fixture path is UTF-8");
+        let host = Arc::new(Refusing::below_disk_floor(root.path()));
+        let owner = owner_of(project);
+        let daemon = daemon_over(project, owner.clone(), &host);
+        let base = connection(CallerKind::Cli, SessionMode::Normal);
+        let handoffs = Mutex::new(Vec::new());
+        let mut requests = bind(&base, &daemon).expect("bind the fixture owner");
+
+        let create = frame("task.create", r#"{"title":"invented work"}"#);
+        let refused = terminal(requests.accept(create).await);
+        assert_eq!(refused["err"]["code"], "quota_exceeded", "{refused}");
+        assert_eq!(refused["err"]["execution"], "not_executed", "{refused}");
+
+        // Record the typed handoff and keep the original route to the runtime.
+        let run_db = std::mem::replace(
+            &mut requests.run_db,
+            Box::new(|_, _, _| unreachable!("the recorder replaces this handoff")),
+        );
+        requests.run_db = Box::new({
+            let handoffs = &handoffs;
+            move |caller, frame, context| {
+                assert_eq!(caller, owner);
+                assert_eq!(context.request_id, Some(frame.id()));
+                assert_eq!(context.class, OpClass::Destructive);
+                let DbFrame::Prune(prune) = &frame else {
+                    panic!("expected a prune handoff");
+                };
+                let DbPruneRequest::Prune(args) = prune.req;
+                handoffs.lock().expect("record prune arguments").push(args);
+                run_db(caller, frame, context)
+            }
+        });
+
+        let dry_run = requests.accept_db(typed(DRY_RUN)).await;
+        let apply = requests.accept_db(typed(APPLY)).await;
+        for (answer, dry_run) in [(dry_run, true), (apply, false)] {
+            let Answer::Read(Err(error)) = answer else {
+                panic!("the test runtime stops prune at the handoff");
+            };
+            assert_eq!(error.code, ErrorCode::ShuttingDown, "dry_run={dry_run}");
+            assert_eq!(error.execution, Execution::NotExecuted, "dry_run={dry_run}");
+        }
+        drop(requests);
+        assert_eq!(
+            handoffs.into_inner().expect("recorded prune arguments"),
+            [
+                DbPruneArgs {
+                    dry_run: true,
+                    older_than: Some(180),
+                },
+                DbPruneArgs {
+                    dry_run: false,
+                    older_than: Some(400),
+                },
+            ]
+        );
+        assert_eq!(
+            host.calls()
+                .into_iter()
+                .filter(|call| *call == "begin_event_prune")
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]
