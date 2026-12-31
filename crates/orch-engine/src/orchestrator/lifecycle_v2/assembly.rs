@@ -999,19 +999,20 @@ impl Lifecycle {
         self.inner.retain_through(retainer(storage));
     }
 
-    /// Run IDs of retained runs whose collectors are still open at the stop
-    /// cutoff or had output refused after cutoff (E846 b).
+    /// Runs with possible output loss at shutdown, including collectors that
+    /// have already returned after stopping at a time limit.
     pub(crate) fn open_collected_runs(&self) -> Vec<String> {
-        let mut runs: Vec<String> = self
-            .inner
-            .retained_runs()
-            .into_iter()
-            .filter(|(_, collector)| collector.output_may_be_lost_at_cutoff())
-            .map(|(lease, _)| lease.run)
-            .collect();
-        runs.sort();
-        runs.dedup();
-        runs
+        // Take the registrations first. A worker removed during the scan
+        // must already have recorded that its output reading expired.
+        let retained = self.inner.retained_runs();
+        let mut runs = self.inner.timed_out_output();
+        runs.extend(
+            retained
+                .into_iter()
+                .filter(|(_, collector)| collector.output_may_be_lost_at_cutoff())
+                .map(|(lease, _)| lease.run),
+        );
+        runs.into_iter().collect()
     }
     pub(crate) fn ask_controls(&self, controls: Arc<crate::joined_controls::Controls>) {
         self.inner.ask_controls(controls);

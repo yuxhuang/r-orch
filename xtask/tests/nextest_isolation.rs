@@ -1444,7 +1444,7 @@ fn every_isolation_pattern_is_classified_and_the_configuration_matches() {
                 &found,
                 &[
                     ("open(root.path()).await", 12),
-                    ("let runtime = open_with_worker(", 7),
+                    ("let runtime = open_with_worker(", 8),
                     ("NativeRuntime::build(", 1),
                     ("NativeRuntime::build_checked(", 1),
                 ],
