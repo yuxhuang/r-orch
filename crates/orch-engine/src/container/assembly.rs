@@ -546,6 +546,7 @@ impl Inactive {
     /// The spawn tracker stays open for already admitted lifecycle work.
     fn seal_admission(&self) {
         self.requests.close();
+        self.lifecycle.close_cancel_stops();
         self.outbound.seal();
         self.storage.seal_event_prune(&self.caller.project);
         self.timers.close();
@@ -6958,7 +6959,7 @@ mod survivor_cutoff_tests {
     const PID: u32 = 5_100_000;
     const START: &str = "linux:synthetic-cutoff-boot:1";
 
-    fn owner() -> Caller {
+    pub(super) fn owner() -> Caller {
         Caller {
             project: "synthetic-survivor-cutoff".into(),
             principal: Principal::Owner {
@@ -7189,10 +7190,19 @@ mod survivor_cutoff_tests {
         drop((storage, data));
     }
 
-    async fn open_scripted(
+    pub(super) async fn open_scripted(
         root: &Path,
         image: &Path,
         process: Arc<dyn HeldProcessManager>,
+    ) -> NativeRuntime {
+        open_scripted_with_faults(root, image, process, None).await
+    }
+
+    pub(super) async fn open_scripted_with_faults(
+        root: &Path,
+        image: &Path,
+        process: Arc<dyn HeldProcessManager>,
+        faults: Option<std::sync::mpsc::Sender<orch_infra::sqlite::test_support::CommitControl>>,
     ) -> NativeRuntime {
         let data = Arc::new(
             DataDir::acquire(&root.join("data"), &tests::holder())
@@ -7211,7 +7221,10 @@ mod survivor_cutoff_tests {
             Arc::default(),
             ElapsedSeam::default(),
             None,
-            TestSeam::default(),
+            TestSeam {
+                faults,
+                ..Default::default()
+            },
             Some(process),
         )
         .await

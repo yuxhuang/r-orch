@@ -1,0 +1,1 @@
+Task cancellation through the SQLite owner waits for the identified worker to exit before reporting success. If exit remains unconfirmed at the deadline, the error confirms that cancellation was recorded, and the stop can be retried.
