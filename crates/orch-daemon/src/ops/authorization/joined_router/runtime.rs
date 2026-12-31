@@ -513,6 +513,7 @@ mod tests {
     use crate::ops::authorization::tests::session;
     use crate::ops::protocol3::Executed;
     use orch_core::store::{EntityKind, Lane, Storage};
+    use orch_engine::container::commit::CommitStore;
     use orch_infra::clock::SystemClock;
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_proto::bounded::Id;
@@ -520,6 +521,111 @@ mod tests {
     use orch_proto::frame::{ChangeKind, EventBody, EventFrame, Store, limits};
     use orch_proto::handshake::{CallerKind, SessionMode};
     use tokio::sync::Semaphore;
+
+    fn publication_front(root: &std::path::Path, boundary: Arc<OperationBoundary>) -> Composed {
+        Composed {
+            project: "publication-fixture".into(),
+            instance: "daemon_fixture".into(),
+            hub: Arc::default(),
+            boundary,
+            clock: Arc::new(SystemClock),
+            host: fixture_facts(
+                root,
+                Box::new(|| Box::pin(async { panic!("no probes in a publication proof") })),
+                Arc::new(StopControl::new()),
+            ),
+        }
+    }
+
+    fn subscribe_to_context(front: &Composed, id: u64) -> Arc<EventOutput> {
+        let output = EventOutput::new(Arc::new(Semaphore::new(
+            limits::MAX_QUEUED_OUTPUT_BYTES_PER_SESSION,
+        )));
+        assert!(front.hub.register(
+            id,
+            Some(output.clone()),
+            id,
+            Id::new(front.instance.as_str()).expect("fixture instance"),
+            front.boundary.current_commit_seq(),
+            serde_json::from_str(r#"{"stores":["context"]}"#).expect("context subscription"),
+        ));
+        output.activate(id);
+        output
+    }
+
+    async fn publish_context_change(boundary: &OperationBoundary) -> u64 {
+        boundary
+            .run(false, async {
+                boundary.note_store(CommitStore::Context);
+            })
+            .await
+            .commit_seq
+    }
+
+    fn assert_one_context_notice(output: &EventOutput, subscription: u64, commit: u64) {
+        let frame = output.pop().expect("one context change notice");
+        let event = serde_json::from_slice::<EventFrame>(&frame.bytes)
+            .expect("decode context change notice")
+            .ev;
+        assert_eq!(event.subscription, subscription);
+        assert_eq!(event.seq, 1);
+        assert!(matches!(
+            event.body,
+            EventBody::Change {
+                store: Store::Context,
+                id: None,
+                kind: ChangeKind::Updated,
+                commit_seq,
+            } if commit_seq == commit
+        ));
+        assert!(output.pop().is_none(), "no duplicate context change notice");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_hub_is_released_and_receives_nothing() {
+        let root = tempfile::tempdir().expect("invented project");
+        let boundary = Arc::new(OperationBoundary::new());
+        let front = publication_front(root.path(), boundary.clone());
+        let hub = Arc::downgrade(&front.hub);
+        let output = subscribe_to_context(&front, 1);
+        front.connect_publication();
+
+        assert_eq!(publish_context_change(&boundary).await, 1);
+        assert_one_context_notice(&output, 1, 1);
+
+        drop(front);
+
+        // Keep the subscriber queue and the boundary alive across a second publication.
+        assert_eq!(publish_context_change(&boundary).await, 2);
+        assert!(
+            output.pop().is_none(),
+            "dropped hub delivered a stale notice"
+        );
+        assert!(hub.upgrade().is_none(), "boundary retained the dropped hub");
+    }
+
+    #[tokio::test]
+    async fn a_second_front_replaces_the_publisher() {
+        let root = tempfile::tempdir().expect("invented project");
+        let boundary = Arc::new(OperationBoundary::new());
+        let first = publication_front(root.path(), boundary.clone());
+        let previous_output = subscribe_to_context(&first, 1);
+        first.connect_publication();
+
+        assert_eq!(publish_context_change(&boundary).await, 1);
+        assert_one_context_notice(&previous_output, 1, 1);
+
+        let second = publication_front(root.path(), boundary.clone());
+        let replacement_output = subscribe_to_context(&second, 2);
+        second.connect_publication();
+
+        assert_eq!(publish_context_change(&boundary).await, 2);
+        assert!(
+            previous_output.pop().is_none(),
+            "first hub is still receiving notices"
+        );
+        assert_one_context_notice(&replacement_output, 2, 2);
+    }
 
     #[tokio::test]
     async fn joined_publication_reaches_each_subscriber_only_after_sqlite_commit() {
