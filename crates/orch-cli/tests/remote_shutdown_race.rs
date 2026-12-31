@@ -438,6 +438,43 @@ fn slow_ack_body(peer: &Peer) -> String {
     )
 }
 
+fn stop_error_kind(stderr: &str) -> &'static str {
+    // Classify the terminal CLI error, ignoring earlier tracing. The native
+    // stop renders storage as a debug Option<String> and can combine causes.
+    let Some(error) = stderr.trim_end().lines().last() else {
+        return "other";
+    };
+    let Some(error) = error.strip_prefix("  ✕ native stop failed (drain settled: ") else {
+        return "other";
+    };
+    let Some((settled, storage)) = error.split_once(", storage: Some(\"") else {
+        return "other";
+    };
+    let Some((storage, directory)) = storage.rsplit_once("\"), directory free: ") else {
+        return "other";
+    };
+    if !matches!(settled, "true" | "false") || !matches!(directory, "true)" | "false)") {
+        return "other";
+    }
+
+    match storage {
+        "storage_unavailable" => "prune",
+        "SQLite worker panicked"
+        | "SQLite close worker failed"
+        | "SQLite close task did not finish" => "close",
+        "staging is stopped" => "staging",
+        reason if reason.starts_with("unrecorded run output (") => "output possibly incomplete",
+        reason
+            if directory == "false)"
+                && reason.starts_with("stop incomplete at its bound, still waiting for ")
+                && !reason.contains("; unrecorded run output (") =>
+        {
+            "bound reached"
+        }
+        _ => "other",
+    }
+}
+
 #[test]
 fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
     let controller = Peer::new("race-controller");
@@ -481,8 +518,7 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
         }
         assert!(
             started.elapsed() < Duration::from_secs(25),
-            "daemon SIGTERM did not exit within 25 s: {}",
-            text(&daemon.stderr)
+            "daemon SIGTERM did not exit within 25 s"
         );
         thread::sleep(POLL);
     };
@@ -497,15 +533,10 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
     } else {
         spooled_finish(&native::data_dir(controller.dir.path()))
     };
-    eprintln!(
-        "daemon SIGTERM exit in {elapsed:?}, status {status:?}, lock left {lock_left}, \
-         task at exit {rows_at_exit}, spooled finish {finish_at_exit:?}"
-    );
-
     assert!(
         status.success(),
-        "daemon exit {status:?}: {}",
-        text(&daemon.stderr)
+        "daemon stop failure: {}",
+        stop_error_kind(&text(&daemon.stderr))
     );
     assert!(
         !lock_left,
@@ -524,8 +555,7 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
             || finish_at_exit
                 .as_ref()
                 .is_some_and(|finish| finishes_leased_run(&rows_at_exit, finish, &task, &agent)),
-        "the owner neither settled its task nor spooled its finish: \
-         {rows_at_exit}, spooled {finish_at_exit:?}"
+        "the owner neither settled its task nor spooled its finish"
     );
     // The grace ends with SIGKILL, so the child is gone and never ran on.
     wait("shell killed", &peers, || {
@@ -555,7 +585,7 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
         }
         assert!(
             Instant::now() < deadline,
-            "after a dispatch-off restart the task is neither retrying nor failed: {rows}"
+            "after a dispatch-off restart the task is neither retrying nor failed"
         );
         thread::sleep(POLL);
     }
