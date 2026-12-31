@@ -42,6 +42,8 @@
 
 pub mod dispatch;
 pub mod paging;
+pub mod subscriptions;
+mod uploads;
 
 use paging::Listed;
 
@@ -96,6 +98,7 @@ struct SqliteLane {
     ordinary: OrdinarySession,
     config: Option<ClientConfig>,
     dispatch: Option<dispatch::DispatchSession>,
+    last_commit_seq: Option<u64>,
 }
 
 impl SqliteLane {
@@ -173,6 +176,7 @@ impl Connection {
                 ordinary: OrdinarySession::connect(config).await?,
                 config: Some(config.clone()),
                 dispatch: None,
+                last_commit_seq: None,
             })),
         });
         check_project_binding(&project, selected.project(), selected.welcome())?;
@@ -196,6 +200,7 @@ impl Connection {
                 ordinary: OrdinarySession::from_stream(project, stream, caller, mode).await?,
                 config: None,
                 dispatch: None,
+                last_commit_seq: None,
             })),
         }))
     }
@@ -221,6 +226,7 @@ impl Connection {
             Lane::V2(client) => client.request(args).await,
             Lane::V3(lane) => {
                 let session = &mut lane.ordinary;
+                let mut list_commit_seq = None;
                 let (output, bad_projection): (Output, _) = match args.into_request() {
                     Request::AgentGet(args) if args.id.contains('@') => (
                         Box::new(qualified_agent_on_v3(session, args).await?),
@@ -229,10 +235,16 @@ impl Connection {
                     request
                         if exclusion_reason(request.name()) == Some(ExclusionReason::Paging) =>
                     {
-                        (
-                            list_on_v3(session, request).await?,
-                            Some("the daemon's list has an unexpected type"),
-                        )
+                        let (output, commit_seq) = list_on_v3(session, request).await?;
+                        list_commit_seq = commit_seq;
+                        (output, Some("the daemon's list has an unexpected type"))
+                    }
+                    request
+                        if exclusion_reason(request.name())
+                            == Some(ExclusionReason::DependentApply)
+                            || matches!(&request, Request::AttachmentStageImage(_)) =>
+                    {
+                        (uploads::consume(session, request).await?, None)
                     }
                     request if request.class() == OpClass::Read => (
                         on_v3(session, request).await.map_err(failed_read)?,
@@ -241,7 +253,11 @@ impl Connection {
                     request => (on_v3(session, request).await?, None),
                 };
                 match output.downcast::<A::Output>() {
-                    Ok(output) => Ok(*output),
+                    Ok(output) => {
+                        lane.last_commit_seq =
+                            list_commit_seq.or_else(|| session.last_commit_seq());
+                        Ok(*output)
+                    }
                     // The catalogue gives one output type per request.
                     Err(_) => Err(bad_projection.map_or_else(|| unknown(session), not_executed)),
                 }
@@ -291,21 +307,48 @@ impl Connection {
         check_session_binding(self.welcome(), expected, self.project())
     }
 
-    /// The last successful ordinary request on this lane.
+    /// The last successful ordinary request or the first page of a completed list.
     pub fn last_commit_seq(&self) -> Option<u64> {
         match &self.0 {
             Lane::V2(client) => client.last_commit_seq(),
-            Lane::V3(lane) => lane.ordinary.last_commit_seq(),
+            Lane::V3(lane) => lane.last_commit_seq,
         }
     }
 
-    /// Transfer for an existing protocol-2 caller, on its own request lane.
-    pub async fn upload(
-        &mut self,
-        purpose: args::TransferPurpose,
-        bytes: &[u8],
-    ) -> Result<args::TransferToken, ClientError> {
-        self.v2()?.upload(purpose, bytes).await
+    /// The authenticated daemon lifetime of this connection.
+    pub fn instance(&self) -> &orch_proto::bounded::Id {
+        &self.welcome().instance
+    }
+
+    /// Read startup diagnostics and the optional SQLite run cap.
+    pub async fn launch_context(&mut self) -> Result<LaunchContext3, ClientError> {
+        match &mut self.0 {
+            Lane::V2(client) => {
+                let launch = client.request(args::UiBootstrapArgs {}).await?;
+                Ok(LaunchContext3 {
+                    project_name: launch.project_name,
+                    version: launch.version,
+                    default_adapter: launch.default_adapter,
+                    palette: launch.palette,
+                    activity_filter: launch.activity_filter,
+                    notifications: launch.notifications,
+                    max_concurrent: Some(launch.max_concurrent),
+                    max_concurrent_default: false,
+                    dispatch_on: launch.dispatch_on,
+                    prompt_mode: launch.prompt_mode,
+                    startup_warnings: launch.startup_warnings,
+                })
+            }
+            Lane::V3(lane) => {
+                let launch = lane
+                    .ordinary
+                    .ui_bootstrap(args::UiBootstrapArgs {})
+                    .await
+                    .map_err(failed_read)?;
+                lane.last_commit_seq = lane.ordinary.last_commit_seq();
+                Ok(launch)
+            }
+        }
     }
 
     /// Dispatch switch on the selected project, with one submission.
@@ -422,10 +465,12 @@ impl Connection {
     /// Wrap a protocol-3 session on its existing lane, as
     /// [`Connection::from_v2`]. It has no settings to open a dispatch session.
     pub fn from_v3(session: OrdinarySession) -> Self {
+        let last_commit_seq = session.last_commit_seq();
         Self(Lane::V3(Box::new(SqliteLane {
             ordinary: session,
             config: None,
             dispatch: None,
+            last_commit_seq,
         })))
     }
 
@@ -616,10 +661,11 @@ async fn qualified_agent_on_v3(
 async fn list_on_v3(
     session: &mut OrdinarySession,
     request: Request,
-) -> Result<Output, ClientError> {
+) -> Result<(Output, Option<u64>), ClientError> {
     let deadline = Instant::now() + paging::LIST_COMPLETION_TIMEOUT;
     paging::finish_list(deadline, async {
-        let output: Output = match paging::list_from(request, session, deadline).await? {
+        let (listed, commit_seq) = paging::list_on_session(request, session, deadline).await?;
+        let output: Output = match listed {
             Listed::Tasks(rows) => Box::new(rows),
             Listed::Goals(rows) => Box::new(rows),
             Listed::Agents(rows) => {
@@ -635,7 +681,7 @@ async fn list_on_v3(
             Listed::Messages(rows) => Box::new(rows),
             Listed::Context(rows) => Box::new(rows),
         };
-        Ok(output)
+        Ok((output, commit_seq))
     })
     .await
 }

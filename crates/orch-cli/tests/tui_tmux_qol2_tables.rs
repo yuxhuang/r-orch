@@ -4,7 +4,7 @@
 //! tests").
 //!
 //! The real `orch` binary runs `orch tui` in a private tmux server over a
-//! temp project seeded on disk: two tasks, one goal and one run record. The
+//! temp project seeded in storage: two tasks, one goal and one run record. The
 //! dashboard is a client of the project's explicit test daemon. Nothing here
 //! can start an agent — the project has no agents at all, the adapter default
 //! is `shell`, the test daemon's dispatch is off, and the session's `PATH`
@@ -21,7 +21,14 @@ use daemon::OwnedDir;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, UnitOfWork};
+use orch_core::test_support::{make_run, make_task};
+use orch_domain::{Goal, GoalStatus, Run, RunStatus, Task, TaskStatus};
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 
 /// Long enough for a debug build's first frame on a loaded CI runner.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -201,6 +208,7 @@ fn orch(dir: &Path, args: &[&str]) {
         .env("PATH", "/usr/bin:/bin")
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", global_config(dir))
         .env("NO_COLOR", "1");
+    daemon::switch_fixture::apply_paths(&mut command, dir);
     daemon::apply_for(dir, &mut command);
     let output = command.output().expect("orch runs");
     assert!(
@@ -214,58 +222,107 @@ fn global_config(dir: &Path) -> PathBuf {
     dir.join("home").join("global.yml")
 }
 
+/// Write to the quiescent project's storage, with no daemon on it. These
+/// fixtures need exact timestamps, which client operations stamp with the wall
+/// clock, and SQLite storage never reads hand-written `.orchestry` files.
+fn seed(
+    project: &Path,
+    work: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send + 'static,
+) {
+    let id = std::fs::read_to_string(project.join(".orch-project")).expect("fixture pointer");
+    let caller = Caller {
+        project: id.trim_end_matches('\n').to_owned(),
+        principal: Principal::Owner {
+            identity: "owner".into(),
+        },
+    };
+    let data = DataDir::acquire(
+        &daemon::native::data_dir(project),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .expect("the stopped project's data directory");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("fixture storage runtime")
+        .block_on(async {
+            let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                .expect("fixture storage");
+            storage
+                .transaction(caller, Lane::Entities, work)
+                .await
+                .expect("seed the fixture");
+            storage.close().await.expect("close the fixture storage");
+        });
+}
+
 /// A `shell`-adapter project with no agents, one finished task that has a run
 /// record, one task that never started, and one goal.
 ///
-/// The entities are written as files, the way the existing tmux test writes
-/// its remote fixtures: these timestamps have to be exact, and `task add`
-/// would stamp them with the wall clock. No `_index.json` exists yet, so the
-/// stores rebuild their index from these files on the first read.
+/// The entities are written straight to storage, because these timestamps have
+/// to be exact and `task add` would stamp them with the wall clock.
 fn project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
-    let root = dir.path().join(".orchestry");
-
-    std::fs::write(
-        root.join("tasks").join("tsk_done.yml"),
-        format!(
-            "id: tsk_done\ntitle: Finished task\ndescription: ''\nstatus: done\npriority: 2\n\
-             labels: []\ndepends_on: []\ncreated_at: '{RUN_STARTED_AT}'\n\
-             updated_at: '{TASK_UPDATED_AT}'\nattempts: 1\nmax_attempts: 3\n"
-        ),
-    )
-    .expect("tsk_done.yml");
-    std::fs::write(
-        root.join("tasks").join("tsk_todo.yml"),
-        format!(
-            "id: tsk_todo\ntitle: Awaiting task\ndescription: ''\nstatus: todo\npriority: 4\n\
-             labels: []\ndepends_on: []\ncreated_at: '{RUN_STARTED_AT}'\n\
-             updated_at: '{RUN_STARTED_AT}'\nattempts: 0\nmax_attempts: 3\n"
-        ),
-    )
-    .expect("tsk_todo.yml");
-    std::fs::write(
-        root.join("goals").join("gol_ship.yml"),
-        format!(
-            "id: gol_ship\ntitle: Shipping goal\ndescription: ''\nstatus: active\n\
-             created_at: '{RUN_STARTED_AT}'\nupdated_at: '{RUN_STARTED_AT}'\n"
-        ),
-    )
-    .expect("gol_ship.yml");
-    std::fs::write(
-        root.join("runs").join("run_0001.json"),
-        format!(
-            r#"{{"id":"run_0001","task_id":"tsk_done","agent_id":"agt_seed","attempt":1,"status":"succeeded","started_at":"{RUN_STARTED_AT}","workspace_path":"/tmp/ws","prompt":"p"}}"#
-        ),
-    )
-    .expect("run_0001.json");
-    // The daemon starts last, after every file the fixture writes by hand
-    // (a running daemon owns the state and may rewrite it).
-    OwnedDir::adopt(dir)
+    let done = Task {
+        id: "tsk_done".into(),
+        title: "Finished task".into(),
+        description: String::new(),
+        status: TaskStatus::Done,
+        priority: 2,
+        created_at: RUN_STARTED_AT.into(),
+        updated_at: TASK_UPDATED_AT.into(),
+        attempts: 1,
+        ..make_task()
+    };
+    let todo = Task {
+        id: "tsk_todo".into(),
+        title: "Awaiting task".into(),
+        description: String::new(),
+        status: TaskStatus::Todo,
+        priority: 4,
+        created_at: RUN_STARTED_AT.into(),
+        updated_at: RUN_STARTED_AT.into(),
+        attempts: 0,
+        ..make_task()
+    };
+    let goal = Goal {
+        id: "gol_ship".into(),
+        title: "Shipping goal".into(),
+        description: String::new(),
+        status: GoalStatus::Active,
+        assignee: None,
+        created_at: RUN_STARTED_AT.into(),
+        updated_at: Some(RUN_STARTED_AT.into()),
+    };
+    let run = Run {
+        id: "run_0001".into(),
+        task_id: "tsk_done".into(),
+        agent_id: "agt_seed".into(),
+        attempt: 1,
+        status: RunStatus::Succeeded,
+        started_at: RUN_STARTED_AT.into(),
+        ..make_run()
+    };
+    // No daemon has started yet; it starts last and reads what is stored here.
+    seed(dir.path(), move |unit| {
+        unit.create(Entity::Task(Box::new(done)))?;
+        unit.create(Entity::Task(Box::new(todo)))?;
+        unit.create(Entity::Goal(Box::new(goal)))?;
+        unit.create(Entity::Run(Box::new(run)))?;
+        Ok(())
+    });
+    OwnedDir::adopt_switch(dir)
 }
 
 fn launch(dir: &Path, socket: String) -> Tmux {
@@ -468,6 +525,7 @@ fn orch_out(dir: &Path, args: &[&str]) -> String {
         .env("PATH", "/usr/bin:/bin")
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", global_config(dir))
         .env("NO_COLOR", "1");
+    daemon::switch_fixture::apply_paths(&mut command, dir);
     daemon::apply_for(dir, &mut command);
     let output = command.output().expect("orch runs");
     assert!(
@@ -481,14 +539,14 @@ fn orch_out(dir: &Path, args: &[&str]) -> String {
 /// For the keyword filter: three cancelled tasks: `Alpha deploy` without a goal, `Bravo docs` and
 /// `Charlie deploy` in the goal `Release train`.
 fn keyword_project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let owned = OwnedDir::adopt(dir);
+    let owned = OwnedDir::adopt_switch(dir);
     let goal = orch_out(owned.path(), &["goal", "add", "Release train", "--quiet"]);
     for (title, goal) in [
         ("Alpha deploy", None),
@@ -642,14 +700,14 @@ fn keyword_sort_group_and_reset() {
 /// Eleven cancelled tasks: `Item 01`..`Item 10`, then `Zulu shipit`, which
 /// sorts last by Title and so starts behind the ten-row cap.
 fn capped_keyword_project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let owned = OwnedDir::adopt(dir);
+    let owned = OwnedDir::adopt_switch(dir);
     let titles = (1..=10)
         .map(|i| format!("Item {i:02}"))
         .chain(["Zulu shipit".to_string()]);

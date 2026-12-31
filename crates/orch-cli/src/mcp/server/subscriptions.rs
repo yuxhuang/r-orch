@@ -31,7 +31,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use orch_client::{ClientError, Subscription, SubscriptionEvent};
+use futures::future::BoxFuture;
+use orch_client::lane::subscriptions::LaneSubscription;
+use orch_client::{ClientError, SubscriptionEvent};
 use orch_proto::bounded::BoundedVec;
 use orch_proto::frame::Store;
 use orch_proto::ops::args::SubscribeArgs;
@@ -41,9 +43,31 @@ use tokio::sync::Notify;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use super::{Connector, NOT_EXECUTED_CODE, unavailable};
+use super::{NOT_EXECUTED_CODE, unavailable};
 use crate::mcp::registry::ToolError;
 use crate::mcp::resources::Target;
+
+/// Opens an authenticated observation on the project's selected protocol.
+pub(crate) type Observer = Arc<
+    dyn Fn(SubscribeArgs) -> BoxFuture<'static, Result<LaneSubscription, ClientError>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+pub(super) fn from_connector(connect: super::Connector) -> Observer {
+    Arc::new(move |args| {
+        let session = connect();
+        Box::pin(async move {
+            Ok(session
+                .await?
+                .into_v2()?
+                .into_subscription(args)
+                .await?
+                .into())
+        })
+    })
+}
 
 /// Distinct URIs one bridge tracks (ruling 14.3).
 pub(crate) const MAX_SUBSCRIBED_URIS: usize = 256;
@@ -126,7 +150,7 @@ pub(super) struct Subscriptions {
 }
 
 struct Shared {
-    observer: Connector,
+    observer: Observer,
     state: Mutex<State>,
     /// Signals the writer that updates are pending.
     pending: Notify,
@@ -210,14 +234,12 @@ impl Shared {
         }
         let stores = BoundedVec::new(OBSERVED.to_vec())
             .map_err(|err| ClientError::InvalidArguments(err.to_string()))?;
-        let client = (self.observer)().await?;
-        let observation = client
-            .into_subscription(SubscribeArgs {
-                stores,
-                filter: None,
-                bus: false,
-            })
-            .await?;
+        let observation = (self.observer)(SubscribeArgs {
+            stores,
+            filter: None,
+            bus: false,
+        })
+        .await?;
         let mut state = self.lock();
         state.reap();
         if self.stop.is_cancelled()
@@ -248,7 +270,7 @@ impl Shared {
 }
 
 impl Subscriptions {
-    pub(super) fn new(observer: Connector, input_closed: CancellationToken) -> Subscriptions {
+    pub(super) fn new(observer: Observer, input_closed: CancellationToken) -> Subscriptions {
         Subscriptions {
             shared: Arc::new(Shared {
                 observer,
@@ -402,7 +424,7 @@ fn limit_reached() -> ErrorData {
 /// stdout. Ends, closing the session, on loss or when asked to.
 async fn read(
     shared: Arc<Shared>,
-    mut observation: Subscription,
+    mut observation: LaneSubscription,
     generation: u64,
     close: CancellationToken,
 ) {
@@ -490,8 +512,9 @@ mod tests {
     use std::time::Duration;
 
     use futures::FutureExt;
+    use orch_client::Project;
+    use orch_client::lane::Connection;
     use orch_client::testing::{FakeServer, fake_transport};
-    use orch_client::{Client, Project};
     use orch_proto::bounded::Id;
     use orch_proto::frame::{
         ChangeKind, Event, EventBody, EventFrame, OkFrame, ResyncReason, Store,
@@ -631,7 +654,7 @@ mod tests {
                     });
                 });
                 let project = Project::discover(&root, None)?;
-                Client::from_stream(project, stream, caller, mode.session()).await
+                Connection::from_stream(project, stream, caller, mode.session()).await
             })
         });
         (connector, Scripted { sessions, opened })
@@ -709,7 +732,7 @@ mod tests {
         };
         let seams = Seams {
             connector: fixture.connector(mode, Some("agt_me")),
-            observer,
+            observer: super::from_connector(observer),
             timer: Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
         };
         let registry = crate::mcp::build_registry(mode).unwrap();
@@ -947,7 +970,8 @@ mod tests {
                 std::future::pending().await
             })
         });
-        let subscriptions = super::Subscriptions::new(observer, CancellationToken::new());
+        let subscriptions =
+            super::Subscriptions::new(super::from_connector(observer), CancellationToken::new());
         subscriptions.shared.lock().uris.insert(
             "orch://status".into(),
             crate::mcp::resources::Target::Status,
@@ -965,7 +989,7 @@ mod tests {
             },
             Seams {
                 connector: no_daemon(Path::new("/unused")),
-                observer: no_daemon(Path::new("/unused")),
+                observer: super::from_connector(no_daemon(Path::new("/unused"))),
                 timer: Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
             },
             crate::mcp::build_registry(Mode::ReadOnly).unwrap(),
@@ -1016,7 +1040,8 @@ mod tests {
                 std::future::pending().await
             })
         });
-        let subscriptions = super::Subscriptions::new(observer, CancellationToken::new());
+        let subscriptions =
+            super::Subscriptions::new(super::from_connector(observer), CancellationToken::new());
         subscriptions.shared.lock().uris.insert(
             "orch://status".into(),
             crate::mcp::resources::Target::Status,
@@ -1109,7 +1134,8 @@ mod tests {
                 })
             });
             let closed = CancellationToken::new();
-            let subscriptions = super::Subscriptions::new(observer, closed.clone());
+            let subscriptions =
+                super::Subscriptions::new(super::from_connector(observer), closed.clone());
             subscriptions.shared.lock().uris.insert(
                 "orch://status".into(),
                 crate::mcp::resources::Target::Status,
@@ -1191,7 +1217,7 @@ mod tests {
                 let stream = stream.lock().unwrap().take().expect("one recovery");
                 let root = root.clone();
                 Box::pin(async move {
-                    Client::from_stream(
+                    Connection::from_stream(
                         Project::discover(&root, None)?,
                         stream,
                         Caller {
@@ -1205,7 +1231,8 @@ mod tests {
                 })
             });
             let closed = CancellationToken::new();
-            let subscriptions = super::Subscriptions::new(observer, closed.clone());
+            let subscriptions =
+                super::Subscriptions::new(super::from_connector(observer), closed.clone());
             subscriptions.shared.lock().uris.insert(
                 "orch://status".into(),
                 crate::mcp::resources::Target::Status,
@@ -1269,7 +1296,8 @@ mod tests {
                 ))
             })
         });
-        let subscriptions = super::Subscriptions::new(observer, CancellationToken::new());
+        let subscriptions =
+            super::Subscriptions::new(super::from_connector(observer), CancellationToken::new());
         subscriptions.shared.lock().uris.insert(
             "orch://status".into(),
             crate::mcp::resources::Target::Status,

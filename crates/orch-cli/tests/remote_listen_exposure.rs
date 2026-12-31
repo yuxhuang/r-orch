@@ -40,13 +40,14 @@ fn orch(project: &Path, home: &Path) -> Command {
         .env_remove("ORCH_AGENT_NAME")
         .env_remove("ORCH_TASK_ID")
         .env_remove("ORCHESTRY_DEBUG");
+    daemon::switch_fixture::apply_paths(&mut command, project);
     command
 }
 
 struct Project {
     // Dropped first: the daemon (if any) stops before its directories go.
     daemon: Option<TestDaemon>,
-    dir: tempfile::TempDir,
+    dir: daemon::switch_fixture::ProjectDir,
     home: tempfile::TempDir,
 }
 
@@ -55,7 +56,7 @@ impl Project {
     fn new() -> Self {
         let project = Self {
             daemon: None,
-            dir: tempfile::tempdir().unwrap(),
+            dir: daemon::switch_fixture::ProjectDir::new(),
             home: tempfile::tempdir().unwrap(),
         };
         project
@@ -75,6 +76,7 @@ impl Project {
     fn run(&self, args: &[&str]) -> Command {
         let mut command = orch(self.dir.path(), self.home.path());
         command.args(args);
+        daemon::switch_fixture::check_launch(&command);
         if let Some(daemon) = &self.daemon {
             daemon.apply(&mut command);
         }
@@ -159,6 +161,7 @@ fn foreground_start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
+    daemon::switch_fixture::require_hosted_ci();
     let mut child = command.spawn().expect("spawn the foreground start");
     let pgid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).expect("pid"));
     let collect = |mut pipe: Box<dyn Read + Send>| {

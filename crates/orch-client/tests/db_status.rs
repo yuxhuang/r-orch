@@ -2,6 +2,10 @@
 //! reply, and no status is returned unless the whole reply holds. The peers are
 //! scripted streams; no daemon takes part.
 
+#[path = "support/isolated_project.rs"]
+mod isolated_project;
+use isolated_project::isolated_project_case;
+
 use orch_client::protocol3::db_status::{invoke, invoke_with_transport};
 use orch_client::{ClientConfig, ClientError, NoDaemon, Project};
 use orch_proto::bounded::{BoundedString, Id};
@@ -461,10 +465,20 @@ async fn a_silent_daemon_is_not_waited_for_without_end() {
     assert!(started.elapsed() >= limit);
 }
 
+isolated_project_case!(
+    the_project_socket_reports_that_no_daemon_answers,
+    isolated_the_project_socket_reports_that_no_daemon_answers,
+    false
+);
+
 #[tokio::test]
-async fn the_project_socket_reports_that_no_daemon_answers() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_the_project_socket_reports_that_no_daemon_answers() {
+    isolated_project::create_discovery_run();
     let harness = Harness::new();
     let root = harness.root.path().to_path_buf();
+    std::fs::write(root.join(".orch-project"), "proj_db_status_fixture\n")
+        .expect("write the invented project pointer");
     let config = ClientConfig {
         cwd: root.clone(),
         project_root: Some(root.clone()),

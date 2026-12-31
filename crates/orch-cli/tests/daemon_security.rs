@@ -8,11 +8,14 @@ mod daemon_support;
 use daemon_support::*;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn mode(path: &Path) -> u32 {
-    fs::symlink_metadata(path).unwrap().mode() & 0o777
+    fs::symlink_metadata(path)
+        .expect("fixture path metadata")
+        .mode()
+        & 0o777
 }
 
 /// Re-run `cmd` under `/bin/sh` with the given umask. Keeps `unsafe` (and
@@ -26,7 +29,7 @@ fn under_umask(cmd: &Command, umask: &str) -> Command {
         .arg(format!("umask {umask}; exec \"$0\" \"$@\""))
         .arg(cmd.get_program())
         .args(cmd.get_args())
-        .current_dir(cmd.get_current_dir().unwrap());
+        .current_dir(cmd.get_current_dir().expect("fixture working directory"));
     for (key, value) in cmd.get_envs() {
         if let Some(value) = value {
             wrapped.env(key, value);
@@ -44,41 +47,35 @@ fn files_are_private_under_any_umask_and_the_state_dir_is_not_chmodded() {
     for umask in ["077", "022", "000"] {
         let sandbox = Sandbox::new().with_short_project_root();
         sandbox.init_project();
-        // Default endpoint (no ORCH_SOCKET): `<root>/.orchestry/run/orch.sock`.
+        // Default endpoint (no ORCH_SOCKET): the native run directory.
+        let data = native::data_dir(&sandbox.root());
         let state_mode = mode(&sandbox.state_dir());
-        fs::set_permissions(sandbox.state_dir(), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(sandbox.state_dir(), fs::Permissions::from_mode(0o750))
+            .expect("owner-selected state directory mode");
         let mut cmd = sandbox.start_cmd(&[]);
         cmd.env_remove("ORCH_SOCKET");
         let mut daemon =
             DaemonChild::spawn(under_umask(&cmd, umask), sandbox.short_dir().join("d.err"));
         let socket = match daemon.outcome(READY) {
             Outcome::Ready(line) => {
-                std::path::PathBuf::from(line.strip_prefix("listening ").unwrap())
+                PathBuf::from(line.strip_prefix("listening ").expect("readiness socket"))
             }
             Outcome::Exited(status) => {
                 panic!("umask {umask}: exited ({status}): {}", daemon.stderr())
             }
         };
-        assert_eq!(
-            socket,
-            sandbox.state_dir().join("run/orch.sock"),
-            "umask {umask}"
-        );
-        assert_eq!(
-            mode(&sandbox.state_dir().join("run")),
-            0o700,
-            "umask {umask}: run dir"
-        );
+        assert_eq!(socket, data.join("run/orch.sock"), "umask {umask}");
+        assert_eq!(mode(&data.join("run")), 0o700, "umask {umask}: run dir");
         assert_eq!(mode(&socket), 0o600, "umask {umask}: socket");
         assert_eq!(
-            mode(&sandbox.state_dir().join("daemon.json")),
+            mode(&sandbox.endpoint_record()),
             0o600,
             "umask {umask}: daemon.json"
         );
         assert_eq!(
-            mode(&sandbox.state_dir().join(".daemon-owner.lock")),
+            mode(&data.join("orch.lock")),
             0o600,
-            "umask {umask}: guard"
+            "umask {umask}: native lock"
         );
         assert_eq!(
             mode(&sandbox.state_dir()),
@@ -89,7 +86,6 @@ fn files_are_private_under_any_umask_and_the_state_dir_is_not_chmodded() {
         let mut client = sandbox.orch();
         client
             .env_remove("ORCH_SOCKET")
-            .env("ORCH_TEST_SOCKET_ROOT", sandbox.root())
             .args(["--json", "daemon", "status"]);
         let out = output_with_deadline(client, CALL);
         assert!(out.status.success(), "umask {umask}: {}", text(&out.stderr));
@@ -103,7 +99,9 @@ fn start_under_open_umask(
 ) -> (DaemonChild, std::path::PathBuf) {
     let mut daemon = DaemonChild::spawn(under_umask(cmd, "000"), err);
     let socket = match daemon.outcome(READY) {
-        Outcome::Ready(line) => std::path::PathBuf::from(line.strip_prefix("listening ").unwrap()),
+        Outcome::Ready(line) => {
+            PathBuf::from(line.strip_prefix("listening ").expect("readiness socket"))
+        }
         Outcome::Exited(status) => panic!("exited ({status}): {}", daemon.stderr()),
     };
     (daemon, socket)
@@ -126,11 +124,7 @@ fn an_orch_socket_override_in_a_new_parent_is_private_under_umask_000() {
     assert_eq!(socket, wanted);
     assert_eq!(mode(&parent), 0o700, "override parent");
     assert_eq!(mode(&socket), 0o600, "override socket");
-    assert_eq!(
-        mode(&sandbox.state_dir().join("daemon.json")),
-        0o600,
-        "record"
-    );
+    assert_eq!(mode(&sandbox.endpoint_record()), 0o600, "record");
 }
 
 /// A root too long for the in-project default falls back to
@@ -138,42 +132,43 @@ fn an_orch_socket_override_in_a_new_parent_is_private_under_umask_000() {
 /// socket ends 0600 and the record 0600 under umask 000.
 #[test]
 fn a_tmpdir_fallback_endpoint_is_private_under_umask_000() {
-    let base = tempfile::Builder::new()
-        .prefix("dq-")
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .unwrap();
-    let canonical = base.path().canonicalize().unwrap();
-    // One byte past the in-project budget: `<root>/.orchestry/run/orch.sock` > 100.
-    let root_len = 100 - "/.orchestry/run/orch.sock".len() + 1;
-    let pad = root_len - (canonical.as_os_str().len() + 1);
-    let root = canonical.join("x".repeat(pad));
-    let tmp = canonical.join("tmp");
-    for dir in [&root, &tmp, &root.join("home")] {
-        fs::create_dir(dir).unwrap();
-    }
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut cmd = orch_command(&root, Path::new("/unused"), &canonical);
-    cmd.env_remove("ORCH_SOCKET").env("TMPDIR", &tmp);
-    let mut init = Command::new(cmd.get_program());
-    init.env_clear()
-        .current_dir(&root)
+    let sandbox = Sandbox::new().with_short_project_root();
+    let root = sandbox.root();
+    let tmp = sandbox.short_dir().join("tmp");
+    native::private_dir(&tmp);
+
+    // Pad the native data home so data/run/orch.sock exceeds the 100-byte budget.
+    let id = orch_infra::data_dir::paths::default_name(&root).expect("fixture project ID");
+    let suffix = "run/orch.sock";
+    let pad = 101_usize
+        .checked_sub(sandbox.short_dir().as_os_str().len() + id.len() + suffix.len() + 3)
+        .expect("short fixture directory");
+    let data_home = sandbox.short_dir().join("d".repeat(pad));
+    native::private_dir(&data_home);
+    let mut init = sandbox.orch();
+    init.env("ORCH_DATA_HOME", &data_home)
         .args(["init", "--name", "proj", "--adapter", "shell"]);
-    for (key, value) in cmd.get_envs() {
-        if let Some(value) = value {
-            init.env(key, value);
-        }
-    }
     let out = output_with_deadline(init, CALL);
     assert!(out.status.success(), "{}", text(&out.stderr));
+    let pointer = fs::read_to_string(root.join(".orch-project")).expect("fixture project pointer");
+    let data = orch_client::resolve_data_dir(None, &data_home, pointer.trim_end_matches('\n'))
+        .expect("fixture native data directory");
+    assert_eq!(data.join(suffix).as_os_str().len(), 101);
 
-    cmd.args(["daemon", "start"]);
-    let (_daemon, socket) = start_under_open_umask(&cmd, canonical.join("d.err"));
-    let parent = socket.parent().unwrap();
-    assert_eq!(parent.parent().unwrap(), tmp, "not the TMPDIR fallback");
+    let mut cmd = sandbox.start_cmd(&[]);
+    cmd.env_remove("ORCH_SOCKET")
+        .env("ORCH_DATA_HOME", &data_home)
+        .env("TMPDIR", &tmp);
+    let (_daemon, socket) = start_under_open_umask(&cmd, sandbox.short_dir().join("fallback.err"));
+    let parent = socket.parent().expect("fallback socket parent");
+    assert_eq!(parent.parent().expect("fallback scratch directory"), tmp);
     assert_eq!(mode(parent), 0o700, "fallback parent");
     assert_eq!(mode(&socket), 0o600, "fallback socket");
-    assert_eq!(mode(&root.join(".orchestry/daemon.json")), 0o600, "record");
+    assert_eq!(mode(&data.join("run/daemon.json")), 0o600, "record");
+    assert!(
+        !data.join(suffix).exists(),
+        "bound the over-budget endpoint"
+    );
 }
 
 /// A group- or world-writable `.orchestry` is refused (exit 2) and left as it
@@ -193,7 +188,7 @@ fn a_writable_state_dir_is_refused_and_not_chmodded() {
         );
         assert!(!text(&out.stdout).contains("listening"));
         assert_eq!(mode(&sandbox.state_dir()), bits, "mode changed");
-        assert!(!sandbox.state_dir().join("daemon.json").exists());
+        assert!(!native::endpoint_record(&sandbox.root()).exists());
         assert!(!sandbox.socket().exists());
         fs::set_permissions(sandbox.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
     }
@@ -203,26 +198,39 @@ fn a_writable_state_dir_is_refused_and_not_chmodded() {
 /// through it and nothing appears at the link's target.
 #[test]
 fn a_symlinked_run_directory_is_refused_and_its_target_untouched() {
-    let sandbox = Sandbox::new();
+    let sandbox = Sandbox::new().with_short_project_root();
     sandbox.init_project();
     let target = sandbox.short_dir().join("elsewhere");
-    fs::create_dir(&target).unwrap();
-    std::os::unix::fs::symlink(&target, sandbox.state_dir().join("run")).unwrap();
+    native::private_dir(&target);
+    let before = fs::metadata(&target).expect("fixture link target");
+    let data = native::data_dir(&sandbox.root());
+    let run = data.join("run");
+    assert!(run.join("orch.sock").as_os_str().len() <= 100);
+    fs::remove_dir(&run).expect("remove the fixture's empty native run directory");
+    std::os::unix::fs::symlink(&target, &run).expect("link the fixture's native run path");
     let mut cmd = sandbox.start_cmd(&[]);
     cmd.env_remove("ORCH_SOCKET");
     let out = output_with_deadline(cmd, CALL);
-    assert_ne!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    assert!(!out.status.success(), "{}", text(&out.stdout));
     assert!(!text(&out.stdout).contains("listening"));
-    assert_eq!(
-        fs::read_dir(&target).unwrap().count(),
-        0,
-        "bound through the symlink"
-    );
+    let stderr = text(&out.stderr);
     assert!(
-        fs::symlink_metadata(sandbox.state_dir().join("run"))
-            .unwrap()
-            .file_type()
-            .is_symlink()
+        stderr.contains("symbolic link refused") && stderr.contains("run"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_dir(&target)
+            .expect("fixture link target contents")
+            .count(),
+        0
+    );
+    assert_eq!(fs::read_link(&run).expect("run remains a symlink"), target);
+    let after = fs::metadata(&target).expect("fixture link target after refusal");
+    assert_eq!(after.ino(), before.ino(), "link target was replaced");
+    assert_eq!(after.mode(), before.mode(), "link target mode changed");
+    assert!(
+        !sandbox.endpoint_record().exists(),
+        "published through the link"
     );
 }
 
@@ -298,7 +306,8 @@ fn the_start_environment_is_sanitised_before_any_agent_sees_it() {
         !body.contains("hunter2-canary") && !body.contains("--inspect"),
         "{body}"
     );
-    let record = fs::read_to_string(sandbox.state_dir().join("daemon.json")).unwrap();
+    let record = fs::read_to_string(native::endpoint_record(&sandbox.root()))
+        .expect("read the native daemon discovery record");
     assert!(
         !record.contains("hunter2-canary") && !record.contains("--inspect"),
         "{record}"

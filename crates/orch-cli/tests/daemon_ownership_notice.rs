@@ -1,5 +1,12 @@
 //! Real start modes and tracing setup need the CLI binary. Repeat periods
 //! and stderr failures use the daemon harness's paused-time seam instead.
+//!
+//! A SQLite daemon that loses its data lock fences at once and ends in its
+//! ordinary controlled stop with exit code 1: a fault, not a request (P14,
+//! E778). These tests state that. They replace the 1.0 tests that expected a
+//! daemon to stay reachable after a loss, report LOST and wait for its owner's
+//! stop; the P14 receipt names, for each of their assertions, the test here
+//! that proves what took its place.
 
 mod daemon_support;
 #[path = "common/hang.rs"]
@@ -7,23 +14,29 @@ mod hang;
 
 use daemon_support::*;
 use std::fs;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::path::Path;
-use std::process::Output;
-use std::time::{Instant, SystemTime};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-const LINE: &str = "  ⚠ ownership lost: the project PID lock is missing or names another process; dispatch is off and this daemon is still running";
+/// How long a read of the daemon's stderr pipe may take. Not a speed bound.
+const PROGRESS: std::time::Duration = hang::HANG_LIMIT;
 
-fn lost(sandbox: &Sandbox) {
-    fs::remove_file(sandbox.state_dir().join("orchestry.lock")).unwrap();
-    wait_for(READY, "lost ownership", || {
-        sandbox.status().ok().filter(|status| {
-            status.ownership == orch_proto::ops::results::OwnershipStatus::Lost
-                && !status.dispatch.dispatch_on
-        })
-    });
+const LINE: &str = "  ⚠ ownership lost: the data directory lock is missing or belongs to something else; dispatch is off and this daemon is stopping. Check the data folder, then start it again with `orch daemon start`";
+const TRACED: &str =
+    "ownership_lost: the data directory lock is missing or belongs to something else";
+/// The daemon ended because it lost its data lock. A stop that was asked for
+/// still ends with 0.
+const LOST_LOCK: i32 = 1;
+
+fn remove_owned_lock(sandbox: &Sandbox) {
+    let root = sandbox.root();
+    assert!(
+        native::lock_is_held(&root),
+        "the daemon must own the data lock"
+    );
+    fs::remove_file(data_lock(sandbox)).expect("remove the fixture daemon's held lock name");
 }
 
+/// The notice, exactly once, where the daemon wrote its stderr.
 fn one_line(path: &Path) {
     wait_for(READY, "the fixed stderr notice", || {
         let text = fs::read_to_string(path).unwrap_or_default();
@@ -37,125 +50,241 @@ fn one_line(path: &Path) {
     );
 }
 
-#[test]
-fn foreground_default_notice() {
-    foreground(false);
+/// The lock name of the fixture daemon's data directory.
+fn data_lock(sandbox: &Sandbox) -> PathBuf {
+    native::data_dir(&sandbox.root()).join("orch.lock")
 }
 
-#[test]
-fn foreground_explicit_tracing_notice() {
-    foreground(true);
+/// Whether `path` locks exclusively now: a holder keeps it busy.
+fn free(path: &Path) -> bool {
+    use nix::fcntl::{Flock, FlockArg};
+    Flock::lock(
+        fs::File::open(path).expect("open the lock inode"),
+        FlockArg::LockExclusiveNonblock,
+    )
+    .is_ok()
 }
 
-fn foreground(logging: bool) {
-    let sandbox = Sandbox::new();
-    sandbox.init_project();
+/// The daemon's process state, for a diagnostic when it did not end in time.
+/// Linux only; elsewhere the line says the state is unknown.
+fn process_state(pid: u32) -> String {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit_once(") ")?.1.chars().next())
+        .map_or_else(|| "unknown".to_owned(), String::from)
+}
+
+/// Waits for the daemon to end and returns its status. A daemon still alive
+/// at the deadline is reported with its state and the socket's presence.
+fn ended(daemon: &mut PipeDaemon, socket: &Path, what: &str) -> std::process::ExitStatus {
+    let deadline = Instant::now() + READY;
+    loop {
+        if let Some(status) = daemon.0.try_wait().expect("wait for the daemon") {
+            return status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the daemon did not end within {READY:?}; daemon process state: {}, \
+             socket still present: {}",
+            process_state(daemon.pid()),
+            socket.exists()
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// A foreground daemon whose stderr is a file, as a terminal would have it.
+fn foreground(sandbox: &Sandbox, tag: &str, logging: bool) -> (DaemonChild, PathBuf) {
     let mut command = sandbox.start_cmd(&[]);
     // Sandbox clears the environment, so the default case has neither setting.
     if logging {
         command.env("RUST_LOG", "error");
     }
-    let stderr = sandbox.short_dir().join("notice.err");
-    let mut child = DaemonChild::spawn(command, stderr.clone());
-    child.expect_ready(&sandbox.socket());
-    lost(&sandbox);
-    one_line(&stderr);
-    assert!(sandbox.status().is_ok());
-    let stop = sandbox.run(&["daemon", "stop"]);
-    assert!(stop.status.success(), "{stop:?}");
-    assert_eq!(child.wait_exit(READY).code(), Some(0));
-    one_line(&stderr);
-    let text = fs::read_to_string(stderr).unwrap();
-    if logging {
-        assert!(
-            text.contains("ownership_lost: the project PID lock"),
-            "{text}"
-        );
-    } else {
-        assert_eq!(text, format!("{LINE}\n"));
-    }
+    let stderr = sandbox.short_dir().join(format!("{tag}.err"));
+    let daemon = DaemonChild::spawn(command, stderr.clone());
+    (daemon, stderr)
 }
 
+/// A second owner of one data directory is refused while the first holds it,
+/// and the first goes on answering.
 #[test]
-fn detached_default_notice_in_daemon_log() {
+fn a_second_daemon_is_refused_while_the_first_owns_the_data_directory() {
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let mut first = start_ready(&sandbox, &[], "first");
+    assert!(native::lock_is_held(&sandbox.root()));
+    let second = sandbox.run(&["daemon", "start"]);
+    assert!(!second.status.success(), "{second:?}");
+    assert_eq!(second.status.code(), Some(4), "{}", text(&second.stderr));
+    assert!(
+        text(&second.stderr).contains("held by"),
+        "{}",
+        text(&second.stderr)
+    );
+    let status = sandbox.status().expect("the first owner still answers");
+    assert_eq!(status.pid, first.pid);
+    assert!(sandbox.run(&["daemon", "stop"]).status.success());
+    assert_eq!(first.wait_exit(READY).code(), Some(0), "an asked-for stop");
+}
+
+/// A data lock whose name is removed ends the daemon by itself, with exit
+/// code 1, in its ordinary clean stop, with one notice and nothing else on
+/// stderr. The name is not repaired, nothing of the daemon is left, and a
+/// successor takes the directory.
+#[test]
+fn a_removed_data_lock_ends_the_daemon_by_itself_with_one_notice() {
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let (mut daemon, stderr) = foreground(&sandbox, "removed", false);
+    daemon.expect_ready(&sandbox.socket());
+    let before = sandbox.status().expect("the owner answers before the loss");
+    assert_eq!(
+        before.ownership,
+        orch_proto::ops::results::OwnershipStatus::Held
+    );
+    let lock = data_lock(&sandbox);
+    remove_owned_lock(&sandbox);
+
+    let exit = daemon.wait_exit(READY);
+    assert_eq!(
+        exit.code(),
+        Some(LOST_LOCK),
+        "{}",
+        fs::read_to_string(&stderr).unwrap_or_default()
+    );
+    assert_eq!(
+        fs::read_to_string(&stderr).expect("read the daemon's stderr"),
+        format!("{LINE}\n"),
+        "the notice once, and nothing else"
+    );
+    assert!(!lock.exists(), "the lost name is not recreated");
+    assert!(
+        !sandbox.socket().exists(),
+        "the stopped owner left its socket"
+    );
+    assert!(
+        !sandbox.endpoint_record().exists(),
+        "the stopped owner left its record"
+    );
+    let after = sandbox.run(&["--json", "daemon", "status"]);
+    assert!(!after.status.success(), "{after:?}");
+
+    // Custody went with the stop, and only with it.
+    let mut successor = start_ready(&sandbox, &[], "successor");
+    assert!(sandbox.run(&["daemon", "stop"]).status.success());
+    assert_eq!(
+        successor.wait_exit(READY).code(),
+        Some(0),
+        "an asked-for stop"
+    );
+}
+
+/// With logging on, the loss is one error line beside the one notice, and the
+/// daemon ends the same way.
+#[test]
+fn a_removed_data_lock_is_logged_once_with_tracing_on() {
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let (mut daemon, stderr) = foreground(&sandbox, "traced", true);
+    daemon.expect_ready(&sandbox.socket());
+    remove_owned_lock(&sandbox);
+
+    let exit = daemon.wait_exit(READY);
+    assert_eq!(
+        exit.code(),
+        Some(LOST_LOCK),
+        "{}",
+        fs::read_to_string(&stderr).unwrap_or_default()
+    );
+    one_line(&stderr);
+    let text = fs::read_to_string(&stderr).expect("read the daemon's stderr");
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains("ownership_lost:"))
+            .count(),
+        1,
+        "one error line: {text}"
+    );
+    assert!(text.contains(TRACED), "{text}");
+}
+
+/// Another inode at the lock name ends the daemon the same way. The
+/// replacement is left as it was found, and the inode the daemon held stays
+/// locked until the daemon has gone: custody is kept through the stop.
+#[test]
+fn a_replaced_data_lock_ends_the_daemon_and_keeps_custody_until_exit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let (mut daemon, stderr) = foreground(&sandbox, "replaced", false);
+    daemon.expect_ready(&sandbox.socket());
+    let lock = data_lock(&sandbox);
+    // Beside the lock: a rename cannot take the inode to another file system,
+    // and the data directory need not be on the one `/tmp` is on.
+    let held = lock.with_file_name("held.lock");
+    fs::rename(&lock, &held).expect("move the held inode aside");
+    fs::write(&lock, b"replacement").expect("put another inode at the name");
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))
+        .expect("make the replacement private");
+    assert!(!free(&held), "the owner still holds the inode it locked");
+    assert!(free(&lock), "nobody holds the replacement");
+
+    let exit = daemon.wait_exit(READY);
+    assert_eq!(
+        exit.code(),
+        Some(LOST_LOCK),
+        "{}",
+        fs::read_to_string(&stderr).unwrap_or_default()
+    );
+    one_line(&stderr);
+    assert_eq!(
+        fs::read(&lock).expect("read the replacement"),
+        b"replacement",
+        "the replacement is neither rewritten nor removed"
+    );
+    assert!(held.exists(), "the held inode is not moved back");
+    assert!(free(&held), "released with the owner's exit");
+    assert!(
+        !sandbox.socket().exists(),
+        "the stopped owner left its socket"
+    );
+}
+
+/// A detached daemon that lost its data lock writes the notice to its log
+/// once and ends.
+#[test]
+fn a_detached_daemon_that_lost_its_data_lock_logs_one_notice_and_ends() {
     let sandbox = Sandbox::new();
     sandbox.init_project();
     let output = sandbox.run(&["daemon", "start", "--detach"]);
     assert!(output.status.success(), "{output:?}");
-    let status = sandbox.status().unwrap();
+    let status = sandbox
+        .status()
+        .expect("the detached daemon answers after READY");
     let _owned = KillOnDrop(status.pid);
-    lost(&sandbox);
+    remove_owned_lock(&sandbox);
+    wait_dead(status.pid, "the detached daemon to end after the loss");
     let log = sandbox.state_dir().join("daemon.log");
-    one_line(&log);
-    assert!(sandbox.status().is_ok());
-    let stop = sandbox.run(&["daemon", "stop"]);
-    assert!(stop.status.success(), "{stop:?}");
-    wait_dead(status.pid, "detached daemon to exit");
-    one_line(&log);
-    assert_eq!(fs::read_to_string(log).unwrap(), format!("{LINE}\n"));
-}
-
-// Not a speed bound. A daemon blocked on its full stderr never answers, so any
-// finite wait catches it, while 3 s also failed a slow, working one (#440).
-const PROGRESS: std::time::Duration = hang::HANG_LIMIT;
-
-/// Run one client call. If it does not finish, print the times #440 asks for,
-/// as far as a test outside the daemon can see them.
-fn call(sandbox: &Sandbox, daemon: u32, args: &[&str]) -> Output {
-    let mut command = sandbox.orch();
-    command.args(args);
-    let spawned = SystemTime::now();
-    let started = Instant::now();
-    catch_unwind(AssertUnwindSafe(move || {
-        output_with_deadline(command, PROGRESS)
-    }))
-    .unwrap_or_else(|panic| {
-        report_unfinished(sandbox, daemon, args, spawned, started);
-        resume_unwind(panic)
-    })
-}
-
-fn report_unfinished(
-    sandbox: &Sandbox,
-    daemon: u32,
-    args: &[&str],
-    spawned: SystemTime,
-    started: Instant,
-) {
-    let applied = match args {
-        ["context", "set", key, ..] => {
-            let entry = sandbox.state_dir().join(format!("context/{key}.json"));
-            match fs::metadata(entry).and_then(|entry| entry.modified()) {
-                Ok(at) => match at.duration_since(spawned) {
-                    Ok(after) => format!("entry written {after:?} after the CLI spawn"),
-                    Err(e) => format!("entry written {:?} before the CLI spawn", e.duration()),
-                },
-                Err(e) => format!("no entry ({e})"),
-            }
-        }
-        ["daemon", "stop"] => format!("socket still present: {}", sandbox.socket().exists()),
-        _ => "nothing to apply, the call only reads".to_owned(),
-    };
-    // Linux only; elsewhere the line says the state is unknown.
-    let state = fs::read_to_string(format!("/proc/{daemon}/stat"))
-        .ok()
-        .and_then(|stat| stat.rsplit_once(") ")?.1.chars().next())
-        .map_or_else(|| "unknown".to_owned(), String::from);
-    eprintln!(
-        "`orch {}` did not finish, {:?} after its spawn\n\
-         \x20 daemon received: not visible outside the daemon (its stderr is the full pipe)\n\
-         \x20 daemon applied: {applied}\n\
-         \x20 daemon replied: unknown, the CLI never finished\n\
-         \x20 CLI exited: no, killed at the {PROGRESS:?} limit\n\
-         \x20 daemon process state: {state}",
-        args.join(" "),
-        started.elapsed(),
+    assert_eq!(
+        fs::read_to_string(&log).expect("read the detached daemon's log"),
+        format!("{LINE}\n")
+    );
+    assert!(
+        !data_lock(&sandbox).exists(),
+        "the lost name is not recreated"
     );
 }
 
 // Each child is ours, including on an assertion's unwind. Unlike DaemonChild,
-// this fixture leaves stderr unread until the test explicitly drains it.
+// this fixture leaves stderr unread until the test reads it.
 struct PipeDaemon(std::process::Child);
+
+impl PipeDaemon {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
 
 impl Drop for PipeDaemon {
     fn drop(&mut self) {
@@ -164,66 +293,16 @@ impl Drop for PipeDaemon {
     }
 }
 
-#[test]
-fn full_stderr_one_worker_status_request_and_stop() {
-    full_stderr(1, false);
-}
-
-#[test]
-fn full_stderr_two_workers_status_request_and_stop() {
-    full_stderr(2, false);
-}
-
-#[test]
-fn full_stderr_drained_later_delivers_the_notice() {
-    full_stderr(1, true);
-}
-
-fn full_stderr(workers: usize, drain_later: bool) {
+/// Fills the write end of a pipe until it would block, then returns it to
+/// blocking mode: the daemon's stderr is genuinely full from then on.
+fn saturate(filler: &mut std::io::PipeWriter) -> usize {
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::process::Stdio;
-    use std::sync::mpsc;
-
-    let started = Instant::now();
-    let sandbox = Sandbox::new();
-    sandbox.init_project();
-    let (reader, mut filler) = std::io::pipe().unwrap();
-    let mut command = sandbox.start_cmd(&["--dispatch", "on"]);
-    command
-        .env("TOKIO_WORKER_THREADS", workers.to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(filler.try_clone().unwrap());
-    let mut daemon = PipeDaemon(command.spawn().unwrap());
-    drop(command);
-    let stdout = daemon.0.stdout.take().unwrap();
-    let (ready_tx, ready_rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let line = line.unwrap();
-            if line.starts_with("listening ") {
-                let _ = ready_tx.send(line);
-                return;
-            }
-        }
-    });
-    assert_eq!(
-        ready_rx.recv_timeout(READY).unwrap(),
-        format!("listening {}", sandbox.socket().display())
+    use std::io::Write;
+    let flags = OFlag::from_bits_retain(
+        fcntl(&*filler, FcntlArg::F_GETFL).expect("read the pipe's descriptor flags"),
     );
-    let pid = daemon.0.id();
-    let call = |args: &[&str]| call(&sandbox, pid, args);
-    let status = call(&["--json", "daemon", "status"]);
-    assert!(status.status.success(), "{status:?}");
-    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["ownership"], "held");
-    assert_eq!(status["dispatch"]["dispatch_on"], true);
-
-    // Saturate AFTER readiness. The temporary nonblocking flag is restored
-    // before the loss; the daemon therefore receives a genuinely blocking fd.
-    let flags = OFlag::from_bits_retain(fcntl(&filler, FcntlArg::F_GETFL).unwrap());
-    fcntl(&filler, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK)).unwrap();
+    fcntl(&*filler, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+        .expect("make the write end nonblocking");
     let mut filled = 0;
     for size in [4096, 1] {
         let bytes = vec![b'x'; size];
@@ -238,104 +317,234 @@ fn full_stderr(workers: usize, drain_later: bool) {
             }
         }
     }
-    fcntl(&filler, FcntlArg::F_SETFL(flags)).unwrap();
-    assert!(filled > 0);
-    assert!(
-        !OFlag::from_bits_retain(fcntl(&filler, FcntlArg::F_GETFL).unwrap())
-            .contains(OFlag::O_NONBLOCK)
+    fcntl(&*filler, FcntlArg::F_SETFL(flags)).expect("restore the write end's flags");
+    assert!(filled > 0, "the pipe took no filler");
+    filled
+}
+
+/// A foreground daemon with dispatch on, as the 1.0 proofs ran it, whose
+/// stderr is a pipe filled after READY with `workers` runtime threads. The
+/// reader is the test's, so a notice waits behind the filler until it is read.
+/// With `logging`, the daemon runs with `RUST_LOG=error`.
+fn behind_a_full_stderr(
+    sandbox: &Sandbox,
+    workers: usize,
+    logging: bool,
+) -> (PipeDaemon, std::io::PipeReader, usize) {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    let (reader, mut filler) = std::io::pipe().expect("a stderr pipe");
+    let mut command = sandbox.start_cmd(&["--dispatch", "on"]);
+    if logging {
+        command.env("RUST_LOG", "error");
+    }
+    command
+        .env("TOKIO_WORKER_THREADS", workers.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(filler.try_clone().expect("the daemon's stderr"));
+    let mut daemon = PipeDaemon(command.spawn().expect("spawn the daemon"));
+    drop(command);
+    let stdout = daemon.0.stdout.take().expect("the daemon's stdout");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let line = line.expect("a stdout line");
+            if line.starts_with("listening ") {
+                let _ = ready_tx.send(line);
+                return;
+            }
+        }
+    });
+    assert_eq!(
+        ready_rx
+            .recv_timeout(READY)
+            .expect("the daemon becomes READY"),
+        format!("listening {}", sandbox.socket().display())
     );
+    let status = sandbox.run(&["--json", "daemon", "status"]);
+    assert!(status.status.success(), "{status:?}");
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).expect("status JSON");
+    assert_eq!(status["ownership"], "held");
+    assert_eq!(status["dispatch"]["dispatch_on"], true);
+
+    // Saturate AFTER readiness, as the 1.0 proofs do.
+    let filled = saturate(&mut filler);
     drop(filler);
-    fs::remove_file(sandbox.state_dir().join("orchestry.lock")).unwrap();
+    (daemon, reader, filled)
+}
 
-    let deadline = Instant::now() + READY;
-    let mut tolerated_cancellation = false;
-    loop {
-        let status = call(&["--json", "daemon", "status"]);
-        if ownership_loss_probe(&mut tolerated_cancellation, status) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "ownership did not become lost");
-        std::thread::yield_now();
-    }
-    eprintln!(
-        "workers={workers}: LOST/OFF at {:?}; context request next",
-        started.elapsed()
-    );
-    let request_started = Instant::now();
-    let request = call(&["context", "set", "notice-probe", "accepted"]);
-    let request_took = request_started.elapsed();
-    assert!(request.status.success(), "{request:?}");
+/// The daemon has noticed the loss and is stopping: its socket is gone. It is
+/// still running then, and its notice is waiting behind the filler of a full
+/// stderr, so a reading from here on is a reading after genuine backpressure.
+fn stopping_after_the_loss(sandbox: &Sandbox) {
+    wait_for(READY, "the daemon to stop after the loss", || {
+        (!sandbox.socket().exists()).then_some(())
+    });
+}
 
-    // Keep ownership of the reader explicit across the two drain choices.
-    let mut reader = Some(reader);
-    let capture = if drain_later {
-        let mut reader = reader.take().unwrap();
-        // Do not wait for EOF: a live daemon still owns stderr. Observe the
-        // complete line by an event with a deadline, then drain through exit.
-        let (line_tx, line_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut captured = vec![0; filled];
-            reader.read_exact(&mut captured).unwrap();
-            assert!(captured.iter().all(|b| *b == b'x'));
-            let mut buffered = BufReader::new(reader);
-            let mut line = String::new();
-            buffered.read_line(&mut line).unwrap();
-            let _ = line_tx.send(line.clone());
-            buffered.read_to_string(&mut line).unwrap();
-            let _ = done_tx.send(line);
-        });
-        assert_eq!(line_rx.recv_timeout(PROGRESS).unwrap(), format!("{LINE}\n"));
-        Some(done_rx)
-    } else {
-        None
-    };
-    eprintln!(
-        "workers={workers}: request CLI exited after {:?}; stop next",
-        request_took
+/// A full stderr holds up neither the loss nor the end, on one runtime worker
+/// or two. The daemon notices the loss while its notice waits behind the
+/// filler, and once the pipe is read, after that, the notice arrives: one
+/// line, and nothing after it.
+fn notice_behind_a_full_stderr_once_read(workers: usize) {
+    use std::io::{BufRead, BufReader, Read};
+    use std::sync::mpsc;
+
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let (mut daemon, reader, filled) = behind_a_full_stderr(&sandbox, workers, false);
+    remove_owned_lock(&sandbox);
+    stopping_after_the_loss(&sandbox);
+
+    let (line_tx, line_rx) = mpsc::channel();
+    let (rest_tx, rest_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut captured = vec![0; filled];
+        reader.read_exact(&mut captured).expect("read the filler");
+        assert!(captured.iter().all(|b| *b == b'x'));
+        let mut buffered = BufReader::new(reader);
+        let mut line = String::new();
+        buffered.read_line(&mut line).expect("read the notice");
+        let _ = line_tx.send(line);
+        let mut rest = String::new();
+        buffered
+            .read_to_string(&mut rest)
+            .expect("read to the daemon's end");
+        let _ = rest_tx.send(rest);
+    });
+    assert_eq!(
+        line_rx.recv_timeout(PROGRESS).expect("the notice"),
+        format!("{LINE}\n")
     );
-    let stop_started = Instant::now();
-    let stop = call(&["daemon", "stop"]);
-    assert!(stop.status.success(), "{stop:?}");
-    let stop_replied = stop_started.elapsed();
-    let deadline = stop_started + PROGRESS;
-    loop {
-        if let Some(status) = daemon.0.try_wait().unwrap() {
-            assert_eq!(status.code(), Some(0));
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "clean stop exceeded {PROGRESS:?}: the stop CLI had its reply and exited \
-             {stop_replied:?} after its spawn, the daemon process has not exited, \
-             socket still present: {}",
-            sandbox.socket().exists()
-        );
-        std::thread::yield_now();
-    }
+    let exit = ended(
+        &mut daemon,
+        &sandbox.socket(),
+        "the end behind a full stderr",
+    );
+    assert_eq!(exit.code(), Some(LOST_LOCK));
+    assert_eq!(
+        rest_rx.recv_timeout(PROGRESS).expect("the daemon's end"),
+        "",
+        "nothing follows the one notice"
+    );
     assert!(
-        stop_started.elapsed() < PROGRESS,
-        "stop exceeded {PROGRESS:?}"
+        !sandbox.socket().exists(),
+        "the stopped owner left its socket"
     );
-    eprintln!(
-        "workers={workers} drain_later={drain_later}: stop={:?}, total={:?}, filled={filled}",
-        stop_started.elapsed(),
-        started.elapsed()
+}
+
+#[test]
+fn a_notice_pending_behind_a_full_stderr_is_read_once_on_one_worker() {
+    notice_behind_a_full_stderr_once_read(1);
+}
+
+#[test]
+fn a_notice_pending_behind_a_full_stderr_is_read_once_on_two_workers() {
+    notice_behind_a_full_stderr_once_read(2);
+}
+
+/// With logging on, keep the saturated pipe unread until socket removal
+/// confirms shutdown after loss. Drain it to read one notice followed by
+/// one diagnostic.
+#[test]
+fn a_notice_behind_a_full_stderr_with_tracing_on_is_read_once_after_the_loss() {
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let (mut daemon, reader, filled) = behind_a_full_stderr(&sandbox, 1, true);
+    remove_owned_lock(&sandbox);
+    stopping_after_the_loss(&sandbox);
+
+    let (rest_tx, rest_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut captured = vec![0; filled];
+        reader.read_exact(&mut captured).expect("read the filler");
+        let mut rest = String::new();
+        reader
+            .read_to_string(&mut rest)
+            .expect("read to the daemon's end");
+        let _ = rest_tx.send(rest);
+    });
+    let exit = ended(
+        &mut daemon,
+        &sandbox.socket(),
+        "the end behind a full, traced stderr",
     );
-    if let Some(capture) = capture {
-        assert_eq!(capture.recv_timeout(PROGRESS).unwrap(), format!("{LINE}\n"));
-    } else {
-        // The reader stayed open and unread until clean exit. Only filler
-        // remains: the pending notice disappeared with the process.
-        let (tx, rx) = mpsc::channel();
-        let mut reader = reader.take().unwrap();
-        std::thread::spawn(move || {
-            let mut captured = Vec::new();
-            reader.read_to_end(&mut captured).unwrap();
-            let _ = tx.send(captured);
-        });
-        assert_eq!(rx.recv_timeout(PROGRESS).unwrap(), vec![b'x'; filled]);
-    }
+    assert_eq!(exit.code(), Some(LOST_LOCK));
+    let rest = rest_rx.recv_timeout(PROGRESS).expect("the daemon's end");
+    assert_eq!(
+        rest.lines().filter(|line| *line == LINE).count(),
+        1,
+        "one notice: {rest}"
+    );
+    let traced: Vec<usize> = rest
+        .lines()
+        .enumerate()
+        .filter(|(_, line)| line.contains("ownership_lost:"))
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(traced.len(), 1, "one error line: {rest}");
+    let notice = rest
+        .lines()
+        .position(|line| line == LINE)
+        .expect("the notice");
+    assert!(
+        traced[0] > notice,
+        "the error line follows the notice: {rest}"
+    );
+    assert!(rest.contains(TRACED), "{rest}");
+}
+
+/// A notice that nobody reads is lost with the process, on one runtime worker
+/// or two: the end waits for it only until its bound and is not held by it,
+/// and the pipe holds the filler only.
+fn notice_nobody_reads_is_lost_with_the_daemon(workers: usize) {
+    use std::io::Read;
+    use std::sync::mpsc;
+
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let (mut daemon, reader, filled) = behind_a_full_stderr(&sandbox, workers, false);
+    remove_owned_lock(&sandbox);
+
+    let exit = ended(
+        &mut daemon,
+        &sandbox.socket(),
+        "the end behind a full, unread stderr",
+    );
+    assert_eq!(exit.code(), Some(LOST_LOCK));
+    assert!(
+        !sandbox.socket().exists(),
+        "the stopped owner left its socket"
+    );
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        let mut captured = Vec::new();
+        reader.read_to_end(&mut captured).expect("read to the end");
+        let _ = tx.send(captured);
+    });
+    assert_eq!(
+        rx.recv_timeout(PROGRESS).expect("the pipe's end"),
+        vec![b'x'; filled]
+    );
+}
+
+#[test]
+fn an_unread_notice_is_lost_with_the_daemon_on_one_worker() {
+    notice_nobody_reads_is_lost_with_the_daemon(1);
+}
+
+#[test]
+fn an_unread_notice_is_lost_with_the_daemon_on_two_workers() {
+    notice_nobody_reads_is_lost_with_the_daemon(2);
 }
 
 // A registered status request can be cancelled by the ownership-loss sweep.

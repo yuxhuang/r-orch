@@ -5,6 +5,7 @@ use std::path::Path;
 use orch_core::store::{ConfigEntry, ReadSnapshot};
 use orch_domain::{Agent, AgentConfig, AgentStatus, ApprovalPolicy};
 use orch_engine::NativeRuntime;
+use orch_engine::agent_service::project_local_capability;
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
 
 use super::*;
@@ -236,7 +237,12 @@ impl Fixture {
         }
         for reply in edited {
             let id = reply["id"].as_str().expect("the edited agent has an ID");
-            let (stored, revision) = read_agent(view.as_ref(), id).await;
+            let (mut stored, revision) = read_agent(view.as_ref(), id).await;
+            assert!(
+                stored.capabilities.is_empty(),
+                "the host capability is not stored"
+            );
+            project_local_capability(&mut stored);
             let mut stored = serde_json::to_value(stored).expect("the reopened agent encodes");
             stored["revision"] = json!(revision);
             assert_eq!(&stored, *reply);
@@ -500,7 +506,10 @@ fn joined_agent_definitions_compare_digest_and_revision_in_the_unit() {
                 }),
             )
         };
-        let no_op = definition(None, AGENT, 1, document("update", authored.clone()));
+        let mut shown = initial.clone();
+        project_local_capability(&mut shown);
+        let shown = serde_json::to_value(shown).expect("the shown definition encodes");
+        let no_op = definition(None, AGENT, 1, document("update", shown));
         fixture.assert_refused_before_write(&no_op).await;
         let (_, reply) = applied(fixture.edit(&runtime, &no_op).await);
         assert_eq!(reply["agent"]["revision"], 1);
@@ -533,6 +542,7 @@ fn joined_agent_definitions_compare_digest_and_revision_in_the_unit() {
             (RUNNING, json!({"name": "Running edit"})),
             ("agt_edit@remote", json!({"name": "Remote edit"})),
             (AGENT, json!({"id": "agt_replacement"})),
+            (AGENT, json!({"capabilities": ["foreign-capability"]})),
             (AGENT, json!({"config": {"max_turns": 0}})),
             (AGENT, json!({"name": "Taken"})),
         ] {

@@ -1,6 +1,4 @@
-//! Where the data directory of a project is (spec R33, R107). **Inactive**, as
-//! the whole of its parent is. It only reads, and takes every choice from its
-//! caller: no environment and no home directory.
+//! Read-only discovery of a project data directory (spec R33, R107).
 //!
 //! The record and its refusals are those of `orch-infra`
 //! (`data_dir::paths`), which writes it and which this crate may not depend on.
@@ -38,6 +36,7 @@ const UNSAFE_TARGET: &str =
 #[derive(Debug)]
 pub(super) struct Location {
     pub(super) data: PathBuf,
+    opened: Option<File>,
     /// Where the daemon keeps `daemon.json` and, when its path is short
     /// enough, the socket.
     pub(super) run: PathBuf,
@@ -51,15 +50,70 @@ pub(super) fn locate(
     data_home: &Path,
     id: &str,
 ) -> Result<Location, PointerError> {
-    let data = match data_dir {
-        Some(path) if path.is_absolute() => path.to_path_buf(),
+    let (data, opened) = match data_dir {
+        Some(path) if path.is_absolute() => (path.to_path_buf(), None),
         Some(path) => return Err(refused(path, RELATIVE_OVERRIDE)),
-        None => recorded(data_home, id)?,
+        None => {
+            let (path, dir) = recorded(data_home, id)?;
+            (path, Some(dir))
+        }
     };
     Ok(Location {
         run: data.join("run"),
         data,
+        opened,
     })
+}
+
+/// A missing run directory is equivalent to an absent daemon record. A bad
+/// project record or unsafe run directory must keep its own diagnostic.
+pub(in crate::discovery) enum RunError {
+    Absent,
+    Refused(PointerError),
+}
+
+/// The private data directory of `id`, found as R33 orders from this process's
+/// environment.
+pub(in crate::discovery) fn open_data_directory(id: &str) -> Result<File, RunError> {
+    open_located(id).map(|(_, data)| data)
+}
+
+fn open_located(id: &str) -> Result<(Location, File), RunError> {
+    let data_dir = std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from);
+    let home = match &data_dir {
+        Some(_) => PathBuf::new(),
+        None => std::env::var_os("ORCH_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".orchestry/daemons"))
+            })
+            .ok_or_else(|| {
+                RunError::Refused(refused(Path::new("ORCH_DATA_HOME"), HOME_UNREADABLE))
+            })?,
+    };
+    let mut location = locate(data_dir.as_deref(), &home, id).map_err(RunError::Refused)?;
+    let data = match location.opened.take() {
+        Some(dir) => dir,
+        None => private_dir(open_named(&location.data), UNSAFE_TARGET, UNSAFE_TARGET)
+            .map_err(|reason| RunError::Refused(refused(&location.data, reason)))?,
+    };
+    Ok((location, data))
+}
+
+pub(in crate::discovery) fn open_run_directory(id: &str) -> Result<File, RunError> {
+    let (location, data) = open_located(id)?;
+    open_run_below(&data, &location.run)
+}
+
+/// `run/` below an opened data directory; `shown` names it in a refusal.
+pub(in crate::discovery) fn open_run_below(data: &File, shown: &Path) -> Result<File, RunError> {
+    let run = match open_below(data, "run", OFlag::O_DIRECTORY) {
+        Err(Errno::ENOENT) => return Err(RunError::Absent),
+        result => result,
+    };
+    const UNSAFE_RUN: &str = "run must be a private directory and no link is followed";
+    private_dir(run.map_err(Into::into), UNSAFE_RUN, UNSAFE_RUN)
+        .map_err(|reason| RunError::Refused(refused(shown, reason)))
 }
 
 fn refused(path: &Path, reason: &'static str) -> PointerError {
@@ -71,7 +125,7 @@ fn refused(path: &Path, reason: &'static str) -> PointerError {
 
 /// R107: the record of `id`, read from `<data home>/projects/`. Each entry is
 /// judged by the descriptor just opened, from the data home down.
-fn recorded(data_home: &Path, id: &str) -> Result<PathBuf, PointerError> {
+fn recorded(data_home: &Path, id: &str) -> Result<(PathBuf, File), PointerError> {
     let projects_path = data_home.join("projects");
     // An id is valid exactly when a pointer can hold it.
     if parse_pointer(format!("{id}\n").as_bytes()).is_none() {
@@ -83,12 +137,12 @@ fn recorded(data_home: &Path, id: &str) -> Result<PathBuf, PointerError> {
     let home =
         private_dir(open_named(data_home), HOME_UNREADABLE, HOME_NOT_PRIVATE).map_err(refuse)?;
     let projects = private_dir(
-        open_below(&home, "projects").map_err(Into::into),
+        open_below(&home, "projects", OFlag::O_DIRECTORY).map_err(Into::into),
         PROJECTS_UNREADABLE,
         PROJECTS_NOT_PRIVATE,
     )
     .map_err(refuse)?;
-    let file = open_below(&projects, &name).map_err(|error| {
+    let file = open_below(&projects, &name, OFlag::empty()).map_err(|error| {
         refuse(match error {
             Errno::ENOENT => MISSING,
             _ => UNOPENABLE,
@@ -106,8 +160,8 @@ fn recorded(data_home: &Path, id: &str) -> Result<PathBuf, PointerError> {
         .read_to_end(&mut bytes)
         .map_err(|_| refuse(UNREAD))?;
     let named = parse_record(&bytes).map_err(refuse)?;
-    private_dir(open_named(&named), UNSAFE_TARGET, UNSAFE_TARGET).map_err(refuse)?;
-    Ok(named)
+    let dir = private_dir(open_named(&named), UNSAFE_TARGET, UNSAFE_TARGET).map_err(refuse)?;
+    Ok((named, dir))
 }
 
 /// Refuse final-component links and avoid waiting for FIFO writers or taking a terminal.
@@ -120,13 +174,19 @@ fn read_flags() -> OFlag {
 fn open_named(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
-        .custom_flags(read_flags().bits())
+        .custom_flags((read_flags() | OFlag::O_DIRECTORY).bits())
         .open(path)
 }
 
 /// One name below an opened directory.
-fn open_below(dir: &File, name: &str) -> Result<File, Errno> {
-    openat(dir, name, OFlag::O_RDONLY | read_flags(), Mode::empty()).map(File::from)
+fn open_below(dir: &File, name: &str, flags: OFlag) -> Result<File, Errno> {
+    openat(
+        dir,
+        name,
+        OFlag::O_RDONLY | read_flags() | flags,
+        Mode::empty(),
+    )
+    .map(File::from)
 }
 
 /// R29: a directory of this user that nobody else may enter or list.

@@ -938,7 +938,11 @@ async fn exercise_uncertain_agent_commit(op: &str, expected: Option<Entity>) {
     if let Some(Entity::Agent(agent)) = &expected {
         let row: Versioned<Agent> =
             serde_json::from_str(&reply).expect("decode the replayed agent");
-        assert_eq!(&row.entity, agent.as_ref(), "{op}");
+        // The 1.0 file store stamps local agents with the host capability
+        // when it reads them for these replies. The durable row stays authored.
+        let mut reply_agent = agent.as_ref().clone();
+        reply_agent.capabilities = vec![orch_infra::storage::agent::host_capability()];
+        assert_eq!(row.entity, reply_agent, "{op}");
         assert_eq!(row.revision.get(), 2);
     } else {
         assert_eq!(reply, "null", "{op}");

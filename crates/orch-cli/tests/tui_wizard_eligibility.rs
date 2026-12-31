@@ -1,21 +1,19 @@
 //! The dashboard wizards' final-submit eligibility check against the real
-//! engine and its files (R7, D7; decision DQ2).
+//! daemon and its storage (R7, D7; decision DQ2).
 //!
 //! Each scenario has its own temp project with three shell agents, owned by an
 //! in-process test daemon (dispatch OFF). The dashboard runs on a
 //! `DaemonBackend` dialled through the production connector, and the chosen
-//! agent is disabled or removed through the daemon's own services, standing in
-//! for another client. The outcome is read back from storage through those
-//! services, not from the dashboard.
+//! agent is disabled or removed through a second client. The outcome is read
+//! back from storage, not from the dashboard.
 
+#[path = "common/switch_fixture.rs"]
+pub(crate) mod switch_fixture;
 mod tui_support;
 
 use std::sync::Arc;
 
 use orch_cli::tui::DaemonBackend;
-use orch_core::storage::ConfigStore;
-use orch_domain::{CreateAgentInput, WorkspaceMode, default_config};
-use orch_infra::storage::{FileConfigStore, Paths};
 use orch_tui::App;
 use orch_tui::clock::TestClock;
 use orch_tui::wizard::configs;
@@ -52,7 +50,7 @@ fn session_error(app: &Dashboard) -> String {
 struct Project {
     /// Dropped first: the daemon is stopped before its project is removed.
     daemon: Arc<TestDaemon>,
-    _dir: tempfile::TempDir,
+    _dir: tui_support::switch_fixture::ProjectDir,
     root: std::path::PathBuf,
     zeta: String,
     alpha: String,
@@ -60,30 +58,19 @@ struct Project {
 }
 
 async fn project() -> Project {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = tui_support::switch_fixture::ProjectDir::new();
     let root = dir.path().canonicalize().expect("canonical root");
-    let paths = Paths::new(&root);
-    tui_support::create_state_dir(&root);
-    let mut config = default_config();
-    config.defaults.agent.adapter = "shell".into();
-    config.defaults.agent.workspace_mode = WorkspaceMode::Shared;
-    ConfigStore::write(&FileConfigStore::new(paths), &config)
-        .await
-        .expect("config");
+    tui_support::init_project(&root);
     let daemon = Arc::new(TestDaemon::start_default(&root).await);
+    daemon
+        .configure(&[
+            ("defaults.agent.adapter", "shell"),
+            ("defaults.agent.workspace_mode", "shared"),
+        ])
+        .await;
     let mut ids = Vec::new();
     for name in ["zeta-builder", "alpha-ops", "mid-reviewer"] {
-        let agent = daemon
-            .agent_service
-            .create(CreateAgentInput {
-                name: name.into(),
-                adapter: "shell".into(),
-                command: Some("true".into()),
-                ..Default::default()
-            })
-            .await
-            .expect("agent");
-        ids.push(agent.id);
+        ids.push(daemon.create_shell_agent(name).await.id);
     }
     Project {
         root,
@@ -114,18 +101,12 @@ enum Change {
     Removed,
 }
 
-/// Change `id` through the daemon's services (another client), synchronously
+/// Change `id` through another client, synchronously
 /// from the dashboard's blocking thread.
 fn change(handle: &tokio::runtime::Handle, other: &Arc<TestDaemon>, id: &str, how: Change) {
     match how {
-        Change::Disabled => {
-            handle
-                .block_on(other.agent_service.disable(id))
-                .expect("disable");
-        }
-        Change::Removed => handle
-            .block_on(other.agent_service.remove(id))
-            .expect("remove"),
+        Change::Disabled => handle.block_on(other.disable_agent(id)),
+        Change::Removed => handle.block_on(other.remove_agent(id)),
     }
 }
 
@@ -149,10 +130,7 @@ async fn new_task_with_an_assignee_changed_elsewhere_writes_nothing_until_correc
             change(&handle, &other, &alpha, how);
             key(&mut app, KeyCode::Tab);
             let refused = (step(&app), session_error(&app));
-            let persisted = handle
-                .block_on(other.task_service.list(&Default::default()))
-                .expect("tasks")
-                .len();
+            let persisted = handle.block_on(other.tasks()).len();
             // Correct it explicitly and submit again.
             text(&mut app, "mid");
             key(&mut app, KeyCode::Char('2'));
@@ -167,12 +145,7 @@ async fn new_task_with_an_assignee_changed_elsewhere_writes_nothing_until_correc
         assert_eq!(refused_step, "assignee", "{how:?}");
         assert!(error.starts_with("Nothing was saved"), "{how:?}: {error}");
         assert_eq!(persisted_after_refusal, 0, "{how:?}: nothing written");
-        let tasks = p
-            .daemon
-            .task_service
-            .list(&Default::default())
-            .await
-            .expect("tasks");
+        let tasks = p.daemon.tasks().await;
         assert_eq!(tasks.len(), 1, "{how:?}: one write after the correction");
         assert_eq!(tasks[0].assignee.as_deref(), Some(mid.as_str()));
         assert_eq!(tasks[0].description, "keep this");
@@ -200,12 +173,7 @@ async fn new_goal_with_a_removed_assignee_is_not_created() {
     .expect("dashboard thread");
     assert_eq!(step_after, "assignee");
     assert!(error.contains("alpha-ops no longer exists"), "{error}");
-    let goals = p
-        .daemon
-        .goal_service
-        .list(&Default::default())
-        .await
-        .expect("goals");
+    let goals = p.daemon.goals().await;
     assert!(goals.is_empty(), "{goals:?}");
 }
 
@@ -232,10 +200,7 @@ async fn a_hidden_team_member_disabled_elsewhere_blocks_the_team_until_unticked(
         change(&handle, &other, &alpha, Change::Disabled);
         key(&mut app, KeyCode::Tab);
         let refused = step(&app);
-        let teams = handle
-            .block_on(other.team_service.list())
-            .expect("teams")
-            .len();
+        let teams = handle.block_on(other.teams()).len();
         // The refused member is listed first; untick it and finish.
         key(&mut app, KeyCode::Home);
         key(&mut app, KeyCode::Char(' '));
@@ -248,7 +213,7 @@ async fn a_hidden_team_member_disabled_elsewhere_blocks_the_team_until_unticked(
     .expect("dashboard thread");
     assert_eq!(refused_step, "members");
     assert_eq!(teams_after_refusal, 0);
-    let teams = p.daemon.team_service.list().await.expect("teams");
+    let teams = p.daemon.teams().await;
     assert_eq!(teams.len(), 1);
     let members: Vec<&str> = teams[0]
         .members
@@ -270,20 +235,8 @@ async fn editing_a_task_whose_assignee_changed_elsewhere_saves_and_leaves_the_as
         let p = project().await;
         let backend = backend(&p.daemon).await;
         let alpha = p.alpha.clone();
-        let task = p
-            .daemon
-            .task_service
-            .create(orch_domain::CreateTaskInput {
-                title: "Original".into(),
-                ..Default::default()
-            })
-            .await
-            .expect("task");
-        p.daemon
-            .task_service
-            .assign(&task.id, &alpha)
-            .await
-            .expect("assign");
+        let task = p.daemon.create_task("Original").await;
+        p.daemon.assign_task(&task.id, &alpha).await;
         let handle = tokio::runtime::Handle::current();
         let (other, task_id) = (Arc::clone(&p.daemon), task.id.clone());
         let (closed, failures) = tokio::task::spawn_blocking(move || {
@@ -316,7 +269,7 @@ async fn editing_a_task_whose_assignee_changed_elsewhere_saves_and_leaves_the_as
         .expect("dashboard thread");
         assert_eq!(closed, "<closed>", "{how:?}");
         assert_eq!(failures, Vec::<String>::new(), "{how:?}");
-        let saved = p.daemon.task_service.get(&task.id).await.expect("task");
+        let saved = p.daemon.task(&task.id).await;
         assert_eq!(saved.title, "Original v2", "{how:?}");
         assert_eq!(saved.assignee.as_deref(), Some(p.alpha.as_str()), "{how:?}");
     }
@@ -353,12 +306,7 @@ async fn an_unreadable_remote_registry_fails_closed_only_when_an_agent_is_chosen
         "{assigned:?}"
     );
     assert_eq!(unassigned.0, "<closed>", "{unassigned:?}");
-    let tasks = p
-        .daemon
-        .task_service
-        .list(&Default::default())
-        .await
-        .expect("tasks");
+    let tasks = p.daemon.tasks().await;
     assert_eq!(tasks.len(), 1, "only the unassigned task was written");
     assert_eq!(tasks[0].assignee, None);
 }

@@ -15,6 +15,7 @@
 #![cfg(unix)]
 
 mod push_support;
+pub(crate) use push_support::daemon::switch_fixture;
 #[path = "tui_support/mod.rs"]
 mod tui_support;
 
@@ -25,9 +26,6 @@ use std::time::{Duration, Instant};
 
 use orch_cli::tui::{Connector, DaemonBackend};
 use orch_client::ClientConfig;
-use orch_core::storage::ConfigStore;
-use orch_domain::{CreateTaskInput, WorkspaceMode, default_config};
-use orch_infra::storage::{FileConfigStore, Paths};
 use orch_proto::handshake::{Caller, CallerKind, SessionMode};
 use orch_tui::clock::{Clock as _, TestClock};
 use orch_tui::state::ViewId;
@@ -44,19 +42,19 @@ const FORMER_REFRESH_MS: i64 = 5_000;
 const AT_ONCE_MS: i64 = 1_000;
 const NEW_TITLE: &str = "Pushed-by-another-client";
 
-async fn project(name: &str) -> (tempfile::TempDir, Arc<TestDaemon>) {
-    let temp = tempfile::tempdir().expect("tempdir");
+async fn project(name: &str) -> (tui_support::switch_fixture::ProjectDir, Arc<TestDaemon>) {
+    let temp = tui_support::switch_fixture::ProjectDir::new();
     orch_infra::storage::fs_utils::clear_ensured_dirs();
-    let paths = Paths::new(temp.path());
-    tui_support::create_state_dir(temp.path());
-    let mut config = default_config();
-    config.project.name = name.to_owned();
-    config.defaults.agent.workspace_mode = WorkspaceMode::Shared;
-    config.scheduling.poll_interval_ms = 100_000;
-    ConfigStore::write(&FileConfigStore::new(paths.clone()), &config)
-        .await
-        .expect("write config.yml");
+    tui_support::init_project(temp.path());
     let daemon = Arc::new(TestDaemon::start_default(temp.path()).await);
+    daemon
+        .configure(&[
+            ("project.name", name),
+            ("defaults.agent.adapter", "claude"),
+            ("defaults.agent.workspace_mode", "shared"),
+            ("scheduling.poll_interval_ms", "100000"),
+        ])
+        .await;
     (temp, daemon)
 }
 
@@ -158,9 +156,7 @@ async fn start_dashboard(backend: DaemonBackend, proxy: Arc<CountingProxy>) -> D
 /// Rename the seeded task through a second client: a change that raises no
 /// bus event, so only a pushed invalidation (or a poll) can reveal it.
 async fn rename_elsewhere(daemon: &TestDaemon) {
-    let mut other = orch_client::Client::connect(&daemon.client_config())
-        .await
-        .expect("another client");
+    let mut other = daemon.client().await;
     let tasks = other
         .request(
             serde_json::from_value::<orch_proto::ops::args::TaskListArgs>(serde_json::json!({}))
@@ -197,14 +193,7 @@ async fn launched(daemon: &Arc<TestDaemon>, proxy: &CountingProxy) -> DaemonBack
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_updates_without_disk_observer() {
     let (_temp, daemon) = project("push").await;
-    daemon
-        .task_service
-        .create(CreateTaskInput {
-            title: "00000000".into(),
-            ..Default::default()
-        })
-        .await
-        .expect("seed a task");
+    daemon.create_task("00000000").await;
     let proxy = Arc::new(CountingProxy::start(
         daemon.harness().socket().expect("socket"),
     ));

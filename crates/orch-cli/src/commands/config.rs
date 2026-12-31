@@ -20,11 +20,11 @@
 //! itself is written key-only, so unknown extension keys and unset defaults
 //! stay exactly as they were.
 
-use super::rpc::Rpc;
+use super::rpc::{Rpc, arguments, client_error};
 use orch_core::error::{Error, Result};
 use orch_domain::{ACTIVITY_FILTER_PRESETS, TUI_PALETTE_NAMES, TuiPaletteName};
-use orch_proto::ops::{Op, OpClass, Request, args};
-use serde::{Deserialize, Serialize};
+use orch_proto::ops::args;
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::context::CliContext;
@@ -38,41 +38,16 @@ struct KeyValue<'a> {
     value: Option<&'a Value>,
 }
 
-/// Unlike `Option<Value>`'s default deserializer, retain a present JSON null.
-#[derive(Serialize, Deserialize)]
-struct ConfigValue {
-    #[serde(
-        default,
-        deserialize_with = "present_value",
-        skip_serializing_if = "Option::is_none"
-    )]
-    value: Option<Value>,
-}
-fn present_value<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
-// Reuse the closed request DTO and wire operation; only the presentation
-// result reader differs so an authored null does not become a missing key.
-#[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-struct ConfigRead(args::ConfigGetArgs);
-impl Op for ConfigRead {
-    const NAME: &'static str = <args::ConfigGetArgs as Op>::NAME;
-    const CLASS: OpClass = <args::ConfigGetArgs as Op>::CLASS;
-    type Output = ConfigValue;
-    fn into_request(self) -> Request {
-        self.0.into_request()
-    }
-}
-
 pub(crate) async fn get_value(engine: &Rpc, key: &str) -> Result<Option<Value>> {
-    Ok(engine
-        .call::<ConfigRead>(serde_json::json!({"key":key}))
-        .await?
-        .value)
+    let request = arguments::<args::ConfigGetArgs>(serde_json::json!({"key":key}))?;
+    // Keep an explicit null distinct from an omitted value on both protocols.
+    let reply = engine
+        .lane()
+        .await
+        .call_json(request)
+        .await
+        .map_err(client_error)?;
+    Ok(reply.get("value").cloned())
 }
 
 /// `JSON.stringify(value)` for the human line: a string keeps its quotes, and

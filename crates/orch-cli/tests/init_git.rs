@@ -204,7 +204,13 @@ fn init_preserves_existing_repository_history_and_index() {
     let before = snapshot(&repo.join(".git"));
     run(fixture.init(&repo));
     assert_unchanged(&repo.join(".git"), &before);
-    assert!(repo.join(".orchestry/config.yml").is_file());
+    let id = orch_infra::data_dir::paths::default_name(&repo).expect("derive fixture project ID");
+    let project_pointer =
+        fs::read_to_string(repo.join(".orch-project")).expect("native project pointer");
+    assert_eq!(project_pointer, format!("{id}\n"));
+    let home = fixture.temp.path().join("home/.orchestry/daemons");
+    let data = orch_client::resolve_data_dir(None, &home, &id).expect("locate the native database");
+    assert!(data.join("orch.db").is_file());
 }
 
 #[test]
@@ -239,5 +245,11 @@ fn init_preserves_linked_worktree_metadata() {
     assert_unchanged(&decoy, &decoy_before);
     assert_unchanged(&repo.join(".git"), &before);
     assert_eq!(fs::read(linked.join(".git")).unwrap(), pointer);
-    assert!(linked.join(".orchestry/config.yml").is_file());
+    let id = orch_infra::data_dir::paths::default_name(&linked).expect("derive fixture project ID");
+    let project_pointer =
+        fs::read_to_string(linked.join(".orch-project")).expect("native project pointer");
+    assert_eq!(project_pointer, format!("{id}\n"));
+    let home = fixture.temp.path().join("home/.orchestry/daemons");
+    let data = orch_client::resolve_data_dir(None, &home, &id).expect("locate the native database");
+    assert!(data.join("orch.db").is_file());
 }

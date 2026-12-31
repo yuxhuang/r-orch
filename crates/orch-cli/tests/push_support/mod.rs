@@ -340,17 +340,14 @@ pub struct Project {
     // the directory.
     pub proxy: CountingProxy,
     daemon: Option<daemon::TestDaemon>,
-    pub dir: tempfile::TempDir,
+    pub dir: daemon::switch_fixture::ProjectDir,
     pub home: PathBuf,
 }
 
 impl Project {
     /// `orch init`, start the daemon, put the proxy in front of it.
     pub fn start() -> Project {
-        let dir = tempfile::Builder::new()
-            .prefix("orch-push-")
-            .tempdir()
-            .expect("project directory");
+        let dir = daemon::switch_fixture::ProjectDir::new();
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).expect("home");
         let init = bare_command(dir.path(), &home)
@@ -463,6 +460,7 @@ pub fn bare_command(cwd: &Path, home: &Path) -> Command {
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", home.join("global.yml"))
         .env("ORCH_PROJECT_ROOT", cwd)
         .stdin(Stdio::null());
+    daemon::switch_fixture::apply_paths(&mut command, cwd);
     command
 }
 
@@ -667,6 +665,10 @@ impl Pane {
             ),
             "PATH=/usr/bin:/bin".to_owned(),
             format!("ORCH_PROJECT_ROOT={}", root.display()),
+            format!(
+                "ORCH_DATA_HOME={}",
+                daemon::switch_fixture::data_home(&root).display()
+            ),
             format!("ORCH_SOCKET={}", project.proxy.socket().display()),
             format!("ORCH_TEST_SOCKET_ROOT={}", project.proxy.dir().display()),
         ];

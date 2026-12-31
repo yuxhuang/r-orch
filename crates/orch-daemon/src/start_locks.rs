@@ -3,9 +3,11 @@
 //! before anything in the data directory is opened, and neither step creates a
 //! missing directory or a 1.0 file.
 
+use nix::fcntl::Flock;
 use orch_infra::data_dir::confined::ConfinedError;
 use orch_infra::data_dir::{DataDir, DataDirError, Holder, LegacyGuard};
 use orch_proto::error::exit;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,15 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub(crate) struct StartLocks {
     pub(crate) data: DataDir,
+}
+
+/// Each lock enters custody before another fallible operation. Fields drop
+/// native before legacy when an ordinary refusal releases partial custody.
+#[derive(Default)]
+pub(crate) struct StartCustody {
+    pub(crate) data: Option<DataDir>,
+    pub(crate) native: Option<Flock<File>>,
+    pub(crate) legacy: Option<LegacyGuard>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -43,6 +54,7 @@ impl StartRefusal {
 /// where there is no 1.0 lock file to decide (R31). The caller checks all three
 /// legacy endpoints and returns an error if any answer is uncertain.
 /// The data lock also guards the restore marker check before SQLite open.
+#[cfg(test)]
 pub(crate) fn take(
     legacy_root: &Path,
     data_dir: &Path,
@@ -54,6 +66,7 @@ pub(crate) fn take(
 
 /// `native_acquired` runs between native acquisition and the second absence
 /// check, so a test can place a 1.0 lock file exactly there.
+#[cfg(test)]
 fn take_with(
     legacy_root: &Path,
     data_dir: &Path,
@@ -61,30 +74,82 @@ fn take_with(
     legacy_daemon_answers: impl FnOnce() -> io::Result<bool>,
     native_acquired: impl FnOnce(),
 ) -> Result<StartLocks, StartRefusal> {
-    let legacy = LegacyGuard::acquire(legacy_root)?;
-    let without_legacy = legacy.is_none();
-    if without_legacy {
-        if legacy_daemon_answers().map_err(DataDirError::from)? {
-            return Err(StartRefusal::LegacyAnswers);
-        }
-        require_legacy_absence(legacy_root)?;
+    let mut custody = StartCustody::default();
+    custody.acquire_inner(
+        legacy_root,
+        data_dir,
+        holder,
+        legacy_daemon_answers,
+        || Ok(()),
+        native_acquired,
+    )?;
+    Ok(StartLocks {
+        data: custody
+            .data
+            .take()
+            .expect("native startup acquired the data lock"),
+    })
+}
+
+impl StartCustody {
+    pub(crate) fn acquire(
+        &mut self,
+        legacy_root: &Path,
+        data_dir: &Path,
+        holder: &Holder,
+        legacy_daemon_answers: impl FnOnce() -> io::Result<bool>,
+        admit: impl FnMut() -> io::Result<()>,
+    ) -> Result<(), StartRefusal> {
+        self.acquire_inner(
+            legacy_root,
+            data_dir,
+            holder,
+            legacy_daemon_answers,
+            admit,
+            || {},
+        )
     }
-    let data =
-        DataDir::acquire_linked_for_start(data_dir, holder, legacy).map_err(
-            |error| match error {
+
+    fn acquire_inner(
+        &mut self,
+        legacy_root: &Path,
+        data_dir: &Path,
+        holder: &Holder,
+        legacy_daemon_answers: impl FnOnce() -> io::Result<bool>,
+        admit: impl FnMut() -> io::Result<()>,
+        native_acquired: impl FnOnce(),
+    ) -> Result<(), StartRefusal> {
+        self.legacy = LegacyGuard::acquire(legacy_root)?;
+        if self.legacy.is_none() {
+            if legacy_daemon_answers().map_err(DataDirError::from)? {
+                return Err(StartRefusal::LegacyAnswers);
+            }
+            require_legacy_absence(legacy_root)?;
+        }
+        let without_legacy = self.legacy.is_none();
+        self.data = Some(
+            DataDir::acquire_for_start_in(
+                data_dir,
+                holder,
+                &mut self.native,
+                &mut self.legacy,
+                admit,
+            )
+            .map_err(|error| match error {
                 DataDirError::Confined(ConfinedError::Io(e))
                     if e.kind() == io::ErrorKind::NotFound =>
                 {
                     StartRefusal::NoDataDirectory(data_dir.to_path_buf())
                 }
                 error => error.into(),
-            },
-        )?;
-    native_acquired();
-    if without_legacy {
-        require_legacy_absence(legacy_root)?;
+            })?,
+        );
+        native_acquired();
+        if without_legacy {
+            require_legacy_absence(legacy_root)?;
+        }
+        Ok(())
     }
-    Ok(StartLocks { data })
 }
 
 fn require_legacy_absence(legacy_root: &Path) -> Result<(), StartRefusal> {
@@ -98,10 +163,9 @@ fn require_legacy_absence(legacy_root: &Path) -> Result<(), StartRefusal> {
 pub(crate) mod tests {
     use super::*;
     use nix::fcntl::{Flock, FlockArg};
-    use orch_infra::data_dir::LockKind;
+    use orch_infra::data_dir::{ImportGuard, LockKind};
     use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
     use std::cell::Cell;
-    use std::fs::File;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     /// An invented project: a 1.0 state directory and a private data directory.
@@ -154,6 +218,426 @@ pub(crate) mod tests {
             started_at: "synthetic".into(),
             binary_version: "test".into(),
             executable: "test".into(),
+        }
+    }
+
+    #[test]
+    fn stop_before_lock_creation_leaves_existing_directories_untouched() {
+        let project = Project::with_legacy_lock_file();
+        let mut custody = StartCustody::default();
+        let result = custody.acquire(
+            &project.legacy,
+            &project.data,
+            &holder(11),
+            || panic!("the held legacy guard decides"),
+            || Err(io::Error::other("stop won")),
+        );
+        assert!(result.is_err());
+        assert!(custody.legacy.is_some());
+        assert!(custody.native.is_none());
+        assert!(!project.data.join("orch.lock").exists());
+        assert_eq!(
+            std::fs::read_dir(&project.data)
+                .expect("read the data root")
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read(project.lock_file()).expect("read legacy bytes"),
+            b"legacy-holder\n"
+        );
+    }
+
+    #[test]
+    fn stop_before_holder_keeps_both_guards_and_preserves_bytes() {
+        let project = Project::with_legacy_lock_file();
+        let path = project.data.join("orch.lock");
+        std::fs::write(&path, b"previous holder").expect("write the old holder");
+        set_mode(&path, 0o600);
+        let mut custody = StartCustody::default();
+        let result = custody.acquire(
+            &project.legacy,
+            &project.data,
+            &holder(11),
+            || panic!("the held legacy guard decides"),
+            || {
+                if is_locked(&path) {
+                    return Err(io::Error::other("stop won after flock"));
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(is_locked(&path));
+        assert!(is_locked(&project.lock_file()));
+        assert_eq!(
+            std::fs::read(&path).expect("read the old holder"),
+            b"previous holder"
+        );
+        assert!(!project.data.join("blobs").exists());
+        drop(custody);
+        assert!(!is_locked(&path));
+        assert!(!is_locked(&project.lock_file()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reacquires_every_interrupted_startup_prefix_under_restrictive_masks() {
+        use nix::sys::stat::{Mode, umask};
+        use orch_core::process::{ProcessManager, Signal, SpawnOptions};
+        use orch_infra::process::manager::{EnvSnapshot, SnapshotEnvProcessManager};
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        use tokio::time::timeout;
+        const MASK: &str = "START_LOCKS_RESTART_TEST_MASK";
+        const MATRIX_PASSED: i32 = 73;
+        const WAIT: Duration = Duration::from_secs(30);
+        const SELECTOR: &str = "start_locks::tests::reacquires_every_interrupted_startup_prefix_under_restrictive_masks";
+        if let Ok(mask) = std::env::var(MASK) {
+            assert!(
+                !nix::unistd::geteuid().is_root(),
+                "test needs an unprivileged owner"
+            );
+            let mask = u32::from_str_radix(&mask, 8).expect("read the synthetic mask");
+            for (step, cut) in restart_cuts().into_iter().enumerate() {
+                let project = Project::with_legacy_lock_file();
+                let previous = umask(Mode::from_bits_truncate(mask));
+                verify_restart_cut(&project, step + 1, cut, mask);
+                umask(previous);
+                eprintln!("mask {mask:04o}, cut {}: {cut:?}", step + 1);
+            }
+            // Distinguish a completed matrix from a selector matching nothing.
+            std::process::exit(MATRIX_PASSED);
+        }
+        let mut failed_masks = Vec::new();
+        let manager = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        let binary = std::env::current_exe().expect("find the acquisition test binary");
+        for mask in ["0077", "0200", "0100"] {
+            let scratch = tempfile::tempdir().expect("create the mask subprocess sandbox");
+            let private = scratch.path().to_str().expect("fixture path is UTF-8");
+            let child = manager
+                .spawn(
+                    binary.to_str().expect("fixture binary path is UTF-8"),
+                    &["--exact".into(), SELECTOR.into(), "--nocapture".into()],
+                    SpawnOptions {
+                        cwd: scratch.path().into(),
+                        env: [
+                            (MASK.into(), mask.into()),
+                            ("HOME".into(), private.into()),
+                            ("TMPDIR".into(), private.into()),
+                        ]
+                        .into(),
+                        ..Default::default()
+                    },
+                )
+                .expect("run only the acquisition proof in a private process");
+            let mut stdout = child.stdout.expect("capture the acquisition test output");
+            let mut stderr = child.stderr.expect("capture the acquisition test evidence");
+            let mut output = String::new();
+            let mut evidence = String::new();
+            let (exit, output_read, evidence_read) = match timeout(WAIT, async {
+                tokio::join!(
+                    child.exit.wait(),
+                    stdout.read_to_string(&mut output),
+                    stderr.read_to_string(&mut evidence),
+                )
+            })
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => {
+                    child.exit.signal_group(Signal::Kill);
+                    timeout(WAIT, child.exit.wait())
+                        .await
+                        .expect("reap the timed-out acquisition proof");
+                    panic!("acquisition proof timed out under mask {mask}");
+                }
+            };
+            output_read.expect("read the acquisition result");
+            evidence_read.expect("read the acquisition cuts");
+            eprint!("{output}{evidence}");
+            if exit.code != Some(MATRIX_PASSED) {
+                failed_masks.push(mask);
+            }
+        }
+        assert!(
+            failed_masks.is_empty(),
+            "acquisition proof failed under masks {failed_masks:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug)]
+    enum Cut {
+        LockCreated,
+        LockMode,
+        LockHeld,
+        HolderTruncated,
+        HolderWritten,
+        HolderSynced,
+        Directory(&'static str, &'static str),
+        RootSynced,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restart_cuts() -> Vec<Cut> {
+        let mut cuts = vec![
+            Cut::LockCreated,
+            Cut::LockMode,
+            Cut::LockHeld,
+            Cut::HolderTruncated,
+            Cut::HolderWritten,
+            Cut::HolderSynced,
+        ];
+        for name in [
+            "blobs",
+            "repos",
+            "spool",
+            "backups",
+            "run",
+            "blobs/sha256",
+            "blobs/tmp",
+            "spool/finish",
+        ] {
+            for step in ["create", "mode", "child sync", "parent sync"] {
+                cuts.push(Cut::Directory(name, step));
+            }
+        }
+        cuts.push(Cut::RootSynced);
+        cuts
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_restart_cut(project: &Project, step: usize, cut: Cut, mask: u32) {
+        let lock = project.data.join("orch.lock");
+        let old = std::fs::metadata(project.lock_file()).expect("stat the legacy lock");
+        let mut custody = StartCustody::default();
+        let mut admitted = 0;
+        let interrupted = custody.acquire(
+            &project.legacy,
+            &project.data,
+            &holder(11),
+            || panic!("the held legacy guard decides"),
+            || {
+                if admitted == step {
+                    return Err(io::Error::other("test stopped before the next operation"));
+                }
+                admitted += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(admitted, step, "{cut:?}");
+        assert_eq!(
+            interrupted.is_ok(),
+            matches!(cut, Cut::RootSynced),
+            "{cut:?}"
+        );
+        assert!(is_locked(&project.lock_file()), "{cut:?}");
+        let has_native = !matches!(cut, Cut::LockCreated | Cut::LockMode);
+        assert_eq!(is_locked(&lock), has_native, "{cut:?}");
+        match cut {
+            Cut::LockCreated => assert_eq!(entry_mode(&lock), 0o600 & !mask),
+            Cut::LockMode | Cut::LockHeld | Cut::HolderTruncated => {
+                assert_eq!(entry_mode(&lock), 0o600);
+                assert_eq!(
+                    std::fs::metadata(&lock)
+                        .expect("stat the empty holder")
+                        .len(),
+                    0
+                );
+            }
+            Cut::HolderWritten | Cut::HolderSynced => {
+                assert_holder(&lock, 11);
+                assert!(!project.data.join("blobs").exists());
+            }
+            Cut::Directory(name, operation) => {
+                let expected = if operation == "create" {
+                    0o700 & !mask
+                } else {
+                    0o700
+                };
+                assert_eq!(entry_mode(&project.data.join(name)), expected, "{cut:?}");
+                assert_holder(&lock, 11);
+            }
+            Cut::RootSynced => assert_holder(&lock, 11),
+        }
+        drop(custody);
+        assert!(!is_locked(&lock));
+        assert!(!is_locked(&project.lock_file()));
+
+        // A further interruption can land on recovery's lock chmod itself.
+        if matches!(cut, Cut::LockCreated) && mask & 0o200 != 0 {
+            verify_recovery_cut(project, &lock, 0, 0o400, false);
+            verify_recovery_cut(project, &lock, 1, 0o600, false);
+        }
+        if let Cut::Directory(name, "create") = cut
+            && mask & 0o700 != 0
+        {
+            // The holder uses four admissions. Each earlier completed
+            // directory takes mkdir (EEXIST) and both barriers on restart.
+            let before_mode = 4 + (step - 7) / 4 * 3 + 1;
+            let entry = project.data.join(name);
+            verify_recovery_cut(project, &entry, before_mode, 0o700 & !mask, true);
+            verify_recovery_cut(project, &entry, before_mode + 1, 0o700, true);
+        }
+        let mut restarted = StartCustody::default();
+        restarted
+            .acquire(
+                &project.legacy,
+                &project.data,
+                &holder(22),
+                || panic!("the held legacy guard decides"),
+                || Ok(()),
+            )
+            .expect("reacquire the interrupted startup without cleanup");
+        assert!(is_locked(&lock));
+        assert!(is_locked(&project.lock_file()));
+        assert_holder(&lock, 22);
+        assert_eq!(entry_mode(&lock), 0o600);
+        for cut in restart_cuts() {
+            if let Cut::Directory(name, "mode") = cut {
+                let dir = project.data.join(name);
+                assert_eq!(entry_mode(&dir), 0o700);
+                let probe = dir.join("owner-can-write");
+                std::fs::write(&probe, b"synthetic").expect("use the recovered directory");
+                std::fs::remove_file(probe).expect("remove the usability probe");
+            }
+        }
+        let new = std::fs::metadata(project.lock_file()).expect("stat the unchanged legacy lock");
+        assert_eq!(
+            (old.ino(), old.mode(), old.mtime(), old.mtime_nsec()),
+            (new.ino(), new.mode(), new.mtime(), new.mtime_nsec())
+        );
+        assert_eq!(
+            std::fs::read(project.lock_file()).expect("read the legacy bytes"),
+            b"legacy-holder\n"
+        );
+        assert_eq!(
+            std::fs::read(project.legacy.join("state.json")).expect("read legacy state"),
+            b"{}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_recovery_cut(
+        project: &Project,
+        entry: &Path,
+        step: usize,
+        mode: u32,
+        has_native: bool,
+    ) {
+        let mut custody = StartCustody::default();
+        let mut remaining = step;
+        let result = custody.acquire(
+            &project.legacy,
+            &project.data,
+            &holder(22),
+            || panic!("the held legacy guard decides"),
+            || {
+                remaining = remaining
+                    .checked_sub(1)
+                    .ok_or_else(|| io::Error::other("stop won"))?;
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(&result, Err(StartRefusal::Lock(DataDirError::Io(error))) if error.to_string() == "stop won"),
+            "must reach the recovery admission for {entry:?}: {result:?}"
+        );
+        assert_eq!(custody.native.is_some(), has_native);
+        assert!(is_locked(&project.lock_file()));
+        assert_eq!(entry_mode(entry), mode);
+        eprintln!(
+            "recovery cut before admission {} retains mode {mode:04o}",
+            step + 1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn entry_mode(path: &Path) -> u32 {
+        std::fs::symlink_metadata(path)
+            .expect("stat the interrupted entry")
+            .mode()
+            & 0o7777
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_holder(path: &Path, pid: u32) {
+        let bytes = std::fs::read(path).expect("read the startup holder");
+        let record: Holder = serde_json::from_slice(&bytes).expect("decode the complete holder");
+        assert_eq!(record.pid, pid);
+        assert!(matches!(record.kind, LockKind::Daemon));
+        assert_eq!(record.started_at, "synthetic");
+        assert_eq!(record.binary_version, "test");
+        assert_eq!(record.executable, "test");
+    }
+
+    #[test]
+    fn a_layout_refusal_leaves_partial_guards_in_caller_custody() {
+        let project = Project::with_legacy_lock_file();
+        let path = project.data.join("orch.lock");
+        std::fs::write(project.data.join("blobs"), b"not a directory")
+            .expect("occupy the layout name");
+        let owner = std::sync::Arc::new(std::sync::Mutex::new(StartCustody::default()));
+        let worker = std::sync::Arc::clone(&owner);
+        let result = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    worker.lock().expect("access partial custody").acquire(
+                        &project.legacy,
+                        &project.data,
+                        &holder(11),
+                        || panic!("the held legacy guard decides"),
+                        || Ok(()),
+                    )
+                })
+                .join()
+                .expect("the refusing worker returned")
+        });
+        drop(worker);
+        assert!(result.is_err());
+        assert!(is_locked(&path));
+        assert!(is_locked(&project.lock_file()));
+        drop(owner);
+        assert!(!is_locked(&path));
+        assert!(!is_locked(&project.lock_file()));
+    }
+
+    #[test]
+    fn an_import_diagnostic_refusal_keeps_its_acquired_lock_read_only() {
+        let project = Project::new();
+        let path = project.data.join("orch.lock");
+        std::fs::write(&path, b"import holder").expect("write an existing import lock");
+        set_mode(&path, 0o600);
+        std::fs::write(project.data.join("blobs"), b"not a directory")
+            .expect("occupy the layout name");
+        let mut partial = None;
+        let mut retained = None;
+        assert!(
+            ImportGuard::acquire_for_start_diagnostic(
+                &project.data,
+                &mut partial,
+                &mut retained,
+                || Ok(()),
+            )
+            .is_err()
+        );
+        assert!(is_locked(&path));
+        assert_eq!(
+            std::fs::read(&path).expect("read unchanged import bytes"),
+            b"import holder"
+        );
+        drop(retained);
+        drop(partial);
+        assert!(!is_locked(&path));
+    }
+
+    fn is_locked(path: &Path) -> bool {
+        let probe = File::open(path).expect("open the synthetic lock");
+        match Flock::lock(probe, FlockArg::LockExclusiveNonblock) {
+            Ok(_) => false,
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) => true,
+            Err((_, error)) => panic!("unexpected synthetic lock error: {error}"),
         }
     }
 

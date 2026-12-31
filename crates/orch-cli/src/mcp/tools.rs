@@ -2,6 +2,8 @@
 //! exports only `register`; this file only declares and calls them.
 
 mod agent;
+#[cfg(test)]
+mod apply_transfer_tests;
 mod config;
 mod context;
 mod goal;

@@ -18,7 +18,8 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | How do I start, see or stop the daemon? | [Start, check and stop the daemon](#start-check-and-stop-the-daemon) |
 | `orch daemon start` exits 2 naming the socket, or `connection refused` in the no-daemon detail | [A stale or stuck socket](#a-stale-or-stuck-socket) |
 | The daemon crashed or was killed | [After a daemon crash](#after-a-daemon-crash-or-kill--9) |
-| `ownership: LOST — stop and restart the daemon` in `orch daemon status`, `⚠ ownership lost` on the daemon's standard error or in `daemon.log`, `daemon ownership was lost` from a dispatch command or the dashboard, or tasks stop starting and `orch daemon status` shows `dispatch OFF` | [A daemon that reports `ownership: LOST`](#a-daemon-that-reports-ownership-lost) |
+| `⚠ ownership lost: the data directory lock is missing or belongs to something else` on the daemon's standard error or in `daemon.log`, and the daemon is gone: its foreground start ended with code 1 and `orch daemon status` exits 7 | [A daemon that stopped because it lost its data lock](#a-daemon-that-stopped-because-it-lost-its-data-lock) |
+| `ownership: LOST — stop and restart the daemon` in `orch daemon status` of a 1.0 file project, `daemon ownership was lost` from a dispatch command or the dashboard, or tasks stop starting and `orch daemon status` shows `dispatch OFF` | [Against 1.0](#against-10), in the same entry |
 | `daemon is orch … protocol …, this client is orch …`, or upgrading orch | [Version skew and upgrading](#version-skew-and-upgrading-orch) |
 | Commands time out, or `orch daemon stop` says the PID is still running | [A hung daemon](#a-hung-daemon) |
 | `orch` commands, the dashboard or MCP tools are slow while many tasks fail to start | [Commands are slow while many tasks fail to start](#orch-commands-are-slow-while-many-tasks-fail-to-start) |
@@ -207,7 +208,96 @@ window, have one daemon remove the other's socket. Set `ORCH_SOCKET` per project
 If the start fails with exit 1 naming a write, recovery could not save a change (permissions, disk full). Fix the
 cause and start again; the state it needs is kept.
 
-### A daemon that reports `ownership: LOST`
+### A daemon that stopped because it lost its data lock
+
+This entry is about a SQLite project, whose state lives in a data directory that the daemon holds with an
+exclusive lock on `orch.lock` inside it, from its start until its process has gone. It does not apply to a 1.0
+file project: that daemon keeps the 1.0 behaviour, described [against 1.0](#against-10) at the end.
+
+**Symptom.** The daemon is gone, and it left one fixed line on its standard error (two spaces, then `⚠`):
+
+```text
+  ⚠ ownership lost: the data directory lock is missing or belongs to something else; dispatch is off and this daemon is stopping. Check the data folder, then start it again with `orch daemon start`
+```
+
+A foreground daemon (`orch daemon start`, `orch serve`, `orch run --watch`) wrote it to its terminal and then
+ended with **exit code 1**; a detached daemon (`--detach`) wrote it to the capped `.orchestry/daemon.log`.
+Afterwards `orch daemon status` exits 7 with the usual no-daemon message, as after any stop. `orch daemon
+status` never reports this loss: while the daemon answers, it says `ownership: held`.
+
+**Exit code 1, not 0.** The daemon ended because of a fault, not because you asked for a stop, so a service
+manager or a script can tell the two apart. An ordinary stop with a verified lock ends with 0. If the daemon
+finds loss during shutdown, it still writes the notice and exits with 1. An unclean stop reports its shutdown
+error.
+
+**Cause.** The daemon compares the lock it holds with the name `orch.lock` once a second, including while
+transport and SQLite are draining. It makes one final check after the drain, while it still holds the lock.
+If the witness disappears or that final check takes more than a second, the daemon treats ownership as
+unverified and reports loss. A check can also find that the name no longer leads to the file it locked. `orch.lock` was deleted; replaced by another file, a symbolic link or a second
+name for the file it holds; or is no longer private to you (another owner, or a mode that lets group or others at
+it). Or the data directory itself was replaced, renamed, made public or cannot be opened at its path. The daemon
+repairs none of this: it does not recreate the name, does not rewrite or remove what replaced it, and does not
+take the lock again. The file it locked stays locked until the process has gone.
+
+**What the daemon does.** It ends at once in its ordinary controlled stop, the one `orch daemon stop` asks for. It
+grants nothing further: no readiness, no dispatch decision, no agent start. What it was running is stopped as any
+stop stops it, its socket and its endpoint record go, and the data lock goes with the process. A stop that was
+already running when the loss was found goes on as it was and ends the same way. With `RUST_LOG=error` one error
+line reaches the same output after the notice, `ownership_lost: the data directory lock is missing or belongs to
+something else`, with the reason.
+
+**The notice is best effort.** It is attempted once, from a separate thread, and it names no path. The thread and
+where it writes are fixed the moment the loss is found, before the stop is woken: a detached daemon's log is
+redirected when its shutdown begins, and the notice still reaches `daemon.log`. The line itself is written only
+once the stop has begun, so a daemon that says it is stopping is. The end waits for that thread for at most two
+seconds, and no longer:
+
+- a standard error that can take the line takes it at once, and nothing follows it (with `RUST_LOG=error`, the
+  error line above comes after it);
+- a full standard-error pipe holds up neither the loss nor the stop: the line waits behind what is already there
+  and arrives when the pipe is read, and nothing follows it; the end waits for it for those two seconds at most,
+  then the line is lost with the process;
+- it is absent if the thread or the duplicate of the standard-error descriptor cannot be created; a failed write
+  is not retried.
+
+The loss and the stop never wait on output. With an explicit `RUST_LOG` the daemon's other log lines go to the same
+standard error as before and are not made non-blocking, so a pipe that nobody reads can still stall them.
+
+Do not conclude from a missing line that the lock is held: `orch daemon status` is the authoritative signal, and
+here it exits 7 because the daemon is gone.
+
+**Fix.**
+
+1. Find what changed the data directory while the daemon ran, for example a restore from a backup, a cleanup, a
+   sync or a manual edit. Check that the folder is yours and `0700`, and look at what is in it, before you go on.
+   The daemon recreated nothing, so what you see is what the change left.
+2. Start it again: `orch daemon start`. It starts with dispatch **off**. If it exits 4 with
+   `data directory held by …`, another process holds the data directory: a daemon started meanwhile.
+   Check that process and stop it first.
+3. `orch daemon status` shows `ownership: held`. Inspect (`orch task list`, `orch logs --task <id>`), retry what
+   needs it (`orch task retry <id>`), then `orch daemon dispatch on`.
+
+**Why it ends instead of staying up.** Once `orch.lock` is gone, a later start can take the data directory: the
+start creates a missing name and locks it. A daemon that stayed up would go on writing beside that second owner.
+Ending at once bounds the time in which two could hold the directory to about one second, the check's period, plus
+the stop. This is not a proof that two never can: nothing fences whatever changed the folder.
+
+**What may have been written.** Until the daemon noticed, at most about a second, it worked as usual, and dispatch,
+if it was on, could still start tasks. From the moment it noticed it granted nothing further; what was already
+running ended under the stop's rules. So the daemon can have written to the database in that second. A second
+daemon is not excluded once the name is gone; that is the reason the first ends at once.
+
+**A command that was waiting on the daemon.** It ends as it does whenever the daemon stops under it, and nothing
+retries it. After the restart, repeat a command that only reads; before you repeat one that changes state, look at
+the state (see [When no daemon answers](manual/18-daemon.md#when-no-daemon-answers)).
+
+#### Against 1.0
+
+A 1.0 daemon, and on a build that still has the file backend a project without `.orch-project`, is fenced by
+`.orchestry/orchestry.lock`, checked every 10 seconds. When that lock was lost the daemon **stayed up**: it turned
+dispatch off, reported the loss and kept serving, and it left the stopping to you. That time was not bounded, and
+the notice did not stop a second writer. A SQLite daemon ends by itself instead, within about a second plus its
+stop, with exit code 1, and `orch daemon status` never says `lost`. The rest of this entry is the 1.0 behaviour.
 
 **Symptom.** `orch daemon status` prints `ownership: LOST — stop and restart the daemon` (`--json` and `--yaml`
 show `"ownership": "lost"`). A command that switches dispatch or starts a run fails with `daemon ownership was lost`

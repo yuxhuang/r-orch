@@ -6,6 +6,9 @@
 //! killed on assertion failure as well as success.
 #![cfg(unix)]
 
+#[path = "common/switch_fixture.rs"]
+mod switch_fixture;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -451,7 +454,7 @@ impl Drop for Probe {
 }
 
 struct Peer {
-    dir: tempfile::TempDir,
+    dir: switch_fixture::ProjectDir,
     name: String,
     os: String,
     home: PathBuf,
@@ -479,10 +482,7 @@ impl Peer {
     }
 
     fn new_with_socket_parent(name: &str, socket_parent: &Path) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("orch-peer-e2e-")
-            .tempdir()
-            .expect("sandbox project");
+        let dir = switch_fixture::ProjectDir::new();
         let home = dir.path().join("test-home");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("sandbox home/bin");
@@ -542,19 +542,8 @@ impl Peer {
 
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        // The test runner can itself be an orchestrated agent. Do not inherit
-        // its identity, config redirects, hooks or task environment.
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy();
-            if name.starts_with("ORCH") || name.starts_with("GIT_") {
-                command.env_remove(key);
-            }
-        }
-        let mut paths = vec![self.bin.clone()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
         command
+            .env_clear()
             .current_dir(self.dir.path())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -563,7 +552,7 @@ impl Peer {
             .env("ORCH_TEST_PEER_BLOCK_FILE", self.path("peer-block"))
             .env("ORCH_SOCKET", self.sockets.path().join("s"))
             .env("ORCH_TEST_SOCKET_ROOT", self.sockets.path())
-            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("PATH", self.dashboard_path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Remote peers test")
@@ -573,10 +562,12 @@ impl Peer {
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .env("TERM", "dumb");
+        switch_fixture::apply_paths(&mut command, self.dir.path());
         command
     }
 
     fn spawn(&self, command: Command, label: &str) -> Process {
+        switch_fixture::check_launch(&command);
         let id = self.serial.get();
         self.serial.set(id + 1);
         Process::spawn(
@@ -3397,10 +3388,14 @@ class Controller:
         self.s.close()
 
 with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
-    root = Path(temporary)
-    home = root/'home'
-    home.mkdir()
-    env = {k:v for k,v in os.environ.items() if not k.startswith(('ORCH','GIT_'))}
+    scratch = Path(temporary)
+    root = scratch/'project'
+    root.mkdir()
+    home = scratch/'home'
+    home.mkdir(mode=0o700)
+    data_home = scratch/'data'
+    data_home.mkdir(mode=0o700)
+    env = {'PATH': '/usr/bin:/bin', 'ORCH_DATA_HOME': str(data_home)}
     # A short private socket directory (sun_path is 104 bytes on macOS).
     socket_dir = tempfile.mkdtemp(prefix='otd-', dir='/tmp')
     atexit.register(shutil.rmtree, socket_dir, True)
@@ -3556,6 +3551,7 @@ assert not root.exists(), 'temporary project leaked'
 "###;
 
 fn s2_resource_probe(scenario: &str) {
+    switch_fixture::require_hosted_ci();
     let sandbox = Peer::new("s2-resource-supervisor");
     let mut command = sandbox.command("python3");
     command.args([
@@ -3894,8 +3890,9 @@ def stage_present(value, agents):
 
 class Project:
     def __init__(self, base, name):
-        self.root=base/name;self.root.mkdir();home=self.root/'home';home.mkdir()
-        self.env={k:v for k,v in os.environ.items() if not k.startswith(('ORCH','GIT_'))}
+        self.root=base/name;self.root.mkdir();home=base/(name+'-home');home.mkdir(mode=0o700)
+        data_home=base/(name+'-data');data_home.mkdir(mode=0o700)
+        self.env={'PATH': '/usr/bin:/bin', 'ORCH_DATA_HOME': str(data_home)}
         # A short private socket directory (sun_path is 104 bytes on macOS).
         self.sockets=tempfile.mkdtemp(prefix='otd-',dir='/tmp');atexit.register(shutil.rmtree,self.sockets,True)
         self.env.update(HOME=str(home),XDG_CONFIG_HOME=str(home/'.config'),ORCHESTRY_GLOBAL_CONFIG_PATH=str(home/'global.yml'),ORCH_SOCKET=self.sockets+'/s',ORCH_TEST_SOCKET_ROOT=self.sockets,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',NO_COLOR='1',TERM='dumb')
@@ -4019,6 +4016,7 @@ sys.exit(bool(result['violations']))
 "####;
 
 fn s1_discovery_probe(direction: &str) {
+    switch_fixture::require_hosted_ci();
     for owner_command in ["serve", "daemon start"] {
         let sandbox = Peer::new("s1-discovery-supervisor");
         let mut command = sandbox.command("python3");

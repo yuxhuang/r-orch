@@ -87,14 +87,18 @@ mod tests {
     //! The client against a private socket whose replies come from the daemon's own
     //! attachment handler over an invented SQLite database. No daemon runs, joined
     //! or not, and nothing is dispatched. Each test makes its own invented project
-    //! in a temporary folder.
+    //! in a temporary folder. The pointer of that project makes the client look
+    //! for a data directory, so every test that reads runs again in a child whose
+    //! home and data directory are its own.
 
     use std::fs;
     use std::future::Future;
     use std::io;
     use std::os::unix::fs::PermissionsExt as _;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use clap::{CommandFactory as _, Parser};
     use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt as _};
@@ -128,6 +132,78 @@ mod tests {
     /// What the 1.0 files of the project hold. No output may hold it.
     const DECOY: &[u8] = b"1.0 decoy that no output may hold";
     const BYTES: &[u8] = b"\x00\xff\x1b[31m\r\n\nno newline at the end";
+    /// Names the root of the private child a test runs in.
+    const CHILD_ROOT: &str = "ORCH_ATTACHMENT_FIXTURE_ROOT";
+
+    /// The whole environment of a private child besides [`CHILD_ROOT`]: every
+    /// place the client or the importer could read a data directory or a global
+    /// setting from is below the child's own root, never the user's home.
+    fn private_environment(root: &Path) -> [(&'static str, PathBuf); 5] {
+        [
+            ("HOME", root.to_path_buf()),
+            ("TMPDIR", root.to_path_buf()),
+            ("ORCH_DATA_DIR", root.join("client-data")),
+            ("ORCH_DATA_HOME", root.join("data-home")),
+            ("ORCHESTRY_GLOBAL_CONFIG_PATH", root.join("global.yml")),
+        ]
+    }
+
+    /// Run `test` of this module again in a child with a private environment; a
+    /// test may not change its own process's. `false` in the parent, after the
+    /// child ran that one test and passed; `true` in the child, which goes on.
+    fn in_private_child(test: &str) -> bool {
+        if let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from) {
+            for (name, value) in private_environment(&root) {
+                assert_eq!(
+                    std::env::var_os(name),
+                    Some(value.into_os_string()),
+                    "{name} of the private child"
+                );
+            }
+            return true;
+        }
+        let scratch = tempfile::tempdir().expect("a root for the private child");
+        let root = scratch.path().canonicalize().expect("the root resolves");
+        let report = fs::File::create(root.join("report")).expect("the child's report");
+        let module = module_path!()
+            .split_once("::")
+            .expect("a module below the crate")
+            .1;
+        let case = format!("{module}::{test}");
+        let mut child = Command::new(std::env::current_exe().expect("this test binary"))
+            .args([case.as_str(), "--exact", "--nocapture"])
+            .env_clear()
+            .envs(private_environment(&root))
+            .env(CHILD_ROOT, &root)
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(report.try_clone().expect("the report takes stdout"))
+            .stderr(report)
+            .spawn()
+            .expect("the private child starts");
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("the private child is polled") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("the late child is killed");
+                child.wait().expect("the late child is reaped");
+                panic!("{case} did not end within 120 s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let output = fs::read(root.join("report")).expect("the child's report is read");
+        let output = String::from_utf8_lossy(&output);
+        assert!(
+            status.success()
+                && output
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed;")),
+            "{case} in its private child ({status}):\n{output}"
+        );
+        false
+    }
 
     #[derive(Debug, Parser)]
     struct Harness {
@@ -172,6 +248,14 @@ mod tests {
                 source,
                 socket,
             }
+        }
+
+        /// [`Invented::new`] as the switched client needs it: with the pointer
+        /// that names the served project.
+        fn pointed() -> Self {
+            let project = Self::new();
+            put(&project.source, ".orch-project", format!("{PROJECT}\n"));
+            project
         }
 
         fn config(&self) -> ClientConfig {
@@ -444,7 +528,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_writes_the_stored_bytes_and_nothing_else() {
-        let project = Invented::new();
+        if !in_private_child("a_read_writes_the_stored_bytes_and_nothing_else") {
+            return;
+        }
+        let project = Invented::pointed();
         let longest = "n".repeat(255);
         let files: [(&str, &[u8]); 5] = [
             ("a.bin", BYTES),
@@ -479,7 +566,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_largest_attachment_arrives_in_parts_and_is_written_whole() {
-        let project = Invented::new();
+        if !in_private_child("the_largest_attachment_arrives_in_parts_and_is_written_whole") {
+            return;
+        }
+        let project = Invented::pointed();
         let length = usize::try_from(MAX_BLOB_BYTES).expect("the limit fits memory");
         assert_eq!(length, 67_108_864);
         let bytes: Vec<u8> = (0..=250u8).cycle().take(length).collect();
@@ -500,7 +590,12 @@ mod tests {
         const SHORT: &[u8] = b"to be truncated";
         const FLIPPED: &[u8] = b"to be rewritten";
         const GONE: &[u8] = b"to be removed";
-        let project = Invented::new();
+        if !in_private_child(
+            "a_refusal_writes_no_attachment_bytes_and_has_no_local_attachment_fallback",
+        ) {
+            return;
+        }
+        let project = Invented::pointed();
         let data = project.root.path().join("data");
         let storage = seeded(
             &data,
@@ -586,7 +681,10 @@ mod tests {
 
     #[tokio::test]
     async fn without_the_projects_daemon_nothing_is_read_from_the_project() {
-        let project = Invented::new();
+        if !in_private_child("without_the_projects_daemon_nothing_is_read_from_the_project") {
+            return;
+        }
+        let project = Invented::pointed();
         let failed = project.run(&read(TASK, "a.bin"), None).await;
         refused("no daemon", failed, 7, "✕");
 
@@ -623,7 +721,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_reply_that_is_not_the_whole_asked_attachment_writes_nothing() {
-        let project = Invented::new();
+        if !in_private_child("a_reply_that_is_not_the_whole_asked_attachment_writes_nothing") {
+            return;
+        }
+        let project = Invented::pointed();
         let unreadable = "cannot read the daemon's task.attachment.read result";
         for (what, result) in [
             (
@@ -685,7 +786,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_output_that_cannot_be_flushed_is_an_error() {
-        let project = Invented::new();
+        if !in_private_child("an_output_that_cannot_be_flushed_is_an_error") {
+            return;
+        }
+        let project = Invented::pointed();
         let data = project.root.path().join("data");
         let storage = seeded(&data, &[("a.bin", BYTES)], &[]).await;
         let daemon = handled(project.listen(), storage, PROJECT, owner());
@@ -772,6 +876,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_imported_attachment_is_read_by_its_task_and_name() {
+        if !in_private_child("an_imported_attachment_is_read_by_its_task_and_name") {
+            return;
+        }
         let project = Invented::new();
         let files: [(&str, &[u8]); 3] = [
             ("sample.bin", BYTES),

@@ -27,7 +27,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use orch_client::{Client, ClientError};
+use orch_client::ClientError;
+use orch_client::lane::Connection;
 use orch_proto::ops::Op;
 use rmcp::ErrorData;
 use rmcp::handler::server::common::schema_for_input;
@@ -161,7 +162,7 @@ pub(crate) fn json<T: serde::Serialize>(value: &T, what: &str) -> ToolResult {
 /// poisons only the call that lost it.
 pub(crate) struct CallContext {
     connector: Connector,
-    session: OnceCell<Mutex<Client>>,
+    session: OnceCell<Mutex<Connection>>,
     pub(crate) project_root: PathBuf,
     pub(crate) identity: Identity,
     pub(crate) agent_context: bool,
@@ -183,7 +184,7 @@ impl CallContext {
         }
     }
 
-    async fn session(&self) -> ToolResult<&Mutex<Client>> {
+    async fn session(&self) -> ToolResult<&Mutex<Connection>> {
         Ok(self
             .session
             .get_or_try_init(|| async { (self.connector)().await.map(Mutex::new) })
@@ -200,13 +201,7 @@ impl CallContext {
     /// For results whose typed form cannot say "present and null" (a config
     /// value stored as `null`).
     pub(crate) async fn request_json<A: Op>(&self, args: A) -> ToolResult {
-        Ok(self
-            .session()
-            .await?
-            .lock()
-            .await
-            .call::<Value>(args.into_request())
-            .await?)
+        Ok(self.session().await?.lock().await.call_json(args).await?)
     }
 
     /// Upload `bytes` as a sealed transfer that a later request of this

@@ -4,14 +4,16 @@
 //! — and `stop()` runs *inside the watch task* when the trigger is a signal or
 //! the tick circuit breaker. A `stop()` that cannot finish there leaves the
 //! process alive: `Ctrl+C` appears to do nothing, and a service manager's
-//! `SIGTERM` is followed by `SIGKILL`, leaving `.orchestry/orchestry.lock`
-//! behind and the agents orphaned.
+//! `SIGTERM` is followed by `SIGKILL`, leaving the discovery record behind and
+//! the agents orphaned.
 //!
 //! Since S2a-cli both commands are a foreground daemon start. Each scenario
 //! runs one on an isolated short socket (`tests/common/daemon.rs`), waits for
 //! the child's flushed `listening <socket>` line, signals it, and requires: an
-//! exit within the shutdown deadline, status 0, the PID lock released, the
-//! owner guard released and the socket file removed. The legacy "Shutting
+//! exit within the shutdown deadline, status 0, the data lock released and
+//! the discovery record and socket file removed. The data directory's
+//! `orch.lock` is never deleted: its holder record stands where 1.0 had a PID
+//! lock, and the advisory lock on it where 1.0 had the owner guard. The legacy "Shutting
 //! down" / `orchestrator:shutdown` progress lines are no longer printed by the
 //! daemon; the shutdown is proved by what it leaves on disk instead.
 //!
@@ -26,23 +28,24 @@
 //! release the paths the daemon already owns.
 //!
 //! That start-up interruption is exercised on a start that is provably stalled,
-//! not one that merely happens to be slow: `config.yml` is replaced by a FIFO
-//! the test holds open for writing and never writes to. The daemon's first
-//! configuration read then blocks in the kernel for as long as the test likes,
-//! and the test knows it is inside that read because a non-blocking
-//! write-open of a FIFO succeeds only while a reader has it open. Before the
-//! signal the test also requires the PID lock to name the child, the owner
-//! guard to be held and the endpoint to be unbound, which is a synchronous
-//! proof that nothing was announced and that nothing can be (READY follows the
-//! bind). The start-up verdict is the steady-state verdict: exit 0 within the
-//! shutdown deadline with the socket, PID lock and guard each judged on their
-//! own, and no `listening` line, while the read is still stalled.
+//! not one that merely happens to be slow. CHANGED CONTROL AND WINDOW (Linux
+//! only; no conversion credit for the 1.0 cases): 1.0 held the daemon in its
+//! read of a FIFO standing in for `config.yml`, which SQLite storage never
+//! reads. Here an `LD_PRELOAD` library (`DATABASE_GATE`) holds the daemon's
+//! first open of its database, the read-only binding check under the start
+//! locks. A database lock cannot hold that check, which reads with no locks;
+//! the later writer open only waits out its 5 s busy timeout and fails. The
+//! test knows the daemon is inside the open because the library reports its PID
+//! from there. Before the signal the test also requires the holder record to
+//! name that PID, the data lock to be held, the endpoint to be unbound, no
+//! discovery record and no `listening` line. The verdict is the steady-state
+//! verdict while the open is still held.
 //!
 //! The discovery record's write-and-sync window is held the same way, in the
 //! genuine daemon: an `LD_PRELOAD` library (`PUBLISH_GATE`) delays the `fsync`
 //! of the record's private stage until the test releases it. The test knows the
 //! daemon is inside that sync because the library reports its PID from within
-//! it, the PID lock names it, the owner guard is held, the endpoint is bound and
+//! it, the holder record names it, the data lock is held, the endpoint is bound and
 //! no record exists. A signal then must end the start while the sync is still
 //! held, remove the stage, and make a detached launcher report failure. The
 //! process test launches an `orch daemon status` client before signalling and
@@ -51,9 +54,9 @@
 //! `listening` and a served client.
 //!
 //! Negative controls prove the checks can fail: a SIGKILLed daemon, in steady
-//! state and stalled, must be reported with what it left behind; a refused
-//! start must read as "never ready"; and the stall witness must reject a
-//! FIFO nobody is reading.
+//! state and stalled, must be reported as killed; a refused start must read
+//! as "never ready"; and the stall witness must reject a program that opens
+//! another file.
 //!
 //! This is a binary-level test because that is the only level where it is
 //! real: the in-memory fakes never make `stop()` wait for anything, so the
@@ -63,7 +66,6 @@ use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::Write;
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
@@ -72,7 +74,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nix::fcntl::{Flock, FlockArg, OFlag};
+use nix::fcntl::{Flock, FlockArg};
 use nix::sys::signal::{Signal, kill, killpg};
 #[cfg(target_os = "linux")]
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
@@ -120,16 +122,17 @@ fn fixture_command(executable: &Path, home: &Path, dir: &Path) -> Command {
         .env("TERM", "xterm-256color")
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", home.join("global.yml"))
         .stdin(Stdio::null());
+    daemon::switch_fixture::apply_paths(&mut command, dir);
     command
 }
 
 struct Project {
-    dir: tempfile::TempDir,
+    dir: daemon::switch_fixture::ProjectDir,
 }
 
 impl Project {
     fn new() -> Project {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = daemon::switch_fixture::ProjectDir::new();
         let home = dir.path().join("home");
         fs::create_dir_all(&home).expect("home");
         let status = orch(&home, dir.path())
@@ -145,17 +148,18 @@ impl Project {
         self.dir.path()
     }
 
+    /// The native data directory's lock file: holder record and advisory lock.
     fn lock(&self) -> PathBuf {
-        self.root().join(".orchestry/orchestry.lock")
+        daemon::native::data_dir(self.root()).join("orch.lock")
     }
+}
 
-    fn guard(&self) -> PathBuf {
-        self.root().join(".orchestry/.daemon-owner.lock")
-    }
-
-    fn config(&self) -> PathBuf {
-        self.root().join(".orchestry/config.yml")
-    }
+/// The process the holder record names. It outlives its writer, so it says who
+/// last took the lock; [`guard_held`] says whether anyone still holds it.
+fn lock_holder(project: &Project) -> Option<i32> {
+    let record = fs::read(project.lock()).ok()?;
+    let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
+    i32::try_from(record["pid"].as_i64()?).ok()
 }
 
 #[derive(Default)]
@@ -231,7 +235,7 @@ impl Foreground {
 
     /// A foreground start whose discovery record sync is held by `gate`.
     #[cfg(target_os = "linux")]
-    fn spawn_gated(project: &Project, args: &[&str], gate: &PublishGate) -> Foreground {
+    fn spawn_gated(project: &Project, args: &[&str], gate: &Gate) -> Foreground {
         let (short, socket) = daemon::short_socket();
         let mut command = orch(&project.root().join("home"), project.root());
         daemon::apply_env(&mut command, &socket, short.path());
@@ -242,6 +246,7 @@ impl Foreground {
 
     /// Arm cleanup before taking the output pipe or starting its reader.
     fn from_command(mut command: Command, short: tempfile::TempDir, socket: PathBuf) -> Foreground {
+        daemon::switch_fixture::require_hosted_ci();
         let stderr_path = short.path().join("child.err");
         let stdout = Arc::new(Mutex::new(Output::default()));
         let (tx, listening) = mpsc::sync_channel(1);
@@ -451,18 +456,18 @@ impl Drop for Foreground {
     }
 }
 
-/// Whether some process holds the owner guard: a non-blocking lock attempt
+/// Whether some process holds the data lock: a non-blocking lock attempt
 /// that is released again at once.
 fn guard_held(project: &Project) -> Result<bool, String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(project.guard())
-        .map_err(|error| format!("the owner guard cannot be opened: {error}"))?;
+        .open(project.lock())
+        .map_err(|error| format!("the data lock cannot be opened: {error}"))?;
     match Flock::lock(file, FlockArg::LockExclusiveNonblock) {
         Ok(_released_on_drop) => Ok(false),
         Err((_, nix::errno::Errno::EWOULDBLOCK)) => Ok(true),
-        Err((_, errno)) => Err(format!("the owner guard cannot be probed: {errno}")),
+        Err((_, errno)) => Err(format!("the data lock cannot be probed: {errno}")),
     }
 }
 
@@ -476,8 +481,8 @@ fn present(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Everything wrong on disk once the child is gone: the socket, the PID lock
-/// and the owner guard are each judged on their own, so one failure never
+/// Everything wrong on disk once the child is gone: the socket, the discovery
+/// record and the data lock are each judged on their own, so one failure never
 /// hides the state of the others.
 fn residue(project: &Project, socket: &Path) -> Vec<String> {
     let mut problems = Vec::new();
@@ -489,22 +494,14 @@ fn residue(project: &Project, socket: &Path) -> Vec<String> {
         )),
         Err(why) => problems.push(why),
     }
-    match present(&project.lock()) {
+    match present(&daemon::native::endpoint_record(project.root())) {
         Ok(false) => {}
-        Ok(true) => {
-            // The contents only describe the leftover; its presence is the failure.
-            let held = fs::read(project.lock())
-                .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
-                .unwrap_or_else(|error| format!("unreadable: {error}"));
-            problems.push(format!(
-                "the PID lock outlived the daemon (it holds {held:?})"
-            ));
-        }
+        Ok(true) => problems.push("the discovery record outlived the daemon".to_owned()),
         Err(why) => problems.push(why),
     }
     match guard_held(project) {
         Ok(false) => {}
-        Ok(true) => problems.push("the owner guard is still locked".to_owned()),
+        Ok(true) => problems.push("the data lock is still held".to_owned()),
         Err(why) => problems.push(why),
     }
     problems
@@ -573,13 +570,11 @@ fn steady_state_stop(args: &[&str], signal: Signal) {
     // having created nothing.
     assert!(daemon.socket.exists(), "ready but the socket is absent");
     assert_eq!(
-        fs::read_to_string(project.lock())
-            .unwrap_or_default()
-            .trim(),
-        daemon.pid.to_string(),
-        "ready but the PID lock does not name the child"
+        lock_holder(&project),
+        Some(daemon.pid.as_raw()),
+        "ready but the holder record does not name the child"
     );
-    assert_eq!(guard_held(&project), Ok(true), "ready but no owner guard");
+    assert_eq!(guard_held(&project), Ok(true), "ready but no data lock");
 
     daemon.signal(signal);
     let problems = stop_verdict(
@@ -608,94 +603,58 @@ fn serve_exits_on_sighup() {
     steady_state_stop(&["serve", "--log-format", "json"], Signal::SIGHUP);
 }
 
-/// A FIFO standing in for `config.yml`: whoever reads the configuration blocks
-/// until a writer has it open and then until that writer writes or closes.
-fn stall_config(project: &Project) -> PathBuf {
-    let config = project.config();
-    fs::remove_file(&config).expect("config.yml exists after init");
-    nix::unistd::mkfifo(&config, nix::sys::stat::Mode::from_bits_truncate(0o600))
-        .expect("mkfifo config.yml");
-    config
-}
-
-/// The write end of `fifo`, if some process is inside a read-side `open` of
-/// it (or has it open): a non-blocking write-open of a FIFO fails with `ENXIO`
-/// until then. Holding the returned handle without writing keeps that reader
-/// stalled in its `read` for as long as the handle lives.
-fn writer_once_a_reader_is_inside(fifo: &Path) -> Option<fs::File> {
-    match fs::OpenOptions::new()
-        .write(true)
-        .custom_flags(OFlag::O_NONBLOCK.bits())
-        .open(fifo)
-    {
-        Ok(writer) => Some(writer),
-        Err(error) if error.raw_os_error() == Some(nix::errno::Errno::ENXIO as i32) => None,
-        Err(error) => panic!("{} cannot be probed: {error}", fifo.display()),
-    }
-}
-
-/// What the start-up scenarios hold the daemon with.
-struct Stalled {
-    /// The silent write end: dropping it lets the stalled read finish.
-    _writer: fs::File,
-}
-
-/// Wait until the child, started with `config.yml` stalled, is provably inside
-/// bring-up: it owns the project (PID lock names `owner`, owner guard held), a
-/// reader is inside the configuration FIFO, and the endpoint is not bound.
-/// READY follows the bind, so an unbound endpoint proves the `listening` line
-/// has not been written and, the read being stalled, cannot be until the stall
-/// is released. A child that exits first or never gets there fails the test.
-fn await_stalled(project: &Project, daemon: &mut Foreground, owner: Option<Pid>) -> Stalled {
-    let config = project.config();
-    let owner = owner.unwrap_or(daemon.pid);
-    let deadline = Instant::now() + READY;
-    let writer = loop {
-        if let Some(writer) = writer_once_a_reader_is_inside(&config) {
-            break writer;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no configuration read began within {READY:?}:\n{}",
-            daemon.transcript()
-        );
-        if let Some(status) = daemon.poll_exit() {
-            panic!(
-                "the child ended ({}) before it read its configuration:\n{}",
-                describe(Some(status)),
-                daemon.transcript()
-            );
-        }
-        std::thread::sleep(POLL);
-    };
-    let held = fs::read_to_string(project.lock()).unwrap_or_default();
+/// Wait until the child, started with its database open held by `gate`, is
+/// provably inside bring-up and before both READY and the discovery write: the
+/// library reports the PID inside the held open (the launcher's child when
+/// `launcher`), the holder record names it, the data lock is held, the
+/// endpoint is not bound, no record exists and nothing was announced. A child
+/// that exits first or never gets there fails the test.
+#[cfg(target_os = "linux")]
+fn await_stalled(project: &Project, daemon: &mut Foreground, gate: &Gate, launcher: bool) -> Pid {
+    let owner = gate.await_entered(daemon, "database open");
     assert_eq!(
-        held.trim(),
-        owner.to_string(),
-        "the stalled read is not inside bring-up: the PID lock does not name the daemon"
+        owner != daemon.pid,
+        launcher,
+        "the held open is in the wrong process"
+    );
+    assert_eq!(
+        lock_holder(project),
+        Some(owner.as_raw()),
+        "the held open is not inside bring-up: the holder record does not name its process"
     );
     assert_eq!(
         guard_held(project),
         Ok(true),
-        "the stalled read is not inside bring-up: no owner guard"
+        "the held open is not inside bring-up: no data lock"
     );
     assert_eq!(
         present(&daemon.socket),
         Ok(false),
         "the endpoint is already bound, so the stall is not in the window under test"
     );
-    Stalled { _writer: writer }
+    assert_eq!(
+        present(&daemon::native::endpoint_record(project.root())),
+        Ok(false),
+        "a discovery record is already published"
+    );
+    assert!(
+        !daemon.stdout.lock().expect("child output").announced,
+        "readiness was announced before the held open:\n{}",
+        daemon.transcript()
+    );
+    owner
 }
 
 /// A signal that arrives while the daemon is stalled in start-up wins: the
-/// daemon exits 0 within the shutdown deadline although the read it was
-/// stalled in never completes, announces nothing, and leaves no socket, PID
-/// lock or owner guard.
+/// daemon exits 0 within the shutdown deadline although the open it was
+/// stalled in never completes, announces nothing, and leaves no socket,
+/// discovery record or held data lock.
+#[cfg(target_os = "linux")]
 fn stalled_start_stop(args: &[&str], signal: Signal) {
     let project = Project::new();
-    stall_config(&project);
-    let mut daemon = Foreground::spawn(&project, args);
-    let stall = await_stalled(&project, &mut daemon, None);
+    let gate = Gate::database_open();
+    let mut daemon = Foreground::spawn_gated(&project, args, &gate);
+    await_stalled(&project, &mut daemon, &gate, false);
 
     daemon.signal(signal);
     let problems = stop_verdict(
@@ -705,25 +664,29 @@ fn stalled_start_stop(args: &[&str], signal: Signal) {
     );
     assert_verdict(&problems, &daemon);
     // The stall was held to the end: the stop did not wait for it.
-    drop(stall);
+    assert_eq!(present(&gate.resume()), Ok(false), "the open was released");
     daemon.assert_no_readiness();
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn run_watch_stops_when_sigint_arrives_during_a_stalled_start_up() {
     stalled_start_stop(&["run", "--watch"], Signal::SIGINT);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_stops_when_sigterm_arrives_during_a_stalled_start_up() {
     stalled_start_stop(&["serve", "--log-format", "json"], Signal::SIGTERM);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn serve_stops_when_sighup_arrives_during_a_stalled_start_up() {
     stalled_start_stop(&["serve", "--log-format", "json"], Signal::SIGHUP);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn daemon_start_stops_when_sigterm_arrives_during_a_stalled_start_up() {
     stalled_start_stop(&["daemon", "start"], Signal::SIGTERM);
@@ -887,36 +850,23 @@ fn supervised_launcher(
 }
 
 /// `orch daemon start --detach` returns success only once its child is READY.
-/// A child stopped during bring-up must leave no lock, owner guard or endpoint.
+/// A child stopped during bring-up must leave no held lock, record or endpoint.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_detached_start_that_is_stopped_before_ready_is_a_failed_start() {
     let project = Project::new();
-    stall_config(&project);
+    let gate = Gate::database_open();
     let (short, socket) = daemon::short_socket();
-    let mut launcher = supervised_launcher(
+    let mut command = supervisor_command(
         &project,
         &orch_binary(),
         &["daemon", "start", "--detach"],
-        short,
-        socket,
+        short.path(),
+        &socket,
     );
-    let deadline = Instant::now() + READY;
-    let child = loop {
-        let held = fs::read_to_string(project.lock()).unwrap_or_default();
-        if let Ok(pid) = held.trim().parse::<i32>()
-            && pid > 0
-        {
-            break Pid::from_raw(pid);
-        }
-        assert!(
-            Instant::now() < deadline && launcher.poll_exit().is_none(),
-            "the detached child never took the PID lock ({held:?}):\n{}",
-            launcher.transcript()
-        );
-        std::thread::sleep(POLL);
-    };
-    let stall = await_stalled(&project, &mut launcher, Some(child));
+    gate.apply(&mut command);
+    let mut launcher = Foreground::from_command(command, short, socket);
+    let child = await_stalled(&project, &mut launcher, &gate, true);
 
     writeln!(
         launcher.control.as_mut().expect("supervisor input"),
@@ -938,7 +888,7 @@ fn a_detached_start_that_is_stopped_before_ready_is_a_failed_start() {
         "the stop or failed start was not witnessed:\n{}",
         launcher.transcript()
     );
-    drop(stall);
+    assert_eq!(present(&gate.resume()), Ok(false), "the open was released");
     let problems = residue(&project, &launcher.socket);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
@@ -951,7 +901,7 @@ fn an_early_unwind_cleans_a_detached_child_before_pid_publication() {
     use std::os::unix::net::UnixListener;
 
     let project = Project {
-        dir: tempfile::tempdir().unwrap(),
+        dir: daemon::switch_fixture::ProjectDir::new(),
     };
     fs::create_dir(project.root().join("home")).unwrap();
     let (short, socket) = daemon::short_socket();
@@ -1001,7 +951,10 @@ else:
     let mut marker = [0; 7];
     witness.read_exact(&mut marker).unwrap();
     assert_eq!(&marker, b"stalled");
-    assert_eq!(present(&project.lock()), Ok(false));
+    assert_eq!(
+        present(&project.root().join(".orchestry/orchestry.lock")),
+        Ok(false)
+    );
 
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         let _launcher = launcher;
@@ -1017,7 +970,7 @@ else:
 }
 
 /// An `LD_PRELOAD` library that holds the `fsync` of the discovery record's
-/// private stage (`.orchestry/run/daemon.json.*.tmp`), once, until the
+/// private stage (`run/daemon.json.*.tmp` in the data directory), once, until the
 /// test creates its resume file. It delays the genuine daemon's own sync, so
 /// the stall is the real write-and-sync window rather than a stand-in. Its
 /// hold is long (two minutes), so a daemon that does not stop on a signal
@@ -1059,20 +1012,77 @@ int fsync(int fd) {
 }
 "#;
 
-/// The compiled [`PUBLISH_GATE`] and the two files that steer it.
+/// An `LD_PRELOAD` library that holds the first `open` of a file named
+/// `orch.db`, until the test creates its resume file, for two minutes at most.
+/// `orch init` runs without it.
 #[cfg(target_os = "linux")]
-struct PublishGate {
+const DATABASE_GATE: &str = r#"
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef int (*open_fn)(const char *, int, ...);
+
+static void hold(const char *path, open_fn real) {
+    const char *entered = getenv("WATCH_SHUTDOWN_GATE_ENTERED");
+    const char *resume = getenv("WATCH_SHUTDOWN_GATE_RESUME");
+    const char *name = strrchr(path, '/');
+    if (!entered || !resume || !name || strcmp(name, "/orch.db") != 0)
+        return;
+    int note = real(entered, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (note < 0)
+        return;
+    dprintf(note, "%d\n", getpid());
+    close(note);
+    for (int i = 0; i < 12000 && access(resume, F_OK) != 0; ++i)
+        usleep(10000);
+}
+
+#define GATED(symbol)                                                      \
+    int symbol(const char *path, int flags, ...) {                         \
+        open_fn real = (open_fn)dlsym(RTLD_NEXT, #symbol);                 \
+        mode_t mode = 0;                                                   \
+        if (flags & (O_CREAT | __O_TMPFILE)) {                             \
+            va_list arguments;                                             \
+            va_start(arguments, flags);                                    \
+            mode = va_arg(arguments, mode_t);                              \
+            va_end(arguments);                                             \
+        }                                                                  \
+        hold(path, real);                                                  \
+        return real(path, flags, mode);                                    \
+    }
+
+GATED(open)
+GATED(open64)
+"#;
+
+/// A compiled gate library and the two files that steer it.
+#[cfg(target_os = "linux")]
+struct Gate {
     dir: tempfile::TempDir,
     library: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
-impl PublishGate {
-    fn new() -> PublishGate {
+impl Gate {
+    fn discovery_sync() -> Gate {
+        Gate::compile(PUBLISH_GATE)
+    }
+
+    fn database_open() -> Gate {
+        Gate::compile(DATABASE_GATE)
+    }
+
+    fn compile(code: &str) -> Gate {
         let dir = tempfile::tempdir().expect("gate directory");
-        let source = dir.path().join("publish-gate.c");
-        fs::write(&source, PUBLISH_GATE).expect("write the gate source");
-        let library = dir.path().join("publish-gate.so");
+        let source = dir.path().join("gate.c");
+        fs::write(&source, code).expect("write the gate source");
+        let library = dir.path().join("gate.so");
         // Keep compiler and linker configuration inside this synthetic fixture.
         let compiled = Command::new("/usr/bin/cc")
             .env_clear()
@@ -1086,9 +1096,9 @@ impl PublishGate {
             .args(["-ldl", "-o"])
             .arg(&library)
             .output()
-            .expect("the discovery stall regression requires cc");
+            .expect("the stall regressions require cc");
         assert!(compiled.status.success(), "{compiled:?}");
-        PublishGate { dir, library }
+        Gate { dir, library }
     }
 
     fn entered(&self) -> PathBuf {
@@ -1109,20 +1119,41 @@ impl PublishGate {
     fn release(&self) {
         fs::write(self.resume(), b"").expect("release the gate");
     }
-}
 
-#[cfg(target_os = "linux")]
-fn discovery_record(project: &Project) -> PathBuf {
-    project.root().join(".orchestry/daemon.json")
+    /// The PID the library reported from inside the call it holds.
+    fn await_entered(&self, daemon: &mut Foreground, what: &str) -> Pid {
+        let deadline = Instant::now() + READY;
+        loop {
+            if let Ok(text) = fs::read_to_string(self.entered())
+                && let Ok(pid) = text.trim().parse::<i32>()
+                && pid > 0
+            {
+                return Pid::from_raw(pid);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no {what} was held within {READY:?}:\n{}",
+                daemon.transcript()
+            );
+            if let Some(status) = daemon.poll_exit() {
+                panic!(
+                    "the child ended ({}) before its {what}:\n{}",
+                    describe(Some(status)),
+                    daemon.transcript()
+                );
+            }
+            std::thread::sleep(POLL);
+        }
+    }
 }
 
 /// The daemon's private discovery stage names in a fresh synthetic project.
 #[cfg(target_os = "linux")]
 fn discovery_stages(project: &Project) -> Vec<PathBuf> {
-    let state = project.root().join(".orchestry");
-    [state.join("run"), state]
+    let data = daemon::native::data_dir(project.root());
+    [data.join("run"), data]
         .into_iter()
-        .flat_map(|dir| fs::read_dir(dir).expect("state or run directory"))
+        .flat_map(|dir| fs::read_dir(dir).expect("data or run directory"))
         .map(|entry| entry.expect("entry").path())
         .filter(|path| {
             let name = path.file_name().expect("file name").as_encoded_bytes();
@@ -1132,7 +1163,7 @@ fn discovery_stages(project: &Project) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn assert_no_held_discovery_stage_after_exit(project: &Project, gate: &PublishGate) {
+fn assert_no_held_discovery_stage_after_exit(project: &Project, gate: &Gate) {
     assert_eq!(present(&gate.resume()), Ok(false), "the sync was released");
     // A clean stop must remove the directory entry while the writer is still
     // blocked. Process exit can bypass the writer's destructors.
@@ -1147,63 +1178,40 @@ fn assert_no_held_discovery_stage_after_exit(project: &Project, gate: &PublishGa
 /// discovery stage, and return the PID that is. The library reports its own
 /// PID from inside the held `fsync`; a daemon that exits first, or never gets
 /// there, fails the test. Before anything is signalled, the test also requires
-/// what makes the window the one under test: the PID lock names that PID (the
-/// launcher's child when `launcher`), the owner guard is held, the endpoint is
+/// what makes the window the one under test: the holder record names that PID
+/// (the launcher's child when `launcher`), the data lock is held, the endpoint is
 /// bound but nothing is published, and nothing has been announced.
 #[cfg(target_os = "linux")]
 fn await_publication_stall(
     project: &Project,
     daemon: &mut Foreground,
-    gate: &PublishGate,
+    gate: &Gate,
     launcher: bool,
 ) -> Pid {
     use std::os::unix::fs::FileTypeExt;
 
-    let deadline = Instant::now() + READY;
-    let owner = loop {
-        if let Ok(text) = fs::read_to_string(gate.entered())
-            && let Ok(pid) = text.trim().parse::<i32>()
-            && pid > 0
-        {
-            break Pid::from_raw(pid);
-        }
-        assert!(
-            Instant::now() < deadline,
-            "no discovery sync was held within {READY:?}:\n{}",
-            daemon.transcript()
-        );
-        if let Some(status) = daemon.poll_exit() {
-            panic!(
-                "the child ended ({}) before its discovery sync:\n{}",
-                describe(Some(status)),
-                daemon.transcript()
-            );
-        }
-        std::thread::sleep(POLL);
-    };
+    let owner = gate.await_entered(daemon, "discovery sync");
     assert_eq!(
         owner != daemon.pid,
         launcher,
         "the held sync is in the wrong process"
     );
     assert_eq!(
-        fs::read_to_string(project.lock())
-            .unwrap_or_default()
-            .trim(),
-        owner.to_string(),
-        "the held sync is not inside bring-up: the PID lock does not name its process"
+        lock_holder(project),
+        Some(owner.as_raw()),
+        "the held sync is not inside bring-up: the holder record does not name its process"
     );
     assert_eq!(
         guard_held(project),
         Ok(true),
-        "no owner guard during the held sync"
+        "no data lock during the held sync"
     );
     assert!(
         fs::symlink_metadata(&daemon.socket).is_ok_and(|meta| meta.file_type().is_socket()),
         "the endpoint is not bound, so a client has nothing to queue on"
     );
     assert_eq!(
-        present(&discovery_record(project)),
+        present(&daemon::native::endpoint_record(project.root())),
         Ok(false),
         "a discovery record is already published"
     );
@@ -1215,7 +1223,11 @@ fn await_publication_stall(
     );
     assert_eq!(
         stages[0].parent(),
-        Some(project.root().join(".orchestry/run").as_path()),
+        Some(
+            daemon::native::data_dir(project.root())
+                .join("run")
+                .as_path()
+        ),
         "the held discovery stage is outside the private run directory"
     );
     assert!(
@@ -1294,12 +1306,12 @@ impl Drop for StatusClient {
 /// A stop that arrives while the daemon is held in the sync of its discovery
 /// record wins, although that sync never returns: exit 0 within the shutdown
 /// deadline with no `listening` line, no discovery stage or published record,
-/// no socket or PID lock, and the advisory guard released. The status client
+/// no socket, and the data lock released. The status client
 /// launched before the signal must fail.
 #[cfg(target_os = "linux")]
 fn publication_stalled_start_stop(args: &[&str], signal: Signal) {
     let project = Project::new();
-    let gate = PublishGate::new();
+    let gate = Gate::discovery_sync();
     let mut daemon = Foreground::spawn_gated(&project, args, &gate);
     await_publication_stall(&project, &mut daemon, &gate, false);
     let mut client = StatusClient::spawn(&project, &daemon.socket);
@@ -1313,7 +1325,10 @@ fn publication_stalled_start_stop(args: &[&str], signal: Signal) {
     assert_verdict(&problems, &daemon);
     assert_no_held_discovery_stage_after_exit(&project, &gate);
     daemon.assert_no_readiness();
-    assert_eq!(present(&discovery_record(&project)), Ok(false));
+    assert_eq!(
+        present(&daemon::native::endpoint_record(project.root())),
+        Ok(false)
+    );
     let (served, text) = client.finish();
     assert!(
         !served && !text.contains("dispatch"),
@@ -1352,7 +1367,7 @@ fn daemon_start_stops_when_sigterm_arrives_during_a_stalled_discovery_publicatio
 #[test]
 fn releasing_a_stalled_discovery_publication_without_a_stop_announces_and_admits() {
     let project = Project::new();
-    let gate = PublishGate::new();
+    let gate = Gate::discovery_sync();
     let mut daemon = Foreground::spawn_gated(&project, &["serve", "--log-format", "json"], &gate);
     await_publication_stall(&project, &mut daemon, &gate, false);
 
@@ -1363,7 +1378,10 @@ fn releasing_a_stalled_discovery_publication_without_a_stop_announces_and_admits
             daemon.transcript()
         )
     });
-    assert_eq!(present(&discovery_record(&project)), Ok(true));
+    assert_eq!(
+        present(&daemon::native::endpoint_record(project.root())),
+        Ok(true)
+    );
     let (served, text) = StatusClient::spawn(&project, &daemon.socket).finish();
     assert!(
         served && text.contains("dispatch ON"),
@@ -1377,7 +1395,10 @@ fn releasing_a_stalled_discovery_publication_without_a_stop_announces_and_admits
         "SIGTERM after a released publication",
     );
     assert_verdict(&problems, &daemon);
-    assert_eq!(present(&discovery_record(&project)), Ok(false));
+    assert_eq!(
+        present(&daemon::native::endpoint_record(project.root())),
+        Ok(false)
+    );
 }
 
 /// A detached start stopped during the held sync fails its launch: the
@@ -1386,7 +1407,7 @@ fn releasing_a_stalled_discovery_publication_without_a_stop_announces_and_admits
 #[test]
 fn a_detached_start_stopped_during_a_stalled_discovery_publication_is_a_failed_start() {
     let project = Project::new();
-    let gate = PublishGate::new();
+    let gate = Gate::discovery_sync();
     let (short, socket) = daemon::short_socket();
     let mut command = supervisor_command(
         &project,
@@ -1423,7 +1444,10 @@ fn a_detached_start_stopped_during_a_stalled_discovery_publication_is_a_failed_s
     );
     let problems = residue(&project, &launcher.socket);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-    assert_eq!(present(&discovery_record(&project)), Ok(false));
+    assert_eq!(
+        present(&daemon::native::endpoint_record(project.root())),
+        Ok(false)
+    );
     let (served, text) = client.finish();
     assert!(
         !served && !text.contains("dispatch"),
@@ -1493,7 +1517,7 @@ fn a_read_error_cannot_prove_readiness_was_absent() {
 }
 
 /// Negative control: the verdict has to see the very symptoms CI reported. A
-/// daemon killed outright leaves its PID lock and socket and ends by a signal;
+/// daemon killed outright leaves its record and socket and ends by a signal;
 /// were the verdict blind to them, every test above would pass vacuously.
 #[test]
 fn the_verdict_reports_a_daemon_that_was_killed_instead_of_stopped() {
@@ -1504,22 +1528,25 @@ fn the_verdict_reports_a_daemon_that_was_killed_instead_of_stopped() {
     let all = problems.join("\n");
     assert!(all.contains("killed by signal 9"), "{all}");
     assert!(all.contains("the socket"), "{all}");
-    assert!(all.contains("the PID lock"), "{all}");
+    assert!(all.contains("the discovery record"), "{all}");
 }
 
 /// Negative control for the start-up scenarios: a stalled daemon that is
-/// killed leaves its PID lock, and the verdict must say so.
+/// killed must be reported as killed. CHANGED: before bind a native start has
+/// no socket or record to leave, and `orch.lock` stays after any exit, so the
+/// 1.0 "PID lock outlived" report has no counterpart.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_verdict_reports_a_stalled_start_that_was_killed_instead_of_stopped() {
     let project = Project::new();
-    stall_config(&project);
-    let mut daemon = Foreground::spawn(&project, &["serve", "--log-format", "json"]);
-    let _stall = await_stalled(&project, &mut daemon, None);
+    let gate = Gate::database_open();
+    let mut daemon = Foreground::spawn_gated(&project, &["serve", "--log-format", "json"], &gate);
+    let owner = await_stalled(&project, &mut daemon, &gate, false);
     daemon.signal(Signal::SIGKILL);
     let problems = stop_verdict(&project, &mut daemon, "SIGKILL during a stalled start-up");
     let all = problems.join("\n");
     assert!(all.contains("killed by signal 9"), "{all}");
-    assert!(all.contains("the PID lock outlived"), "{all}");
+    assert_eq!(lock_holder(&project), Some(owner.as_raw()));
 }
 
 /// Negative control: a start that is refused before it ever listens (here by
@@ -1562,41 +1589,32 @@ fn the_readiness_wait_reads_the_pipe_to_its_end_before_it_judges() {
     );
 }
 
-/// Negative control for the stall witness: a FIFO nobody reads is not a stall,
-/// and one a thread is blocked opening is.
+/// Negative control for the stall witness: a program that opens another file is
+/// not a stall, and one held inside its open of an `orch.db` is, until released.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_stall_witness_needs_a_reader_inside_the_read() {
-    let project = Project::new();
-    let fifo = stall_config(&project);
-    assert!(
-        writer_once_a_reader_is_inside(&fifo).is_none(),
-        "a FIFO with no reader was taken for a stalled read"
-    );
-    let reading = {
-        let fifo = fifo.clone();
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = fs::File::open(&fifo).and_then(|mut file| file.read_to_string(&mut text));
-            text
-        })
+    let files = tempfile::tempdir().expect("witness directory");
+    let gate = Gate::database_open();
+    let read = |name: &str| {
+        let file = files.path().join(name);
+        fs::write(&file, b"invented").expect("invented file");
+        let (short, socket) = daemon::short_socket();
+        let mut command = Command::new("/bin/cat");
+        command.env_clear().arg(&file).stdin(Stdio::null());
+        gate.apply(&mut command);
+        Foreground::from_command(command, short, socket)
     };
-    let deadline = Instant::now() + READY;
-    let writer = loop {
-        if let Some(writer) = writer_once_a_reader_is_inside(&fifo) {
-            break writer;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "a reader blocked in open is not seen"
-        );
-        std::thread::sleep(POLL);
-    };
-    // Held silent, the reader stays stalled; released, it reads end-of-file.
+
+    let mut other = read("orch.db-other");
+    assert_eq!(other.wait_exit(SHUTDOWN).and_then(|s| s.code()), Some(0));
+    assert_eq!(present(&gate.entered()), Ok(false), "another file was held");
+
+    let mut held = read("orch.db");
+    let owner = gate.await_entered(&mut held, "database open");
+    assert_eq!(owner, held.pid);
     std::thread::sleep(Duration::from_millis(50));
-    assert!(
-        !reading.is_finished(),
-        "the reader finished with the writer held"
-    );
-    drop(writer);
-    assert_eq!(reading.join().unwrap(), "");
+    assert_eq!(held.poll_exit(), None, "the open finished while held");
+    gate.release();
+    assert_eq!(held.wait_exit(SHUTDOWN).and_then(|s| s.code()), Some(0));
 }

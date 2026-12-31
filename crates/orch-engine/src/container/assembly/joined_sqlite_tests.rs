@@ -1246,6 +1246,78 @@ const SITES: &[(&str, &[&str])] = &[
 /// Fewer sources than this means the inventory lost part of the tree.
 const INVENTORY_FLOOR: usize = 700;
 
+// DRAFT, NOT TO BE MERGED: the one way into the draft composer. Begin.
+
+/// The only crate-visible function that starts the draft composer.
+const DRAFT_ENTRY: &str = "run_draft";
+
+/// Every source that writes `DRAFT_ENTRY`, with the exact number of times as a
+/// whole word, comments and strings included: its declaration and the one call
+/// of the daemon start. This file is left out, since it names the word to count
+/// it.
+const DRAFT_ENTRY_USES: [(&str, usize); 2] = [
+    ("orch-daemon/src/composition.rs", 1),
+    ("orch-daemon/src/lifecycle.rs", 1),
+];
+
+/// The one call, spelled in full, so that no import renames the way in.
+const DRAFT_ENTRY_CALL: &str = "crate::composition::run_draft(";
+
+/// Ways to the joined owner that only the draft composer writes.
+const DRAFT_SITES: &[(&str, &str)] = &[("joined_request_handle", "orch-daemon/src/composition.rs")];
+
+/// The sources that write `DRAFT_ENTRY`, with how often each does.
+fn draft_entry_uses(sources: &BTreeMap<String, String>) -> BTreeMap<&str, usize> {
+    sources
+        .iter()
+        .filter(|(file, _)| file.as_str() != GUARD)
+        .map(|(file, text)| {
+            let uses = text
+                .split(|c: char| c != '_' && !c.is_alphanumeric())
+                .filter(|word| *word == DRAFT_ENTRY)
+                .count();
+            (file.as_str(), uses)
+        })
+        .filter(|(_, uses)| *uses > 0)
+        .collect()
+}
+
+#[test]
+fn the_draft_entry_guard_notices_an_extra_live_call() {
+    let sources = crate_sources();
+    for (file, added) in [
+        (
+            "orch-daemon/src/lifecycle.rs",
+            "fn start() { crate::composition::run_draft(start, config, serve, publish); }",
+        ),
+        (
+            "orch-daemon/src/composition.rs",
+            "fn start() { run_draft(start, config, serve, publish); }",
+        ),
+        (
+            "orch-daemon/src/guard.rs",
+            "use crate::composition::{run_draft as open};",
+        ),
+        (
+            "orch-cli/src/lib.rs",
+            "fn start() { orch_daemon::run_draft(); }",
+        ),
+    ] {
+        let mut changed = sources.clone();
+        changed
+            .get_mut(file)
+            .expect("the control file is inventoried")
+            .push_str(&format!("\n{added}"));
+        assert_ne!(
+            draft_entry_uses(&changed),
+            BTreeMap::from(DRAFT_ENTRY_USES),
+            "{added} in {file} went unnoticed"
+        );
+    }
+}
+
+// DRAFT: end.
+
 /// The ways to the joined owner that one source writes.
 fn writes(text: &str) -> BTreeSet<&'static str> {
     let words: BTreeSet<&str> = text
@@ -1301,12 +1373,45 @@ fn no_product_code_leads_to_the_joined_sqlite_owner() {
     let listed: BTreeSet<(&str, &str)> = SITES
         .iter()
         .flat_map(|(way, files)| files.iter().map(move |file| (*way, *file)))
+        .chain(DRAFT_SITES.iter().copied())
         .collect();
     // Equality also holds every listed file to existing and writing its name.
     assert_eq!(
         written, listed,
         "a file started or stopped writing a way to the joined SQLite owner: \
          only tests may start it"
+    );
+    // DRAFT, NOT TO BE MERGED: the draft composer keeps its one caller.
+    assert_eq!(
+        draft_entry_uses(&sources),
+        BTreeMap::from(DRAFT_ENTRY_USES),
+        "the draft entry gained or lost a use"
+    );
+    assert!(
+        sources["orch-daemon/src/lifecycle.rs"].contains(DRAFT_ENTRY_CALL),
+        "the daemon start no longer calls the draft entry by its path"
+    );
+    // DRAFT, NOT TO BE MERGED: the test harness's start is declared once and
+    // called once, by the harness that only the `testing` feature builds.
+    let test_entry: BTreeMap<&str, usize> = sources
+        .iter()
+        .filter(|(file, _)| file.as_str() != GUARD)
+        .map(|(file, text)| {
+            let uses = text
+                .split(|c: char| c != '_' && !c.is_alphanumeric())
+                .filter(|word| *word == "start_for_tests")
+                .count();
+            (file.as_str(), uses)
+        })
+        .filter(|(_, uses)| *uses > 0)
+        .collect();
+    assert_eq!(
+        test_entry,
+        BTreeMap::from([
+            ("orch-daemon/src/composition.rs", 1),
+            ("orch-daemon/src/testing/mod.rs", 1),
+        ]),
+        "the test harness's start gained or lost a use"
     );
 }
 

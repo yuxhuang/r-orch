@@ -368,13 +368,13 @@ mod rpc_tests {
     use super::*;
     use crate::commands::{context, msg, status, team};
     use crate::context::EnvFlags;
-    use orch_client::{Client, Project};
+    use orch_client::{Project, lane::Connection};
     use orch_daemon::testing::DaemonHarness;
     use orch_proto::handshake::{Caller, CallerKind, SessionMode};
 
     async fn fixture() -> (DaemonHarness, Rpc, CliContext) {
         let harness = DaemonHarness::builder().start().await.unwrap();
-        let client = Client::from_stream(
+        let client = Connection::from_stream(
             Project::discover(harness.project_root(), None).unwrap(),
             harness.connect().await.unwrap().into_stream(),
             Caller {
@@ -386,7 +386,7 @@ mod rpc_tests {
         )
         .await
         .unwrap();
-        let rpc = Rpc::from_client(harness.project_root().to_path_buf(), client);
+        let rpc = Rpc::from_connection(harness.project_root().to_path_buf(), client);
         let ctx = CliContext::new(
             harness.project_root().to_path_buf(),
             None,

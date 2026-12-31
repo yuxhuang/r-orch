@@ -190,13 +190,11 @@ fn a_project_without_a_pointer_is_protocol_2_byte_for_byte() {
     });
 }
 
-/// Pins that the module is inactive. The switch (plan T24) replaces this test
-/// when live discovery starts to select by the pointer.
 #[test]
-fn before_the_switch_a_pointer_alone_still_selects_protocol_2() {
+fn a_pointer_alone_selects_protocol_3_through_live_discovery() {
     let (_dir, config) = invented(true);
     let project = config.project().expect("the live discovery");
-    assert_eq!(Protocol::of(&project), Protocol::V2);
+    assert_eq!(Protocol::of(&project), Protocol::V3);
 }
 
 #[tokio::test]
@@ -612,6 +610,79 @@ async fn a_connection_reads_all_nine_lists() {
 }
 
 #[tokio::test]
+async fn a_complete_list_reports_its_first_pages_commit_sequence() {
+    let (_dir, config) = invented(true);
+    let args = args::TaskListArgs {
+        status: None,
+        goal_id: None,
+    };
+    let (first, second, expected) = two_pages(&args.clone().into_request());
+    let replies = vec![
+        format!(r#""ok":{},"commit_seq":10"#, body(&first, Some("next"))),
+        format!(r#""ok":{},"commit_seq":12"#, body(&second, None)),
+    ];
+    let (mut connection, peer) = open(Project::pointed_by(&config), replies).await;
+    let tasks = connection.request(args).await.expect("complete task list");
+    assert_eq!(Listed::Tasks(tasks), expected);
+    assert_eq!(connection.last_commit_seq(), Some(10));
+    assert_eq!(received(connection, peer).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_complete_agent_list_keeps_its_page_sequence_after_remote_status() {
+    let (_dir, config) = invented(true);
+    let replies = vec![
+        stored_agent().replace(r#""commit_seq":7"#, r#""commit_seq":10"#),
+        remote_status(one_peer()).replace(r#""commit_seq":7"#, r#""commit_seq":12"#),
+    ];
+    let (mut connection, peer) = open(Project::pointed_by(&config), replies).await;
+    let agents = connection
+        .request(args::AgentListArgs {})
+        .await
+        .expect("complete agent list");
+    assert_eq!(
+        agents
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect::<Vec<_>>(),
+        ["agt_a", "agt_r@peer"]
+    );
+    assert_eq!(connection.last_commit_seq(), Some(10));
+    let requests = received(connection, peer).await;
+    assert_eq!(
+        frames(&requests)
+            .iter()
+            .map(|frame| frame.req.name())
+            .collect::<Vec<_>>(),
+        ["agent.list", "remote.status"]
+    );
+}
+
+#[tokio::test]
+async fn a_restarted_list_reports_the_sequence_of_the_new_first_page() {
+    let (_dir, config) = invented(true);
+    let args = args::TaskListArgs {
+        status: None,
+        goal_id: None,
+    };
+    let (first, second, expected) = two_pages(&args.clone().into_request());
+    let replies = vec![
+        page_reply(&body(&first, Some("stale"))),
+        err_reply(&orch_proto::v3::page::invalid_cursor_error()),
+        format!(r#""ok":{},"commit_seq":10"#, body(&first, Some("next"))),
+        format!(r#""ok":{},"commit_seq":12"#, body(&second, None)),
+    ];
+    let (mut connection, peer) = open(Project::pointed_by(&config), replies).await;
+    let tasks = connection
+        .request(args)
+        .await
+        .expect("complete restarted list");
+    assert_eq!(Listed::Tasks(tasks), expected);
+    assert_eq!(connection.last_commit_seq(), Some(10));
+    assert_eq!(received(connection, peer).await.len(), 5);
+}
+
+#[tokio::test]
 async fn a_connection_never_shows_part_of_a_list() {
     let (_dir, config) = invented(true);
     let project = || Project::pointed_by(&config);
@@ -751,6 +822,11 @@ async fn a_lost_reply_after_a_good_page_is_not_executed() {
         let (mut connection, peer) = open(project(), replies).await;
         let listed = through(&mut connection, request.clone()).await;
         not_executed_body(listed, name);
+        assert_eq!(
+            connection.last_commit_seq(),
+            None,
+            "{name}: no completed list"
+        );
         let lines = received(connection, peer).await;
         assert_eq!(lines.len(), 3, "{name}: two pages, nothing resent");
     }
@@ -1115,7 +1191,8 @@ async fn selected_run_all_and_until_terminal_preserve_both_wire_routes() {
         let project = if sqlite {
             Project::pointed_by(&config)
         } else {
-            config.project().expect("the invented file project")
+            Project::discover(&config.cwd, config.project_root.as_deref())
+                .expect("the invented file project")
         };
         let mut task = task_json();
         task["status"] = json!("done");
@@ -1411,4 +1488,49 @@ async fn selected_sqlite_subscription_refusal_timeout_and_unsubscribe_stay_on_on
         serde_json::from_slice::<Value>(&frames[2]).expect("unsubscribe frame"),
         json!({"id":2,"req":{"op":"unsubscribe","args":{"subscription":9}}})
     );
+}
+
+fn launch_json(cap: serde_json::Value) -> serde_json::Value {
+    json!({
+        "project_name": "invented", "version": "0.0.0", "default_adapter": "claude",
+        "palette": "amber", "activity_filter": "all",
+        "notifications": {"toast": true, "bell": false},
+        "max_concurrent": cap, "max_concurrent_default": false,
+        "dispatch_on": false, "prompt_mode": "normal", "startup_warnings": ["w"]
+    })
+}
+
+#[tokio::test]
+async fn a_launch_context_keeps_the_run_cap_as_the_project_has_it() {
+    // SQLite: a present null stays "no cap", a number stays that number.
+    for (cap, expected) in [(json!(null), None), (json!(12), Some(12))] {
+        let (_dir, config) = invented(true);
+        let project = Project::pointed_by(&config);
+        let (mut connection, peer) = open(project, vec![ok(&launch_json(cap))]).await;
+        let launch = connection.launch_context().await.expect("the context");
+        assert_eq!(launch.max_concurrent, expected);
+        assert!(!launch.dispatch_on);
+        assert_eq!(received(connection, peer).await.len(), 2, "one request");
+    }
+
+    // Protocol 2 sends the bytes `request` sends and always has a number.
+    let (dir, _) = invented(false);
+    let project = || Project::discover(dir.path(), None).expect("an unpointed project");
+    let mut reply = launch_json(json!(6));
+    reply
+        .as_object_mut()
+        .expect("an object")
+        .remove("max_concurrent_default");
+    let (mut connection, peer) = open(project(), vec![ok(&reply)]).await;
+    let launch = connection.launch_context().await.expect("the context");
+    assert_eq!(launch.max_concurrent, Some(6));
+    assert!(!launch.max_concurrent_default);
+    assert_eq!(launch.startup_warnings, ["w"]);
+    let through_lane = received(connection, peer).await;
+    let (mut connection, peer) = open(project(), vec![ok(&reply)]).await;
+    connection
+        .request(args::UiBootstrapArgs {})
+        .await
+        .expect("the context");
+    assert_eq!(through_lane, received(connection, peer).await);
 }

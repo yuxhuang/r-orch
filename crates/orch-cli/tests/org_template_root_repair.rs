@@ -70,6 +70,7 @@ fn sandbox() -> Sandbox {
     for sub in ["home", "project", "work"] {
         fs::create_dir_all(dir.path().join(sub)).expect("sandbox dirs");
     }
+    daemon::switch_fixture::prepare_data_home(&dir.path().join("project"));
     let mut sb = Sandbox { daemon: None, dir };
     let output = sb.run(&["init", "--name", "proj", "--adapter", "claude"]);
     assert!(output.status.success(), "{}", transcript(&output));
@@ -117,6 +118,7 @@ impl Sandbox {
             .env("TERM", "xterm-256color")
             // No agent CLI exists on this PATH.
             .env("PATH", "/usr/bin:/bin");
+        daemon::switch_fixture::apply_paths(&mut command, &self.project());
         daemon::apply_for(&self.project(), &mut command);
         command
     }

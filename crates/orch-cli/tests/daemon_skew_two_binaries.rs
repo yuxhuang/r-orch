@@ -1,6 +1,6 @@
 //! Two-executable version skew (T2a; spec R6, R32; design 8.20): two real
-//! `orch` binaries built from this one tree that differ ONLY in
-//! `LOCAL_PROTOCOL`, driven both ways.
+//! `orch` binaries built from this one tree that differ in their native
+//! protocol revision, driven both ways.
 //!
 //! The in-process skew harness proves the daemon's side; this proves what an
 //! owner sees: an old binary's daemon and a new binary's clients (and the
@@ -11,22 +11,24 @@
 //! the printed restart advice.
 //!
 //! The second binary is built with the non-default `skew-seam` feature and
-//! `ORCH_SEAM_LOCAL_PROTOCOL` set to `SEAM_PROTOCOL` into a private target
-//! dir under `CARGO_TARGET_TMPDIR` (cached across runs). Without the feature
-//! the normal protocol is used and the variable is ignored, so no shipped
-//! binary can differ. The seam is derived from the normal protocol so a
-//! protocol bump cannot silently turn these into equal-version vectors.
+//! `ORCH_SEAM_V3_PROTOCOL` set to `SEAM_PROTOCOL`. For timed hosted runs,
+//! set `ORCH_TEST_SKEW_BINARY` to the absolute path of the prebuilt executable
+//! on the same filesystem as the normal build. Otherwise the test builds it
+//! under `CARGO_TARGET_TMPDIR`. Normal builds ignore the override.
 
 mod daemon_support;
 
 use daemon_support::frontends::*;
 use daemon_support::*;
+use orch_proto::ops::results::DaemonStatus;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-const NORMAL_PROTOCOL: u32 = orch_proto::LOCAL_PROTOCOL;
-const SEAM_PROTOCOL: u32 = NORMAL_PROTOCOL.wrapping_add(1);
+const NORMAL_PROTOCOL: u32 = orch_proto::v3::PROTOCOL;
+const SEAM_PROTOCOL: u32 = NORMAL_PROTOCOL + 1;
 
 /// Under `cargo test` the vectors run one at a time (a poisoned lock is still a
 /// lock). The watch in `assert_clients_refuse` does not depend on it: each pair
@@ -36,19 +38,23 @@ fn serial() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Build (once per run; incremental across runs) the different-protocol binary.
+/// Use the prepared binary or build it once per test process.
 fn skewed_binary() -> &'static Path {
-    assert_ne!(
-        SEAM_PROTOCOL, NORMAL_PROTOCOL,
-        "skew fixture requires different normal and seam protocols before any vector runs"
-    );
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| {
+        if let Some(prebuilt) = std::env::var_os("ORCH_TEST_SKEW_BINARY") {
+            let exe = PathBuf::from(prebuilt);
+            assert!(
+                exe.is_absolute() && exe.is_file(),
+                "ORCH_TEST_SKEW_BINARY must name an absolute path to a prebuilt orch executable"
+            );
+            return exe;
+        }
         let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
             .expect("workspace root");
-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("skew-seam-build");
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("v3-skew-seam-build");
         let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
         let out = Command::new(cargo)
             .current_dir(workspace)
@@ -65,7 +71,7 @@ fn skewed_binary() -> &'static Path {
                 "--target-dir",
             ])
             .arg(&target)
-            .env("ORCH_SEAM_LOCAL_PROTOCOL", SEAM_PROTOCOL.to_string())
+            .env("ORCH_SEAM_V3_PROTOCOL", SEAM_PROTOCOL.to_string())
             .output()
             .expect("run cargo");
         assert!(
@@ -86,17 +92,26 @@ enum Build {
     Skewed,
 }
 
+impl Build {
+    fn protocol(self) -> u32 {
+        match self {
+            Self::Normal => NORMAL_PROTOCOL,
+            Self::Skewed => SEAM_PROTOCOL,
+        }
+    }
+}
+
 /// A sandbox project with a daemon started by `owner` (explicitly).
 struct Pair {
-    sandbox: Sandbox,
     daemon: DaemonChild,
+    sandbox: Sandbox,
     skewed: PathBuf,
     owner: Build,
-    owner_protocol: u32,
 }
 
 impl Pair {
-    fn start(owner: Build, owner_protocol: u32) -> Pair {
+    fn start(owner: Build) -> Pair {
+        switch_fixture::require_hosted_ci();
         let built = skewed_binary();
         let mut sandbox = Sandbox::new().with_own_binary();
         let skewed = sandbox.own_mut().link(built, "orch-skew");
@@ -110,7 +125,7 @@ impl Pair {
             &sandbox.socket(),
             sandbox.short_dir(),
         );
-        cmd.args(["daemon", "start"]);
+        cmd.args(["daemon", "start", "--dispatch", "off"]);
         let mut daemon = DaemonChild::spawn(cmd, sandbox.short_dir().join("owner.err"));
         daemon.expect_ready(&sandbox.socket());
         Pair {
@@ -118,7 +133,6 @@ impl Pair {
             daemon,
             skewed,
             owner,
-            owner_protocol,
         }
     }
 
@@ -141,6 +155,29 @@ impl Pair {
         output_with_deadline(cmd, CALL)
     }
 
+    fn assert_served_by(&self, owner: Build, pid: u32) -> DaemonStatus {
+        let status = self.client(owner, &["--json", "daemon", "status"]);
+        assert!(status.status.success(), "{}", text(&status.stderr));
+        let status: DaemonStatus =
+            serde_json::from_slice(&status.stdout).expect("daemon status JSON");
+        assert_eq!(status.pid, pid);
+        assert_eq!(status.protocol, owner.protocol());
+        assert!(!status.dispatch.dispatch_on, "fixture dispatch changed");
+        status
+    }
+
+    fn assert_stopped(&self) {
+        assert!(!self.sandbox.socket().exists(), "stop left the socket");
+        assert!(
+            !native::endpoint_record(&self.sandbox.root()).exists(),
+            "stop left the native endpoint record"
+        );
+        assert!(
+            !native::lock_is_held(&self.sandbox.root()),
+            "stop kept the native data lock"
+        );
+    }
+
     /// The skew text a client of `client_protocol` must print.
     fn assert_skew_text(&self, who: &str, stderr: &str, client_protocol: u32) {
         let root = self.sandbox.root();
@@ -150,7 +187,7 @@ impl Pair {
              this client is orch {bin} protocol {ours})",
             root.display(),
             bin = orch_proto::BINARY_VERSION,
-            theirs = self.owner_protocol,
+            theirs = self.owner.protocol(),
             ours = client_protocol,
         );
         assert!(seen.contains(&normalize(&first)), "{who}: {stderr}");
@@ -161,10 +198,28 @@ impl Pair {
     }
 }
 
+/// Include SQLite's WAL because a committed change may never reach the main
+/// file during the refusal checks. The shared-memory index is not state.
+fn sqlite_bytes(data: &Path) -> (Vec<u8>, Option<Vec<u8>>) {
+    let db = fs::read(data.join("orch.db")).expect("read fixture database");
+    let wal = match fs::read(data.join("orch.db-wal")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => panic!("read fixture WAL: {error}"),
+    };
+    (db, wal)
+}
+
 /// Every non-stop client of `client` against `pair`'s daemon.
-fn assert_clients_refuse(pair: &mut Pair, client: Build, client_protocol: u32) {
+fn assert_clients_refuse(pair: &Pair, client: Build) {
+    let client_protocol = client.protocol();
+    let original = pair.assert_served_by(pair.owner, pair.daemon.pid);
     let watch = Watch::begin();
-    let before = tree(&pair.sandbox.root());
+    let root = pair.sandbox.root();
+    let data = native::data_dir(&root);
+    let before = tree(&root);
+    let data_before = tree(&data);
+    let bytes_before = sqlite_bytes(&data);
     for args in [
         vec!["daemon", "status"],
         vec!["daemon", "dispatch", "on"],
@@ -199,45 +254,57 @@ fn assert_clients_refuse(pair: &mut Pair, client: Build, client_protocol: u32) {
     // original and still serves its own binary.
     let started = watch.new_own_orch(pair.sandbox.own());
     assert!(started.is_empty(), "{started:?}");
-    assert_eq!(tree(&pair.sandbox.root()), before, "a skewed client wrote");
-    let status = pair.client(pair.owner, &["--json", "daemon", "status"]);
-    assert!(status.status.success(), "{}", text(&status.stderr));
-    let status: orch_proto::ops::results::DaemonStatus =
-        serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status.pid, pair.daemon.pid);
+    assert_eq!(tree(&root), before, "a skewed client changed the project");
+    assert_eq!(
+        tree(&data),
+        data_before,
+        "a skewed client changed the data tree"
+    );
+    assert!(
+        sqlite_bytes(&data) == bytes_before,
+        "a skewed client changed the SQLite database or WAL"
+    );
+    let status = pair.assert_served_by(pair.owner, pair.daemon.pid);
+    assert_eq!(status.instance, original.instance);
 }
 
 #[test]
 fn seam_clients_against_a_normal_daemon_print_the_skew_message_and_change_nothing() {
     let _serial = serial();
-    let mut pair = Pair::start(Build::Normal, NORMAL_PROTOCOL);
-    assert_clients_refuse(&mut pair, Build::Skewed, SEAM_PROTOCOL);
+    let pair = Pair::start(Build::Normal);
+    assert_clients_refuse(&pair, Build::Skewed);
 }
 
 #[test]
 fn normal_clients_against_a_seam_daemon_print_the_skew_message_and_change_nothing() {
     let _serial = serial();
-    let mut pair = Pair::start(Build::Skewed, SEAM_PROTOCOL);
-    assert_clients_refuse(&mut pair, Build::Normal, NORMAL_PROTOCOL);
+    let pair = Pair::start(Build::Skewed);
+    assert_clients_refuse(&pair, Build::Normal);
 }
 
 #[test]
 fn the_other_binarys_daemon_stop_crosses_the_skew_so_the_printed_restart_advice_works() {
     let _serial = serial();
-    let mut pair = Pair::start(Build::Normal, NORMAL_PROTOCOL);
+    let mut pair = Pair::start(Build::Normal);
+    pair.assert_served_by(Build::Normal, pair.daemon.pid);
     // `orch daemon stop` of the seam binary stops the normal daemon...
     let out = pair.client(Build::Skewed, &["daemon", "stop"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     assert_eq!(pair.daemon.wait_exit(READY).code(), Some(0));
-    assert!(!pair.sandbox.socket().exists(), "stop left the socket");
+    pair.assert_stopped();
     // ...and the explicit start of the seam binary then serves it.
     let mut cmd = pair.command(Build::Skewed);
-    cmd.args(["daemon", "start"]);
+    cmd.args(["daemon", "start", "--dispatch", "off"]);
     let mut second = DaemonChild::spawn(cmd, pair.sandbox.short_dir().join("second.err"));
     second.expect_ready(&pair.sandbox.socket());
-    let status = pair.client(Build::Skewed, &["--json", "daemon", "status"]);
-    assert!(status.status.success(), "{}", text(&status.stderr));
+    pair.owner = Build::Skewed;
+    pair.assert_served_by(Build::Skewed, second.pid);
     // Reverse: the normal client now refuses the seam daemon, exit 7.
     let refused = pair.client(Build::Normal, &["daemon", "status"]);
     assert_eq!(refused.status.code(), Some(7));
+    pair.assert_skew_text("daemon status", &text(&refused.stderr), NORMAL_PROTOCOL);
+    let out = pair.client(Build::Normal, &["daemon", "stop"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(second.wait_exit(READY).code(), Some(0));
+    pair.assert_stopped();
 }

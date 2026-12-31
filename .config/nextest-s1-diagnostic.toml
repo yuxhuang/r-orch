@@ -1,0 +1,36 @@
+# Temporary tool profile for the hosted #1664 draft diagnostic. It inherits
+# the repository's default isolation rules and never participates in the gate.
+[profile.s1-diagnostic]
+inherits = "default"
+slow-timeout = { period = "60s", terminate-after = 1, grace-period = "2s" }
+
+# These exact cases exceeded 60s on each of two successful main runs.
+[[profile.s1-diagnostic.overrides]]
+filter = '''
+(package(=orch-daemon) & kind(lib) & test(=composition::tests::a_failed_handoff_without_a_runtime_keeps_its_first_result_in_both_orders)) |
+(package(=orch-daemon) & kind(lib) & test(=composition::tests::a_live_runtime_parked_after_completion_unwind_skips_held_removal)) |
+(package(=orch-daemon) & kind(lib) & test(=import::native_tests::a_preflight_memory_report_on_a_retained_destination_says_it_is_unfinished)) |
+(package(=orch-daemon) & kind(lib) & test(=import::native_tests::calibration::few_large_records_stay_within_the_estimate)) |
+(package(=orch-daemon) & kind(lib) & test(=import::native_tests::calibration::large_event_batches_resume_after_a_committed_prefix_at_the_default_limit)) |
+(package(=orch-daemon) & kind(lib) & test(=import::native_tests::the_config_bearing_catalogue_imports_at_the_default_limit)) |
+(package(=orch-engine) & kind(lib) & test(=orchestrator::lifecycle_v2::finish::owner_tests::g2_tests::join_au2_admitted_sqlite_evidence_outlives_owner_entry_budget)) |
+(package(=orch-engine) & kind(lib) & test(=orchestrator::lifecycle_v2::finish::owner_tests::g2_tests::join_au2_blind_reissue_refuses_while_physical_sqlite_evidence_is_unresolved)) |
+(package(=orch-engine) & kind(lib) & test(=orchestrator::lifecycle_v2::finish::owner_tests::g2_tests::join_au2_sustained_physical_readback_retains_custody_until_joined_release)) |
+(package(=orch-engine) & kind(lib) & test(=orchestrator::lifecycle_v2::pause::transactions::pause_goal_is_atomic_with_dispatch)) |
+(package(=orch-engine) & kind(lib) & test(=orchestrator::r40_caller::the_101st_failure_keeps_every_retry_and_the_first_due_one_starts_once_on_the_file_reference)) |
+(package(=orch-infra) & kind(lib) & test(=sqlite::blob_delete::orphans::tests::adoption_checks_its_candidates_once)) |
+(package(=orch-infra) & kind(lib) & test(=sqlite::events::tests::producer::a_full_disk_is_retried_and_then_fails_the_writer)) |
+(package(=orch-infra) & kind(lib) & test(=sqlite::r142_physical::every_variable_slot_and_environment_name_crosses_the_physical_disk_boundary)) |
+(package(=orch-infra) & kind(lib) & test(=sqlite::r142_physical::aggregate_detail_crosses_the_physical_boundary_without_an_oversized_slot))
+'''
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "2s" }
+
+# E815: these import cases passed in six hosted runs, with some durations
+# near or above the diagnostic profile's one-minute limit.
+[[profile.s1-diagnostic.overrides]]
+filter = '''
+(package(=orch-cli) & binary(=import_full_family) & test(=source_safety::terminal_source_eio_across_families_preserves_exact_prefix_and_resumes)) |
+(package(=orch-cli) & binary(=import_reader_compatibility) & test(=e104_retained_row_damage_yields_to_the_source_gate_without_writes)) |
+(package(=orch-cli) & binary(=import_stopped_report) & test(=every_assumed_stopped_local_run_is_reported_above_the_preview_limit))
+'''
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "2s" }
