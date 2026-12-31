@@ -1718,6 +1718,114 @@ enum CompletionFault {
 
 const CAPTURE_REFUSAL: &str = "synthetic completion capture refusal";
 
+#[tokio::test]
+async fn ordered_stop_names_output_abandoned_after_the_leader_exits() {
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let root = fixture.root.path();
+    let (owner, _) = fixture.build(None).await;
+    owner.lifecycle.retain_in(owner.storage.as_ref().clone());
+    seed_bound_children(owner.storage.as_ref()).await;
+    let request = child_request(ORIGINAL_TASK);
+    let agent_id = request.agent.clone();
+    owner
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let row = unit.get(EntityKind::Agent, &agent_id)?.expect("agent");
+            let Entity::Agent(mut agent) = row.entity else {
+                panic!("agent row");
+            };
+            agent.config.command = Some(
+                r#"
+(
+    printf 'first-line\n'
+    printf ready > "$HOME/holder.ready"
+    while [ -d "$HOME" ] && [ ! -f "$HOME/write-late" ]; do /bin/sleep 0.02; done
+    if [ -f "$HOME/write-late" ] && printf 'late-line\n'; then
+        printf written > "$HOME/holder.done"
+    fi
+) &
+exit 0
+"#
+                .into(),
+            );
+            unit.update(Entity::Agent(agent), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("configure the invented stream holder");
+
+    let observation = observe_child(&fixture.probe, ORIGINAL_TASK);
+    let job = owner
+        .lifecycle
+        .dispatch(request)
+        .await
+        .expect("start shell");
+    let control = observation.control.await.expect("observe worker control");
+    let (lease, proof) = observation.proof.await.expect("observe original child");
+    let proof = proof.expect("original completion proof");
+    marker(root, "holder.ready", b"ready").await;
+    assert_eq!(
+        proof.wait_within(HANG_GUARD).await,
+        Proof::Reaped(orch_core::process::ExitOutcome {
+            code: Some(0),
+            signal: None,
+        })
+    );
+    tokio::time::timeout(HANG_GUARD, async {
+        while !control
+            .live
+            .lock()
+            .expect("live output")
+            .rows
+            .iter()
+            .any(|(_, row)| row.event.data == "first-line")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("read the first line before arming shutdown");
+    assert!(!root.join("holder.done").exists());
+    let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    owner.lifecycle.arm_worker_shutdown(cutoff, || {});
+    let report = tokio::time::timeout(HANG_GUARD, owner.lifecycle.shutdown())
+        .await
+        .expect("shutdown returns with the stream still open");
+    assert_eq!(report.completed(), 1);
+    assert_eq!(report.failed(), 0);
+    assert!(!job.wait().await.expect("worker settled").failed());
+    let (_, collector) = control.retained().expect("collect the exact run");
+    let output_may_be_lost = collector.output_may_be_lost_at_cutoff();
+    drop(collector);
+    let answer = crate::container::assembly::collector_stop_answer(&owner.lifecycle, report);
+    std::fs::write(root.join("write-late"), []).expect("release the descendant after shutdown");
+    marker(root, "holder.done", b"written").await;
+
+    let view = owner.storage.read(caller()).await.expect("read run output");
+    let output = view
+        .read_events(&lease.run, 0, 100)
+        .await
+        .expect("read the stored lines");
+    assert!(output.iter().any(|row| row.event.data == "first-line"));
+    assert!(output.iter().all(|row| row.event.data != "late-line"));
+    drop(view);
+    drop(control);
+    fixture.close(owner).await;
+    eprintln!(
+        "original reaped with code 0; late line written after shutdown and absent from storage; collector may have loss: {output_may_be_lost}; shutdown answer: {answer:?}"
+    );
+    let failure = answer.expect_err("a successful late write proves output could be lost");
+    assert!(output_may_be_lost);
+    assert!(
+        failure
+            .storage
+            .as_deref()
+            .is_some_and(|text| text.contains(&lease.run)),
+        "{failure:?}"
+    );
+}
+
 async fn check_ordered_worker_stop(case: WorkerStop, fault: CompletionFault) {
     use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
     use orch_core::process::ExitOutcome;

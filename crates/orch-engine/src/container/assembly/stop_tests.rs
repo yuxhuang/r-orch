@@ -2854,6 +2854,14 @@ mod hosted_dispatch {
             .collect()
     }
 
+    fn worker_pid(root: &Path) -> u32 {
+        std::fs::read_to_string(root.join("pid"))
+            .expect("read the worker's pid")
+            .trim()
+            .parse()
+            .expect("the worker wrote its pid")
+    }
+
     /// E846 a and c: the collector reads on through the grace and the child
     /// is reaped as usual.
     #[test]
@@ -2877,11 +2885,7 @@ mod hosted_dispatch {
                 admitted.elapsed() < STOP_BOUND,
                 "the stop ends in its bound"
             );
-            let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
-                .expect("read the worker's pid")
-                .trim()
-                .parse()
-                .expect("the worker wrote its pid");
+            let pid = worker_pid(root.path());
             // An exited child that nobody has reaped still answers.
             assert!(!SystemProcessManager.is_alive(pid), "the worker was reaped");
 
@@ -2901,8 +2905,8 @@ mod hosted_dispatch {
         });
     }
 
-    /// E846 b: a worker that ignores TERM is still being collected at the drain
-    /// deadline, so its run is named as possibly having lost output.
+    /// E846 b: the leader is already gone when Stop begins, but the descendant
+    /// holds stdout past the reading deadline and the ordered writer cutoff.
     #[test]
     fn stop_names_the_run_whose_collector_is_still_open_at_the_drain_deadline() {
         within_bound(EXPORT_BOUND, || async {
@@ -2911,16 +2915,37 @@ mod hosted_dispatch {
             let job = start_worker(
                 &runtime,
                 root.path(),
-                "trap '' TERM; echo first-line; : > ready; exec /bin/sleep 25",
+                r#"
+printf 'first-line\n'
+printf '%s' "$$" > pid
+(
+    : > ready
+    while [ -d .orchestry ] && [ ! -f release-output ]; do /bin/sleep 0.02; done
+    if [ -f release-output ]; then : > output-released; fi
+) &
+while [ ! -f exit-leader ]; do /bin/sleep 0.02; done
+exit 0
+"#,
             )
             .await;
             let run = only_run(&runtime.inner.storage).await;
+            let pid = worker_pid(root.path());
+            std::fs::write(root.path().join("exit-leader"), []).expect("let the leader exit");
+            while SystemProcessManager.is_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
 
             let admitted = tokio::time::Instant::now();
             let (give_back, returned) = oneshot::channel();
             let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
             let outcome = stop.wait().await.clone();
             let answered = tokio::time::Instant::now();
+            tokio::time::sleep_until(admitted + STOP_DRAIN).await;
+            std::fs::write(root.path().join("release-output"), [])
+                .expect("release the descendant after both deadlines");
+            while !root.path().join("output-released").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             drop(job);
             drop(
                 returned
@@ -2942,9 +2967,44 @@ mod hosted_dispatch {
                 failure
                     .storage
                     .as_deref()
-                    .is_some_and(|text| text.contains(&run)),
+                    .is_some_and(|text| text.contains(&format!("(1 runs: {run})"))),
                 "the stop names the run still collected at the cutoff: {failure:?}"
             );
+        });
+    }
+
+    #[test]
+    fn stop_does_not_name_a_killed_worker_drained_to_eof_before_cutoff() {
+        within_bound(EXPORT_BOUND, || async {
+            let root = tempfile::tempdir().expect("create the invented project");
+            let runtime = open_with_worker(root.path(), caller()).await;
+            let job = start_worker(
+                &runtime,
+                root.path(),
+                "trap 'echo line-before-eof; kill -KILL $$' TERM; echo $$ > pid; \
+                 : > ready; while :; do /bin/sleep 0.02; done",
+            )
+            .await;
+            let run = only_run(&runtime.inner.storage).await;
+            let pid = worker_pid(root.path());
+            let admitted = tokio::time::Instant::now();
+            let mut stop = runtime.stop_admitted(admitted);
+            tokio::time::timeout_at(admitted + STOP_DRAIN, async {
+                while SystemProcessManager.is_alive(pid) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the killed worker is reaped before the writer cutoff");
+            stop.wait()
+                .await
+                .as_ref()
+                .expect("a completed stream leaves a clean stop and names nobody");
+            drop(job);
+            let storage = recovered(root.path()).await;
+            let stored = lines(&storage, &run).await;
+            assert!(stored.contains("line-before-eof"), "{stored}");
+            storage.close().await.expect("close the reopened storage");
         });
     }
 }
