@@ -120,7 +120,18 @@ fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
 /// (spec R50). Until then the two differ on purpose, and the test
 /// `local_protocol_is_still_2_until_activation` is the tripwire that the
 /// activating change must delete.
-pub const PROTOCOL: u32 = 3;
+///
+/// The non-default `skew-seam` test feature can override this revision at
+/// build time through `ORCH_SEAM_V3_PROTOCOL`.
+pub const PROTOCOL: u32 = {
+    let protocol = 3;
+    #[cfg(feature = "skew-seam")]
+    let protocol = match option_env!("ORCH_SEAM_V3_PROTOCOL") {
+        Some(raw) => crate::seam_protocol(Some(raw)),
+        None => protocol,
+    };
+    protocol
+};
 
 /// The twelve operations that protocol 3 adds (spec "Protocol 3 and errors"),
 /// with the class the spec gives them. Naming the dormant operations here
@@ -148,4 +159,18 @@ pub fn class_of(op: &str) -> Option<OpClass> {
         .chain(FUTURE_OPERATIONS.iter())
         .find(|(name, _)| *name == op)
         .map(|(_, class)| *class)
+}
+
+#[cfg(test)]
+mod protocol_tests {
+    #[test]
+    fn only_the_skew_feature_can_override_the_native_protocol() {
+        let override_value = option_env!("ORCH_SEAM_V3_PROTOCOL");
+        let expected = if cfg!(feature = "skew-seam") {
+            override_value.map_or(3, |raw| raw.parse().expect("numeric protocol revision"))
+        } else {
+            3
+        };
+        assert_eq!(super::PROTOCOL, expected);
+    }
 }

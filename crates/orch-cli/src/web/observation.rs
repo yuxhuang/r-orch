@@ -1,7 +1,9 @@
 //! The web parent observes liveness only. Entity rendering belongs to the PTY's TUI.
 use super::{DaemonDown, PREFLIGHT_TIMEOUT};
 use crate::tui::Connector;
-use orch_client::{Client, ClientError, Subscription, SubscriptionEvent};
+use orch_client::lane::subscriptions::LaneSubscription;
+use orch_client::lane::{Connection, Protocol};
+use orch_client::{ClientError, NoDaemon, SubscriptionEvent};
 use orch_proto::{bounded::Id, error::NoDaemonDetail, frame::Store, ops::args::SubscribeArgs};
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -13,11 +15,30 @@ pub(super) struct Observation {
 
 impl Observation {
     pub(super) async fn start(
-        client: Client,
+        client: Connection,
         connector: Connector,
         shutdown: CancellationToken,
     ) -> Result<Self, ClientError> {
-        let subscription = subscribe(client).await?;
+        let subscription = match client.protocol() {
+            Protocol::V2 => client
+                .into_v2()?
+                .into_subscription(subscription_args())
+                .await?
+                .into(),
+            Protocol::V3 => {
+                let instance = client.instance().clone();
+                drop(client);
+                let subscription = connector.observe(subscription_args()).await?;
+                if *subscription.instance() != instance {
+                    return Err(NoDaemon::no_daemon(
+                        &connector.project_root().to_string_lossy(),
+                        NoDaemonDetail::ConnectionLost,
+                    )
+                    .into());
+                }
+                subscription
+            }
+        };
         let (status, receiver) = watch::channel(Ok(subscription.instance().clone()));
         let task = tokio::spawn(observe(subscription, connector, shutdown, status));
         Ok(Self {
@@ -38,21 +59,19 @@ impl Drop for Observation {
     }
 }
 
-async fn subscribe(client: Client) -> Result<Subscription, ClientError> {
-    client
-        .into_subscription(SubscribeArgs {
-            // One low-volume store is enough to keep the session open. We discard
-            // its changes: no browser/parent cache and no domain event relay.
-            stores: orch_proto::bounded::BoundedVec::new(vec![Store::State])
-                .expect("one store is within the protocol bound"),
-            filter: None,
-            bus: false,
-        })
-        .await
+fn subscription_args() -> SubscribeArgs {
+    SubscribeArgs {
+        // One low-volume store is enough to keep the session open. We discard
+        // its changes: no browser/parent cache and no domain event relay.
+        stores: orch_proto::bounded::BoundedVec::new(vec![Store::State])
+            .expect("one store is within the protocol bound"),
+        filter: None,
+        bus: false,
+    }
 }
 
 async fn observe(
-    mut subscription: Subscription,
+    mut subscription: LaneSubscription,
     connector: Connector,
     shutdown: CancellationToken,
     status: watch::Sender<Result<Id, DaemonDown>>,
@@ -68,7 +87,7 @@ async fn observe(
                     // A gap ends the handle. Release it BEFORE opening its
                     // replacement; never accumulate observation sessions.
                     drop(subscription);
-                    let reconnect = async { subscribe(connector.connect().await?).await };
+                    let reconnect = connector.observe(subscription_args());
                     let result = tokio::select! {
                         biased;
                         () = shutdown.cancelled() => return,

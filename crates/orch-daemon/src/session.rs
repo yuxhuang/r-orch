@@ -229,6 +229,24 @@ impl Server {
         )
     }
 
+    /// [`Server::joined`] announcing a test's protocol and binary instead of
+    /// this build's.
+    #[cfg(all(feature = "testing", target_os = "linux"))]
+    pub(crate) fn joined_announcing(
+        mut config: ServerConfig,
+        front: Arc<dyn JoinedSessions>,
+        (protocol, binary): (u32, String),
+    ) -> Arc<Self> {
+        config.protocol = protocol;
+        config.binary = binary;
+        Self::over(
+            config,
+            Handler::Joined(front),
+            limits::PRE_HANDSHAKE_SLOTS,
+            limits::MAX_SESSIONS,
+        )
+    }
+
     fn over(
         config: ServerConfig,
         handler: Handler,

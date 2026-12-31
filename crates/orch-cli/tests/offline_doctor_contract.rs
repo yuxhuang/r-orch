@@ -72,7 +72,8 @@ impl Sandbox {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            assert!(sandbox.project.join(".orchestry/config.yml").is_file());
+            // The pointer is what marks an initialized project.
+            assert!(sandbox.project.join(".orch-project").is_file());
         }
         sandbox.install_shim("git");
         assert_eq!(fs::read_to_string(&sandbox.calls).unwrap(), "");

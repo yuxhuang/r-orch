@@ -3,7 +3,7 @@ use super::*;
 #[cfg(test)]
 mod position_work_tests;
 use crate::sqlite::statement_cache::CompiledQuery as _;
-mod progress_bounds;
+pub(super) mod progress_bounds;
 use crate::import::ImportBatch;
 use orch_core::store::{Principal, UnitOfWork};
 use rusqlite::{OptionalExtension, params};

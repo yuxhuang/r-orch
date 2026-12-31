@@ -2553,6 +2553,9 @@ mod r39 {
         ) -> Result<Option<PeerReservationRecord>> {
             self.inner.lookup_reservation(controller, alias, key).await
         }
+        fn retire_closed_reservation(&self, record: &PeerReservationRecord) {
+            self.inner.retire_closed_reservation(record);
+        }
         async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
             self.inner.remotes().await
         }
@@ -4702,6 +4705,10 @@ mod r39 {
 
             fn pin_selected(&self, alias: &str, key: &str, worker: &str) -> Result<()> {
                 self.inner.pin_selected(alias, key, worker)
+            }
+
+            fn release_selected_pin(&self, alias: &str, key: &str, worker: &str) -> Result<bool> {
+                self.inner.release_selected_pin(alias, key, worker)
             }
 
             fn preflight_original(&self, request: &RemoteSubmit) -> Result<()> {

@@ -287,6 +287,18 @@ pub trait RemoteExecutionAuthority: Send + Sync {
     fn pin_selected(&self, _alias: &str, _key: &str, _worker: &str) -> Result<()> {
         Err(Error::other("Peer execution authority unavailable"))
     }
+    /// Release a pin made by [`Self::pin_selected`] once a claims transaction
+    /// proves that nothing was created under `(alias, key)`. Removes the pin
+    /// only when it is a selected pin for `(alias, key)` held by `worker`,
+    /// returning `Ok(true)`. Leaves a missing pin, a legacy `pin_original`
+    /// pin, another worker's pin, a replacement worker's pin and any submitted
+    /// or rehydrated original untouched, returning `Ok(false)`. Callers must
+    /// never invoke this after an unknown commit or a committed creation. An
+    /// implementation that does not support pin release refuses rather than
+    /// succeeding silently.
+    fn release_selected_pin(&self, _alias: &str, _key: &str, _worker: &str) -> Result<bool> {
+        Err(Error::other("Peer execution authority unavailable"))
+    }
     /// Whether this transport can carry `request` as its one native Submit,
     /// answered before the caller installs any claim or pin state. It builds
     /// the identical frame `submit_original` would enqueue and applies the
@@ -606,5 +618,18 @@ mod tests {
                 "{outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn default_release_selected_pin_fails_closed() {
+        struct Unwired;
+        #[async_trait]
+        impl RemoteExecutionAuthority for Unwired {}
+        assert!(
+            Unwired
+                .release_selected_pin("w1", "run_a", "worker-a")
+                .is_err(),
+            "an unimplemented pin release must fail closed, not succeed as a silent no-op"
+        );
     }
 }

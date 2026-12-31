@@ -237,8 +237,12 @@ jobs:
       # pod's pause process, which reaps them too.
       options: --init
     # Six Linux main runs peaked at 29m42s (test) and 28m46s (ambient).
-    # The 50-minute ceiling adds headroom; the <=20-minute PR target remains.
-    timeout-minutes: 50
+    # Give the #1664 diagnostic 25 minutes for setup in addition to its
+    # 56-minute step budget. Keep the normal job on its existing ceiling.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 1664 && github.event.pull_request.head.repo.full_name == github.repository && 81 || 50 }}
+    env:
+      DRAFT_1664_DIAGNOSTIC: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 1664 && github.event.pull_request.head.repo.full_name == github.repository }}
+      DRAFT_1664_IS_DRAFT: ${{ github.event.pull_request.draft }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -321,24 +325,193 @@ jobs:
           {
             set -euo pipefail
             /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci git show -s --format='Proof commit %H tree %T' HEAD
-            /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci cargo build --locked -p orch-cli --bin orch --target-dir target/ci-second-user
-            coproc PEER {
-              exec /usr/bin/setpriv --reuid=1002 --regid=65534 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py peer
+            run_proof() {
+              /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups --no-new-privs -- /usr/bin/env HOME=/home/ci cargo build --locked -p orch-cli --bin orch --target-dir target/ci-second-user
+              coproc PEER {
+                exec /usr/bin/setpriv --reuid=1002 --regid=65534 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py peer
+              }
+              peer_pid=$PEER_PID
+              peer_read=${PEER[0]} peer_write=${PEER[1]}
+              proof_status=0
+              # Coprocess descriptors are close-on-exec. Pass them as stdin and stdout.
+              /usr/bin/setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py owner target/ci-second-user/debug/orch <&"$peer_read" >&"$peer_write" || proof_status=$?
+              exec {peer_write}>&- {peer_read}<&-
+              peer_status=0
+              wait "$peer_pid" || peer_status=$?
+              if (( proof_status != 0 )); then
+                exit "$proof_status"
+              fi
+              exit "$peer_status"
             }
-            peer_pid=$PEER_PID
-            peer_read=${PEER[0]} peer_write=${PEER[1]}
-            proof_status=0
-            # Coprocess descriptors are close-on-exec. Pass them as stdin and stdout.
-            /usr/bin/setpriv --reuid=1001 --regid=1001 --clear-groups --no-new-privs -- /usr/bin/env -i PATH=/usr/bin:/bin /usr/bin/python3 -I .github/scripts/second_user.py owner target/ci-second-user/debug/orch <&"$peer_read" >&"$peer_write" || proof_status=$?
-            exec {peer_write}>&- {peer_read}<&-
-            peer_status=0
-            wait "$peer_pid" || peer_status=$?
-            if (( proof_status != 0 )); then
-              exit "$proof_status"
+            if [[ "$DRAFT_1664_DIAGNOSTIC" == true ]]; then
+              # Keep log stdout in the launcher. No saved log descriptor
+              # crosses into the suppressed Cargo or second-user processes.
+              trap 'printf "DRAFT ONLY second-user proof exit %s\n" "$?"' EXIT
+              ( run_proof ) >/dev/null 2>&1
+            else
+              run_proof
             fi
-            exit "$peer_status"
           }
+      - name: DRAFT ONLY diagnostic
+        if: env.DRAFT_1664_DIAGNOSTIC == 'true'
+        timeout-minutes: 56
+        shell: /usr/bin/setpriv --reuid=1001 --regid=1001 --init-groups -- /usr/bin/env -u BASH_ENV HOME=/home/ci /bin/bash --noprofile --norc -eo pipefail {0}
+        run: |
+          set -euo pipefail
+          if [[ "$DRAFT_1664_IS_DRAFT" != true ]]; then
+            echo "::error::The #1664 diagnostic is authorized only while the PR is a draft."
+            exit 1
+          fi
+
+          scratch=$(mktemp -d "$RUNNER_TEMP/s1-diagnostic.XXXXXX")
+          mkdir "$scratch/shims"
+          for agent in claude codex cursor cursor-agent agent opencode pi grok agy; do
+            printf '#!/bin/sh\nexit 127\n' > "$scratch/shims/$agent"
+            chmod 0700 "$scratch/shims/$agent"
+          done
+
+          # Part 1 follows the folded suite's outside cwd, inherited mask,
+          # private HOME, shim precedence and trusted SQLite build flag.
+          isolated() (
+            local part=$1 root="$scratch/$1"
+            shift
+            local -a launch=(/usr/bin/env -i) \
+              paths=(HOME="$root/home") toolchain=()
+            if [[ "$part" == cli ]]; then
+              umask 077
+              launch=(/usr/bin/setpriv --no-new-privs -- "${launch[@]}")
+              mkdir -p "$root"/{tmp,data,config,cache,state,runtime} || return
+              paths+=(TMPDIR="$root/tmp" XDG_CONFIG_HOME="$root/config"
+                XDG_CACHE_HOME="$root/cache" XDG_DATA_HOME="$root/data"
+                XDG_STATE_HOME="$root/state" XDG_RUNTIME_DIR="$root/runtime"
+                ORCH_DATA_HOME="$root/data" ORCHESTRY_GLOBAL_CONFIG_PATH="$root/home/global.yml")
+            else
+              mkdir -p "$root/cwd" || return
+              cd "$root/cwd" || return
+              toolchain=(RUSTUP_TOOLCHAIN="$PINNED_RUST" RUSTUP_AUTO_INSTALL=0
+                CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" CARGO_TERM_COLOR=never
+                LIBSQLITE3_FLAGS=-DSQLITE_DEFAULT_PCACHE_INITSZ=0)
+              if [[ -v TMPDIR ]]; then
+                paths+=(TMPDIR="$TMPDIR")
+              fi
+            fi
+            mkdir -p "$root/home" || return
+            "${launch[@]}" \
+              PATH="$scratch/shims:$CARGO_HOME/bin:$PATH" \
+              "${paths[@]}" "${toolchain[@]}" \
+              CARGO_HOME="$CARGO_HOME" RUSTUP_HOME="$RUSTUP_HOME" \
+              CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+              GITHUB_ACTIONS="$GITHUB_ACTIONS" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+              GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" "$@"
+          )
+
+          PINNED_RUST=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([0-9]+\.[0-9]+\.[0-9]+)"[[:space:]]*$/\1/p' \
+            "$GITHUB_WORKSPACE/rust-toolchain.toml")
+          if [[ ! "$PINNED_RUST" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::DRAFT ONLY diagnostic could not determine the pinned Rust toolchain."
+            exit 1
+          fi
+
+          # The first package selection does not build this public binary.
+          # Held-process tests require it in the normal target before they run.
+          printf 'DRAFT ONLY diagnostic: building the normal-target orch fixture (12m budget)\n'
+          fixture_status=0
+          isolated fixture /usr/bin/timeout --kill-after=10s 12m \
+            cargo build --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
+            -p orch-cli --bin orch >/dev/null 2>&1 || fixture_status=$?
+          if (( fixture_status != 0 )); then
+            printf '::error::DRAFT ONLY diagnostic fixture build exit %s. Both parts remain unknown.\n' "$fixture_status"
+            exit "$fixture_status"
+          fi
+
+          printf 'DRAFT ONLY diagnostic: building the protocol 4 skew fixture (12m budget)\n'
+          skew_fixture_status=0
+          isolated fixture /usr/bin/timeout --kill-after=10s 12m \
+            /usr/bin/env ORCH_SEAM_V3_PROTOCOL=4 \
+            cargo build --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
+            -p orch-cli --bin orch --features skew-seam \
+            --target-dir "$GITHUB_WORKSPACE/target/v3-skew-seam-build" \
+            >/dev/null 2>&1 || skew_fixture_status=$?
+          if (( skew_fixture_status != 0 )); then
+            printf '::error::DRAFT ONLY diagnostic skew fixture build exit %s. Both parts remain unknown.\n' "$skew_fixture_status"
+            exit "$skew_fixture_status"
+          fi
+
+          # E791 and E802 retain the file-era witnesses on the v1.0.0 source.
+          file_commit=caefbadaf1f00c6fc9092acd1e01fcf26f894321
+          file_source="$scratch/file-source"
+          file_target="$scratch/file-target"
+          file_bin="$file_target/debug/orch"
+          if ! (
+            /usr/bin/git init -q "$file_source" &&
+            /usr/bin/git -C "$file_source" fetch --quiet --no-tags --depth=1 \
+              "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$file_commit" &&
+            /usr/bin/git -C "$file_source" checkout --quiet --detach "$file_commit" &&
+            test "$(/usr/bin/git -C "$file_source" rev-parse HEAD)" = "$file_commit"
+          ) >/dev/null 2>&1; then
+            echo "::error::DRAFT ONLY diagnostic could not verify the v1.0.0 fixture source."
+            exit 1
+          fi
+          file_status=0
+          isolated fixture /usr/bin/timeout --kill-after=10s 12m \
+            cargo build --locked --manifest-path "$file_source/Cargo.toml" \
+            -p orch-cli --bin orch --target-dir "$file_target" \
+            >/dev/null 2>&1 || file_status=$?
+          if (( file_status != 0 )); then
+            printf '::error::DRAFT ONLY diagnostic v1.0.0 fixture build exit %s. Both parts remain unknown.\n' "$file_status"
+            exit "$file_status"
+          fi
+          read -r file_digest file_path < <(/usr/bin/sha256sum "$file_bin")
+          printf 'DRAFT ONLY v1.0.0 fixture commit %s binary SHA-256 %s\n' "$file_commit" "$file_digest"
+
+          run_part() {
+            local part=$1 limit=$2
+            shift 2
+            local -a statuses
+            printf 'DRAFT ONLY diagnostic: %s (budget %s)\n' "$part" "$limit"
+            # The pinned runner flushes structured outcomes as they arrive.
+            # Only the formatter may write test data to the workflow log.
+            isolated "$part" /usr/bin/timeout --kill-after=10s "$limit" \
+              /usr/bin/env NEXTEST_EXPERIMENTAL_LIBTEST_JSON=1 \
+              ORCH_E791_FILE_BIN="$file_bin" \
+              ORCH_TEST_SKEW_BINARY="$GITHUB_WORKSPACE/target/v3-skew-seam-build/debug/orch" \
+              "$PATH_NEXT" nextest run --locked --profile s1-diagnostic \
+              --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
+              --config-file "$GITHUB_WORKSPACE/.config/nextest.toml" --user-config-file none \
+              --no-pager --no-input-handler --retries 0 --no-tests fail \
+              --tool-config-file "s1-diagnostic:$GITHUB_WORKSPACE/.config/nextest-s1-diagnostic.toml" \
+              --no-fail-fast --message-format libtest-json-plus --message-format-version 0.1 \
+              --status-level none --final-status-level none --show-progress none \
+              --success-output never --failure-output never --color never "$@" 2>/dev/null \
+              | /usr/bin/python3 -I -u .github/scripts/s1_diagnostic.py 2>/dev/null \
+              && statuses=("${PIPESTATUS[@]}") || statuses=("${PIPESTATUS[@]}")
+            printf 'DRAFT ONLY diagnostic: %s runner exit %s, formatter exit %s\n' \
+              "$part" "${statuses[0]}" "${statuses[1]}"
+            if (( statuses[0] == 124 )); then
+              printf 'DRAFT ONLY diagnostic: %s exceeded its part budget. Remaining results are unknown.\n' "$part"
+            elif (( statuses[0] == 137 )); then
+              printf 'DRAFT ONLY diagnostic: %s was killed or exited 137. Cause and remaining results are unknown.\n' "$part"
+            elif (( statuses[1] != 0 || (statuses[0] != 0 && statuses[0] != 100) )); then
+              printf 'DRAFT ONLY diagnostic: %s did not report cleanly. Remaining results are unknown.\n' "$part"
+            fi
+          }
+
+          PATH_NEXT=$(command -v cargo-nextest)
+          run_part core-infra-engine-client-daemon 21m \
+            -p orch-core -p orch-infra -p orch-engine -p orch-client -p orch-daemon \
+            -E 'not test(=native_peer_admission_off_blocks_remote_dispatch_and_keeps_inbound_unadmitted_before_start)'
+          # The three import pilot cases are deferred from this diagnostic.
+          run_part cli 21m -p orch-cli -E 'not binary(remote_peers) and not (
+              binary(=mcp_tools) and (
+                test(=task_approve_moves_a_review_task_to_done_and_returns_it_reread) or
+                test(=task_reject_returns_a_review_task_to_todo_with_the_feedback) or
+                test(=task_retry_resets_a_failed_task_to_todo_with_zero_attempts)
+              )
+            )'
+          echo "::error::DRAFT ONLY diagnostic completed. This job provides no verification gate credit."
+          exit 1
       - name: Folded suite
+        if: env.DRAFT_1664_DIAGNOSTIC != 'true'
         id: suite
         env:
           # The receipt's diagnostic label: github-hosted-linux or self-hosted-linux.
@@ -351,13 +524,13 @@ jobs:
       # fails the job. Integrity can pass for FAILED/INCOMPLETE diagnostics.
       - name: Verify diagnostic receipt
         id: receipt
-        if: always()
+        if: always() && env.DRAFT_1664_DIAGNOSTIC != 'true'
         shell: setpriv --reuid=1001 --regid=1001 --init-groups -- env HOME=/home/ci bash --noprofile --norc -eo pipefail {0}
         run: |
           set -euo pipefail
           target/gate-xtask/debug/xtask gate evidence verify-receipt "$RUNNER_TEMP/pr3-suite-receipt" --commit "$(git rev-parse HEAD)"
       - name: Retain verified redacted receipt
-        if: always() && steps.receipt.outcome == 'success'
+        if: always() && env.DRAFT_1664_DIAGNOSTIC != 'true' && steps.receipt.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pr3-suite-receipt-${{ github.run_id }}-${{ github.run_attempt }}

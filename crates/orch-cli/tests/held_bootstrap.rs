@@ -655,6 +655,9 @@ fn agent_loader_marker_is_absent_until_release() {
 fn near_invocations_keep_normal_alias_help_and_refusals() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join(".orchestry")).unwrap();
+    // The pointer makes this a project, so each near miss reaches the parser.
+    // The bare state directory alone would be refused as not initialized.
+    std::fs::write(dir.path().join(".orch-project"), "proj_held_near\n").expect("invented pointer");
     for bin in BINS {
         for args in [
             vec!["--orch-held-bootstrap-v1", "extra"],

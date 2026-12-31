@@ -5,8 +5,9 @@
 //! second call returned at once, so the TUI exited mid-shutdown with the owner
 //! lock left behind. Since S2a-cli the dashboard is a client and the engine
 //! lives in the daemon, so the same property is pinned where it now lives: the
-//! daemon's SIGTERM exit comes only after its wind-down (lock released, task
-//! settled, child killed), not at the first return of any stop path.
+//! daemon's SIGTERM exit comes only after its wind-down (lock released, child
+//! killed, task settled or its run's finish durably spooled for the next start),
+//! not at the first return of any stop path.
 //!
 //! The lever is an agent whose child ignores SIGTERM, so the owner's own
 //! wind-down sits in `kill_with_grace` for its full ten seconds — long
@@ -21,6 +22,11 @@
 
 #![cfg(unix)]
 
+#[path = "common/native.rs"]
+mod native;
+#[path = "common/switch_fixture.rs"]
+mod switch_fixture;
+
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
 use std::net::{SocketAddr, TcpListener};
@@ -32,6 +38,9 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use orch_domain::RunStatus;
+use orch_infra::data_dir::confined::ConfinedDir;
+use orch_infra::data_dir::spool::{FinishRecordV2, FinishSpool, StoredFinish};
 use serde_json::{Value, json};
 
 const WAIT: Duration = Duration::from_secs(25);
@@ -41,6 +50,19 @@ const POLL: Duration = Duration::from_millis(40);
 /// shutdown that really waits for the kill grace takes ~5 s, so anything
 /// above three seconds separates the two on a slow machine too.
 const MIN_WIND_DOWN: Duration = Duration::from_secs(3);
+/// One task's rows in the native database, read without writing to it.
+const TASK_ROWS: &str = r#"import json, sqlite3, sys
+db = sqlite3.connect('file:' + sys.argv[1] + '?mode=ro', uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+task = (sys.argv[2],)
+def rows(cursor):
+    return [dict(row) for row in cursor]
+print(json.dumps({
+    'tasks': rows(db.execute('SELECT project_id, status FROM tasks WHERE id = ?', task)),
+    'runs': rows(db.execute('SELECT id, agent_id, epoch FROM runs WHERE task_id = ?', task)),
+    'leases': rows(db.execute('SELECT run_id, epoch, lineage FROM leases WHERE task_id = ?', task)),
+}))
+"#;
 
 fn read_json(path: impl AsRef<Path>) -> Value {
     fs::read(path)
@@ -116,7 +138,7 @@ impl Drop for Process {
 }
 
 struct Peer {
-    dir: tempfile::TempDir,
+    dir: switch_fixture::ProjectDir,
     name: String,
     home: PathBuf,
     serial: Cell<usize>,
@@ -129,10 +151,7 @@ struct Peer {
 
 impl Peer {
     fn new(name: &str) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("orch-shutdown-race-")
-            .tempdir()
-            .expect("sandbox project");
+        let dir = switch_fixture::ProjectDir::new();
         let home = dir.path().join("test-home");
         fs::create_dir_all(&home).expect("sandbox home");
         let peer = Self {
@@ -175,15 +194,9 @@ impl Peer {
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
-        // The test runner can itself be an orchestrated agent: drop its
-        // identity, config redirects and git environment.
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy();
-            if name.starts_with("ORCH") || name.starts_with("GIT_") {
-                command.env_remove(key);
-            }
-        }
         command
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .current_dir(self.dir.path())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -197,10 +210,12 @@ impl Peer {
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .env("TERM", "dumb");
+        switch_fixture::apply_paths(&mut command, self.dir.path());
         command
     }
 
     fn spawn(&self, command: Command, label: &str) -> Process {
+        switch_fixture::check_launch(&command);
         let id = self.serial.get();
         self.serial.set(id + 1);
         Process::spawn(
@@ -315,30 +330,65 @@ impl Peer {
             .into()
     }
 
-    fn tasks(&self) -> Vec<Value> {
-        read_json(self.path(".orchestry/tasks/_index.json"))
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    fn task_status(&self, id: &str) -> Value {
-        self.tasks()
-            .into_iter()
-            .find(|task| task["id"] == id)
-            .map(|task| task["status"].clone())
-            .unwrap_or(Value::Null)
+    fn task_rows(&self, id: &str) -> Value {
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .env_clear()
+            .args(["-I", "-c", TASK_ROWS])
+            .arg(native::data_dir(self.dir.path()).join("orch.db"))
+            .arg(id);
+        let output = self.spawn(command, "rows").output(Duration::from_secs(15));
+        assert!(output.status.success(), "native task read: {output:?}");
+        serde_json::from_slice(&output.stdout).expect("native task rows are JSON")
     }
 
     fn diagnostics(&self) -> String {
-        format!(
-            "{} at {}\nstate: {}\ntasks: {:?}",
-            self.name,
-            self.dir.path().display(),
-            text(self.path(".orchestry/state.json")),
-            self.tasks(),
-        )
+        format!("{} at {}", self.name, self.dir.path().display())
     }
+}
+
+/// The finish the product's checked reader selects from the spool, if any.
+/// Only for the data directory of a stopped daemon.
+fn spooled_finish(data: &Path) -> Option<FinishRecordV2> {
+    let root = ConfinedDir::open(data).expect("open the fixture data directory");
+    let spool = FinishSpool::open(&root).expect("open the finish spool");
+    let selected = spool.select().expect("read the finish spool").selected?;
+    match selected.finish() {
+        StoredFinish::V2(finish) => Some(finish.as_ref().clone()),
+        StoredFinish::V3(finish) => Some(finish.facts.clone()),
+        StoredFinish::Legacy(_) | StoredFinish::Damaged => None,
+    }
+}
+
+/// How the failure rule leaves a task. A missing task or status is neither.
+fn settled(rows: &Value) -> bool {
+    matches!(
+        rows["tasks"][0]["status"].as_str(),
+        Some("retrying" | "failed")
+    )
+}
+
+/// Whether `finish` is the unapplied, unsuccessful end of the one leased run of
+/// this task, which the next start applies. Any other finish proves nothing.
+fn finishes_leased_run(rows: &Value, finish: &FinishRecordV2, task: &str, agent: &str) -> bool {
+    let only = |table: &str| match rows[table].as_array().map(Vec::as_slice) {
+        Some([row]) => Some(row),
+        _ => None,
+    };
+    let (Some(stored), Some(run), Some(lease)) = (only("tasks"), only("runs"), only("leases"))
+    else {
+        return false;
+    };
+    matches!(finish.status, RunStatus::Failed | RunStatus::Cancelled)
+        && stored["project_id"] == finish.project.as_str()
+        && finish.task == task
+        && finish.agent == agent
+        && run["id"] == finish.run.as_str()
+        && run["agent_id"] == agent
+        && run["epoch"] == finish.epoch
+        && lease["run_id"] == finish.run.as_str()
+        && lease["epoch"] == finish.epoch
+        && lease["lineage"] == finish.lineage.as_str()
 }
 
 impl Drop for Peer {
@@ -440,10 +490,16 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
     // Read the controller's state at the instant the process is gone, before
     // anything else can tidy it up.
     let lock_left = controller.path(".orchestry/orchestry.lock").exists();
-    let task_at_exit = controller.task_status(&task);
+    assert!(!native::lock_is_held(controller.dir.path()));
+    let rows_at_exit = controller.task_rows(&task);
+    let finish_at_exit = if settled(&rows_at_exit) {
+        None
+    } else {
+        spooled_finish(&native::data_dir(controller.dir.path()))
+    };
     eprintln!(
         "daemon SIGTERM exit in {elapsed:?}, status {status:?}, lock left {lock_left}, \
-         task at exit {task_at_exit}"
+         task at exit {rows_at_exit}, spooled finish {finish_at_exit:?}"
     );
 
     assert!(
@@ -462,9 +518,14 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
         elapsed >= MIN_WIND_DOWN,
         "the daemon exited after {elapsed:?}, before its wind-down could finish"
     );
+    // The finish of a killed child may still be in the spool at the exit.
     assert!(
-        matches!(task_at_exit.as_str(), Some("retrying") | Some("failed")),
-        "the owner left its task in {task_at_exit}"
+        settled(&rows_at_exit)
+            || finish_at_exit
+                .as_ref()
+                .is_some_and(|finish| finishes_leased_run(&rows_at_exit, finish, &task, &agent)),
+        "the owner neither settled its task nor spooled its finish: \
+         {rows_at_exit}, spooled {finish_at_exit:?}"
     );
     // The grace ends with SIGKILL, so the child is gone and never ran on.
     wait("shell killed", &peers, || {
@@ -478,4 +539,24 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
     );
 
     drop(TcpListener::bind(controller_addr).expect("daemon listener released"));
+
+    // The next start, with dispatch off, applies whatever was left spooled.
+    controller.ensure_daemon();
+    assert_eq!(
+        controller.json(&["daemon", "status"])["dispatch"]["dispatch_on"],
+        false,
+        "the restarted daemon dispatches"
+    );
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let rows = controller.task_rows(&task);
+        if settled(&rows) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "after a dispatch-off restart the task is neither retrying nor failed: {rows}"
+        );
+        thread::sleep(POLL);
+    }
 }

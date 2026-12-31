@@ -219,6 +219,7 @@ pub(crate) struct Inactive {
     work: Arc<SpawnWork>,
     held: Arc<LinuxHeldProcessManager>,
     workspace: Arc<GitWorkspaceManager>,
+    workspace_work: Arc<SpawnWork>,
     directory: Weak<DataDir>,
     staging: orch_infra::data_dir::staging::Staging,
     reads: Mutex<JoinSet<()>>,
@@ -564,17 +565,21 @@ impl Inactive {
 
     async fn stop_workspace(&self) -> Vec<String> {
         self.seal();
-        // Settle workspace tools while lifecycle jobs can still finish.
+        self.workspace_work.seal();
         self.workspace.shutdown_custody().await
     }
 
     #[cfg(test)]
     async fn shutdown(&self) -> Report {
         assert!(self.stop_workspace().await.is_empty());
-        self.drain_shutdown(None).await
+        self.drain_shutdown(None, None).await
     }
 
-    async fn drain_shutdown(&self, to: Option<&StopReporter>) -> Report {
+    async fn drain_shutdown(
+        &self,
+        to: Option<&StopReporter>,
+        workspace_close: Option<oneshot::Sender<()>>,
+    ) -> Report {
         // Inbound admission stops here whether or not a transport still serves
         // it. The owner drains the transport cleanups it retained; the worker's
         // own shutdown callback must not.
@@ -589,7 +594,24 @@ impl Inactive {
         // this snapshot is safe to lose if the shutdown caller disappears.
         let messages = self.facade.shutdown().await;
         let peer = self.peer.shutdown().await;
-        let mut report = self.lifecycle.shutdown().await;
+        let lifecycle = self.lifecycle.shutdown();
+        #[cfg(test)]
+        let lifecycle = async {
+            let mut lifecycle = std::pin::pin!(lifecycle);
+            let mut entered = false;
+            std::future::poll_fn(|cx| {
+                let result = lifecycle.as_mut().poll(cx);
+                if !std::mem::replace(&mut entered, true) {
+                    self.report_request_stop(stop_tests::RequestStopStep::JoiningLifecycle);
+                }
+                result
+            })
+            .await
+        };
+        let mut report = lifecycle.await;
+        // The armed Stop can close checked custody early once its last
+        // lifecycle continuation has returned.
+        drop(workspace_close);
         report.include_peer(peer);
         report.include_messages(messages);
         report.include_cleanup(cleanup);
@@ -707,14 +729,19 @@ impl Inactive {
         stop_report::maintenance(to, pruned.is_ok());
     }
 
-    fn spawn_drain(self: &Arc<Self>, to: Option<StopReporter>) -> JoinHandle<Report> {
+    fn spawn_drain(
+        self: &Arc<Self>,
+        to: Option<StopReporter>,
+        workspace_close: Option<oneshot::Sender<()>>,
+    ) -> JoinHandle<Report> {
         let owner = self.clone();
         tokio::spawn(
             async move {
-                let report = owner.drain_shutdown(to.as_ref()).await;
-                owner.workspace.wait_for_custody().await;
-                if let Some(to) = &to {
-                    stop_report::disposals(to, &report);
+                let retained_workspace = workspace_close.is_some();
+                let report = owner.drain_shutdown(to.as_ref(), workspace_close).await;
+                if !retained_workspace {
+                    owner.workspace.wait_for_custody().await;
+                    owner.workspace_work.wait_idle().await;
                 }
                 report
             }
@@ -1589,7 +1616,68 @@ impl NativeRuntime {
             seams,
             events,
             ElapsedSeam::default(),
-            Some(Box::new(|imported| Box::pin(check(imported)))),
+            BuildCheck::Legacy(Box::new(|imported| Box::pin(check(imported)))),
+            None,
+            #[cfg(test)]
+            TestSeam::default(),
+            #[cfg(test)]
+            None,
+        )
+        .await
+        .and_then(Self::served)
+    }
+
+    /// Verify project binding and import barrier on a stopped, locked data
+    /// directory via bounded read-only access BEFORE database creation, backup,
+    /// writable open or migration (SR-2). Writes nothing.
+    #[doc(hidden)]
+    pub fn check_start_binding(data: &DataDir, caller: &Caller) -> Result<()> {
+        start_check::require_binding_before_open(data, caller)
+    }
+
+    /// Format the unfinished-import refusal text for `project` once an
+    /// authorized destination has been verified read-only under locks.
+    #[doc(hidden)]
+    pub fn unfinished_import_refusal(project: &str) -> String {
+        start_check::unfinished_import(project)
+    }
+
+    /// Inactive Slice 5 draft. Check the recorded import and project binding
+    /// before recovery, and build from the same settings the joined runtime reads.
+    /// The composer still owns dispatch settlement and the stop boundary.
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "composition supplies the startup observers alongside the checked build inputs"
+    )]
+    pub async fn build_draft_checked<C, F>(
+        project_root: PathBuf,
+        data: Arc<DataDir>,
+        caller: Caller,
+        image: PathBuf,
+        environment: EnvSnapshot,
+        seams: super::EngineSeams,
+        events: Arc<EventBus>,
+        peer_name: Option<String>,
+        check: C,
+    ) -> Result<Self>
+    where
+        C: FnOnce(Arc<SqliteStorage>, start_check::RecordedImport) -> F + Send + 'static,
+        F: Future<Output = Result<()>> + Send + 'static,
+    {
+        build_gated(
+            project_root,
+            data,
+            caller,
+            image,
+            environment,
+            seams,
+            events,
+            ElapsedSeam::default(),
+            BuildCheck::Draft(Box::new(|storage, imported| {
+                Box::pin(check(storage, imported))
+            })),
+            peer_name,
             #[cfg(test)]
             TestSeam::default(),
             #[cfg(test)]
@@ -2534,7 +2622,7 @@ impl NativeRuntime {
             self.inner.stop_workspace().await
         };
         let report = if !outstanding.is_empty() {
-            drain.get_or_insert_with(|| self.inner.spawn_drain(None));
+            drain.get_or_insert_with(|| self.inner.spawn_drain(None, None));
             Report::workspace_pending(outstanding)
         } else if let Some(task) = drain.as_mut() {
             // Await by reference so cancellation leaves the join with the owner.
@@ -2542,7 +2630,9 @@ impl NativeRuntime {
             *drain = None;
             result.expect("retained native shutdown task panicked")
         } else {
-            self.inner.drain_shutdown(None).await
+            let report = self.inner.drain_shutdown(None, None).await;
+            self.inner.workspace_work.wait_idle().await;
+            report
         };
         let mut shutdown = NativeShutdown::from(report);
         if shutdown.workspace_outstanding.is_empty() {
@@ -2825,6 +2915,22 @@ impl NativeRuntime {
             give_back,
         };
         let drain_by = admitted + STOP_DRAIN;
+        let retained_drain = retained_drain.into_inner();
+        let (workspace_close, workspace_ready) = oneshot::channel();
+        let new_drain = retained_drain.is_none();
+        // This deadline runs even while earlier requests or transitions join.
+        let workspace = new_drain.then(|| {
+            let owner = inner.clone();
+            tokio::spawn(
+                async move {
+                    let _ = tokio::time::timeout_at(drain_by, workspace_ready).await;
+                    owner.stop_workspace().await;
+                    owner.workspace.wait_for_custody().await;
+                    owner.workspace_work.wait_idle().await;
+                }
+                .with_current_subscriber(),
+            )
+        });
         let to = progress.report.clone();
         let (settled, prune) = {
             let owners = async {
@@ -2836,23 +2942,33 @@ impl NativeRuntime {
                 #[cfg(test)]
                 inner.report_request_stop(stop_tests::RequestStopStep::DrainingTransitions);
                 inner.transitions.drain().await;
-                progress.reached("workspace custody");
                 // A drain retained from an earlier call tells nobody.
-                let (drain, untold) = match retained_drain.into_inner() {
-                    Some(drain) => (drain, to.as_ref()),
-                    None => {
-                        inner.stop_workspace().await;
-                        (inner.spawn_drain(to.clone()), None)
-                    }
-                };
+                let drain = retained_drain
+                    .unwrap_or_else(|| inner.spawn_drain(to.clone(), Some(workspace_close)));
                 progress.reached("the lifecycle and message drain");
-                let drained = async {
-                    let (report, ()) = tokio::join!(drain, inner.outbound.drain());
+                let lifecycle = async {
+                    let workspace = async {
+                        if let Some(task) = workspace {
+                            task.await.ok()?;
+                        } else {
+                            inner.workspace_work.wait_idle().await;
+                        }
+                        Some(())
+                    };
+                    let (report, workspace) = tokio::join!(drain, workspace);
+                    workspace?;
                     let report = report.ok()?;
-                    if let Some(to) = untold {
-                        stop_report::lifecycle(to, &report);
+                    if let Some(to) = &to {
+                        if !new_drain {
+                            stop_report::lifecycle(to, &report);
+                        }
                         stop_report::disposals(to, &report);
                     }
+                    Some(report)
+                };
+                let drained = async {
+                    let (report, ()) = tokio::join!(lifecycle, inner.outbound.drain());
+                    let report = report?;
                     let clean = stop_report::clean(&report);
                     let settled = inner.count_controls(NativeShutdown::from(report));
                     if let Some(to) = &to {
@@ -3108,6 +3224,7 @@ pub(crate) async fn build_with(
         seams,
         Arc::default(),
         elapsed,
+        BuildCheck::None,
         None,
         #[cfg(test)]
         TestSeam::default(),
@@ -3165,11 +3282,26 @@ pub(crate) async fn build_with_seam(
         seams,
         Arc::default(),
         elapsed,
+        BuildCheck::None,
         None,
         seam,
         None,
     )
     .await
+}
+
+type DraftCheck = Box<
+    dyn FnOnce(
+            Arc<SqliteStorage>,
+            start_check::RecordedImport,
+        ) -> futures::future::BoxFuture<'static, Result<()>>
+        + Send,
+>;
+
+enum BuildCheck {
+    None,
+    Legacy(start_check::StartCheck),
+    Draft(DraftCheck),
 }
 
 /// `build_with`, the caller's start check if it has one, and for a test the
@@ -3187,7 +3319,9 @@ async fn build_gated(
     seams: super::EngineSeams,
     events: Arc<EventBus>,
     elapsed: ElapsedSeam,
-    check: Option<start_check::StartCheck>,
+    check: BuildCheck,
+    // This start's peer name, over the stored one and never written.
+    peer_name: Option<String>,
     #[cfg(test)] seam: TestSeam,
     #[cfg(test)] process_override: Option<Arc<dyn orch_core::process::HeldProcessManager>>,
 ) -> Result<Inactive> {
@@ -3198,13 +3332,35 @@ async fn build_gated(
     }
     let paths = Paths::new(&project_root);
     paths.require_init().await?;
+    if matches!(&check, BuildCheck::Draft(_)) {
+        // Bounded read-only admission under the held data lock BEFORE database
+        // creation, scratch/spool touch, backup, writable open or migration.
+        let check_data = data.clone();
+        let check_caller = caller.clone();
+        tokio::task::spawn_blocking(move || {
+            start_check::require_binding_before_open(&check_data, &check_caller)
+        })
+        .await
+        .map_err(|error| Error::other(format!("start binding check failed: {error}")))??;
+    }
     let state_root = paths.root();
-    let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
-    let config = source.read().await?;
+    let file_settings = if matches!(&check, BuildCheck::Draft(_)) {
+        None
+    } else {
+        let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
+        let config = source.read().await?;
+        Some((source, config))
+    };
     let domain = SpawnDomain::default();
     let work = Arc::new(SpawnWork::default());
     let process: Arc<dyn ProcessManager> =
         Arc::new(SnapshotEnvProcessManager::new(environment.clone()).with_spawn_work(work.clone()));
+    // An admitted finish can still need checked Git tools after the launch
+    // tracker seals. The stop owns and joins this tracker separately.
+    let workspace_work = Arc::new(SpawnWork::default());
+    let workspace_process = Arc::new(
+        SnapshotEnvProcessManager::new(environment.clone()).with_spawn_work(workspace_work.clone()),
+    );
     let held = Arc::new(LinuxHeldProcessManager::new(
         &image,
         Some(environment),
@@ -3230,7 +3386,7 @@ async fn build_gated(
     };
     let factory = Arc::new(factory);
     let workspace = Arc::new(
-        GitWorkspaceManager::new_checked(project_root, paths.root(), process)
+        GitWorkspaceManager::new_checked(project_root, paths.root(), workspace_process)
             .with_spawn_domain(domain.clone()),
     );
     let scratch = super::RetryDiagnosticScratch::new(data.clone())
@@ -3260,9 +3416,35 @@ async fn build_gated(
         SqliteStorage::open(data.clone(), options).map_err(|e| Error::other(e.to_string()))?;
     let storage = Arc::new(storage);
     // Before this start's restart session, which every recovery follows.
-    if let Some(check) = check {
-        start_check::run(&storage, caller.clone(), check).await?;
+    match check {
+        BuildCheck::None => {}
+        BuildCheck::Legacy(check) => start_check::run(&storage, caller.clone(), check).await?,
+        BuildCheck::Draft(check) => {
+            start_check::require_binding(&storage, caller.clone()).await?;
+            let checked = storage.clone();
+            start_check::run(
+                &storage,
+                caller.clone(),
+                Box::new(move |imported| check(checked, imported)),
+            )
+            .await?;
+        }
     }
+    let (source, config) = match file_settings {
+        Some(settings) => settings,
+        None => {
+            let source = settings::source(storage.clone(), caller.clone());
+            match source.read().await {
+                Ok(config) => (source, config),
+                Err(error) => {
+                    if let Err(close_error) = storage.close().await {
+                        tracing::warn!(%close_error, "could not close storage after a settings refusal");
+                    }
+                    return Err(error);
+                }
+            }
+        }
+    };
     let staging = match orch_infra::data_dir::staging::Staging::recover(&data) {
         Ok(staging) => staging,
         Err(error) => {
@@ -3389,11 +3571,12 @@ async fn build_gated(
         caller.clone(),
         peer.clone(),
         orch_infra::storage::remote::FileRemoteStore::new(paths),
-        config
-            .peer
-            .name
-            .clone()
-            .unwrap_or_else(|| config.project.name.clone()),
+        // This start goes by its flag, else the stored setting, else the
+        // short host name as in 1.0. Never the project name: an imported one
+        // may hold `@`, which is no peer name.
+        peer_name
+            .or_else(|| config.peer.name.clone())
+            .unwrap_or_else(orch_infra::storage::remote::default_peer_name),
         clock.clone(),
         events.clone(),
         inbound,
@@ -3415,6 +3598,7 @@ async fn build_gated(
         work,
         held,
         workspace,
+        workspace_work,
         directory: Arc::downgrade(&data),
         staging,
         reads: Default::default(),
@@ -6741,7 +6925,8 @@ async fn check_inactive_start(
         tests::seams(root),
         Arc::default(),
         ElapsedSeam::default(),
-        Some(check),
+        BuildCheck::Legacy(check),
+        None,
         TestSeam::default(),
         None,
     )
@@ -6771,6 +6956,150 @@ where
         check,
     )
     .await
+}
+
+/// The draft's checked start on an invented folder, for `start_check_tests`.
+#[cfg(test)]
+async fn start_draft_checked<C, F>(
+    root: &std::path::Path,
+    data: Arc<DataDir>,
+    caller: Caller,
+    check: C,
+) -> Result<NativeRuntime>
+where
+    C: FnOnce(Arc<SqliteStorage>, start_check::RecordedImport) -> F + Send + 'static,
+    F: Future<Output = Result<()>> + Send + 'static,
+{
+    NativeRuntime::build_draft_checked(
+        root.to_path_buf(),
+        data,
+        caller,
+        tests::image(root),
+        tests::environment(root),
+        tests::seams(root),
+        Arc::new(EventBus::new()),
+        None,
+        check,
+    )
+    .await
+}
+
+/// The draft built over an invented database whose project is named
+/// `project` (the default name when `None`), with `stored` as its stored
+/// peer name and `given` as this start's. Answers the name the facade goes
+/// by and the stored peer name after the start; the runtime is closed.
+#[cfg(test)]
+async fn draft_start_facade_name(
+    project: Option<&str>,
+    stored: Option<&str>,
+    given: Option<&str>,
+) -> (String, Option<String>) {
+    use orch_core::store::{Entity, Lane, Principal, StorageExt};
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+    let root = tests::fixture_root();
+    std::fs::create_dir(root.path().join(".orchestry"))
+        .expect("the invented project is initialized");
+    let data = Arc::new(
+        DataDir::acquire(&root.path().join("data"), &tests::holder())
+            .expect("hold the invented data directory"),
+    );
+    let caller = Caller {
+        project: "named-start".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+        .expect("initialize invented storage");
+    open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the invented database")
+        .execute(
+            "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+             VALUES (?1, ?1, 'invented', 'active', 0, 1)",
+            [&caller.project],
+        )
+        .expect("seed the invented project");
+    let settings = [("peer.name", stored), ("project.name", project)]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, serde_json::json!(value).to_string())))
+        .collect::<Vec<_>>();
+    storage
+        .transaction(caller.clone(), Lane::Entities, move |unit| {
+            for (key, value) in settings {
+                unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                    key: key.into(),
+                    value,
+                }))?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("store the invented settings");
+    storage.close().await.expect("close the seeded storage");
+
+    let runtime = Box::pin(NativeRuntime::build_draft_checked(
+        root.path().to_path_buf(),
+        data,
+        caller,
+        tests::image(root.path()),
+        tests::environment(root.path()),
+        tests::seams(root.path()),
+        Arc::new(EventBus::new()),
+        given.map(str::to_owned),
+        |_, _| async { Ok(()) },
+    ))
+    .await
+    .expect("start over the invented database");
+    let name = runtime.inner.facade.name().to_owned();
+    let stored = runtime
+        .settings_source()
+        .read()
+        .await
+        .expect("read the stored settings")
+        .peer
+        .name;
+    runtime
+        .stop()
+        .wait()
+        .await
+        .as_ref()
+        .expect("close the inactive native runtime");
+    (name, stored)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_draft_start_peer_name_overrides_the_facade_and_no_stored_setting() {
+    for (given, expected) in [(Some("flag-name"), "flag-name"), (None, "stored-name")] {
+        let (name, stored) = draft_start_facade_name(None, Some("stored-name"), given).await;
+        assert_eq!(name, expected);
+        assert_eq!(stored.as_deref(), Some("stored-name"));
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_draft_start_without_a_name_takes_the_short_host_name_never_the_project_name() {
+    // `team@east` is a valid imported project name and no peer name: the
+    // unconfigured start still goes by 1.0's short host name, and nothing
+    // is written for it.
+    let fallback = orch_infra::storage::remote::default_peer_name();
+    assert!(
+        !fallback.contains('@'),
+        "the fallback is a usable peer name"
+    );
+    let (name, stored) = draft_start_facade_name(Some("team@east"), None, None).await;
+    // Compared without printing: the fallback is the short host name.
+    assert!(
+        name == fallback,
+        "the unconfigured start did not take the short host name"
+    );
+    assert_ne!(name, "team@east");
+    assert_eq!(stored, None);
+    // The flag still stands over the fallback.
+    let (name, _) = draft_start_facade_name(Some("team@east"), None, Some("flag-name")).await;
+    assert_eq!(name, "flag-name");
 }
 
 #[cfg(test)]
@@ -7319,6 +7648,7 @@ mod survivor_cutoff_tests {
             tests::seams(root),
             Arc::default(),
             ElapsedSeam::default(),
+            BuildCheck::None,
             None,
             TestSeam {
                 faults,
@@ -13539,6 +13869,11 @@ pub(crate) mod native_facade {
             self.aliases.online(alias)
         }
 
+        #[cfg(test)]
+        pub(super) fn name(&self) -> &str {
+            &self.name
+        }
+
         /// The typed failures of every transport cleanup this owner retained.
         pub(super) async fn drain_cleanup(&self) -> Vec<Arc<PeerWorkerCleanupFailure>> {
             self.inbound.drain_cleanup().await
@@ -13746,15 +14081,51 @@ pub(crate) mod native_facade {
                 .read_peer_reservation(alias, key)
                 .await
                 .map_err(store_error)?;
-            if let Some(row) = &record {
-                if row.reservation.controller_id != controller_id {
+            use orch_core::store::leases::restart::{
+                ExecutionIdentity, PeerDiscovery, PeerReservationState,
+            };
+            let run = match &record {
+                Some(row) if row.reservation.controller_id != controller_id => {
                     return Err(Error::other("Peer reservation controller differs"));
                 }
-                if row.state == orch_core::store::leases::restart::PeerReservationState::Closed {
-                    self.peer.evict(&row.reservation);
-                }
+                Some(row) if row.state != PeerReservationState::Closed => return Ok(record),
+                Some(row) => row.reservation.lease.run.as_str(),
+                None => key,
+            };
+            if view
+                .read_leases()
+                .await
+                .map_err(store_error)?
+                .iter()
+                .any(|lease| lease.run == run)
+            {
+                return Err(Error::other("Peer outcome still has a stored lease"));
+            }
+            if record.is_none()
+                && view
+                    .read_peer_discovery()
+                    .await
+                    .map_err(store_error)?
+                    .iter()
+                    .any(|entry| {
+                        matches!(entry, PeerDiscovery::Bound(binding) if
+                    matches!(&binding.evidence,
+                        ExecutionIdentity::PeerV2 { alias: bound_alias, execution_key, .. }
+                        | ExecutionIdentity::Peer { alias: bound_alias, execution_key, .. }
+                            if bound_alias == alias && execution_key == key))
+                    })
+            {
+                return Err(Error::other("Peer outcome still has a live binding"));
             }
             Ok(record)
+        }
+        fn retire_closed_reservation(
+            &self,
+            record: &orch_core::store::leases::restart::PeerReservationRecord,
+        ) {
+            if record.state == orch_core::store::leases::restart::PeerReservationState::Closed {
+                self.peer.evict(&record.reservation);
+            }
         }
         async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
             let captured = self.aliases.numbers();

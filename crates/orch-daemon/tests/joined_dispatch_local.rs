@@ -1,27 +1,31 @@
-//! Storage-only controls for the saved-off refusal of the local dispatch entry (R44, step 7.10).
+//! Hosted Linux proof of saved-off refusal at the local dispatch entry (R44, step 7.10).
 //!
-//! The later joined proof has to show that a refused `dispatch` gives out nothing. These tests show
-//! that the comparison it will use can fail: each writes, straight through storage, a change that
-//! the entry must not make, and requires the comparison to name it. Nothing here calls dispatch,
-//! builds an engine, starts a daemon or runs a process, so no refusal is proven by these tests.
+//! The storage-only controls write changes that the entry must not make and require the same work
+//! comparison to name them. Only the joined test builds the inactive runtime and calls dispatch.
 //!
 //! The saved switch exists only on SQLite; the file reference has no port for it. Its controls
 //! cover the work rows alone. Each test makes its own invented project in a temporary folder.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::retries::Retry;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Storage, StorageExt,
-    StoreError,
+    StoreError, UnitOfWork,
 };
 use orch_domain::{Run, TaskStatus};
+use orch_engine::container::{EngineSeams, NativeDispatch, NativeRuntime};
+use orch_engine::joined_controls::{Book, Controls};
+use orch_engine::maintenance::dispatch::DispatchReason;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::process::EnvSnapshot;
 use orch_infra::sqlite::{
     ConnectionRole, SavedDispatch, SavedDispatchStore, SqliteStorage, StorageOptions, Synchronous,
     open_connection,
@@ -57,7 +61,7 @@ fn owner() -> Caller {
 
 /// A new private folder for one data directory.
 struct Project {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     data: PathBuf,
 }
 
@@ -66,7 +70,7 @@ impl Project {
         let temp = tempfile::tempdir().expect("create a private R44 root");
         Self {
             data: temp.path().join("data"),
-            _temp: temp,
+            temp,
         }
     }
 
@@ -108,10 +112,14 @@ fn task(id: &str, status: TaskStatus, assignee: Option<&str>) -> Entity {
 }
 
 fn agent(id: &str, status: &str, current: Option<&str>) -> Entity {
+    agent_with_command(id, status, current, "/synthetic/never-run")
+}
+
+fn agent_with_command(id: &str, status: &str, current: Option<&str>, command: &str) -> Entity {
     Entity::Agent(Box::new(
         serde_json::from_value(json!({
             "id": id, "name": id, "adapter": "shell", "status": status, "autonomous": true,
-            "current_task": current, "config": {"command": "/synthetic/never-run"},
+            "current_task": current, "config": {"command": command},
             "stats": {"tasks_completed": 0, "tasks_failed": 0, "total_runs": 0,
                       "total_runtime_ms": 0}
         }))
@@ -136,12 +144,17 @@ fn retry(task: &str, due_at: i64) -> Retry {
     }
 }
 
+fn seed_waiting(unit: &mut dyn UnitOfWork, command: &str) -> Result<(), StoreError> {
+    unit.create(task(TASK, TaskStatus::Retrying, None))?;
+    unit.create(agent_with_command(AGENT, "idle", None, command))?;
+    unit.put_retry(&retry(TASK, NOW))
+}
+
 /// A waiting task with a due retry beside unrelated work holding its own run, lease and intent.
 async fn seed(store: &dyn Storage) {
     store
         .transaction(owner(), Lane::Entities, |unit| {
-            unit.create(task(TASK, TaskStatus::Retrying, None))?;
-            unit.create(agent(AGENT, "idle", None))?;
+            seed_waiting(unit, "/synthetic/never-run")?;
             unit.create(task(OTHER_TASK, TaskStatus::InProgress, Some(OTHER_AGENT)))?;
             unit.create(agent(OTHER_AGENT, "running", Some(OTHER_TASK)))?;
             unit.create(Entity::Run(Box::new(run(
@@ -164,7 +177,6 @@ async fn seed(store: &dyn Storage) {
                 },
                 NOW,
             )?;
-            unit.put_retry(&retry(TASK, NOW))?;
             unit.put_retry(&retry(OTHER_TASK, NOW + 1_000))?;
             Ok(())
         })
@@ -438,6 +450,147 @@ async fn saved(storage: &SqliteStorage) -> SavedDispatch {
         .await
         .expect("read the switch")
         .expect("a saved switch")
+}
+
+async fn write_fixture_program(root: &Path, name: &str, program: &[u8]) -> PathBuf {
+    let path = root.join(name);
+    tokio::fs::write(&path, program)
+        .await
+        .expect("write the fixture program");
+    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+        .await
+        .expect("make the fixture program executable");
+    path
+}
+
+#[tokio::test]
+async fn r44_local_fresh_dispatch_is_refused_without_work_when_saved_off() {
+    let project = Project::new();
+    let root = project.temp.path().join("project");
+    tokio::fs::create_dir_all(root.join(".orchestry"))
+        .await
+        .expect("create the invented project");
+    let image = write_fixture_program(
+        &root,
+        "fixture-bootstrap",
+        b"#!/bin/sh\nset -eu\nprintf 'started\\n' >> \"$0.starts\"\nexit 97\n",
+    )
+    .await;
+    let agent_program = write_fixture_program(
+        &root,
+        "fake-agent",
+        b"#!/bin/sh\nset -eu\nprintf 'started\\n' >> \"$0.starts\"\n",
+    )
+    .await;
+    write_fixture_program(&root, "bash", b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").await;
+    let program_path = agent_program.to_str().expect("UTF-8 fake agent path");
+    let command = format!("exec '{}'", program_path.replace('\'', "'\\''"));
+
+    // No orphaned runs or holds for startup recovery to settle in this case.
+    let (store, data) = project.sqlite();
+    store
+        .transaction(owner(), Lane::Entities, move |unit| {
+            seed_waiting(unit, &command)
+        })
+        .await
+        .expect("seed one due retry and its idle local agent");
+    switch(&store).save(false).await.expect("save off");
+    let off = saved(&store).await;
+    assert!(!off.enabled, "the fixture must persist off");
+    let before = Work::read(&store).await;
+    assert!(matches!(before.next_claim, ClaimOutcome::Granted(_)));
+    store.close().await.expect("close the seed writer");
+    drop(store);
+
+    let runtime = tokio::time::timeout(
+        Duration::from_secs(30),
+        NativeRuntime::build(
+            root.clone(),
+            data,
+            owner(),
+            image,
+            EnvSnapshot {
+                base: vec![
+                    ("HOME".into(), root.clone().into_os_string()),
+                    ("PATH".into(), root.clone().into_os_string()),
+                ],
+                forced: vec![],
+            },
+            EngineSeams {
+                global_config_path: Some(root.join("global.yml")),
+                claude_prompt_directory: Some(root.join("claude-prompts")),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("build the inactive runtime within the test bound")
+    .expect("build over the seeded SQLite project");
+    let controls = Arc::new(Controls::new(Instant::now));
+    let startup = runtime
+        .serve_dispatch(controls.clone(), false, None, None)
+        .await
+        .expect("serve the persisted switch without an override");
+    controls.step(Book::activate);
+
+    let answer = tokio::time::timeout(Duration::from_secs(30), async {
+        runtime
+            .dispatch(NativeDispatch {
+                task: TASK.into(),
+                agent: AGENT.into(),
+                key: "r44-local-fresh-off".into(),
+                explicit: false,
+            })
+            .await?
+            .wait()
+            .await
+    })
+    .await;
+
+    let mut stop = runtime.stop();
+    let stopped = stop
+        .wait()
+        .await
+        .as_ref()
+        .expect("close the inactive runtime");
+    assert_eq!(stopped.failed, 0, "{stopped:?}");
+    assert_eq!(stopped.restart_remaining, 0, "{stopped:?}");
+    assert!(stopped.workspace_outstanding.is_empty(), "{stopped:?}");
+
+    let completion = answer
+        .expect("settle the local request within the test bound")
+        .expect("receive a decided local dispatch result");
+    assert!(!startup.enabled, "the served switch must be off");
+    assert_eq!(startup.reason, DispatchReason::Saved);
+    assert_eq!(
+        completion.block_kind(),
+        Some("switched_off"),
+        "{completion:?}"
+    );
+    assert!(
+        !tokio::fs::try_exists(root.join("fake-agent.starts"))
+            .await
+            .expect("check the fake agent marker"),
+        "the refused dispatch ran the fake agent"
+    );
+    assert!(
+        !tokio::fs::try_exists(root.join("fixture-bootstrap.starts"))
+            .await
+            .expect("check the bootstrap marker"),
+        "the refused dispatch executed the fixture bootstrap"
+    );
+
+    let (store, _data) = project.sqlite();
+    assert_eq!(
+        Work::read(&store).await.changed_from(&before),
+        BTreeSet::new()
+    );
+    assert_eq!(
+        saved(&store).await,
+        off,
+        "the saved switch or its revision changed"
+    );
+    store.close().await.expect("close the reopened writer");
 }
 
 #[tokio::test]

@@ -1083,6 +1083,7 @@ const CLI_DAEMON_SITES: &[(&str, &[&str])] = &[
             "InitOutcome",
             "is_initialized",
             "initialize",
+            "initialize_offline",
             "InitOptions",
             "DaemonError",
         ],
@@ -1615,6 +1616,10 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
         ),
         (
             "bootstrap.rs",
+            "pub async fn initialize_offline(options: InitOptions, data_home: PathBuf, data_dir: Option<PathBuf>, agent_context: bool, scan_legacy: fn(std::os::fd::BorrowedFd<'_>, &Path) -> std::result::Result<bool, String>,) -> std::result::Result<orch_infra::data_dir::Initialized, DaemonError>",
+        ),
+        (
+            "bootstrap.rs",
             "pub async fn is_initialized(project_root: &Path) -> bool",
         ),
         (
@@ -1657,7 +1662,10 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
         }
     }
     for (file, names) in [
-        ("bootstrap.rs", &["initialize", "is_initialized"][..]),
+        (
+            "bootstrap.rs",
+            &["initialize", "initialize_offline", "is_initialized"][..],
+        ),
         ("lifecycle.rs", &["start", "prepare_start", "run"][..]),
         ("discovery.rs", &["select_project_root"][..]),
         ("import.rs", &["import_offline"][..]),
@@ -3908,6 +3916,29 @@ mod tests {
             );
             std::fs::write(&path, original).unwrap();
         }
+    }
+
+    #[test]
+    fn offline_init_contract_refuses_a_changed_scanner() {
+        let fixture = daemon_fixture();
+        assert!(
+            bootstrap_contracts(&fixture.0)
+                .expect("check reviewed facade")
+                .is_empty()
+        );
+        let path = fixture.0.join("crates/orch-daemon/src/bootstrap.rs");
+        let original = std::fs::read_to_string(&path).expect("read bootstrap fixture");
+        let changed = original.replacen("scan_legacy: fn(", "scan_legacy: impl Fn(", 1);
+        assert_ne!(changed, original);
+        std::fs::write(&path, changed).expect("change the scanner in the fixture");
+        let problems = bootstrap_contracts(&fixture.0).expect("check changed facade");
+        assert!(
+            problems.iter().any(|problem| {
+                problem.contains("bootstrap type boundary changed")
+                    && problem.contains("initialize_offline")
+            }),
+            "{problems:?}"
+        );
     }
 
     #[test]

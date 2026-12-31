@@ -183,21 +183,38 @@ struct PublicInboundStatus {
 struct InboundStatusRecord(#[serde(with = "PublicInboundStatus")] InboundStatus);
 
 /// Display name fallback; persisted configuration and CLI overrides take precedence.
+/// A source that is empty or holds `@` cannot serve as a peer name, so the
+/// next one is taken: a start never fails for its implicit name.
 pub fn default_peer_name() -> String {
-    for key in ["HOSTNAME", "HOST"] {
-        if let Ok(name) = std::env::var(key)
-            && let Some(name) = short_hostname(&name)
-        {
-            return name;
-        }
-    }
-    if let Ok(output) = hostname_output()
-        && output.status.success()
-        && let Some(name) = short_hostname(&String::from_utf8_lossy(&output.stdout))
-    {
-        return name;
-    }
-    "localhost".into()
+    implicit_peer_name(
+        ["HOSTNAME", "HOST"].map(|key| std::env::var(key).ok()),
+        hostname_short_name,
+    )
+}
+
+/// The first of `variables`, else what `hostname` answers, that can serve as a
+/// peer name; `localhost` when none can. `hostname` is asked only when no
+/// variable can.
+fn implicit_peer_name(
+    variables: [Option<String>; 2],
+    hostname: impl FnOnce() -> Option<String>,
+) -> String {
+    variables
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once_with(hostname).flatten())
+        .filter_map(|name| short_hostname(&name))
+        .find(|name| !name.contains('@'))
+        .unwrap_or_else(|| "localhost".into())
+}
+
+/// The short name `/bin/hostname` prints, when it ran and succeeded.
+fn hostname_short_name() -> Option<String> {
+    let output = hostname_output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 // `output()` creates capture pipes inside spawn. Wait only after releasing the
@@ -2012,6 +2029,47 @@ mod tests {
         assert_eq!(short_hostname(""), None);
         assert_eq!(short_hostname(".lan"), None);
         assert!(!default_peer_name().is_empty());
+        assert!(
+            !default_peer_name().contains('@'),
+            "the fallback is always a usable peer name"
+        );
+    }
+
+    // The sources are given as text: nothing here reads or sets a variable,
+    // and no host name is printed.
+    #[test]
+    fn an_implicit_peer_name_with_an_at_sign_falls_through_to_the_next_source() {
+        let command = || Some("command-host".to_owned());
+        assert_eq!(
+            implicit_peer_name([Some("bad@host".into()), None], command),
+            "command-host"
+        );
+        assert_eq!(
+            implicit_peer_name([Some("".into()), Some("team@east.lan\n".into())], command),
+            "command-host"
+        );
+        // The check is on the short name: an `@` past the first dot is cut off.
+        assert_eq!(
+            implicit_peer_name([Some("chosen.site@east".into()), None], command),
+            "chosen"
+        );
+        assert_eq!(
+            implicit_peer_name([None, Some(" second ".into())], || None),
+            "second"
+        );
+        assert_eq!(
+            implicit_peer_name([Some("@".into()), None], || Some("also@bad".into())),
+            "localhost"
+        );
+        assert_eq!(implicit_peer_name([None, None], || None), "localhost");
+        // A usable variable answers before `/bin/hostname` is asked.
+        let asked = std::cell::Cell::new(false);
+        let name = implicit_peer_name([Some("worker".into()), None], || {
+            asked.set(true);
+            Some("late".into())
+        });
+        assert_eq!(name, "worker");
+        assert!(!asked.into_inner(), "the hostname command was asked");
     }
 
     #[test]

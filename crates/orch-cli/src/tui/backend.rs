@@ -403,7 +403,12 @@ impl DaemonBackend {
         let mut client = connector.connect_selected().await?;
         // A daemon restart between these connects would mix two lifetimes.
         client.require_daemon(&welcome)?;
-        let boot = within_owned(REQUEST_TIMEOUT, &mut client, args::UiBootstrapArgs {}).await?;
+        let boot = tokio::time::timeout(REQUEST_TIMEOUT, client.launch_context())
+            .await
+            .map_err(|_| match client.protocol() {
+                Protocol::V2 => unknown_outcome(&client.project().root),
+                Protocol::V3 => read_timeout(),
+            })??;
         let pump = pump.release();
         let _ = ready.send(());
 
@@ -1885,6 +1890,20 @@ impl DaemonBackend {
             Ok(Err(error)) => Err(self.fail(error)),
             Err(_) => Err(self.fail(unknown_outcome(&root))),
         }
+    }
+}
+
+/// Test support for integration tests, compiled as `orch_client::testing` is:
+/// under `cfg(test)` or `cfg(debug_assertions)`, so no release build has it.
+#[cfg(any(test, debug_assertions))]
+impl DaemonBackend {
+    /// Stage `png` on the draw session, as `paste_image` does with the image it
+    /// read from the clipboard, and return the staged path. A test has no
+    /// clipboard, and the daemon gives the ticket to this session only.
+    #[doc(hidden)]
+    pub fn stage_image_for_test(&mut self, png: &[u8]) -> BackendResult<String> {
+        let staged = self.stage_image(png)?;
+        Ok(staged.path.into_path_buf().display().to_string())
     }
 }
 

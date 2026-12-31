@@ -226,12 +226,29 @@ impl Authority {
     pub(crate) fn negotiated(&self, alias: &str) -> bool {
         self.links.contains_key(alias)
     }
-    pub(crate) fn evict(&mut self, alias: &str, key: &str) {
+    /// Forget a key whose reservation is durably closed. Storage never admits
+    /// a second reservation under it, so a pin of the same controller can no
+    /// longer lead to a Submit. Another controller's pin is not this closure's.
+    pub(crate) fn evict(&mut self, alias: &str, controller: &str, key: &str) {
         self.withdraw(alias, key);
-        self.originals.remove(&(alias.into(), key.into()));
+        let id = (alias.into(), key.into());
+        self.originals.remove(&id);
+        if self
+            .pins
+            .get(&id)
+            .is_some_and(|pin| pin.controller == controller)
+        {
+            self.pins.remove(&id);
+        }
     }
     pub(crate) fn tracked(&self, alias: &str, key: &str) -> bool {
         self.originals.contains_key(&(alias.into(), key.into()))
+    }
+    /// The pin precedes the durable claim and survives until the original
+    /// Submit takes its place. An absent snapshot may have raced that claim.
+    pub(crate) fn tracks_reservation(&self, alias: &str, key: &str) -> bool {
+        let key = (alias.into(), key.into());
+        self.pins.contains_key(&key) || self.originals.contains_key(&key)
     }
     /// Capture the worker instance on the ready link before the reservation
     /// commits, so the committed reservation can only ever be submitted to it.
@@ -292,6 +309,22 @@ impl Authority {
             },
         );
         Ok(())
+    }
+    /// Release a selected pin after a claims transaction proved that nothing
+    /// was created under `(alias, key)`. Only removes a `selected` pin whose
+    /// pinned worker matches `worker`; leaves missing pins, legacy
+    /// `pin_original` pins, another worker's pin, a replacement worker's pin
+    /// and any submitted or rehydrated original untouched.
+    pub(crate) fn release_selected_pin(&mut self, alias: &str, key: &str, worker: &str) -> bool {
+        let id = (alias.into(), key.into());
+        let matches = self
+            .pins
+            .get(&id)
+            .is_some_and(|pin| pin.selected && pin.worker == worker);
+        if matches {
+            self.pins.remove(&id);
+        }
+        matches
     }
     /// Consume the pin. A link that is not ready is a transient refusal that
     /// keeps the pin; a different controller or worker instance than the one
@@ -983,6 +1016,177 @@ mod tests {
         state.pin_original("w1", "j").unwrap();
         assert!(state.pin_selected("w1", "j", "worker-a").is_err());
     }
+    #[test]
+    fn release_selected_pin_clears_only_matching_selected_pin_and_allows_repin() {
+        let mut state = selected_state("worker-a");
+        state
+            .pin_selected("w1", "k", "worker-a")
+            .expect("initial selected pin");
+        assert!(
+            state.release_selected_pin("w1", "k", "worker-a"),
+            "matching selected pin must be released"
+        );
+        assert!(state.pins.is_empty(), "released pin must not remain");
+        assert!(
+            state.original_submit("w1", "k").is_err(),
+            "released pin cannot submit"
+        );
+        assert!(
+            !state.release_selected_pin("w1", "k", "worker-a"),
+            "repeat release is idempotent"
+        );
+        // The same key can be pinned and submitted afresh after release.
+        state
+            .pin_selected("w1", "k", "worker-a")
+            .expect("repin after release");
+        state
+            .original_submit("w1", "k")
+            .expect("submit after repin");
+        assert!(state.tracked("w1", "k"));
+
+        // Release still cleans up this claim's pin even after the link
+        // disconnects or is taken over by a replacement worker.
+        state
+            .pin_selected("w1", "k-disconnect", "worker-a")
+            .expect("pin before disconnect");
+        state.disconnect("w1");
+        assert!(
+            state.release_selected_pin("w1", "k-disconnect", "worker-a"),
+            "disconnect must not leak this claim's pin"
+        );
+        assert!(state.pins.is_empty());
+
+        state
+            .connect("w1", "controller", "worker-a", true)
+            .expect("reconnect worker-a");
+        state.ready("w1");
+        state
+            .pin_selected("w1", "k-replaced", "worker-a")
+            .expect("pin before replacement");
+        state
+            .connect("w1", "controller", "worker-b", true)
+            .expect("replacement connects");
+        state.ready("w1");
+        assert!(
+            state.release_selected_pin("w1", "k-replaced", "worker-a"),
+            "replacement taking the link must not leak the earlier worker's pin"
+        );
+        assert!(state.pins.is_empty());
+        // The replacement can now pin and submit that key cleanly.
+        state
+            .pin_selected("w1", "k-replaced", "worker-b")
+            .expect("replacement pins released key");
+        state
+            .original_submit("w1", "k-replaced")
+            .expect("replacement submits");
+        assert!(state.tracked("w1", "k-replaced"));
+    }
+    #[test]
+    fn release_selected_pin_preserves_replacement_other_worker_legacy_and_submitted() {
+        let mut state = selected_state("worker-b");
+        state
+            .connect("w2", "controller", "worker-a", true)
+            .expect("second alias");
+        state.ready("w2");
+
+        // Replacement worker's pin on ("w1", "k") must survive a stale release
+        // naming "worker-a".
+        state
+            .pin_selected("w1", "k", "worker-b")
+            .expect("replacement pin");
+        // Sibling pins on another alias and another key.
+        state
+            .pin_selected("w2", "k", "worker-a")
+            .expect("other alias pin");
+        state
+            .pin_selected("w1", "other-key", "worker-b")
+            .expect("other key pin");
+        // Legacy pin_original pin on the same alias and worker.
+        state
+            .pin_original("w1", "legacy")
+            .expect("legacy pin_original");
+
+        assert!(
+            !state.release_selected_pin("w1", "k", "worker-a"),
+            "different worker must not clear replacement pin"
+        );
+        assert!(
+            !state.release_selected_pin("w1", "legacy", "worker-b"),
+            "selected release must not clear a legacy pin_original pin"
+        );
+        assert_eq!(state.pins.len(), 4, "no protected pin may be removed");
+        assert_eq!(state.pins[&("w1".into(), "k".into())].worker, "worker-b");
+        assert_eq!(state.pins[&("w2".into(), "k".into())].worker, "worker-a");
+        assert_eq!(
+            state.pins[&("w1".into(), "other-key".into())].worker,
+            "worker-b"
+        );
+        assert!(!state.pins[&("w1".into(), "legacy".into())].selected);
+
+        // Releasing ("w2", "k", "worker-a") clears only ("w2", "k").
+        assert!(state.release_selected_pin("w2", "k", "worker-a"));
+        assert_eq!(state.pins.len(), 3);
+        assert!(!state.pins.contains_key(&("w2".into(), "k".into())));
+
+        // The preserved replacement, sibling and legacy pins still submit.
+        state
+            .original_submit("w1", "k")
+            .expect("replacement pin still submits");
+        state
+            .original_submit("w1", "other-key")
+            .expect("other key pin still submits");
+        state
+            .original_submit("w1", "legacy")
+            .expect("legacy pin still submits");
+        assert!(state.pins.is_empty());
+
+        // Already submitted originals are untouched by release_selected_pin.
+        assert!(!state.release_selected_pin("w1", "k", "worker-b"));
+        assert!(state.tracked("w1", "k"));
+        assert!(state.can_submit("w1", "k"));
+
+        // Rehydrated originals are also untouched.
+        let binding = ExecutionIdentity::PeerV2 {
+            controller_id: "controller".into(),
+            alias: "w1".into(),
+            execution_key: "rehydrated".into(),
+            worker_task_id: "tsk_mirror".into(),
+            session: format!("worker-b:{}", "a".repeat(32)),
+        };
+        state.rehydrate(binding.clone()).expect("rehydrate");
+        assert!(!state.release_selected_pin("w1", "rehydrated", "worker-b"));
+        assert!(state.tracked("w1", "rehydrated"));
+        assert_eq!(
+            state.binding("w1", "rehydrated").expect("binding kept"),
+            binding
+        );
+    }
+    #[test]
+    fn a_known_close_untracks_a_pinned_bound_or_rehydrated_key() {
+        let (mut state, request, _) = fixture();
+        // Bound: `fixture` submitted and acknowledged ("w1", "key").
+        state.pin_selected("w1", "pinned", "worker").expect("pin");
+        let ExecutionIdentity::PeerV2 { session, .. } = &request.evidence else {
+            panic!("peer")
+        };
+        state
+            .rehydrate(ExecutionIdentity::PeerV2 {
+                controller_id: "controller".into(),
+                alias: "w1".into(),
+                execution_key: "rehydrated".into(),
+                worker_task_id: "tsk_mirror".into(),
+                session: session.clone(),
+            })
+            .expect("rehydrate");
+        for key in ["key", "pinned", "rehydrated"] {
+            assert!(state.tracks_reservation("w1", key), "{key}");
+            for _ in 0..2 {
+                state.evict("w1", "controller", key);
+                assert!(!state.tracks_reservation("w1", key), "{key}");
+            }
+        }
+        assert!(state.original_submit("w1", "pinned").is_err());
+    }
     #[tokio::test]
     async fn prior_socket_response_and_drop_cannot_confirm_or_revoke_current_link() {
         let (mut state, request, confirmed) = fixture();
@@ -1349,7 +1553,7 @@ mod tests {
                     }
                     "terminal hint" => f.authority.revoke_running("w1", "key"),
                     "mirror unknown" => f.hint("unknown"),
-                    "evicted" => f.authority.evict("w1", "key"),
+                    "evicted" => f.authority.evict("w1", "controller", "key"),
                     _ => {}
                 }
                 if !matches!(case, "mirror" | "key" | "caller gone") {

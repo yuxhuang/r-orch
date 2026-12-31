@@ -34,8 +34,9 @@ use tokio_util::sync::CancellationToken;
 use super::super::claim_v2::{self, ClaimRequest, ClaimResult, Mode, Refusal};
 #[cfg(target_os = "linux")]
 use super::read_open;
-use crate::joined_controls::{self, Effect, Launch, Start};
+use crate::joined_controls::{self, Effect, Launch, Origin, Start};
 use crate::run_cap;
+use crate::scheduler::stored::PlanEvidence;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum StartError {
@@ -47,6 +48,7 @@ pub(super) enum StartError {
     PrepareUnknown {
         primary: Box<StoreError>,
         settlement: Option<Box<StoreError>>,
+        attempt: Arc<PreparingAttempt>,
     },
     #[error("start request key conflicts with an earlier body")]
     RequestKeyConflict,
@@ -63,6 +65,13 @@ pub(super) enum StartError {
     #[error(transparent)]
     Diagnostics(#[from] orch_core::store::retries::stream::RetryStreamError),
 }
+impl StartError {
+    pub(super) fn has_unsettled_plan(&self) -> bool {
+        matches!(self, Self::PrepareUnknown { attempt, .. }
+            if attempt.gate.as_ref().is_some_and(|gate| gate.plan.is_some()))
+    }
+}
+
 type Result<T> = std::result::Result<T, StartError>;
 
 #[cfg(test)]
@@ -284,6 +293,7 @@ pub(super) enum PrepareOutcome {
     AtCapacity,
     /// The caller must send this to R39 final-failure recording, never launch.
     Exhausted(Record),
+    ExhaustionCommitted(Vec<orch_domain::OrchestratorEvent>),
     /// A replay is a receipt, never fresh authority to prepare another child.
     Replay(Option<String>),
     /// Final admission refused it, under the seal or a gated start's own
@@ -291,22 +301,72 @@ pub(super) enum PrepareOutcome {
     Controlled(joined_controls::Refusal),
 }
 
+type CurrentPlan = dyn Fn(&PlanEvidence) -> bool + Send + Sync;
+
+pub(super) struct PlanFence {
+    evidence: Box<PlanEvidence>,
+    current: Box<CurrentPlan>,
+}
+
+impl PlanFence {
+    pub(super) fn new(
+        evidence: Box<PlanEvidence>,
+        current: impl Fn(&PlanEvidence) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            evidence,
+            current: Box::new(current),
+        }
+    }
+}
+
 /// The start controls of one local launch request and the seat its writes are
 /// admitted on. Nothing in production makes one.
 pub(super) struct Gate {
     launch: Arc<Launch>,
+    origin: Origin,
+    plan: Option<PlanFence>,
+    clock: Arc<dyn Clock>,
+    inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
+    preapproval: OnceLock<bool>,
     seat: std::sync::Mutex<Option<Start>>,
     /// Why `go` refused the release, once it has.
     refused: OnceLock<joined_controls::Refusal>,
 }
 
 impl Gate {
-    pub(super) fn new(launch: Arc<Launch>) -> Self {
+    pub(super) fn new(
+        launch: Arc<Launch>,
+        origin: Origin,
+        plan: Option<PlanFence>,
+        clock: Arc<dyn Clock>,
+        inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
+    ) -> Self {
         Self {
             launch,
+            origin,
+            plan,
+            clock,
+            inbound,
+            preapproval: OnceLock::new(),
             seat: std::sync::Mutex::new(None),
             refused: OnceLock::new(),
         }
+    }
+
+    pub(super) fn bind_preapproval(&self, value: bool) {
+        if self.plan.is_some() {
+            let _ = self.preapproval.set(value);
+        }
+    }
+
+    /// The selected records are inputs to process preparation. A later
+    /// snapshot can only supply those inputs for the original incarnation.
+    pub(super) fn matches_selection(&self, task: &Record, agent: &Record) -> bool {
+        self.plan.as_ref().is_none_or(|plan| {
+            plan.evidence.task == (task.revision, task.position)
+                && plan.evidence.agent == (agent.revision, agent.position)
+        })
     }
 
     fn seat(&self) -> std::sync::MutexGuard<'_, Option<Start>> {
@@ -384,6 +444,11 @@ impl Gate {
                 run: value.2.run.clone(),
             }),
             Ok(Reserved::Exhausted(_)) => self.settle(Effect::NotCommitted),
+            Ok(Reserved::ExhaustionCommitted { .. }) => {
+                self.settle(Effect::CommittedNoRun);
+                self.end(false);
+            }
+
             Ok(Reserved::Replay(run)) => {
                 self.settle(Effect::NotCommitted);
                 if let Some(run) = run {
@@ -397,7 +462,9 @@ impl Gate {
             }
             Err(StartError::PrepareUnknown { .. }) => {
                 self.settle(Effect::Undecided);
-                self.end(true);
+                if self.plan.is_none() {
+                    self.end(true);
+                }
             }
             Err(StartError::Store(error)) => self.fail(error),
             Err(_) => {
@@ -413,6 +480,10 @@ enum Reserved {
     Refused(Refusal),
     AtCapacity,
     Exhausted(Record),
+    ExhaustionCommitted {
+        stage: super::permanent_failure::Staged,
+        events: Vec<orch_domain::OrchestratorEvent>,
+    },
     Replay(Option<String>),
     KeyConflict,
 }
@@ -480,16 +551,18 @@ where
     Fut: std::future::Future<Output = Result<PreparedLaunch>>,
 {
     dispatcher(&context.caller)?;
-    let snapshot = context.storage.read(context.caller.clone()).await?;
-    super::consume_retry_diagnostics(
-        context.scratch,
-        snapshot.as_ref(),
-        context.diagnostic_limit,
-        context.cancellation.clone(),
-        consume,
-    )
-    .await?;
-    drop(snapshot);
+    if gate.as_ref().is_none_or(|gate| gate.plan.is_none()) {
+        let snapshot = context.storage.read(context.caller.clone()).await?;
+        super::consume_retry_diagnostics(
+            context.scratch,
+            snapshot.as_ref(),
+            context.diagnostic_limit,
+            context.cancellation.clone(),
+            consume,
+        )
+        .await?;
+        drop(snapshot);
+    }
     let outcome = prepare_start_gated(
         context.storage,
         context.caller.clone(),
@@ -497,7 +570,7 @@ where
         admission,
         context.cancellation.clone(),
         context.owned,
-        gate.as_deref(),
+        gate.clone(),
     )
     .await?;
     let mut prepared = match outcome {
@@ -586,7 +659,7 @@ async fn prepare_start_gated(
     mut admission: Box<dyn SpawnReservation>,
     cancellation: CancellationToken,
     owned: bool,
-    gate: Option<&Gate>,
+    gate: Option<Arc<Gate>>,
 ) -> Result<PrepareOutcome> {
     dispatcher(&caller)?;
     if cancellation.is_cancelled() {
@@ -600,17 +673,17 @@ async fn prepare_start_gated(
             joined_controls::Refusal::ShuttingDown,
         ));
     }
-    if let Some(gate) = gate
+    if let Some(gate) = &gate
         && let Err(refusal) = gate.admit()
     {
         return Ok(PrepareOutcome::Controlled(refusal));
     }
     let reserved = if owned {
-        settled_prepare(storage, caller, request).await
+        settled_prepare(storage, caller, request, gate.clone()).await
     } else {
         storage
             .transaction(caller, Lane::Claims, move |unit| {
-                reserve_start(unit, request, false)
+                reserve_start(unit, request, false, None)
             })
             .await
             .map_err(StartError::from)
@@ -642,6 +715,7 @@ async fn prepare_start_gated(
         Reserved::Refused(reason) => PrepareOutcome::Refused(reason),
         Reserved::AtCapacity => PrepareOutcome::AtCapacity,
         Reserved::Exhausted(row) => PrepareOutcome::Exhausted(row),
+        Reserved::ExhaustionCommitted { events, .. } => PrepareOutcome::ExhaustionCommitted(events),
         Reserved::Replay(result) => PrepareOutcome::Replay(result),
         Reserved::KeyConflict => return Err(StartError::RequestKeyConflict),
     })
@@ -1747,11 +1821,14 @@ mod retrieval_tests {
 
 fn reserve_start(
     unit: &mut dyn UnitOfWork,
-    request: StartRequest,
+    mut request: StartRequest,
     runtime_policy: bool,
+    gate: Option<&Gate>,
 ) -> orch_core::store::Result<Reserved> {
     let scope = RequestScope::of(unit.caller(), &request.key)?;
-    let now = request.selection.now_ms;
+    let planned = gate.and_then(|gate| gate.plan.as_ref().map(|plan| (gate, plan)));
+    let now = planned.map_or(request.selection.now_ms, |(gate, _)| gate.clock.now_ms());
+    request.selection.now_ms = now;
     let check = unit.check_request_key(&scope, "run.start", &request.request_sha256, now)?;
     match check {
         KeyCheck::Replay(result) => return Ok(Reserved::Replay(Some(result))),
@@ -1762,12 +1839,19 @@ fn reserve_start(
         KeyCheck::New => {}
     }
     let selected = &request.selection;
-    let row = claim_v2::selected(
-        unit,
-        EntityKind::Task,
-        &selected.task_id,
-        selected.task_revision,
-    )?;
+    let row = if let Some((gate, plan)) = planned {
+        let Some(row) = planned_task(unit, &request, gate, plan)? else {
+            return Ok(Reserved::Refused(Refusal::TaskUnavailable));
+        };
+        row
+    } else {
+        claim_v2::selected(
+            unit,
+            EntityKind::Task,
+            &selected.task_id,
+            selected.task_revision,
+        )?
+    };
     let Entity::Task(task) = &row.entity else {
         return Ok(Reserved::Refused(Refusal::TaskUnavailable));
     };
@@ -1785,6 +1869,15 @@ fn reserve_start(
     // Preserve 1.0: only a retrying task exhausts its retry budget.
     // Todo retains its attempt count; explicit terminal reruns reset it.
     if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
+        if planned.is_some() {
+            let (stage, events) = super::permanent_failure::record_exhaustion(
+                unit,
+                &row,
+                "retry budget exhausted",
+                now,
+            )?;
+            return Ok(Reserved::ExhaustionCommitted { stage, events });
+        }
         return Ok(Reserved::Exhausted(row));
     }
     // The project's one limit on local runs (T21-O1), read on this claim's
@@ -1824,6 +1917,122 @@ fn reserve_start(
     Ok(Reserved::Prepared(Box::new((
         *task, *run, lease, intent, agent,
     ))))
+}
+
+/// Check the original proposal inside the same unit that may change its rows.
+fn planned_task(
+    unit: &dyn UnitOfWork,
+    request: &StartRequest,
+    gate: &Gate,
+    plan: &PlanFence,
+) -> orch_core::store::Result<Option<Record>> {
+    use orch_core::scheduler::Request;
+
+    let evidence = &plan.evidence;
+    let selected = &request.selection;
+    let origin = gate.origin;
+    let same_request = match (&evidence.request, origin) {
+        (Request::Tick, Origin::Automatic | Origin::Owner | Origin::Batch(_)) => !request.explicit,
+        (
+            Request::Launch {
+                task_id,
+                override_retry_wait,
+            },
+            Origin::Owner | Origin::Batch(_),
+        ) => *task_id == selected.task_id && *override_retry_wait == request.explicit,
+        _ => false,
+    };
+    if !same_request
+        || origin != evidence.origin
+        || unit.caller() != &evidence.admitted.caller
+        || !(plan.current)(evidence)
+        || evidence.pair.task_id != selected.task_id
+        || evidence.pair.agent_id != selected.agent_id
+        || evidence.task.0 != selected.task_revision
+        || evidence.agent.0 != selected.agent_revision
+    {
+        return Ok(None);
+    }
+    let Some(row) = unit.get(EntityKind::Task, &selected.task_id)? else {
+        return Ok(None);
+    };
+    let Some(agent_row) = unit.get(EntityKind::Agent, &selected.agent_id)? else {
+        return Ok(None);
+    };
+    let (Entity::Task(task), Entity::Agent(agent)) = (&row.entity, &agent_row.entity) else {
+        return Ok(None);
+    };
+    if evidence.task != (row.revision, row.position)
+        || evidence.agent != (agent_row.revision, agent_row.position)
+        || agent.status != orch_domain::AgentStatus::Idle
+        || agent.current_task.is_some()
+        || agent.remote.is_some()
+        || task.assignee.as_ref().is_some_and(|id| id != &agent.id)
+        || evidence.exhausted
+            != (task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts)
+    {
+        return Ok(None);
+    }
+    let controller = crate::peer_facade::inbound::controller_of(task);
+    if controller != evidence.controller.as_deref()
+        || controller.is_some_and(|controller| {
+            !gate
+                .inbound
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|inbound| inbound.dispatchable(controller))
+        })
+    {
+        return Ok(None);
+    }
+    if evidence.goal_seen
+        && let Some(goal) = &task.goal_id
+        && !matches!(
+            unit.get(EntityKind::Goal, goal)?,
+            Some(Record {
+                entity: Entity::Goal(_),
+                ..
+            })
+        )
+    {
+        return Ok(None);
+    }
+    if gate.preapproval.get().copied()
+        != Some(preapproval(unit.get(EntityKind::Config, "preapproval")?)?)
+    {
+        return Ok(None);
+    }
+    // A lease keeps its seats and scopes until its own settlement, whatever
+    // the current Task status or clock says.
+    let scoped = task.scope.as_ref().is_some_and(|scope| !scope.is_empty());
+    for lease in unit.list_leases()? {
+        if lease.task == task.id || lease.agent == agent.id {
+            return Ok(None);
+        }
+        if scoped {
+            let Some(Record {
+                entity: Entity::Task(other),
+                ..
+            }) = unit.get(EntityKind::Task, &lease.task)?
+            else {
+                return Ok(None);
+            };
+            if orch_domain::scopes_overlap(task.scope.as_deref(), other.scope.as_deref()) {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(row))
+}
+
+pub(super) fn preapproval(row: Option<Record>) -> orch_core::store::Result<bool> {
+    match row {
+        Some(Record {
+            entity: Entity::Config(entry),
+            ..
+        }) => serde_json::from_str(&entry.value).map_err(|_| StoreError::Unrepresentable),
+        _ => Ok(false),
+    }
 }
 
 // Selection is advisory; dependency, goal and competing scope can change
@@ -1959,42 +2168,107 @@ impl orch_core::store::CommitEvidence for PreparingBoundary {
         Ok(self.entered.load(std::sync::atomic::Ordering::Acquire))
     }
 }
+/// The ordered writer owns this attempt even when the round drops its reply.
+/// On an unproved result it stays with the worker's retained error.
+pub(super) struct PreparingAttempt {
+    caller: Caller,
+    key: String,
+    body: String,
+    _selection: ClaimRequest,
+    gate: Option<Arc<Gate>>,
+    staged: std::sync::Mutex<Option<Reserved>>,
+}
+
+impl PreparingAttempt {
+    fn verify_key(&self, unit: &dyn UnitOfWork) -> orch_core::store::Result<()> {
+        let Some(gate) = self.gate.as_ref().filter(|gate| gate.plan.is_some()) else {
+            return Ok(());
+        };
+        if unit.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
+        let staged = self.staged.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Reserved::Prepared(value)) = staged.as_ref() else {
+            return Ok(());
+        };
+        let scope = RequestScope::of(&self.caller, &self.key)?;
+        match unit.check_request_key(&scope, "run.start", &self.body, gate.clock.now_ms())? {
+            KeyCheck::Replay(run) if run == value.2.run => Ok(()),
+            _ => Err(StoreError::StaleEpoch),
+        }
+    }
+}
+
+impl std::fmt::Debug for PreparingAttempt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparingAttempt").finish_non_exhaustive()
+    }
+}
+
 async fn settled_prepare(
     storage: &dyn Storage,
     caller: Caller,
     request: StartRequest,
+    gate: Option<Arc<Gate>>,
 ) -> Result<Reserved> {
-    let staged = Arc::new(std::sync::Mutex::new(None));
-    let stage = staged.clone();
+    let attempt = Arc::new(PreparingAttempt {
+        caller: caller.clone(),
+        key: request.key.clone(),
+        body: request.request_sha256.clone(),
+        _selection: request.selection.clone(),
+        gate,
+        staged: std::sync::Mutex::new(None),
+    });
+    let stage = attempt.clone();
     let receipt = storage
         .write(
             caller.clone(),
             Lane::Claims,
             Box::new(move |unit| {
-                let outcome = reserve_start(unit, request, true)?;
-                *stage.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+                let outcome = reserve_start(unit, request, true, stage.gate.as_deref())?;
+                *stage.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
                 Ok(())
             }),
         )
         .await;
     match receipt {
-        Ok(()) => staged
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .ok_or_else(|| {
-                StartError::Store(StoreError::Backend(orch_core::Error::other(
+        Ok(()) => {
+            let outcome = attempt
+                .staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let missing = || {
+                StoreError::Backend(orch_core::Error::other(
                     "preparing writer returned no result",
-                )))
-            }),
+                ))
+            };
+            match outcome {
+                Some(outcome) => Ok(outcome),
+                None if attempt
+                    .gate
+                    .as_ref()
+                    .is_some_and(|gate| gate.plan.is_some()) =>
+                {
+                    Err(StartError::PrepareUnknown {
+                        primary: Box::new(missing()),
+                        settlement: None,
+                        attempt,
+                    })
+                }
+                None => Err(StartError::Store(missing())),
+            }
+        }
         Err(primary @ StoreError::Backend(_)) => {
             let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let callback = entered.clone();
+            let proof = attempt.clone();
             let barrier = storage
                 .write_daemon_owned(
                     caller.clone(),
                     Lane::Entities,
-                    Box::new(move |_| {
+                    Box::new(move |unit| {
+                        proof.verify_key(unit)?;
                         callback.store(true, std::sync::atomic::Ordering::Release);
                         Ok(())
                     }),
@@ -2008,20 +2282,39 @@ async fn settled_prepare(
                 return Err(StartError::PrepareUnknown {
                     primary: Box::new(primary),
                     settlement: Some(Box::new(settlement)),
+                    attempt,
                 });
             }
-            let reserved = staged.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let matched = if let Some(Reserved::Prepared(value)) = &reserved {
-                preparing_matches(storage, caller, value).await
-            } else {
-                Ok(false)
+            let reserved = attempt
+                .staged
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            let matched = match &reserved {
+                Some(Reserved::Prepared(value)) => {
+                    preparing_matches(storage, caller.clone(), value).await
+                }
+                Some(Reserved::ExhaustionCommitted { stage, .. }) => {
+                    match storage.read(caller.clone()).await {
+                        Ok(view) if view.caller() == &caller => {
+                            stage.committed(view.as_ref()).await
+                        }
+                        Ok(_) => Err(StoreError::StaleEpoch),
+                        Err(error) => Err(error),
+                    }
+                }
+                _ => Ok(false),
             };
             match matched {
                 Ok(true) => Ok(reserved.expect("matched preparing record")),
-                other => Err(StartError::PrepareUnknown {
-                    primary: Box::new(primary),
-                    settlement: other.err().map(Box::new),
-                }),
+                other => {
+                    *attempt.staged.lock().unwrap_or_else(|e| e.into_inner()) = reserved;
+                    Err(StartError::PrepareUnknown {
+                        primary: Box::new(primary),
+                        settlement: other.err().map(Box::new),
+                        attempt,
+                    })
+                }
             }
         }
         Err(error) => Err(error.into()),

@@ -1,16 +1,23 @@
-//! Reusable R44 remote storage-only fixture and sensitivity controls for
-//! `tsk_DH-Nqh1`.
+//! Reusable R44 remote storage fixture and sensitivity controls for
+//! `tsk_DH-Nqh1`, and two hosted-only saved-off refusals of the remote entry.
 //!
-//! This file is NOT joined integration. It never enters local or remote
-//! dispatch, never starts a daemon, never spawns an agent or helper process,
-//! and never opens any existing project or ambient home directory. Every test
-//! here seeds an invented saved-off project in its own temporary root, checks
-//! that saved-off persists across reopen, snapshots durable dispatch state and
-//! remote entry work (tasks/claims, local agents, runs, run events/gaps,
-//! leases, retries, intents, and SQLite peer reservations), proves that direct
-//! storage mutations are detected by the refusal comparator while unrelated
-//! rows stay untouched, and pins the distinct #1568 shutdown-seal and #1569
-//! drain-alone refusal expectations for future hosted-only joined proofs.
+//! Nothing here starts a daemon, spawns an agent or helper process, opens a
+//! network socket, or opens any existing project or ambient home directory.
+//! Every test seeds an invented saved-off project in its own temporary root.
+//!
+//! The storage controls never enter local or remote dispatch. They check that
+//! saved-off persists across reopen, snapshot durable dispatch state and remote
+//! entry work (tasks/claims, local agents, runs, run events/gaps, leases,
+//! retries, intents, and SQLite peer reservations), prove that direct storage
+//! mutations are detected by the refusal comparator while unrelated rows stay
+//! untouched, and pin the distinct #1568 shutdown-seal and #1569 drain-alone
+//! refusal expectations for future hosted-only joined proofs.
+//!
+//! The two tests at the end, `r44_remote_saved_off_*` and
+//! `r44_remote_served_*`, are the scoped exception (E696): they call the remote
+//! entry of the inactive runtime over invented work, a synthetic peer record and
+//! an in-process link that only records its calls. They are for hosted CI and
+//! are **not run locally**.
 //!
 //! # Binding amendment (verbatim from `tsk_1eH7rBy` and E561)
 //!
@@ -26,12 +33,18 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::io::ErrorKind;
+use std::future::Future;
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use orch_core::clock::iso_from_epoch_ms;
+use orch_core::remote::{
+    RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority, RemoteSubmit,
+};
 use orch_core::store::events::{EventGap, SequencedEvent};
 use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::restart::{
@@ -44,11 +57,20 @@ use orch_core::store::{
     Caller, ConfigEntry, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record,
     Revision, Storage, StorageExt, StoreError,
 };
-use orch_domain::{Run, RunStatus, TaskStatus};
-use orch_engine::joined_controls::Refusal as ControlsRefusal;
+use orch_domain::{LinkState, Message, RemoteConfig, RemoteStatus, Run, RunStatus, TaskStatus};
+use orch_engine::attention::inputs::DiskProbe;
+use orch_engine::container::{
+    EngineSeams, NativeRemoteDispatch, NativeRemoteOutcome, NativeRuntime,
+};
+use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::joined_controls::{Controls, Refusal as ControlsRefusal};
 use orch_engine::maintenance::dispatch::{self, DataOrigin, DispatchReason, StartupDispatch};
+use orch_engine::peer_facade::PeerFacade;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::process::EnvSnapshot;
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_infra::storage::paths::Paths;
+use orch_infra::storage::remote::{FileRemoteStore, RemoteAgentDirectory};
 use orch_infra::storage::v2::FileStorage;
 use serde_json::json;
 
@@ -1196,4 +1218,368 @@ fn r44_remote_shutdown_and_drain_refusal_expectations_are_distinct() {
             reason: DispatchReason::Override,
         }
     );
+}
+
+// Hosted-only refusals of the remote entry (E696). Not run locally.
+
+const WORKER_INSTANCE: &str = "r44-worker-instance";
+const WAIT: Duration = Duration::from_secs(30);
+const GIB: u64 = 1024 * 1024 * 1024;
+
+async fn within<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(WAIT, work)
+        .await
+        .expect("hosted R44 remote refusal timed out")
+}
+
+/// Stands in for the peer transport and records every call made on it. It has
+/// no socket and no worker, and refuses a Submit after recording it.
+#[derive(Default)]
+struct RecordingLink {
+    calls: Mutex<Vec<&'static str>>,
+}
+
+impl RecordingLink {
+    fn record(&self, call: &'static str) {
+        self.calls.lock().expect("link calls").push(call);
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().expect("link calls").clone()
+    }
+
+    fn refused_submit(&self, call: &'static str) -> orch_core::Result<RemoteExecuteHandle> {
+        self.record(call);
+        Err(orch_core::Error::other(
+            "the synthetic link carries nothing",
+        ))
+    }
+}
+
+#[async_trait]
+impl RemoteBridge for RecordingLink {
+    fn submit(&self, _: RemoteSubmit) -> orch_core::Result<RemoteExecuteHandle> {
+        self.refused_submit("bridge.submit")
+    }
+
+    async fn cancel(&self, _: &str, _: &str) -> orch_core::Result<()> {
+        self.record("cancel");
+        Ok(())
+    }
+
+    async fn send_msg(&self, _: &str, _: &Message) -> orch_core::Result<()> {
+        self.record("send_msg");
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl RemoteExecutionAuthority for RecordingLink {
+    fn pin_original(&self, _: &str, _: &str) -> orch_core::Result<()> {
+        self.record("pin_original");
+        Ok(())
+    }
+
+    fn pin_selected(&self, _: &str, _: &str, _: &str) -> orch_core::Result<()> {
+        self.record("pin_selected");
+        Ok(())
+    }
+
+    fn preflight_original(&self, _: &RemoteSubmit) -> orch_core::Result<()> {
+        self.record("preflight_original");
+        Ok(())
+    }
+
+    fn submit_original(&self, _: RemoteSubmit) -> orch_core::Result<RemoteExecuteHandle> {
+        self.refused_submit("submit_original")
+    }
+}
+
+struct AmpleDisk;
+
+#[async_trait]
+impl DiskProbe for AmpleDisk {
+    async fn space(&self, _: &Path) -> io::Result<FilesystemSpace> {
+        Ok(FilesystemSpace {
+            available_bytes: 8 * GIB,
+            total_bytes: 16 * GIB,
+        })
+    }
+}
+
+/// Publish the remote agent as online in the invented project's peer record.
+/// The returned publisher holds the health lease that keeps it online.
+async fn advertise_remote_agent(project: &Project) -> FileRemoteStore {
+    let paths = Paths::new(&project.project_root);
+    // The directory calls a peer online only under a live project owner.
+    fs::write(paths.lock_path(), std::process::id().to_string())
+        .expect("write the invented owner lock");
+    let (agent_id, _) = REMOTE_AGENT
+        .split_once('@')
+        .expect("a remote agent id names its alias");
+    let agent = serde_json::from_value(json!({
+        "id": agent_id,
+        "name": "Invented remote agent",
+        "adapter": "shell",
+        "status": "idle",
+        "config": {},
+        "stats": {
+            "tasks_completed": 0,
+            "tasks_failed": 0,
+            "total_runs": 0,
+            "total_runtime_ms": 0
+        }
+    }))
+    .expect("valid advertised agent");
+    let publisher = FileRemoteStore::new(paths.clone());
+    publisher
+        .add(RemoteConfig {
+            alias: REMOTE_ALIAS.into(),
+            addr: "127.0.0.1:9".into(),
+            added_at: STAMP.into(),
+        })
+        .await
+        .expect("register the invented peer");
+    publisher
+        .write_status(&RemoteStatus {
+            alias: REMOTE_ALIAS.into(),
+            addr: "127.0.0.1:9".into(),
+            online: true,
+            last_seen: None,
+            last_error: None,
+            peer_name: Some("invented-worker".into()),
+            instance_id: Some(WORKER_INSTANCE.into()),
+            os: Some("linux".into()),
+            agents: vec![agent],
+            peer_version: None,
+            link_state: LinkState::Online,
+            next_retry_at: None,
+            attempts: 0,
+        })
+        .await
+        .expect("publish the invented peer status");
+
+    let observed = RemoteAgentDirectory::new(paths)
+        .observe()
+        .await
+        .expect("read the invented peer directory");
+    assert!(
+        matches!(
+            observed.as_slice(),
+            [(agent, Some(instance))]
+                if agent.id == REMOTE_AGENT
+                    && agent.remote.as_ref().is_some_and(|remote| remote.online)
+                    && instance == WORKER_INSTANCE
+        ),
+        "the invented remote agent is not dispatchable: {observed:?}"
+    );
+    publisher
+}
+
+/// The inactive runtime over an invented saved-off SQLite project, with the
+/// peer advertised and the recording link installed.
+struct Composed {
+    runtime: NativeRuntime,
+    /// A second handle on the runtime's database, to take snapshots from.
+    observer: SqliteStorage,
+    publisher: FileRemoteStore,
+    link: Arc<RecordingLink>,
+    data: Arc<DataDir>,
+    // Last, so that its temporary root outlives every handle into it.
+    project: Project,
+}
+
+impl Composed {
+    async fn open() -> Self {
+        let project = Project::fresh();
+        {
+            let store = SqliteStorage::open(project.lock_data(), StorageOptions::default())
+                .expect("open SQLite R44 fixture");
+            seed_remote_project(
+                &DispatchStore::Sqlite(&store),
+                &project,
+                RemoteSeed::SAVED_OFF_DUE_RETRY,
+            )
+            .await;
+            store.close().await.expect("close seeded SQLite R44 store");
+        }
+
+        // Never started: no local launch is asked for.
+        let image = project.project_root.join("unused-image");
+        fs::write(&image, b"#!/bin/sh\nexit 97\n").expect("write inert bootstrap image");
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o700))
+            .expect("make inert bootstrap image executable");
+        let data = project.lock_data();
+        let runtime = within(NativeRuntime::build(
+            project.project_root.clone(),
+            data.clone(),
+            owner_caller(),
+            image,
+            EnvSnapshot {
+                base: vec![
+                    ("PATH".into(), project.project_root.as_os_str().into()),
+                    ("HOME".into(), project.home.as_os_str().into()),
+                ],
+                forced: vec![],
+            },
+            EngineSeams {
+                global_config_path: Some(project.home.join("global.yml")),
+                claude_prompt_directory: Some(project.home.join("claude-prompts")),
+                ..EngineSeams::default()
+            },
+        ))
+        .await
+        .expect("build the inactive runtime");
+
+        let publisher = advertise_remote_agent(&project).await;
+        let link = Arc::new(RecordingLink::default());
+        let startup = within(PeerFacade::prepare(runtime.owner().as_ref()))
+            .await
+            .expect("prepare peer recovery without a socket");
+        assert!(startup.recovered.is_empty(), "nothing was ever handed out");
+        runtime
+            .install_transport(link.clone(), link.clone(), Vec::new())
+            .expect("install the recording link");
+
+        let observer = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("open a second handle for snapshots");
+        Self {
+            project,
+            data,
+            runtime,
+            observer,
+            link,
+            publisher,
+        }
+    }
+
+    async fn snapshot(&self) -> RemoteSnapshot {
+        snapshot(
+            &DispatchStore::Sqlite(&self.observer),
+            &[PRIOR_RUN, MUTATED_RUN],
+        )
+        .await
+    }
+
+    /// One fresh automatic request is refused as `switched_off`, reaches the
+    /// link with no call, stores no receipt and changes no durable row.
+    async fn assert_switched_off(&self, key: &str, before: &RemoteSnapshot) {
+        let outcome = within(self.runtime.dispatch_remote(NativeRemoteDispatch {
+            task: TASK.into(),
+            agent: REMOTE_AGENT.into(),
+            key: key.into(),
+            explicit: false,
+        }))
+        .await
+        .expect("a saved-off refusal is an outcome, not an error");
+        assert_eq!(outcome, NativeRemoteOutcome::Blocked("switched_off"));
+        assert_eq!(self.link.calls(), Vec::<&str>::new(), "nothing handed out");
+        self.snapshot().await.assert_refused(before, &self.project);
+        assert_eq!(
+            receipt(&self.observer, owner_caller(), key, "0".repeat(64), NOW).await,
+            KeyCheck::New,
+            "a refusal stored a request receipt"
+        );
+    }
+
+    /// Stop the runtime, then look again from a fresh handle for any write or
+    /// link call made late, and check that this comparison can fail.
+    async fn assert_unchanged_after_stop(self, before: &RemoteSnapshot) {
+        let Self {
+            project,
+            data,
+            runtime,
+            observer,
+            link,
+            publisher: _publisher,
+        } = self;
+        within(observer.close())
+            .await
+            .expect("close the snapshot handle");
+        drop((observer, data));
+        let mut stop = runtime.stop();
+        let report = within(stop.wait()).await.as_ref().expect("clean stop");
+        assert_eq!(report.failed, 0);
+        assert!(report.workspace_outstanding.is_empty());
+        assert_eq!(link.calls(), Vec::<&str>::new(), "nothing handed out late");
+
+        let reopened = SqliteStorage::open(project.lock_data(), StorageOptions::default())
+            .expect("reopen after stop");
+        let handle = DispatchStore::Sqlite(&reopened);
+        snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN])
+            .await
+            .assert_refused(before, &project);
+        mutate_delete_retry(&reopened).await;
+        assert_ne!(
+            &snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN]).await,
+            before,
+            "the comparison missed a direct storage write"
+        );
+        reopened.close().await.expect("close reopened R44 store");
+    }
+}
+
+/// The work a claim would take: saved off, a due retry assigned to the remote
+/// agent, and nothing handed out yet.
+fn assert_work_waiting(before: &RemoteSnapshot) {
+    assert_eq!(before.dispatch.enabled, Some(false));
+    assert_eq!(before.task(TASK).status, TaskStatus::Retrying);
+    assert_eq!(before.task(TASK).assignee.as_deref(), Some(REMOTE_AGENT));
+    assert!(before.retry(TASK).is_some_and(|retry| retry.due_at <= NOW));
+    assert_eq!(before.runs.len(), 1);
+    assert!(before.leases.is_empty());
+    assert!(before.intents.is_empty());
+    assert!(
+        before
+            .probed_reservations
+            .iter()
+            .all(|(_, row)| row.is_none())
+    );
+}
+
+/// With no switch writer yet, the built runtime reads the saved row under the
+/// claim gate. This refusal therefore rests on the stored `off`.
+#[tokio::test]
+async fn r44_remote_saved_off_row_refuses_outbound_dispatch_with_nothing_given_out() {
+    let composed = Composed::open().await;
+    let before = composed.snapshot().await;
+    assert_work_waiting(&before);
+
+    composed
+        .assert_switched_off("r44-remote-saved-row", &before)
+        .await;
+
+    composed.assert_unchanged_after_stop(&before).await;
+}
+
+/// The served switch over the same saved `off`, with no override. Nothing
+/// activates its book here, so the book refuses automatic work whatever was
+/// saved; the test above is what ties the refusal to the stored row.
+#[tokio::test]
+async fn r44_remote_served_runtime_before_activation_refuses_outbound_dispatch() {
+    let composed = Composed::open().await;
+    let controls = Arc::new(Controls::new(Instant::now));
+    let startup = within(composed.runtime.serve_dispatch(controls, false, None, None))
+        .await
+        .expect("serve the saved switch");
+    assert_eq!(
+        startup,
+        StartupDispatch {
+            enabled: false,
+            reason: DispatchReason::Saved,
+        }
+    );
+    // Without both launch routes a served entry answers `not_installed`.
+    composed
+        .runtime
+        .install_launches(Arc::new(AmpleDisk))
+        .expect("install the launch routes");
+    let before = composed.snapshot().await;
+    assert_work_waiting(&before);
+
+    composed
+        .assert_switched_off("r44-remote-served-off", &before)
+        .await;
+
+    composed.assert_unchanged_after_stop(&before).await;
 }

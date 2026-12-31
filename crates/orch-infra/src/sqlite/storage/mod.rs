@@ -35,6 +35,7 @@ pub use ports::SqliteTickSnapshot;
 #[cfg(test)]
 mod prior_latch_tests;
 mod project_source;
+pub use project_source::StartBinding;
 mod prune;
 pub use prune::{EventPruneAdmission, EventPrunePass, FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY};
 #[cfg(test)]

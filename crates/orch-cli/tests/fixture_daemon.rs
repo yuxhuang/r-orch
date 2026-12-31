@@ -34,23 +34,8 @@ impl Fixture {
             .expect("tempdir");
         std::fs::create_dir_all(dir.path().join("home")).expect("home");
         std::fs::create_dir_all(dir.path().join("p")).expect("project");
-        let output = Command::new(env!("CARGO_BIN_EXE_orch"))
-            .env_clear()
-            .current_dir(dir.path().join("p"))
-            .env("HOME", dir.path().join("home"))
-            .env("PATH", "/usr/bin:/bin")
-            .env(
-                "ORCHESTRY_GLOBAL_CONFIG_PATH",
-                dir.path().join("home/global.yml"),
-            )
-            .args(["init", "--name", "fx", "--adapter", "shell"])
-            .output()
-            .expect("run orch init");
-        assert!(
-            output.status.success(),
-            "init: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        daemon::switch_fixture::prepare_data_home(&dir.path().join("p"));
+        daemon::switch_fixture::init_project(&dir.path().join("p"), &dir.path().join("home"), "fx");
         Fixture { dir }
     }
 
@@ -141,8 +126,10 @@ fn a_non_utf8_tmpdir_can_use_all_100_socket_bytes() {
     std::fs::create_dir(&raw_tmpdir).unwrap();
 
     // Override TMPDIR only in the child test process.
-    let output = Command::new(std::env::current_exe().unwrap())
-        .env_clear()
+    let mut boundary = Command::new(std::env::current_exe().expect("fixture test binary"));
+    boundary.env_clear();
+    daemon::switch_fixture::forward_workflow_identity(&mut boundary);
+    let output = boundary
         .env(FIXTURE_DIR, fx.dir.path())
         .env("TMPDIR", &raw_tmpdir)
         .args(["--exact", "a_non_utf8_tmpdir_can_use_all_100_socket_bytes"])

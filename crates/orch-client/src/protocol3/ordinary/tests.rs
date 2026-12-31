@@ -1494,6 +1494,283 @@ async fn daemon_status_times_out_at_stop_completion_timeout_and_poisons_session(
 
 // ── 5. Malformed replies (strict decoding + session poisoning) ─────────────
 
+const RUN_CAP_KEY: &str = "scheduling.max_concurrent_agents";
+
+#[tokio::test]
+async fn invalid_applied_run_cap_acknowledgements_poison_the_session() {
+    let mut accepted = Vec::new();
+    for (requested, defect, ack) in [
+        (
+            "4",
+            "wrong key",
+            json!({"key": "scheduling.other", "value": 4, "revision": 2}),
+        ),
+        (
+            "4",
+            "wrong cap",
+            json!({"key": RUN_CAP_KEY, "value": 5, "revision": 2}),
+        ),
+        (
+            "4",
+            "missing value",
+            json!({"key": RUN_CAP_KEY, "revision": 2}),
+        ),
+        (
+            "4",
+            "missing revision",
+            json!({"key": RUN_CAP_KEY, "value": 4}),
+        ),
+        (
+            "4",
+            "string value",
+            json!({"key": RUN_CAP_KEY, "value": "4", "revision": 2}),
+        ),
+        (
+            "4",
+            "fractional number",
+            json!({"key": RUN_CAP_KEY, "value": 4.0, "revision": 2}),
+        ),
+        (
+            "4",
+            "null value",
+            json!({"key": RUN_CAP_KEY, "value": null, "revision": 2}),
+        ),
+        (
+            "4",
+            "zero revision",
+            json!({"key": RUN_CAP_KEY, "value": 4, "revision": 0}),
+        ),
+        (
+            "null",
+            "wrong key for null",
+            json!({"key": "scheduling.other", "value": null, "revision": 2}),
+        ),
+        (
+            "null",
+            "number for null",
+            json!({"key": RUN_CAP_KEY, "value": 4, "revision": 2}),
+        ),
+        (
+            "null",
+            "zero cap for null",
+            json!({"key": RUN_CAP_KEY, "value": 0, "revision": 2}),
+        ),
+        (
+            "null",
+            "string for null",
+            json!({"key": RUN_CAP_KEY, "value": "null", "revision": 2}),
+        ),
+        (
+            "null",
+            "missing value for null",
+            json!({"key": RUN_CAP_KEY, "revision": 2}),
+        ),
+        (
+            "null",
+            "missing revision for null",
+            json!({"key": RUN_CAP_KEY, "value": null}),
+        ),
+        (
+            "null",
+            "zero revision for null",
+            json!({"key": RUN_CAP_KEY, "value": null, "revision": 0}),
+        ),
+        (
+            "null",
+            "null revision for null",
+            json!({"key": RUN_CAP_KEY, "value": null, "revision": null}),
+        ),
+        (
+            "null",
+            "unknown member for null",
+            json!({"key": RUN_CAP_KEY, "value": null, "revision": 2, "x": 1}),
+        ),
+        ("null", "null body for null", Value::Null),
+    ] {
+        let (_dir, mut session, peer) = open_session(async move |mut read, mut write| {
+            let read_cap = recv_v3(&mut read).await;
+            assert_eq!(read_cap.req.name(), "config.get");
+            send_frame(
+                &mut write,
+                &ok_applied(read_cap.id, &json!({"key": RUN_CAP_KEY}), 41),
+            )
+            .await;
+
+            let save = recv_v3(&mut read).await;
+            let Request::ConfigSet(args) = save.req else {
+                panic!("expected config.set");
+            };
+            assert_eq!(args.key.as_str(), RUN_CAP_KEY);
+            assert_eq!(args.value.as_str(), requested);
+            assert_eq!(save.key, Some(fixture_key("cap-save")));
+            send_frame(&mut write, &ok_applied(save.id, &ack, 42)).await;
+
+            let next = read.read_line(MAX_FRAME_BYTES).await.expect("read eof");
+            assert!(next.is_none(), "{defect}: unexpected follow-up frame");
+        })
+        .await;
+        let get = || args::ConfigGetArgs {
+            key: id(RUN_CAP_KEY),
+        };
+        let read_cap = session.config_get(get()).await.expect("read absent cap");
+        assert_eq!((read_cap.value, read_cap.revision), (None, None));
+        assert_eq!(session.last_commit_seq(), Some(41));
+
+        let save = args::ConfigSetArgs {
+            key: id(RUN_CAP_KEY),
+            value: Text::new(requested).expect("valid value"),
+        };
+        let key = fixture_key("cap-save");
+        let result = if defect.starts_with("wrong key") {
+            session
+                .request(
+                    save,
+                    OrdinaryOptions {
+                        key: Some(key),
+                        expected_revision: None,
+                    },
+                )
+                .await
+                .map(|_| ())
+        } else {
+            session.config_set(save, key, None).await.map(|_| ())
+        };
+        match result {
+            Ok(()) => accepted.push(defect),
+            Err(error) => {
+                assert_unknown(&error);
+                assert!(session.is_poisoned(), "{defect}: must poison session");
+                assert_eq!(session.last_commit_seq(), Some(41), "{defect}");
+                let follow_up = session
+                    .config_get(get())
+                    .await
+                    .expect_err("session unusable");
+                assert_unknown(&follow_up);
+            }
+        }
+        drop(session);
+        peer.await.expect("peer finishes");
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid replies: {accepted:?}"
+    );
+}
+
+#[tokio::test]
+async fn matching_applied_run_cap_acknowledgements_are_saves() {
+    for (requested, stored) in [("4", json!(4)), ("null", Value::Null)] {
+        for generic in [false, true] {
+            let ack = json!({"key": RUN_CAP_KEY, "value": stored.clone(), "revision": 2});
+            let (_dir, mut session, peer) = open_session(async move |mut read, mut write| {
+                let save = recv_v3(&mut read).await;
+                let Request::ConfigSet(args) = save.req else {
+                    panic!("expected config.set");
+                };
+                assert_eq!(args.value.as_str(), requested);
+                send_frame(&mut write, &ok_applied(save.id, &ack, 42)).await;
+
+                let read_cap = recv_v3(&mut read).await;
+                assert_eq!(read_cap.req.name(), "config.get");
+                send_frame(&mut write, &ok_applied(read_cap.id, &ack, 42)).await;
+            })
+            .await;
+            let save = args::ConfigSetArgs {
+                key: id(RUN_CAP_KEY),
+                value: Text::new(requested).expect("valid value"),
+            };
+            let key = fixture_key("cap-save");
+            let reply = if generic {
+                let options = OrdinaryOptions {
+                    key: Some(key),
+                    expected_revision: None,
+                };
+                match session.request(save, options).await {
+                    Ok(OrdinaryReply::Keyed(reply)) => Ok(reply),
+                    Ok(OrdinaryReply::Plain(_)) => panic!("config.set is keyed"),
+                    Err(error) => Err(error),
+                }
+            } else {
+                session.config_set(save, key, None).await
+            };
+            let KeyedReply::Applied(saved) = reply.expect(requested) else {
+                panic!("{requested}: expected an applied reply");
+            };
+            assert_eq!(saved.value, Some(stored.clone()));
+            assert_eq!(saved.revision, Some(rev(2)));
+            assert_eq!(session.last_commit_seq(), Some(42));
+            assert!(!session.is_poisoned());
+            session
+                .config_get(args::ConfigGetArgs {
+                    key: id(RUN_CAP_KEY),
+                })
+                .await
+                .expect("the session stays usable");
+            peer.await.expect("peer finishes");
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_and_replayed_run_cap_saves_keep_their_certainty() {
+    for (requested, stored) in [("4", json!(4)), ("null", Value::Null)] {
+        let ack = json!({"key": RUN_CAP_KEY, "value": stored.clone(), "revision": 2});
+        let (_dir, mut session, peer) = open_session(async move |mut read, mut write| {
+            let refused = recv_v3(&mut read).await;
+            let frame = ErrFrame3 {
+                id: refused.id,
+                err: ErrorBody::new(
+                    ErrorCode::StorageUnavailable,
+                    "the invented refusal",
+                    Execution::NotExecuted,
+                ),
+            };
+            send_frame(&mut write, &frame).await;
+
+            let replayed = recv_v3(&mut read).await;
+            send_frame(&mut write, &ok_replay(replayed.id, &ack, 42)).await;
+
+            let truncated = recv_v3(&mut read).await;
+            send_frame(
+                &mut write,
+                &OkFrame3::replay_without_result(truncated.id, 43),
+            )
+            .await;
+        })
+        .await;
+        let save = || args::ConfigSetArgs {
+            key: id(RUN_CAP_KEY),
+            value: Text::new(requested).expect("valid value"),
+        };
+        let key = || fixture_key("cap-save");
+
+        let error = session
+            .config_set(save(), key(), None)
+            .await
+            .expect_err("refused");
+        let ClientError::Remote(body) = error else {
+            panic!("{requested}: expected the refusal, got {error:?}");
+        };
+        assert_eq!(body.execution, Execution::NotExecuted);
+        assert_eq!(session.last_commit_seq(), None);
+        assert!(!session.is_poisoned());
+
+        let reply = session.config_set(save(), key(), None).await;
+        let KeyedReply::Replayed(saved) = reply.expect("replayed") else {
+            panic!("{requested}: expected a replayed reply");
+        };
+        assert_eq!(saved.value, Some(stored));
+
+        let reply = session.config_set(save(), key(), None).await;
+        assert!(
+            matches!(reply, Ok(KeyedReply::ReplayedTruncated)),
+            "{requested}: {reply:?}"
+        );
+        assert!(!session.is_poisoned());
+        peer.await.expect("peer finishes");
+    }
+}
+
 #[tokio::test]
 async fn malformed_replies_are_refused_poison_session_and_do_not_advance_commit_seq() {
     let valid_status = sample_daemon_status_json(false, true);

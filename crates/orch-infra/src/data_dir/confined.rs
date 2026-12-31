@@ -419,10 +419,7 @@ impl ConfinedDir {
                 let entry = opened.insert(File::from(entry));
                 #[cfg(test)]
                 step(OwnedDirStep::Chmod)?;
-                std::fs::set_permissions(
-                    format!("/proc/self/fd/{}", entry.as_raw_fd()),
-                    std::os::unix::fs::PermissionsExt::from_mode(0o700),
-                )?;
+                Self::set_held_entry_mode(entry, 0o700)?;
                 let dir = self.open_dir(name)?;
                 self.check_held_entry(name, entry)?;
                 check_identity(name, &dir.file, &held)?;
@@ -609,25 +606,16 @@ impl ConfinedDir {
         }
         #[cfg(target_os = "linux")]
         {
-            use nix::fcntl::{OpenHow, ResolveFlag, openat2};
-            let fd = openat2(
-                &self.file,
+            let file = self.open_no_mount(
                 name,
-                OpenHow::new()
-                    .flags(
-                        OFlag::O_RDONLY
-                            | OFlag::O_DIRECTORY
-                            | OFlag::O_NONBLOCK
-                            | OFlag::O_NOFOLLOW
-                            | OFlag::O_CLOEXEC
-                            | OFlag::O_NOCTTY,
-                    )
-                    .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS),
-            )
-            .map_err(|e| error(name, e))?;
-            Ok(Self {
-                file: File::from(fd),
-            })
+                OFlag::O_RDONLY
+                    | OFlag::O_DIRECTORY
+                    | OFlag::O_NONBLOCK
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC
+                    | OFlag::O_NOCTTY,
+            )?;
+            Ok(Self { file })
         }
         #[cfg(not(target_os = "linux"))]
         Err(io::Error::new(
@@ -635,6 +623,33 @@ impl ConfinedDir {
             "mount-refusing directory open requires Linux openat2",
         )
         .into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_no_mount(&self, name: &OsStr, flags: OFlag) -> Result<File> {
+        use nix::fcntl::{OpenHow, ResolveFlag, openat2};
+
+        openat2(
+            &self.file,
+            name,
+            OpenHow::new()
+                .flags(flags)
+                .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS),
+        )
+        .map(File::from)
+        .map_err(|e| error(name, e))
+    }
+
+    /// Hold the inode for startup mode recovery even if it lacks owner read
+    /// or search permission. The returned descriptor carries the mount check.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn hold_recovery_entry_no_mount(&self, name: &OsStr) -> Result<File> {
+        component(name)?;
+        #[cfg(test)]
+        if let Some(errno) = RECOVERY_MOUNT_OPEN_FAULT.take() {
+            return Err(error(name, errno));
+        }
+        self.open_no_mount(name, OFlag::O_PATH | OFlag::O_CLOEXEC)
     }
 
     /// Exclusively create and claim the empty private directory observed on
@@ -1144,6 +1159,15 @@ impl ConfinedDir {
         Ok(())
     }
 
+    /// Set the mode of a validated, held inode even if it was opened with O_PATH.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_held_entry_mode(entry: &File, mode: u32) -> io::Result<()> {
+        std::fs::set_permissions(
+            format!("/proc/self/fd/{}", entry.as_raw_fd()),
+            std::os::unix::fs::PermissionsExt::from_mode(mode),
+        )
+    }
+
     /// A fresh descriptor-confined stream. Names remain untrusted components.
     pub(crate) fn entries(&self) -> Result<Dir> {
         let fd = openat(
@@ -1285,6 +1309,11 @@ thread_local! {
     /// Fails the next `create_dir_owned` at this step after its mkdir.
     pub(crate) static OWNED_DIR_FAULT: std::cell::Cell<Option<OwnedDirStep>> = const { std::cell::Cell::new(None) };
     pub(crate) static OWNED_DIR_ROLLBACK_FAULT: std::cell::Cell<Option<OwnedDirStep>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    pub(crate) static RECOVERY_MOUNT_OPEN_FAULT: std::cell::Cell<Option<nix::errno::Errno>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

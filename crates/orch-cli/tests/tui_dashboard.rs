@@ -1,5 +1,5 @@
 //! The whole stack: the real dashboard, over the real daemon client, over a
-//! test daemon on a real project tree — driven from a thread that is not
+//! test daemon on a real pointed project — driven from a thread that is not
 //! driving the runtime.
 //!
 //! `tui_backend.rs` tests the facade method by method against a test daemon;
@@ -10,13 +10,13 @@
 //! → `context()` → render path that `orch tui` runs before anything is
 //! interactive.
 
+#[path = "common/switch_fixture.rs"]
+pub(crate) mod switch_fixture;
 mod tui_support;
 
 use std::sync::Arc;
 
-use orch_core::storage::ConfigStore;
-use orch_domain::{CreateAgentInput, CreateTaskInput, TaskStatus, WorkspaceMode, default_config};
-use orch_infra::storage::{FileConfigStore, Paths};
+use orch_domain::TaskStatus;
 use orch_tui::clock::TestClock;
 use orch_tui::state::ViewId;
 use orch_tui::{App, views};
@@ -27,23 +27,22 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use orch_cli::tui::DaemonBackend;
 use tui_support::TestDaemon;
 
-async fn project(name: &str) -> (tempfile::TempDir, Arc<TestDaemon>) {
-    let temp = tempfile::tempdir().expect("tempdir");
+async fn project(name: &str) -> (tui_support::switch_fixture::ProjectDir, Arc<TestDaemon>) {
+    let temp = tui_support::switch_fixture::ProjectDir::new();
     orch_infra::storage::fs_utils::clear_ensured_dirs();
-    let paths = Paths::new(temp.path());
-    tui_support::create_state_dir(temp.path());
+    tui_support::init_project(temp.path());
 
-    let mut config = default_config();
-    config.project.name = name.to_owned();
-    config.defaults.agent.workspace_mode = WorkspaceMode::Shared;
-    // The daemon's dispatch is OFF; this only keeps a future ON test quiet.
-    config.scheduling.poll_interval_ms = 100_000;
-    ConfigStore::write(&FileConfigStore::new(paths.clone()), &config)
-        .await
-        .expect("write config.yml");
-
-    let engine = Arc::new(TestDaemon::start_default(temp.path()).await);
-    (temp, engine)
+    let daemon = Arc::new(TestDaemon::start_default(temp.path()).await);
+    daemon
+        .configure(&[
+            ("project.name", name),
+            ("defaults.agent.adapter", "claude"),
+            ("defaults.agent.workspace_mode", "shared"),
+            // The daemon's dispatch is OFF; this only keeps a future ON test quiet.
+            ("scheduling.poll_interval_ms", "100000"),
+        ])
+        .await;
+    (temp, daemon)
 }
 
 /// Build the `App` over the facade and run `body` on a thread that is not
@@ -92,30 +91,16 @@ fn frame(app: &App<DaemonBackend, TestClock>, terminal: &mut Terminal<TestBacken
 #[tokio::test(flavor = "multi_thread")]
 async fn the_dashboard_renders_what_the_engine_has_on_disk() {
     let (_temp, engine) = project("live-project").await;
+    engine.create_task("Port the collector").await;
+    // A **shell** agent, not `claude`: this test dispatches, and with a stream
+    // adapter the real `claude` CLI gets exec'd — with
+    // `--dangerously-skip-permissions` and a rendered prompt — on any machine
+    // that has it installed. Nothing here asserts the adapter; it only needs
+    // an agent to exist and be dispatchable. Caught by the gate's
+    // `no-real-cli` step.
     engine
-        .task_service
-        .create(CreateTaskInput {
-            title: "Port the collector".into(),
-            ..Default::default()
-        })
-        .await
-        .expect("create task");
-    engine
-        .agent_service
-        .create(CreateAgentInput {
-            name: "builder".into(),
-            // A **shell** agent, not `claude`: this test dispatches, and with
-            // a stream adapter the real `claude` CLI gets exec'd — with
-            // `--dangerously-skip-permissions` and a rendered prompt — on any
-            // machine that has it installed. Nothing here asserts the adapter;
-            // it only needs an agent to exist and be dispatchable. Caught by
-            // the gate's `no-real-cli` step.
-            adapter: "shell".into(),
-            command: Some("echo dashboard-fixture".into()),
-            ..Default::default()
-        })
-        .await
-        .expect("create agent");
+        .create_agent_with("builder", "shell", Some("echo dashboard-fixture"))
+        .await;
 
     let backend = engine.launch().await;
     let (header, tasks, agents) = on_dashboard(backend, |app, terminal| {
@@ -152,11 +137,7 @@ async fn creating_a_task_through_the_dashboard_reaches_the_store() {
     })
     .await;
 
-    let tasks = engine
-        .task_service
-        .list(&Default::default())
-        .await
-        .expect("list");
+    let tasks = engine.tasks().await;
     let titles: Vec<&str> = tasks.iter().map(|t| t.title.as_str()).collect();
     assert_eq!(titles, vec!["Wired end to end"]);
     assert_eq!(tasks[0].status, TaskStatus::Todo);
@@ -215,8 +196,6 @@ async fn watch_in_the_dashboard_turns_the_daemons_dispatch_on_and_the_header_fol
     .await;
     assert!(idle.contains("IDLE"), "{idle}");
     assert!(watching.contains("WATCHING"), "{watching}");
-    let mut probe = orch_client::Client::connect(&engine.client_config())
-        .await
-        .expect("probe");
+    let mut probe = engine.client().await;
     assert!(probe.status().await.expect("status").dispatch.dispatch_on);
 }

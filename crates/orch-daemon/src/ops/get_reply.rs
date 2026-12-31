@@ -21,7 +21,9 @@ use orch_core::store::{
     Cursor, Entity, EntityKind, Filter, Page, PageRequest, Principal, ReadSnapshot, Record, Sort,
     Storage,
 };
-use orch_domain::{GlobalConfig, PromptMode, PromptModeSource, TeamStatus, default_config};
+use orch_domain::{
+    DomainError, GlobalConfig, PromptMode, PromptModeSource, TeamStatus, default_config,
+};
 use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::RequestId;
@@ -219,7 +221,7 @@ pub(super) async fn point_reply(
             }
             // Only run.get and context.get represent absence as a successful null.
             if result.is_none() && !matches!(kind, EntityKind::Run | EntityKind::Context) {
-                return Err(not_found());
+                return Err(not_found(kind, id));
             }
             encode(&result)?
         }
@@ -348,7 +350,7 @@ async fn goal_view(
 ) -> Result<GoalView, ErrorBody> {
     let goal = stored(snapshot, EntityKind::Goal, id, reader)
         .await?
-        .ok_or_else(not_found)?;
+        .ok_or_else(|| not_found(EntityKind::Goal, id))?;
     // Every linked task, in the order the list of protocol 2 gives them.
     let filter = Filter::Tasks {
         status: None,
@@ -525,7 +527,7 @@ async fn agent_view(
         .get(EntityKind::Agent, id)
         .await
         .map_err(|e| read_error(&e))?
-        .ok_or_else(not_found)?;
+        .ok_or_else(|| not_found(EntityKind::Agent, id))?;
     let effective_config = match &record.entity {
         Entity::Agent(agent) if effective => Some(match agent.config.prompt_mode {
             Some(prompt_mode) => EffectiveConfig {
@@ -559,11 +561,11 @@ async fn definition(
         .get(kind, id)
         .await
         .map_err(|e| read_error(&e))?
-        .ok_or_else(not_found)?;
+        .ok_or_else(|| not_found(kind, id))?;
     let authored = match &record.entity {
         Entity::Task(task) => task_authored(task),
         Entity::Agent(agent) => agent_authored(&readable_agent(agent, reader)),
-        _ => return Err(not_found()),
+        _ => return Err(not_found(kind, id)),
     };
     definition_document(&authored)
 }
@@ -612,12 +614,22 @@ fn expired(context: &Value, now: &str) -> bool {
         .is_some_and(|expiry| expiry < now)
 }
 
-fn not_found() -> ErrorBody {
-    ErrorBody::new(
-        ErrorCode::NotFound,
-        "entity not found",
-        Execution::NotExecuted,
-    )
+fn not_found(kind: EntityKind, id: &str) -> ErrorBody {
+    let id = display_entity_id(id);
+    let error = match kind {
+        EntityKind::Task => DomainError::TaskNotFound(id),
+        EntityKind::Agent => DomainError::AgentNotFound(id),
+        EntityKind::Goal => DomainError::GoalNotFound(id),
+        EntityKind::Team => DomainError::TeamNotFound(id),
+        _ => {
+            return ErrorBody::new(
+                ErrorCode::NotFound,
+                "entity not found",
+                Execution::NotExecuted,
+            );
+        }
+    };
+    ErrorBody::from_domain(&error, Execution::NotExecuted)
 }
 
 pub(super) fn encode<T: Serialize>(value: &T) -> Result<Box<RawValue>, ErrorBody> {
@@ -941,6 +953,29 @@ mod tests {
         );
         drop(snapshot);
         storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_entities_are_named_in_authorized_gets() {
+        let (_root, storage) = sqlite();
+        let caller = owner();
+        let session = session();
+        let authority = authority(&caller, &session);
+        let [task, goal, agent, team, ..] = gets(ID);
+        for (family, request) in [
+            ("Task", task),
+            ("Goal", goal),
+            ("Agent", agent),
+            ("Team", team),
+        ] {
+            let error = get_reply(&storage, &authority, &frame(request), OBSERVED)
+                .await
+                .expect_err("the entity was never stored");
+            assert_eq!(error.code, ErrorCode::NotFound);
+            assert_eq!(error.execution, Execution::NotExecuted);
+            assert_eq!(error.message.as_str(), format!("{family} not found: {ID}"));
+        }
+        storage.close().await.expect("close the fixture");
     }
 
     #[tokio::test]

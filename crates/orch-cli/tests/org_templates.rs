@@ -66,21 +66,25 @@ struct Sandbox {
 /// An initialized project with its own test daemon already running:
 /// every `org template` / `org deploy` / `agent shop` command needs both.
 fn sandbox() -> Sandbox {
-    let mut sb = bare_sandbox();
-    sb.ok(&["init", "--name", "proj", "--adapter", "claude"]);
+    let mut sb = initialized_sandbox();
     let daemon = TestDaemon::start(&sb.project(), &sb.home());
     daemon::register_project(&sb.project(), &daemon);
     sb.daemon = Some(daemon);
     sb
 }
 
+/// An initialized project with **no** daemon.
+fn initialized_sandbox() -> Sandbox {
+    let sb = bare_sandbox();
+    daemon::native::prepare(&sb.project(), &sb.home());
+    sb.ok(&["init", "--name", "proj", "--adapter", "claude"]);
+    sb
+}
+
 /// A sandbox whose project directory is never initialized and owns no
 /// daemon: for the handful of cases about what happens before `orch init`.
 fn bare_sandbox() -> Sandbox {
-    let dir = tempfile::Builder::new()
-        .prefix("orch-org-templates-")
-        .tempdir()
-        .expect("tempdir");
+    let dir = daemon::native::scratch("orch-org-templates-");
     assert!(
         !dir.path()
             .ancestors()
@@ -88,9 +92,61 @@ fn bare_sandbox() -> Sandbox {
         "the tmpdir has an .orchestry ancestor; point TMPDIR outside any ORCH project"
     );
     for sub in ["home", "project", "work"] {
-        fs::create_dir_all(dir.path().join(sub)).expect("sandbox dirs");
+        daemon::native::private_dir(&dir.path().join(sub));
     }
     Sandbox { daemon: None, dir }
+}
+
+// ── The native fixture itself (no daemon) ──────────────────────────────────
+
+/// A shell project initialized the way [`initialized_sandbox`] does it.
+fn initialized_shell_sandbox() -> Sandbox {
+    let sb = bare_sandbox();
+    daemon::native::prepare(&sb.project(), &sb.home());
+    sb.ok(&["init", "--name", "proj", "--adapter", "shell"]);
+    sb
+}
+
+#[test]
+fn native_init_creates_its_database_under_the_fixtures_data_home() {
+    let sb = initialized_shell_sandbox();
+    let id = fs::read_to_string(sb.project().join(".orch-project")).expect("pointer");
+    let data_home = daemon::switch_fixture::data_home(&sb.project());
+    assert!(data_home.join(id.trim_end()).join("orch.db").is_file());
+}
+
+#[test]
+fn native_init_leaves_no_state_under_the_fixtures_home() {
+    let sb = initialized_shell_sandbox();
+    assert!(!sb.home().join(".orchestry").exists());
+}
+
+#[test]
+fn native_fixture_directories_are_private() {
+    let sb = initialized_shell_sandbox();
+    let data_home = daemon::switch_fixture::data_home(&sb.project());
+    let modes = [
+        sb.dir.path(),
+        &sb.project(),
+        &sb.home(),
+        &sb.work(),
+        &data_home,
+    ]
+    .map(|dir| {
+        let mode = fs::metadata(dir)
+            .expect("fixture directory")
+            .permissions()
+            .mode();
+        mode & 0o777
+    });
+    assert_eq!(modes, [0o700; 5]);
+}
+
+#[test]
+fn native_init_with_the_claude_adapter_succeeds() {
+    let sb = bare_sandbox();
+    daemon::native::prepare(&sb.project(), &sb.home());
+    sb.ok(&["init", "--name", "proj", "--adapter", "claude"]);
 }
 
 impl Drop for Sandbox {
@@ -123,7 +179,6 @@ impl Sandbox {
         command
             .current_dir(cwd)
             .env_clear()
-            .env("HOME", self.home())
             .env(
                 "ORCHESTRY_GLOBAL_CONFIG_PATH",
                 self.home().join("global.yml"),
@@ -132,6 +187,7 @@ impl Sandbox {
             .env("TERM", "xterm-256color")
             // No agent CLI exists on this PATH.
             .env("PATH", "/usr/bin:/bin");
+        daemon::native::apply(&mut command, &self.project(), &self.home());
         daemon::apply_for(cwd, &mut command);
         command
     }
@@ -209,26 +265,45 @@ impl Sandbox {
             .len()
     }
 
-    /// Every file and directory under the project's `.orchestry`, by relative
-    /// path only: what exists, not what it says (timestamps vary).
-    fn orchestry_entries(&self) -> Vec<String> {
-        let root = self.project().join(".orchestry");
-        let mut out = Vec::new();
-        fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
-            let Ok(entries) = fs::read_dir(dir) else {
-                return;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                out.push(path.strip_prefix(root).unwrap().display().to_string());
-                if path.is_dir() {
-                    walk(&path, root, out);
+    /// Read membership and entity revisions from the running project's client.
+    fn registry_snapshot(&self) -> Value {
+        use orch_proto::bounded::Id;
+        use orch_proto::ops::args::{GoalGetArgs, StatusGetArgs, TeamGetArgs};
+
+        let team_list = self.json(&["team", "list"]);
+        let goal_list = self.json(&["goal", "list"]);
+        daemon::native::with_client(
+            &self.project(),
+            self.daemon.as_ref().expect("project daemon").socket(),
+            async |client| {
+                let state = client
+                    .status_get(StatusGetArgs {})
+                    .await
+                    .expect("project status");
+                assert!(!state.agents.is_empty(), "fixture has its bootstrap agent");
+                let mut teams = Vec::new();
+                for team in team_list.as_array().expect("team list") {
+                    let id = Id::new(team["id"].as_str().expect("team id")).expect("valid team id");
+                    teams.push(
+                        client
+                            .team_get(TeamGetArgs { id })
+                            .await
+                            .expect("versioned team"),
+                    );
                 }
-            }
-        }
-        walk(&root, &root, &mut out);
-        out.sort();
-        out
+                let mut goals = Vec::new();
+                for goal in goal_list.as_array().expect("goal list") {
+                    let id = Id::new(goal["id"].as_str().expect("goal id")).expect("valid goal id");
+                    goals.push(
+                        client
+                            .goal_get(GoalGetArgs { id })
+                            .await
+                            .expect("versioned goal"),
+                    );
+                }
+                json!({"agents": state.agents, "teams": teams, "goals": goals})
+            },
+        )
     }
 }
 
@@ -909,8 +984,7 @@ fn every_invalid_bundle_is_rejected_by_show_and_by_deploy_with_nothing_created()
         let sb = sandbox();
         let root = valid_dir(&sb, "bad");
         (corruption.apply)(&root);
-        let agents_before = sb.agent_names();
-        let entries_before = sb.orchestry_entries();
+        let before = sb.registry_snapshot();
 
         let shown = sb.fail(&["org", "template", "show", "--template-dir", path_arg(&root)]);
         assert!(
@@ -920,11 +994,12 @@ fn every_invalid_bundle_is_rejected_by_show_and_by_deploy_with_nothing_created()
             corruption.offender,
             transcript(&shown)
         );
-        sb.fail(&["org", "deploy", "--template-dir", path_arg(&root)]);
+        let deployed = sb.fail(&["org", "deploy", "--template-dir", path_arg(&root)]);
+        assert_mentions(&deployed, corruption.offender);
 
         assert_eq!(
-            (sb.agent_names(), sb.orchestry_entries()),
-            (agents_before, entries_before),
+            sb.registry_snapshot(),
+            before,
             "[{}] deployed or wrote something",
             corruption.case
         );
@@ -2544,14 +2619,9 @@ fn a_second_deploy_of_the_same_template_fails_and_adds_nothing() {
     let sb = sandbox();
     let root = valid_dir(&sb, "trio");
     sb.ok(&["org", "deploy", "--template-dir", path_arg(&root)]);
-    let (agents, entries) = (sb.agent_names(), sb.orchestry_entries());
+    let before = sb.registry_snapshot();
     let output = sb.fail(&["org", "deploy", "--template-dir", path_arg(&root)]);
-    assert_eq!(
-        (sb.agent_names(), sb.orchestry_entries()),
-        (agents, entries),
-        "{}",
-        transcript(&output)
-    );
+    assert_eq!(sb.registry_snapshot(), before, "{}", transcript(&output));
 }
 
 #[test]
@@ -2567,27 +2637,38 @@ fn a_name_collision_with_a_later_member_creates_nothing_at_all() {
         "--command",
         "true",
     ]);
-    let (agents, entries) = (sb.agent_names(), sb.orchestry_entries());
+    let before = sb.registry_snapshot();
     let output = sb.fail(&["org", "deploy", "--template", "builtin:a-team"]);
     assert_mentions(&output, "sec-reviewer");
-    assert_eq!(
-        (sb.agent_names(), sb.orchestry_entries()),
-        (agents, entries)
-    );
+    assert_mentions(&output, "already exists");
+    assert_eq!(sb.registry_snapshot(), before);
 }
 
 #[test]
 fn an_invalid_member_input_fails_preflight_before_the_first_agent_is_created() {
-    let cases: [(&str, Value); 4] = [
+    let cases: [(&str, Value, &str); 4] = [
         (
             "shell member without a command",
             json!({"adapter": "shell"}),
+            "shell requires command",
         ),
-        ("unsupported adapter", json!({"adapter": "emacs"})),
-        ("zero timeout", json!({"timeout_ms": 0})),
-        ("zero max_turns", json!({"max_turns": 0})),
+        (
+            "unsupported adapter",
+            json!({"adapter": "emacs"}),
+            "Unsupported adapter emacs",
+        ),
+        (
+            "zero timeout",
+            json!({"timeout_ms": 0}),
+            "timeout_ms must be positive",
+        ),
+        (
+            "zero max_turns",
+            json!({"max_turns": 0}),
+            "max_turns must be positive",
+        ),
     ];
-    for (case, extra) in cases {
+    for (case, extra, expected) in cases {
         let sb = sandbox();
         let root = sb.work().join("pre");
         // The offender is the *last* member: earlier ones would be created
@@ -2598,15 +2679,33 @@ fn an_invalid_member_input_fails_preflight_before_the_first_agent_is_created() {
             .agent("c", json!({}))
             .agent("zz-bad", extra)
             .write(&root);
-        let (agents, entries) = (sb.agent_names(), sb.orchestry_entries());
+        let before = sb.registry_snapshot();
+        // A deploy is one unit of work, so an unchanged registry alone would
+        // also hold for a member refused after others were written. This
+        // fails the first agent row, and the refusal must come before it.
+        run_sql(
+            &sb,
+            "CREATE TRIGGER first_agent BEFORE INSERT ON agents \
+             BEGIN SELECT RAISE(ABORT,'synthetic agent fault'); END;",
+        );
         let output = sb.run(&["org", "deploy", "--template-dir", path_arg(&root)]);
         assert_clean_failure(&output, &["org", "deploy"]);
+        assert_mentions(&output, expected);
+        assert!(
+            !combined(&output).contains(ROLLED_BACK),
+            "[{case}] refused only after writing began\n{}",
+            transcript(&output)
+        );
         assert_eq!(
-            (sb.agent_names(), sb.orchestry_entries()),
-            (agents, entries),
+            sb.registry_snapshot(),
+            before,
             "[{case}] created something\n{}",
             transcript(&output)
         );
+        // Control: a valid bundle does reach the failing row.
+        let valid = valid_dir(&sb, "trio");
+        let reached = sb.fail(&["org", "deploy", "--template-dir", path_arg(&valid)]);
+        assert_mentions(&reached, ROLLED_BACK);
     }
 }
 
@@ -2633,100 +2732,105 @@ fn an_unusable_cli_override_fails_before_anything_is_created() {
     ];
     for args in cases {
         let sb = sandbox();
-        let (agents, entries) = (sb.agent_names(), sb.orchestry_entries());
-        sb.fail(args);
-        assert_eq!(
-            (sb.agent_names(), sb.orchestry_entries()),
-            (agents, entries),
-            "{args:?}"
-        );
+        let before = sb.registry_snapshot();
+        let output = sb.fail(args);
+        if args.last() == Some(&"shell") {
+            assert_mentions(&output, "shell requires command");
+        } else {
+            assert_mentions(&output, "unsupported adapter emacs");
+        }
+        assert_eq!(sb.registry_snapshot(), before, "{args:?}");
     }
 }
 
-/// Ids named in a deployment-failure message, from `agentIds` of its JSON
-/// survivors report.
-fn survivor_report(message: &str) -> Value {
-    let start = message
-        .find("Surviving entities: ")
-        .expect("survivor report")
-        + "Surviving entities: ".len();
-    let json_part = &message[start..];
-    let end = json_part.rfind('}').expect("end of report") + 1;
-    serde_json::from_str(&json_part[..end]).expect("survivor report is JSON")
+/// What the daemon says of a deploy that failed after it began to write.
+const ROLLED_BACK: &str = "deployment rolled back; no organization created";
+
+/// Run `statements` on the database of the project's running daemon: the way to
+/// make one row of a deploy fail.
+fn run_sql(sb: &Sandbox, statements: &str) {
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .env("HOME", sb.home())
+        .env("TMPDIR", sb.work())
+        .args([
+            "-I",
+            "-c",
+            "import sqlite3,sys;c=sqlite3.connect(sys.argv[1]);c.executescript(sys.argv[2]);c.commit()",
+        ])
+        .arg(daemon::native::data_dir(&sb.project()).join("orch.db"))
+        .arg(statements)
+        .output()
+        .expect("python3 changes the fixture database");
+    assert!(output.status.success(), "{}", transcript(&output));
 }
 
 #[test]
-fn a_failure_creating_the_team_reports_every_surviving_agent_id_and_the_stage() {
+fn a_failure_creating_the_team_rolls_back_every_agent_the_deploy_created() {
     let sb = sandbox();
-    let ids = |sb: &Sandbox| -> Vec<String> {
-        let mut ids: Vec<String> = sb
-            .json(&["agent", "list"])
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|a| a["id"].as_str().unwrap().to_owned())
-            .collect();
-        ids.sort();
-        ids
-    };
-    let before = ids(&sb);
-    // Corruption planted under the *running* daemon (a restart would refuse
-    // to start over it): its `teams` directory becomes a plain file.
-    let teams = sb.project().join(".orchestry/teams");
-    fs::remove_dir_all(&teams).unwrap();
-    fs::write(&teams, "not a directory").unwrap();
-    let output = sb.fail(&["org", "deploy", "--template", "builtin:a-team"]);
-    let message = stderr(&output);
-
-    let mut reported: Vec<String> = survivor_report(&message)["agentIds"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_owned())
-        .collect();
-    reported.sort();
-    let created: Vec<String> = ids(&sb)
-        .into_iter()
-        .filter(|id| !before.contains(id))
-        .collect();
-    assert_eq!(
-        (
-            message.contains("failed at team"),
-            reported.len(),
-            reported == created
+    let before = sb.registry_snapshot();
+    let with_members = sb.agent_names().len() + 27;
+    // Fails the team row only once all 27 members are already written.
+    run_sql(
+        &sb,
+        &format!(
+            "CREATE TRIGGER fail_team BEFORE INSERT ON teams \
+             WHEN (SELECT COUNT(*) FROM agents) >= {with_members} \
+             BEGIN SELECT RAISE(ABORT,'synthetic team fault'); END;"
         ),
-        (true, 27, true),
-        "the report must name exactly the agents that exist now:\n{message}"
     );
+    let output = sb.fail(&["org", "deploy", "--template", "builtin:a-team"]);
+    assert_mentions(&output, ROLLED_BACK);
+    assert_eq!(
+        sb.registry_snapshot(),
+        before,
+        "something survived\n{}",
+        transcript(&output)
+    );
+    // Control: without the fault the same deploy writes what was rolled back.
+    run_sql(&sb, "DROP TRIGGER fail_team;");
+    sb.ok(&["org", "deploy", "--template", "builtin:a-team"]);
+    assert_eq!((sb.agent_names().len(), sb.team_count()), (with_members, 1));
 }
 
 #[test]
-fn a_failure_creating_the_goal_reports_the_agents_and_the_team_that_survive() {
+fn a_failure_creating_the_goal_rolls_back_the_agents_and_the_team_too() {
     let sb = sandbox();
-    // Corruption planted under the *running* daemon (a restart would refuse
-    // to start over it): its `goals` directory becomes a plain file.
-    let goals = sb.project().join(".orchestry/goals");
-    fs::remove_dir_all(&goals).unwrap();
-    fs::write(&goals, "not a directory").unwrap();
+    let before = sb.registry_snapshot();
+    let with_members = sb.agent_names().len() + 3;
+    // Fails the goal row only once the members and the team are written.
+    run_sql(
+        &sb,
+        &format!(
+            "CREATE TRIGGER fail_goal BEFORE INSERT ON goals \
+             WHEN (SELECT COUNT(*) FROM agents) >= {with_members} \
+             AND (SELECT COUNT(*) FROM teams) = 1 \
+             BEGIN SELECT RAISE(ABORT,'synthetic goal fault'); END;"
+        ),
+    );
     let root = valid_dir(&sb, "trio");
-    let output = sb.fail(&[
+    let deploy = [
         "org",
         "deploy",
         "--template-dir",
         path_arg(&root),
         "--goal",
         "G",
-    ]);
-    let message = stderr(&output);
-    let report = survivor_report(&message);
+    ];
+    let output = sb.fail(&deploy);
+    assert_mentions(&output, ROLLED_BACK);
     assert_eq!(
-        (
-            message.contains("failed at goal"),
-            report["agentIds"].as_array().unwrap().len(),
-            report["teamId"].is_string(),
-            sb.team_count()
-        ),
-        (true, 3, true, 1)
+        sb.registry_snapshot(),
+        before,
+        "something survived\n{}",
+        transcript(&output)
+    );
+    // Control: without the fault the same deploy writes what was rolled back.
+    run_sql(&sb, "DROP TRIGGER fail_goal;");
+    sb.ok(&deploy);
+    assert_eq!(
+        (sb.agent_names().len(), sb.team_count(), sb.goal_count()),
+        (with_members, 1, 1)
     );
 }
 
@@ -2740,9 +2844,10 @@ fn legacy_positional_deploy_still_deploys_the_legacy_preset() {
 #[test]
 fn legacy_positional_deploy_of_an_unknown_preset_fails_and_creates_nothing() {
     let sb = sandbox();
-    let entries = sb.orchestry_entries();
-    sb.fail(&["org", "deploy", "no-such-preset"]);
-    assert_eq!(sb.orchestry_entries(), entries);
+    let before = sb.registry_snapshot();
+    let output = sb.fail(&["org", "deploy", "no-such-preset"]);
+    assert_mentions(&output, "no-such-preset");
+    assert_eq!(sb.registry_snapshot(), before);
 }
 
 #[test]
@@ -3181,7 +3286,7 @@ fn selecting_from_a_template_shop_creates_no_team_and_no_goal() {
 fn cancelling_the_template_shop_writes_nothing_and_restores_the_terminal() {
     let sb = sandbox();
     let root = shop_dir(&sb);
-    let (agents, entries, tree) = (sb.agent_names(), sb.orchestry_entries(), snapshot(&root));
+    let (before, tree) = (sb.registry_snapshot(), snapshot(&root));
     let mut pty = pty_orch(
         &sb,
         &["agent", "shop", "--template-dir", path_arg(&root)],
@@ -3195,12 +3300,11 @@ fn cancelling_the_template_shop_writes_nothing_and_restores_the_terminal() {
     assert_eq!(
         (
             code,
-            sb.agent_names(),
-            sb.orchestry_entries(),
+            sb.registry_snapshot(),
             snapshot(&root),
             pty.terminal_restored()
         ),
-        (0, agents, entries, tree, true)
+        (0, before, tree, true)
     );
 }
 
@@ -3573,7 +3677,7 @@ fn shop_list_on_a_terminal_prints_the_table_without_entering_the_picker() {
 fn shop_list_as_json_serializes_the_authoring_members_and_creates_nothing() {
     let sb = sandbox();
     let root = shop_dir(&sb);
-    let (agents, entries) = (sb.agent_names(), sb.orchestry_entries());
+    let before = sb.registry_snapshot();
     let listing = sb.json(&["agent", "shop", "--template-dir", path_arg(&root), "--list"]);
     let authoring = sb.json(&[
         "org",
@@ -3583,10 +3687,7 @@ fn shop_list_as_json_serializes_the_authoring_members_and_creates_nothing() {
         "--template-dir",
         path_arg(&root),
     ]);
-    assert_eq!(
-        (listing, sb.agent_names(), sb.orchestry_entries()),
-        (authoring, agents, entries)
-    );
+    assert_eq!((listing, sb.registry_snapshot()), (authoring, before));
 }
 
 #[test]

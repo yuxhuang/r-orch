@@ -25,6 +25,7 @@ use crate::ops::{OpContext, ServiceHandler};
 use crate::session::{Server, ServerConfig};
 use orch_core::ProcessManager;
 use orch_engine::container::{EngineSeams, FullEngine};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::{Caller, CallerKind, ProjectId, Session, SessionMode};
 use orch_proto::ops::Request;
 use orch_proto::ops::args::{DaemonStopArgs, DispatchSetArgs, DispatchSwitch};
@@ -134,6 +135,9 @@ pub struct PreparedStart {
     snapshot: crate::env::Snapshot,
     /// The detached child's capped log; `None` in any other start.
     log: Option<crate::detach::DetachedLog>,
+    /// Set for a pointed project: the SQLite start, and no way back from it.
+    #[cfg(target_os = "linux")]
+    native: Option<Box<DraftStart>>,
 }
 
 fn prepare(
@@ -147,8 +151,13 @@ fn prepare(
     if in_agent_context(&var) && !options.from_agent {
         return Err(DaemonError::RefusedInAgentContext);
     }
-    let log = if var(crate::detach::DETACHED_CHILD_ENV).is_some() {
-        crate::detach::enter_own_session();
+    let detached = var(crate::detach::DETACHED_CHILD_ENV);
+    let native_project = detached
+        .as_deref()
+        .and_then(std::ffi::OsStr::to_str)
+        .and_then(|mode| mode.strip_prefix(crate::detach::NATIVE_CHILD_PREFIX));
+    let log = if detached.is_some() {
+        crate::detach::enter_own_session()?;
         Some(crate::detach::DetachedLog::capture(&options.project_root)?)
     } else {
         None
@@ -160,6 +169,18 @@ fn prepare(
         .map_err(|_| DaemonError::NotInitialized)?;
     let (_, meta) = discovery::project_identity(&root)?;
     discovery::check_state_dir_owner(&root, &meta)?;
+    // The pointer chooses the backend. A pointed project never takes the file
+    // start, and every refusal here precedes the first lock.
+    if discovery::is_pointed(&root)? {
+        let mut prepared = prepare_native(options, root, snapshot, var, native_project)?;
+        prepared.log = log;
+        return Ok(prepared);
+    }
+    if native_project.is_some() {
+        return Err(sqlite_refusal(
+            "the detached SQLite project lost its .orch-project pointer",
+        ));
+    }
     let socket = discovery::endpoint(&root, options.socket.as_deref(), &std::env::temp_dir())?;
     Ok(PreparedStart {
         options,
@@ -167,7 +188,151 @@ fn prepare(
         socket,
         snapshot,
         log,
+        #[cfg(target_os = "linux")]
+        native: None,
     })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_native(
+    _: StartOptions,
+    _: PathBuf,
+    _: crate::env::Snapshot,
+    _: impl Fn(&str) -> Option<std::ffi::OsString>,
+    _: Option<&str>,
+) -> Result<PreparedStart, DaemonError> {
+    Err(sqlite_refusal(NO_SQLITE_START))
+}
+
+/// Resolves what a SQLite start needs (R33, R102) without creating anything.
+#[cfg(target_os = "linux")]
+fn prepare_native(
+    options: StartOptions,
+    root: PathBuf,
+    snapshot: crate::env::Snapshot,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    expected_project: Option<&str>,
+) -> Result<PreparedStart, DaemonError> {
+    use discovery::relocation::{self, RecordedPointer};
+
+    let invalid = |why: String| DaemonError::InvalidArguments(why);
+    let directory = orch_infra::data_dir::confined::ConfinedDir::open(&root)
+        .map_err(|error| invalid(error.to_string()))?;
+    let RecordedPointer::Project(project) = relocation::observe_recorded_pointer(&directory) else {
+        return Err(invalid("cannot read .orch-project".into()));
+    };
+    if expected_project.is_some_and(|expected| expected != project) {
+        return Err(sqlite_refusal(
+            "the detached SQLite project changed its .orch-project pointer",
+        ));
+    }
+    let data_dir = var("ORCH_DATA_DIR").map(PathBuf::from);
+    let data_home = match &data_dir {
+        Some(_) => PathBuf::new(),
+        None => var("ORCH_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".orchestry/daemons")))
+            .ok_or_else(|| invalid("set ORCH_DATA_DIR, ORCH_DATA_HOME or HOME".into()))?,
+    };
+    let data_dir = orch_infra::data_dir::paths::resolve(data_dir.as_deref(), &data_home, &project)
+        .map_err(|error| {
+            let mut refusal = ErrorBody::new(
+                ErrorCode::General,
+                &error.to_string(),
+                Execution::NotExecuted,
+            );
+            refusal.exit_code = error.exit_code();
+            DaemonError::Operation(Box::new(refusal))
+        })?;
+    let tmp = std::env::temp_dir();
+    let socket = discovery::native::endpoint(&data_dir, options.socket.as_deref(), &tmp)?;
+    // The 1.0 endpoints a live file daemon may still answer on.
+    let state = std::fs::File::open(&root)
+        .map_err(|source| discovery::io_error("open the project directory", source))?;
+    let (_, record) = discovery::read_restore_record(&root, &state)?;
+    let default = discovery::endpoint(&root, None, &tmp)?;
+    let recorded = record.map_or_else(
+        || default.clone(),
+        |record| record.socket.as_path().to_path_buf(),
+    );
+    let fallback = tmp
+        .join(format!("orch-{}", discovery::root_hash(&root)))
+        .join(discovery::SOCKET_NAME);
+    let image = std::env::current_exe()
+        .map_err(|source| discovery::io_error("locate the daemon image", source))?;
+    let environment = orch_infra::process::EnvSnapshot {
+        base: snapshot.base.clone(),
+        forced: crate::env::forced(&root, Some(&socket)),
+    };
+    let native = DraftStart {
+        project_root: root.clone(),
+        project,
+        data_dir,
+        socket: socket.clone(),
+        legacy_sockets: [recorded, default, fallback],
+        image,
+        environment,
+        // The reviewed CLI facade carries On or Off. It still maps an omitted
+        // flag to Off, so this draft cannot distinguish it from explicit Off.
+        dispatch: Some(options.dispatch == DispatchMode::On),
+        accept_legacy_change: false,
+        removed_env: snapshot.removed.clone(),
+        listen: options.listen.clone(),
+        peer_name: options.peer_name.clone(),
+    };
+    Ok(PreparedStart {
+        options,
+        root,
+        socket,
+        snapshot,
+        log: None,
+        native: Some(Box::new(native)),
+    })
+}
+
+/// The SQLite start a test harness prepares. Every path comes from the
+/// harness's own environment snapshot, never this process's, and the image is
+/// the harness's own.
+#[cfg(all(feature = "testing", target_os = "linux"))]
+pub(crate) fn prepare_for_tests(
+    root: PathBuf,
+    socket: PathBuf,
+    snapshot: crate::env::Snapshot,
+    image: PathBuf,
+) -> Result<Box<DraftStart>, DaemonError> {
+    let lookup = snapshot.base.clone();
+    let var = |name: &str| {
+        lookup
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.clone())
+    };
+    // The home fallback of a real start is not for a test.
+    if var("ORCH_DATA_DIR").is_none() && var("ORCH_DATA_HOME").is_none() {
+        return Err(DaemonError::InvalidArguments(
+            "a SQLite test daemon requires ORCH_DATA_DIR or ORCH_DATA_HOME".into(),
+        ));
+    }
+    let options = StartOptions {
+        project_root: root.clone(),
+        socket: Some(socket),
+        ..StartOptions::default()
+    };
+    let mut native = prepare_native(options, root, snapshot, var, None)?
+        .native
+        .ok_or_else(|| sqlite_refusal(NO_SQLITE_START))?;
+    native.image = image;
+    Ok(native)
+}
+
+const NO_SQLITE_START: &str = "this build cannot serve SQLite storage yet";
+
+fn sqlite_refusal(why: &str) -> DaemonError {
+    DaemonError::Operation(Box::new(ErrorBody::new(
+        ErrorCode::InvalidArguments,
+        why,
+        Execution::NotExecuted,
+    )))
 }
 
 impl PreparedStart {
@@ -175,10 +340,70 @@ impl PreparedStart {
     /// stop trigger; see [`start`].
     pub async fn run(mut self) -> Result<DaemonExit, DaemonError> {
         if self.options.detach {
-            return crate::detach::spawn_detached(&self.options, &self.root).await;
+            #[cfg(target_os = "linux")]
+            if let Some(native) = &self.native {
+                let dispatch = native.dispatch.map(|enabled| {
+                    if enabled {
+                        DispatchMode::On
+                    } else {
+                        DispatchMode::Off
+                    }
+                });
+                return crate::detach::spawn_detached(
+                    &self.options,
+                    &self.root,
+                    dispatch,
+                    Some(&native.project),
+                )
+                .await;
+            }
+            return crate::detach::spawn_detached(
+                &self.options,
+                &self.root,
+                Some(self.options.dispatch),
+                None,
+            )
+            .await;
         }
-        // Dropped last, on every path: drains the log before the exit.
-        let mut log = self.log.take();
+        // The detached child keeps the writer until startup fails or the
+        // daemon finishes shutdown, so the parent can read the failure tail.
+        let log = self.log.take();
+        let release_readiness = log
+            .as_ref()
+            .map(crate::detach::DetachedLog::release_readiness_pipe);
+        // A SQLite project has its own start, and never falls back from it.
+        #[cfg(target_os = "linux")]
+        if let Some(native) = self.native.take() {
+            let socket = native.socket.clone();
+            let exit = crate::composition::run_draft(
+                *native,
+                move |dispatch| {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "listening {}", socket.display());
+                    let _ = writeln!(
+                        out,
+                        "dispatch {} ({})",
+                        if dispatch.enabled { "on" } else { "off" },
+                        dispatch.reason.as_str()
+                    );
+                    let _ = out.flush();
+                    Ok(())
+                },
+                release_readiness.map(|release| {
+                    let confirm: crate::composition::Confirm = Box::new(move |dispatch| {
+                        crate::detach::confirm_native(std::io::stdout(), dispatch.enabled)?;
+                        // The frame has committed. Keep this locked step to
+                        // pipe syscalls, including when redirection fails.
+                        let _ = release();
+                        Ok(())
+                    });
+                    confirm
+                }),
+            )
+            .await;
+            drop(log);
+            return exit;
+        }
         let socket = self.socket.clone();
         // Before the first resource: bring-up takes the owner guard, the PID
         // lock and the socket, and a stop signal that arrives meanwhile meets
@@ -202,8 +427,10 @@ impl PreparedStart {
                     dispatch_word(running.handler.dispatch_state())
                 );
                 let _ = out.flush();
-                if let Some(log) = log.as_mut() {
-                    log.release_readiness_pipe();
+                if let Some(release) = release_readiness
+                    && let Err(errno) = release()
+                {
+                    tracing::warn!(%errno, "could not redirect stdout to the daemon log");
                 }
             },
         )
@@ -241,6 +468,28 @@ impl PreparedStart {
     }
 }
 
+/// What the SQLite start takes.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(crate) struct DraftStart {
+    pub(crate) project_root: PathBuf,
+    pub(crate) project: String,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) socket: PathBuf,
+    /// The legacy record, the old project socket, and the short fallback.
+    pub(crate) legacy_sockets: [PathBuf; 3],
+    pub(crate) image: PathBuf,
+    pub(crate) environment: orch_infra::process::EnvSnapshot,
+    pub(crate) dispatch: Option<bool>,
+    pub(crate) accept_legacy_change: bool,
+    /// The names the environment capture removed, for status.
+    pub(crate) removed_env: Vec<String>,
+    /// `--listen`, over the stored `peer.listen` for this start.
+    pub(crate) listen: Option<String>,
+    /// `--peer-name`, over the stored `peer.name` for this start.
+    pub(crate) peer_name: Option<String>,
+}
+
 /// R31: `ORCH_TASK_ID` or `ORCH_AGENT_ID` set (non-empty) is an agent
 /// context, where an explicit start needs `--from-agent`.
 fn in_agent_context(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
@@ -265,7 +514,7 @@ pub(crate) struct Signals {
 }
 
 impl Signals {
-    fn install() -> Result<Signals, DaemonError> {
+    pub(crate) fn install() -> Result<Signals, DaemonError> {
         use tokio::signal::unix::{SignalKind, signal};
         let install = |kind| {
             signal(kind).map_err(|source| discovery::io_error("install signal handlers", source))
@@ -689,6 +938,11 @@ impl Running {
                 at: Checkpoint::Ownership,
                 exit: DaemonExit::CLEAN,
             });
+        }
+        // A pointer published since `prepare` looked still refuses the file
+        // start, before it takes or creates anything.
+        if discovery::is_pointed(&root)? {
+            return Err(sqlite_refusal(NO_SQLITE_START));
         }
         // Ownership first: the kernel lock decides a start race, then the
         // legacy PID file keeps v0.13 orchestrators out.
@@ -1156,7 +1410,7 @@ pub(crate) fn internal_context() -> OpContext {
     })
 }
 
-fn bounded_id(text: &str) -> Result<orch_proto::bounded::Id, DaemonError> {
+pub(crate) fn bounded_id(text: &str) -> Result<orch_proto::bounded::Id, DaemonError> {
     orch_proto::bounded::Id::new(text)
         .map_err(|_| DaemonError::InvalidArguments(format!("{text:?} is too long")))
 }
@@ -2138,6 +2392,126 @@ mod tests {
             ),
             Err(DaemonError::NotInitialized)
         ));
+    }
+
+    fn refused_start(options: StartOptions) -> DaemonError {
+        prepare(options, Vec::new(), lookup(Vec::new())).expect_err("the start must be refused")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pointed_project_never_takes_the_file_start() {
+        let project = project();
+        let scratch = scratch();
+        let data = scratch.path().join("data");
+        std::fs::write(project.path().join(".orch-project"), "prj_1\n").expect("the pointer");
+        let env = vars(&[("ORCH_DATA_DIR", data.to_str().expect("a UTF-8 path"))]);
+        let prepared = prepare(
+            StartOptions {
+                project_root: project.path().to_path_buf(),
+                ..Default::default()
+            },
+            env.clone(),
+            lookup(env),
+        )
+        .expect("a pointed project takes the SQLite start");
+        let native = prepared.native.expect("the SQLite route");
+        assert_eq!(native.project, "prj_1");
+        assert_eq!(native.data_dir, data);
+        assert_eq!(native.dispatch, Some(false));
+        for detach in [false, true] {
+            let env = vars(&[("ORCH_DATA_DIR", data.to_str().expect("a UTF-8 path"))]);
+            let enabled = prepare(
+                StartOptions {
+                    project_root: project.path().to_path_buf(),
+                    dispatch: DispatchMode::On,
+                    detach,
+                    ..Default::default()
+                },
+                env.clone(),
+                lookup(env),
+            )
+            .expect("dispatch On prepares the SQLite start");
+            let native = enabled.native.expect("the SQLite route");
+            assert_eq!(native.dispatch, Some(true));
+            assert_eq!(native.project, "prj_1");
+            assert_eq!(native.data_dir, data);
+            assert_eq!(native.socket, enabled.socket);
+            assert!(enabled.log.is_none(), "the parent has no child log writer");
+        }
+        let root = project.path().canonicalize().expect("fixture project root");
+        let changed = prepare_native(
+            StartOptions::default(),
+            root,
+            crate::env::Snapshot::default(),
+            |_| None,
+            Some("prj_2"),
+        )
+        .expect_err("the child cannot switch to a different project");
+        assert_eq!(changed.exit_code(), 2);
+        assert!(changed.to_string().contains("changed its .orch-project"));
+        assert!(!data.exists(), "preparing creates nothing");
+        for created in [
+            "daemon.pid",
+            "orchestry.lock",
+            ".daemon-owner.lock",
+            "daemon.log",
+            "run",
+        ] {
+            assert!(!project.path().join(".orchestry").join(created).exists());
+        }
+    }
+
+    #[test]
+    fn an_invalid_pointer_is_refused_without_fallback() {
+        use nix::sys::stat::Mode;
+        let too_long = format!("{}\n", "a".repeat(64));
+        for make in ["link", "fifo", "long", "two lines"] {
+            let project = project();
+            let pointer = project.path().join(".orch-project");
+            match make {
+                "link" => {
+                    let target = project.path().join("target");
+                    std::fs::write(&target, "prj_1\n").expect("the target");
+                    std::os::unix::fs::symlink(target, &pointer).expect("the link");
+                }
+                "fifo" => nix::unistd::mkfifo(&pointer, Mode::S_IRUSR).expect("the fifo"),
+                "long" => std::fs::write(&pointer, &too_long).expect("the pointer"),
+                _ => std::fs::write(&pointer, "prj_1\nprj_2\n").expect("the pointer"),
+            }
+            let refusal = refused_start(StartOptions {
+                project_root: project.path().to_path_buf(),
+                ..Default::default()
+            });
+            assert_eq!(refusal.exit_code(), 2, "{make}");
+            assert!(refusal.to_string().contains(".orch-project"), "{make}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sqlite_start_carries_the_peer_options() {
+        let project = project();
+        let data = scratch();
+        std::fs::write(project.path().join(".orch-project"), "prj_1\n").expect("the pointer");
+        for listen in [None, Some("127.0.0.1:0")] {
+            let options = StartOptions {
+                project_root: project.path().to_path_buf(),
+                listen: listen.map(str::to_owned),
+                peer_name: Some("invented".into()),
+                ..Default::default()
+            };
+            let prepared = prepare(options, Vec::new(), |name| {
+                (name == "ORCH_DATA_DIR").then(|| data.path().join("data").into_os_string())
+            })
+            .expect("a SQLite start takes the peer options");
+            let native = prepared
+                .native
+                .expect("the pointer chooses the SQLite start");
+            assert_eq!(native.listen.as_deref(), listen);
+            assert_eq!(native.peer_name.as_deref(), Some("invented"));
+            assert!(!project.path().join(".orchestry/orchestry.lock").exists());
+        }
     }
 
     #[test]

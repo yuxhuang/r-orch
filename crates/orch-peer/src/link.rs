@@ -16,7 +16,8 @@ use orch_core::{
     },
     storage::MessageStore,
     store::leases::restart::{
-        ExecutionIdentity, KnownPeerClosure, PeerAction, PeerReservationState, PeerTransition,
+        ExecutionIdentity, KnownPeerClosure, PeerAction, PeerReservation, PeerReservationState,
+        PeerTransition,
     },
 };
 use orch_domain::{LinkState, Message, MessageStatus, RemoteConfig, RemotePhase, RemoteStatus};
@@ -62,6 +63,14 @@ struct Execution {
     /// collector. Cleared when their notice and a progress event are admitted.
     missing: u64,
 }
+mod late_results;
+use late_results::{LOOKUP_LIMIT, LateReason, LateResults, Observer, ResultLink, ResultMessage};
+
+struct TerminalReport<'a> {
+    key: &'a str,
+    outcome: RemoteOutcome,
+    message: ResultMessage,
+}
 enum QueuedRunEvent {
     Single(RemoteRunEvent),
     WithMissing {
@@ -102,6 +111,7 @@ pub(crate) struct LinkHub {
     changed: Notify,
     reservation_lookups: Mutex<BTreeMap<String, BTreeMap<String, bool>>>,
     authority: Mutex<crate::authority::Authority>,
+    late_results: Mutex<LateResults>,
     #[cfg(all(test, target_os = "linux"))]
     state_witness: tests::StateWitness,
     #[cfg(feature = "test-support")]
@@ -117,6 +127,7 @@ impl LinkHub {
             changed: Notify::new(),
             reservation_lookups: Default::default(),
             authority: Mutex::new(crate::authority::Authority::default()),
+            late_results: Default::default(),
             #[cfg(all(test, target_os = "linux"))]
             state_witness: Default::default(),
             #[cfg(feature = "test-support")]
@@ -132,6 +143,7 @@ impl LinkHub {
             changed: Notify::new(),
             reservation_lookups: Default::default(),
             authority: Default::default(),
+            late_results: Default::default(),
             #[cfg(all(test, target_os = "linux"))]
             state_witness: Default::default(),
             #[cfg(feature = "test-support")]
@@ -365,20 +377,13 @@ impl LinkHub {
         }
     }
 
-    fn native_execution(&self, alias: &str, key: &str) -> Option<bool> {
-        self.queues()
-            .get(alias)
-            .and_then(|q| q.executions.get(key))
-            .map(|e| e.native)
-    }
-
     fn begin_lookup<'a>(&'a self, alias: &'a str, key: &'a str) -> Option<ReservationLookup<'a>> {
         let mut lookups = self
             .reservation_lookups
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let pending = lookups.entry(alias.into()).or_default();
-        if pending.len() >= 1024 || pending.contains_key(key) {
+        if pending.len() >= LOOKUP_LIMIT || pending.contains_key(key) {
             return None;
         }
         pending.insert(key.into(), true);
@@ -394,64 +399,102 @@ impl LinkHub {
     async fn terminal_hint(
         &self,
         ctx: &LinkContext,
-        alias: &str,
-        key: &str,
-        generation: u64,
-        outcome: RemoteOutcome,
+        link: ResultLink<'_>,
+        report: TerminalReport<'_>,
+        observer: Option<&Observer>,
     ) -> bool {
-        let tracked = self.native_execution(alias, key);
-        let negotiated = {
+        let alias = link.alias;
+        let TerminalReport {
+            key,
+            outcome,
+            message,
+        } = report;
+        let owner = match &self.messages {
+            HubMessages::Legacy(_) => None,
+            HubMessages::Native(owner) => Some(owner),
+        };
+        let (tracked, negotiated, authority_tracked) = {
+            let queues = self.queues();
+            let tracked = queues
+                .get(alias)
+                .and_then(|q| q.executions.get(key))
+                .map(|e| e.native);
             let mut authority = self.authority.lock().unwrap_or_else(|e| e.into_inner());
-            if authority.generation(alias) != Some(generation) {
+            if authority.generation(alias) != Some(link.generation) {
+                if owner.is_some() {
+                    self.count_undetermined(alias);
+                }
                 return false;
             }
             let negotiated = authority.negotiated(alias);
             if negotiated && tracked != Some(false) {
                 authority.revoke_running(alias, key);
             }
-            negotiated
+            (
+                tracked,
+                negotiated,
+                authority.tracks_reservation(alias, key),
+            )
         };
         let held = self.refuse_uncertain(alias, key).is_err();
         if tracked == Some(false) || (!negotiated && tracked.is_none() && !held) {
-            return !self.terminal(alias, key, RemoteRunEvent::Finished(outcome));
+            let discard = !self.terminal(alias, key, RemoteRunEvent::Finished(outcome));
+            if discard && let Some(observer) = observer {
+                if tracked.is_none() && !authority_tracked {
+                    observer.record(key, message);
+                } else {
+                    self.count_undetermined(alias);
+                }
+            }
+            return discard;
         }
-        if !negotiated {
-            return false;
-        }
-        let HubMessages::Native(owner) = &self.messages else {
+        let Some(owner) = owner.filter(|_| negotiated) else {
             return false;
         };
         let Some(lookup) = self.begin_lookup(alias, key) else {
+            self.count_undetermined(alias);
             return false;
         };
-        let Ok(Ok(record)) = tokio::time::timeout(
-            Duration::from_secs(5),
-            owner.lookup_reservation(&ctx.instance_id, alias, key),
-        )
-        .await
-        else {
+        let Ok(record) = self.result_snapshot(ctx, alias, key).await else {
+            self.count_undetermined(alias);
             return false;
         };
         let mut queues = self.queues();
         let mut authority = self.authority.lock().unwrap_or_else(|e| e.into_inner());
-        if authority.generation(alias) != Some(generation) || !lookup.current() {
+        if !link.current(ctx, &authority) || self.admit().is_err() || !lookup.current() {
+            self.count_undetermined(alias);
             return false;
         }
         let queue = queues.get_mut(alias);
         let Some(record) = record else {
-            return tracked.is_none()
+            let discard = tracked.is_none()
+                && !held
+                && !authority_tracked
                 && self.refuse_uncertain(alias, key).is_ok()
-                && queue.is_none_or(|q| !q.executions.contains_key(key))
-                && !authority.tracked(alias, key);
+                && queue
+                    .as_ref()
+                    .is_none_or(|q| !q.executions.contains_key(key))
+                && !authority.tracks_reservation(alias, key);
+            if discard {
+                self.count_late(ctx, link, key, LateReason::Absent);
+            } else {
+                self.count_undetermined(alias);
+            }
+            return discard;
         };
         if record.reservation.controller_id != ctx.instance_id
             || record.reservation.alias != alias
             || record.reservation.execution_key != key
         {
+            self.count_undetermined(alias);
             return false;
         }
         if record.state == PeerReservationState::Closed {
-            self.evict_closed(queue, &mut authority, alias, key);
+            self.evict_closed(queue, &mut authority, &record.reservation);
+            self.count_late(ctx, link, key, LateReason::Closed);
+            drop(authority);
+            drop(queues);
+            owner.retire_closed_reservation(&record);
             return true;
         }
 
@@ -476,9 +519,9 @@ impl LinkHub {
         &self,
         queue: Option<&mut Queue>,
         authority: &mut crate::authority::Authority,
-        alias: &str,
-        key: &str,
+        closed: &PeerReservation,
     ) {
+        let (alias, key) = (closed.alias.as_str(), closed.execution_key.as_str());
         if let Some(queue) = queue {
             queue.executions.remove(key);
             queue.cancellations.remove(key);
@@ -494,7 +537,7 @@ impl LinkHub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(alias.into(), key.into()));
-        authority.evict(alias, key);
+        authority.evict(alias, &closed.controller_id, key);
         if let Some(current) = self
             .reservation_lookups
             .lock()
@@ -1256,7 +1299,7 @@ async fn blocked() -> bool {
 
 /// One attempt's place in the owner's alias view, withdrawn however the
 /// attempt ends: error, abort, panic or stop.
-struct Attempt<'a>(&'a LinkContext, LinkTicket);
+struct Attempt<'a>(&'a LinkContext, LinkTicket, u64);
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
         self.0.link_gone(&self.1);
@@ -1319,7 +1362,7 @@ async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig, num
                 () = tokio::time::sleep(Duration::from_millis(250)) => continue,
             }
         };
-        let attempt = Attempt(&ctx, ticket);
+        let attempt = Attempt(&ctx, ticket, number);
         // Published before the dial, not after it: a link that is failing is
         // the one an operator asks about, and until the dial returns this is
         // all there is to tell them.
@@ -1540,6 +1583,17 @@ async fn session(
         )?;
     let connected = hub.connected(&config.alias);
     let mut sync = SyncProgress::default();
+    if ctx.is_native() && !negotiated {
+        sync.observer = Some(Observer::start(
+            hub.clone(),
+            ctx.clone(),
+            ResultLink {
+                alias: &config.alias,
+                number: attempt.2,
+                generation: authority_generation,
+            },
+        ));
+    }
     let mut last_frame = Instant::now();
     let mut last_ping = Instant::now();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
@@ -1664,6 +1718,9 @@ async fn session(
         }
     }
     .await;
+    if let Some(observer) = sync.observer.take() {
+        observer.stop().await;
+    }
     reader_task.0.abort();
     let _ = (&mut reader_task.0).await;
     result
@@ -1697,6 +1754,7 @@ struct SyncProgress {
     fenced: bool,
     pending_unknowns: BTreeMap<String, crate::protocol::SyncItem>,
     finalized: BTreeSet<String>,
+    observer: Option<Observer>,
 }
 
 impl SyncProgress {
@@ -1765,6 +1823,11 @@ async fn handle_frame(
 ) -> Result<()> {
     let ctx = attempt.0;
     let (config, authority_generation) = connection;
+    let result_link = ResultLink {
+        alias: &config.alias,
+        number: attempt.2,
+        generation: authority_generation,
+    };
     match frame {
         Frame::Ping => ctx.write(writer, &Frame::Pong).await.map_err(net_error)?,
         Frame::Pong => {}
@@ -1849,10 +1912,13 @@ async fn handle_frame(
                         if hub
                             .terminal_hint(
                                 ctx,
-                                &config.alias,
-                                &item.exec_key,
-                                authority_generation,
-                                outcome,
+                                result_link,
+                                TerminalReport {
+                                    key: &item.exec_key,
+                                    outcome,
+                                    message: ResultMessage::SyncState,
+                                },
+                                sync.observer.as_ref(),
                             )
                             .await
                         {
@@ -1910,10 +1976,18 @@ async fn handle_frame(
                 sync.record_final(hub, &config.alias, &exec_key);
             }
             if hub
-                .terminal_hint(ctx, &config.alias, &exec_key, authority_generation, outcome)
+                .terminal_hint(
+                    ctx,
+                    result_link,
+                    TerminalReport {
+                        key: &exec_key,
+                        outcome,
+                        message: ResultMessage::Finished,
+                    },
+                    sync.observer.as_ref(),
+                )
                 .await
             {
-                tracing::debug!(alias=%config.alias,%exec_key,"Acknowledge untracked remote outcome");
                 ctx.write(writer, &Frame::FinishedAck { exec_key })
                     .await
                     .map_err(net_error)?;
@@ -2169,6 +2243,13 @@ impl orch_core::remote::RemoteExecutionAuthority for LinkHub {
             .unwrap_or_else(|e| e.into_inner())
             .pin_selected(alias, key, worker)
     }
+    fn release_selected_pin(&self, alias: &str, key: &str, worker: &str) -> Result<bool> {
+        Ok(self
+            .authority
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release_selected_pin(alias, key, worker))
+    }
     fn preflight_original(&self, request: &RemoteSubmit) -> Result<()> {
         self.admit()?;
         if crate::codec::fits(&Self::submit_frame(request.clone(), true)) {
@@ -2224,7 +2305,7 @@ impl orch_core::remote::RemoteExecutionAuthority for LinkHub {
         let (alias, key) = (&reservation.alias, &reservation.execution_key);
         let mut queues = self.queues();
         let mut authority = self.authority.lock().unwrap_or_else(|e| e.into_inner());
-        self.evict_closed(queues.get_mut(alias), &mut authority, alias, key);
+        self.evict_closed(queues.get_mut(alias), &mut authority, reservation);
         // Even the compatibility hub can retain a native execution. Its
         // message backend decides delivery, never whether we retire custody.
         if matches!(self.messages, HubMessages::Native(_))
@@ -2383,7 +2464,7 @@ mod tests {
             let _ = session(
                 &ctx,
                 &hub,
-                &Attempt(&ctx, LinkTicket::default()),
+                &Attempt(&ctx, LinkTicket::default(), 0),
                 &config,
                 &mut status,
                 &mut SessionHealth::default(),
@@ -2517,7 +2598,7 @@ mod tests {
             let result = session(
                 &session_ctx,
                 &hub,
-                &Attempt(&session_ctx, LinkTicket::default()),
+                &Attempt(&session_ctx, LinkTicket::default(), 0),
                 &session_config,
                 &mut status,
                 &mut SessionHealth::default(),
@@ -3396,22 +3477,22 @@ mod tests {
         assert!(hub.closed_acks("w1", generation).is_empty());
     }
 
-    #[tokio::test]
-    async fn known_close_evicts_while_held_lookup_is_outstanding() {
-        use orch_core::remote::RemoteExecutionAuthority;
+    /// A committed, open reservation of `run1` on `w1` in storage of its own.
+    async fn reserved_run1() -> (
+        tempfile::TempDir,
+        Arc<orch_infra::sqlite::SqliteStorage>,
+        orch_core::store::leases::restart::RestartSession,
+        orch_core::store::leases::restart::PeerReservation,
+    ) {
         use orch_core::store::{
-            Entity, EntityKind, Lane, StorageExt,
-            finish::{RunFinish, TaskFinish},
+            Entity, Lane, StorageExt,
             leases::{ClaimedRunOutcome, restart::PeerReservation},
         };
-
         use orch_infra::{
             data_dir::{DataDir, Holder, LockKind},
             sqlite::{SqliteStorage, StorageOptions},
         };
 
-        // The storage owner and the caller are local to this witness: the hub
-        // holds a real outstanding lookup while real storage commits the close.
         let temp = tempfile::tempdir().unwrap();
         let data = Arc::new(
             DataDir::acquire(
@@ -3455,51 +3536,107 @@ mod tests {
             })
             .await
             .unwrap();
+        (temp, storage, session, reservation)
+    }
+
+    /// Close it as cancelled and return the committed closure.
+    async fn close_reservation(
+        storage: &orch_infra::sqlite::SqliteStorage,
+        session: orch_core::store::leases::restart::RestartSession,
+        reservation: orch_core::store::leases::restart::PeerReservation,
+    ) -> KnownPeerClosure {
+        use orch_core::store::{
+            Entity, EntityKind,
+            finish::{RunFinish, TaskFinish},
+        };
+        KnownPeerClosure::commit(storage, authority_caller(), reservation, move |u, r| {
+            let row = u.get(EntityKind::Task, "task")?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                panic!("task")
+            };
+            task.status = orch_domain::TaskStatus::Cancelled;
+            let (outcome, result) = RemoteOutcome::Cancelled {
+                reason: "synthetic".into(),
+            }
+            .finish_fields("2026-11-30T00:00:00Z".into());
+            u.close_peer(
+                &session,
+                r,
+                &RunFinish {
+                    run: r.lease.run.clone(),
+                    lineage: r.lease.lineage.clone(),
+                    epoch: r.lease.epoch,
+                    outcome,
+                    result,
+                    usage: Default::default(),
+                    task: Some(TaskFinish {
+                        next: *task,
+                        expected: row.revision,
+                    }),
+                    agent: None,
+                    retry: None,
+                    totals: Default::default(),
+                    remove_workspace: false,
+                },
+                1,
+            )
+        })
+        .await
+        .unwrap()
+        .0
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_acknowledged_close_untracks_only_the_closed_controllers_pin() {
+        use orch_core::remote::RemoteExecutionAuthority;
+        for (controller, retained) in [("controller", false), ("other-controller", true)] {
+            let (_temp, storage, session, reservation) = reserved_run1().await;
+            let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+            {
+                let mut authority = hub.authority.lock().expect("authority lock");
+                authority
+                    .install(Box::new(ready::Issuer))
+                    .expect("an issuer installs");
+                for alias in ["w1", "w2"] {
+                    authority
+                        .connect(alias, controller, "worker-a", true)
+                        .expect("a link connects");
+                    authority.ready(alias);
+                }
+            }
+            for (alias, key) in [("w1", "run1"), ("w1", "sibling"), ("w2", "run1")] {
+                hub.pin_selected(alias, key, "worker-a").expect("pin");
+            }
+            let closure = close_reservation(&storage, session, reservation).await;
+            for _ in 0..2 {
+                hub.acknowledge_closed(&closure).expect("known close");
+                let authority = hub.authority.lock().expect("authority lock");
+                assert_eq!(
+                    authority.tracks_reservation("w1", "run1"),
+                    retained,
+                    "{controller}"
+                );
+                assert!(authority.tracks_reservation("w1", "sibling"));
+                assert!(authority.tracks_reservation("w2", "run1"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn known_close_evicts_while_held_lookup_is_outstanding() {
+        use orch_core::remote::RemoteExecutionAuthority;
+
+        // The storage owner and the caller are local to this witness: the hub
+        // holds a real outstanding lookup while real storage commits the close.
+        let (_temp, storage, session, reservation) = reserved_run1().await;
         let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
         let mut handle = hub.rehydrate_uncertain("w1", "run1").unwrap();
         hub.cancel("w1", "run1").await.unwrap();
         let lookup = hub.begin_lookup("w1", "run1").unwrap();
         assert!(lookup.current());
         assert!(hub.begin_lookup("w1", "run1").is_none());
-        let (closure, _) = KnownPeerClosure::commit(
-            storage.as_ref(),
-            authority_caller(),
-            reservation,
-            move |u, r| {
-                let row = u.get(EntityKind::Task, "task")?.unwrap();
-                let Entity::Task(mut task) = row.entity else {
-                    panic!("task")
-                };
-                task.status = orch_domain::TaskStatus::Cancelled;
-                let (outcome, result) = RemoteOutcome::Cancelled {
-                    reason: "synthetic".into(),
-                }
-                .finish_fields("2026-11-30T00:00:00Z".into());
-                u.close_peer(
-                    &session,
-                    r,
-                    &RunFinish {
-                        run: r.lease.run.clone(),
-                        lineage: r.lease.lineage.clone(),
-                        epoch: r.lease.epoch,
-                        outcome,
-                        result,
-                        usage: Default::default(),
-                        task: Some(TaskFinish {
-                            next: *task,
-                            expected: row.revision,
-                        }),
-                        agent: None,
-                        retry: None,
-                        totals: Default::default(),
-                        remove_workspace: false,
-                    },
-                    1,
-                )
-            },
-        )
-        .await
-        .unwrap();
+        let closure = close_reservation(&storage, session, reservation).await;
         hub.acknowledge_closed(&closure).unwrap();
         assert!(!lookup.current());
         assert!(hub.active("w1").is_empty());
@@ -4390,9 +4527,11 @@ mod tests {
         }
     }
 
-    /// What the link tells its owner about an alias (T24 8c-2, V3 and V4).
+    /// Scripted native owner and link proofs for T24.
     mod alias_view {
         use super::*;
+        use orch_core::store::leases::restart::PeerReservationRecord;
+        use orch_core::store::leases::{Lease, restart::PeerReservation};
         use orch_engine::peer_facade::{PeerFacade, PeerStartup};
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -4405,7 +4544,455 @@ mod tests {
             revoke_publish: AtomicBool,
             panic_publish: AtomicBool,
             events: Mutex<Vec<String>>,
+            lookup_entered: Notify,
+            lookup_release: Notify,
         }
+
+        fn late_counts(hub: &LinkHub) -> (u64, u64) {
+            hub.late_results.lock().expect("accounting").counts()
+        }
+
+        fn result_frame(key: &str, message: ResultMessage) -> Frame {
+            let outcome = RemoteOutcome::Cancelled {
+                reason: "synthetic".into(),
+            };
+            match message {
+                ResultMessage::Finished => Frame::Finished {
+                    exec_key: key.into(),
+                    outcome,
+                },
+                ResultMessage::SyncState => Frame::SyncState {
+                    items: vec![crate::protocol::SyncItem {
+                        outcome: Some(outcome),
+                        ..crate::protocol::SyncItem::new(key, "finished")
+                    }],
+                },
+            }
+        }
+
+        async fn report(
+            hub: &LinkHub,
+            ctx: &LinkContext,
+            link: ResultLink<'_>,
+            key: &str,
+            message: ResultMessage,
+            observer: Option<&Observer>,
+        ) -> bool {
+            hub.terminal_hint(
+                ctx,
+                link,
+                TerminalReport {
+                    key,
+                    outcome: RemoteOutcome::Cancelled {
+                        reason: "synthetic".into(),
+                    },
+                    message,
+                },
+                observer,
+            )
+            .await
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_late_result_is_counted_once_across_finished_and_sync_state() {
+            let (_listener, owner, ctx) = peer().await;
+            let hub = LinkHub::native(owner.clone());
+            hub.install_peer_authority(Box::new(super::ready::Issuer))
+                .expect("issuer");
+            let generation = hub
+                .authority
+                .lock()
+                .expect("authority")
+                .connect("w1", "controller-id", "worker-id", true)
+                .expect("connect");
+            let link = ResultLink {
+                alias: "w1",
+                number: 0,
+                generation,
+            };
+            let _tracked = hub
+                .rehydrate_uncertain("w1", "tracked")
+                .expect("held native run");
+            for _ in 0..2 {
+                for message in [ResultMessage::Finished, ResultMessage::SyncState] {
+                    for (key, ack) in [
+                        ("closed", true),
+                        ("run_imported", true),
+                        ("other-controller", false),
+                        ("closed-with-lease", false),
+                        ("old-binding", true),
+                        ("tracked", false),
+                        ("failed-read", false),
+                    ] {
+                        assert_eq!(
+                            report(&hub, &ctx, link, key, message, None).await,
+                            ack,
+                            "{key}"
+                        );
+                    }
+                }
+            }
+            assert_eq!(late_counts(&hub), (3, 16));
+            assert!(saw(&owner, "retired closed"));
+            assert!(!saw(&owner, "retired closed-with-lease"));
+            assert_eq!(
+                hub.active("w1"),
+                ["tracked"],
+                "imported run never enters Sync"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_claim_pin_blocks_an_absent_ack_until_the_original_is_closed() {
+            let (_listener, owner, ctx) = peer().await;
+            let hub = LinkHub::native(owner);
+            hub.install_peer_authority(Box::new(super::ready::Issuer))
+                .expect("issuer");
+            let generation = {
+                let mut authority = hub.authority.lock().expect("authority");
+                let generation = authority
+                    .connect("w1", "controller-id", "worker-id", true)
+                    .expect("connect");
+                authority.ready("w1");
+                authority
+                    .pin_original("w1", "closed")
+                    .expect("pin before storage claim");
+                assert!(authority.tracks_reservation("w1", "closed"));
+                generation
+            };
+            let link = ResultLink {
+                alias: "w1",
+                number: 0,
+                generation,
+            };
+            {
+                let mut authority = hub.authority.lock().expect("authority");
+                authority.pin_original("w1", "no-row").expect("pin");
+            }
+            assert!(!report(&hub, &ctx, link, "no-row", ResultMessage::Finished, None).await);
+            {
+                let mut authority = hub.authority.lock().expect("authority");
+                // This records the original identity in memory. No frame is queued.
+                authority
+                    .original_submit("w1", "closed")
+                    .expect("replace pin with original");
+                assert!(authority.tracks_reservation("w1", "closed"));
+            }
+            assert!(report(&hub, &ctx, link, "closed", ResultMessage::Finished, None).await);
+            assert!(
+                !hub.authority
+                    .lock()
+                    .expect("authority")
+                    .tracks_reservation("w1", "closed")
+            );
+            hub.queues()
+                .entry("w1".into())
+                .or_default()
+                .cancellations
+                .insert("closed".into());
+            assert!(report(&hub, &ctx, link, "closed", ResultMessage::SyncState, None).await);
+            assert_eq!(late_counts(&hub), (1, 1));
+            assert!(hub.active("w1").is_empty());
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_late_report_of_a_closed_row_untracks_its_never_submitted_pin() {
+            for message in [ResultMessage::Finished, ResultMessage::SyncState] {
+                let (_listener, owner, ctx) = peer().await;
+                let hub = LinkHub::native(owner);
+                hub.install_peer_authority(Box::new(super::ready::Issuer))
+                    .expect("issuer");
+                let generation = {
+                    let mut authority = hub.authority.lock().expect("authority");
+                    let generation = authority
+                        .connect("w1", "controller-id", "worker-id", true)
+                        .expect("connect");
+                    authority.ready("w1");
+                    for key in ["closed", "failed-read", "sibling"] {
+                        authority
+                            .pin_selected("w1", key, "worker-id")
+                            .expect("pin before the storage claim");
+                    }
+                    generation
+                };
+                let link = ResultLink {
+                    alias: "w1",
+                    number: 0,
+                    generation,
+                };
+                for _ in 0..2 {
+                    assert!(report(&hub, &ctx, link, "closed", message, None).await);
+                    assert!(!report(&hub, &ctx, link, "failed-read", message, None).await);
+                    let authority = hub.authority.lock().expect("authority");
+                    assert!(!authority.tracks_reservation("w1", "closed"));
+                    assert!(
+                        authority.tracks_reservation("w1", "failed-read"),
+                        "an uncertain answer keeps the pin"
+                    );
+                    assert!(authority.tracks_reservation("w1", "sibling"));
+                }
+                assert_eq!(late_counts(&hub), (1, 2));
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_downgraded_link_classifies_the_late_result_matrix_by_observation_only() {
+            let (_listener, owner, ctx) = peer().await;
+            let hub = Arc::new(LinkHub::native(owner.clone()));
+            hub.install_peer_authority(Box::new(super::ready::Issuer))
+                .expect("issuer");
+            let generation = {
+                let mut authority = hub.authority.lock().expect("authority");
+                authority
+                    .connect("w1", "controller-id", "worker-id", true)
+                    .expect("negotiated generation");
+                authority
+                    .connect("w1", "controller-id", "worker-id", false)
+                    .expect("downgraded generation")
+            };
+            let link = ResultLink {
+                alias: "w1",
+                number: 0,
+                generation,
+            };
+            let _tracked = hub
+                .rehydrate_uncertain("w1", "tracked")
+                .expect("held native run");
+            let observer = Observer::start(hub.clone(), ctx.clone(), link);
+            for _ in 0..2 {
+                for message in [ResultMessage::Finished, ResultMessage::SyncState] {
+                    for key in [
+                        "closed",
+                        "run_imported",
+                        "other-controller",
+                        "closed-with-lease",
+                        "old-binding",
+                        "tracked",
+                        "failed-read",
+                    ] {
+                        assert_eq!(
+                            report(&hub, &ctx, link, key, message, Some(&observer)).await,
+                            key != "tracked",
+                            "{key}"
+                        );
+                    }
+                }
+            }
+            until("every discard classified", || late_counts(&hub) == (3, 12)).await;
+            assert!(!saw(&owner, "retired"), "legacy accounting only observes");
+            assert_eq!(hub.active("w1"), ["tracked"]);
+            observer.stop().await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_stale_link_or_a_stop_neither_acknowledges_nor_counts_a_result_as_late() {
+            for negotiated in [true, false] {
+                for case in ["generation", "number", "stop"] {
+                    let (_listener, owner, ctx) = peer().await;
+                    let hub = Arc::new(LinkHub::native(owner.clone()));
+                    hub.install_peer_authority(Box::new(super::ready::Issuer))
+                        .expect("issuer");
+                    let generation = hub
+                        .authority
+                        .lock()
+                        .expect("authority")
+                        .connect("w1", "controller-id", "worker-id", negotiated)
+                        .expect("connect");
+                    let link = ResultLink {
+                        alias: "w1",
+                        number: 0,
+                        generation,
+                    };
+                    match case {
+                        "generation" => {
+                            hub.authority
+                                .lock()
+                                .expect("authority")
+                                .connect("w1", "controller-id", "worker-id", negotiated)
+                                .expect("relink");
+                        }
+                        "number" => owner.number.store(1, Ordering::SeqCst),
+                        _ => ctx.stop.stop(),
+                    }
+                    let observer =
+                        (!negotiated).then(|| Observer::start(hub.clone(), ctx.clone(), link));
+                    let acknowledged = report(
+                        &hub,
+                        &ctx,
+                        link,
+                        "closed",
+                        ResultMessage::Finished,
+                        observer.as_ref(),
+                    )
+                    .await;
+                    // A replaced socket is never acknowledged. Otherwise a
+                    // legacy link acknowledges as before and only its count
+                    // depends on the link still being current.
+                    assert_eq!(
+                        acknowledged,
+                        !negotiated && case != "generation",
+                        "{negotiated} {case}"
+                    );
+                    until("the result is undetermined", || late_counts(&hub) == (0, 1)).await;
+                    assert!(!saw(&owner, "retired"), "{negotiated} {case}");
+                    if let Some(observer) = observer {
+                        observer.stop().await;
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn a_non_negotiated_link_writes_the_same_frames_without_waiting_for_accounting() {
+            use tokio::io::AsyncReadExt;
+
+            let mut baseline = None;
+            for observe in [false, true] {
+                let (listener, owner, ctx) = peer().await;
+                let hub = Arc::new(LinkHub::native(owner.clone()));
+                let config = owner.config.lock().expect("config").clone().expect("alias");
+                let generation = {
+                    let mut authority = hub.authority.lock().expect("authority");
+                    // Start a prior generation, then replace it with a link
+                    // whose worker did not opt in.
+                    #[cfg(target_os = "linux")]
+                    {
+                        authority
+                            .install(Box::new(super::ready::Issuer))
+                            .expect("issuer");
+                        authority
+                            .connect("w1", "controller-id", "worker-id", true)
+                            .expect("prior generation");
+                    }
+                    authority
+                        .connect("w1", "controller-id", "worker-id", false)
+                        .expect("legacy generation")
+                };
+                let link = ResultLink {
+                    alias: "w1",
+                    number: 0,
+                    generation,
+                };
+                let _held = hub
+                    .rehydrate_uncertain("w1", "held")
+                    .expect("held native run");
+                let socket = TcpStream::connect(&config.addr)
+                    .await
+                    .expect("scripted client");
+                let (mut peer, _) = listener.accept().await.expect("scripted socket");
+                let (_reader, mut writer) = socket.into_split();
+                let attempt = Attempt(&ctx, LinkTicket::default(), 0);
+                let mut status = RemoteStatus {
+                    alias: config.alias.clone(),
+                    addr: config.addr.clone(),
+                    online: true,
+                    last_seen: None,
+                    last_error: None,
+                    peer_name: None,
+                    instance_id: None,
+                    os: None,
+                    agents: vec![],
+                    peer_version: None,
+                    link_state: LinkState::Online,
+                    next_retry_at: None,
+                    attempts: 0,
+                };
+                let mut sync = SyncProgress {
+                    observer: observe.then(|| Observer::start(hub.clone(), ctx.clone(), link)),
+                    ..Default::default()
+                };
+                for (key, kind) in [
+                    ("slow", ResultMessage::Finished),
+                    ("failed-read", ResultMessage::SyncState),
+                    ("closed", ResultMessage::Finished),
+                    ("held", ResultMessage::SyncState),
+                ] {
+                    handle_frame(
+                        &attempt,
+                        &hub,
+                        (&config, generation),
+                        &mut status,
+                        result_frame(key, kind),
+                        &mut writer,
+                        &mut sync,
+                    )
+                    .await
+                    .expect("handle report");
+                }
+                drop(writer);
+                let mut wire = Vec::new();
+                tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut wire))
+                    .await
+                    .expect("acks arrive while the snapshot stays blocked")
+                    .expect("read wire");
+                let expected: Vec<_> = ["slow", "failed-read", "closed"]
+                    .into_iter()
+                    .flat_map(|key| {
+                        let mut bytes = serde_json::to_vec(&Frame::FinishedAck {
+                            exec_key: key.into(),
+                        })
+                        .expect("expected wire");
+                        bytes.push(b'\n');
+                        bytes
+                    })
+                    .collect();
+                assert_eq!(wire, expected);
+                if let Some(observer) = sync.observer.take() {
+                    assert_eq!(Some(wire), baseline);
+                    tokio::time::timeout(Duration::from_secs(2), owner.lookup_entered.notified())
+                        .await
+                        .expect("observer started");
+                    assert_eq!(late_counts(&hub), (0, 0));
+                    owner.lookup_release.notify_one();
+                    until("observer counted only known discards", || {
+                        late_counts(&hub) == (2, 1)
+                    })
+                    .await;
+                    assert!(!saw(&owner, "retired"), "legacy accounting only observes");
+                    observer.stop().await;
+                } else {
+                    baseline = Some(wire);
+                }
+                assert_eq!(hub.active("w1"), ["held"]);
+            }
+        }
+
+        #[tokio::test]
+        async fn full_observer_and_stop_count_unexamined_results_as_undetermined() {
+            let (_listener, owner, ctx) = peer().await;
+            let hub = Arc::new(LinkHub::native(owner.clone()));
+            let generation = hub
+                .authority
+                .lock()
+                .expect("authority")
+                .connect("w1", "controller-id", "worker-id", false)
+                .expect("connect");
+            let observer = Observer::start(
+                hub.clone(),
+                ctx,
+                ResultLink {
+                    alias: "w1",
+                    number: 0,
+                    generation,
+                },
+            );
+            observer.record("slow", ResultMessage::Finished);
+            tokio::time::timeout(Duration::from_secs(2), owner.lookup_entered.notified())
+                .await
+                .expect("observer waiting on first snapshot");
+            for _ in 0..=LOOKUP_LIMIT {
+                observer.record("closed", ResultMessage::SyncState);
+            }
+            assert_eq!(late_counts(&hub), (0, 1));
+            observer.stop().await;
+            assert_eq!(late_counts(&hub), (0, LOOKUP_LIMIT as u64 + 2));
+        }
+
         impl Owner {
             fn note(&self, event: String) {
                 self.events.lock().expect("events").push(event);
@@ -4416,6 +5003,51 @@ mod tests {
         }
         #[async_trait]
         impl PeerFacade for Owner {
+            async fn lookup_reservation(
+                &self,
+                controller: &str,
+                alias: &str,
+                key: &str,
+            ) -> Result<Option<PeerReservationRecord>> {
+                match key {
+                    "closed-with-lease" | "failed-read" => {
+                        Err(Error::other("scripted snapshot refusal"))
+                    }
+                    "slow" => {
+                        self.lookup_entered.notify_one();
+                        self.lookup_release.notified().await;
+                        Ok(None)
+                    }
+                    "closed" | "old-binding" | "other-controller" => {
+                        Ok(Some(PeerReservationRecord {
+                            reservation: PeerReservation {
+                                lease: Lease {
+                                    task: "tsk_fixture".into(),
+                                    agent: "agent@w1".into(),
+                                    run: key.into(),
+                                    lineage: "first".into(),
+                                    epoch: 1,
+                                    expires_at: 1,
+                                },
+                                session: 1,
+                                controller_id: if key == "other-controller" {
+                                    "other"
+                                } else {
+                                    controller
+                                }
+                                .into(),
+                                alias: alias.into(),
+                                execution_key: key.into(),
+                            },
+                            state: PeerReservationState::Closed,
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            }
+            fn retire_closed_reservation(&self, record: &PeerReservationRecord) {
+                self.note(format!("retired {}", record.reservation.execution_key));
+            }
             async fn prepare(&self) -> Result<PeerStartup> {
                 Err(Error::other("unused"))
             }

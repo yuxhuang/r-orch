@@ -5,8 +5,11 @@ use orch_core::scheduler::{Decision, Request, Scheduler, SchedulerView};
 
 use super::{MonotonicClock, TickRecorder};
 use crate::scheduler::stored::{
-    AdmittedPlan, Pass, PlanInput, Planned, Provider, Selection, StoredInputError, TickStore,
+    AdmittedPlan, PlanInput, Provider, Selection, StoredInputError, TickStore,
 };
+
+#[cfg(test)]
+use crate::scheduler::stored::{Pass, Planned};
 
 /// Where one decision is measured until the recorder takes it.
 type Staged<C> = Arc<Mutex<Option<TickRecorder<C>>>>;
@@ -110,6 +113,7 @@ impl<C: MonotonicClock> RecordedPass<'_, C> {
 
     /// [`Provider::plan`], recording the first tick decision of the pass. A
     /// failed read, a refusal and a launch leave the last sample as it was.
+    #[cfg(test)]
     pub(crate) async fn plan<H, T, S>(
         &mut self,
         provider: &Provider<H>,
@@ -139,10 +143,6 @@ impl<C: MonotonicClock> RecordedPass<'_, C> {
 
     /// Record the first completed joined plan and hand off its original
     /// evidence. A failed evidence read leaves the previous sample in place.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "C2 connects the existing joined route")
-    )]
     pub(crate) async fn plan_admitted<H, T, S>(
         &mut self,
         provider: &Provider<H>,

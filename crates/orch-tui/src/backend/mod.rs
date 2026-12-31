@@ -316,7 +316,8 @@ pub struct LaunchContext {
     pub initial_palette: TuiPaletteName,
     pub initial_activity_filter: String,
     pub initial_notifications: NotificationPreferences,
-    pub initial_max_concurrent: u32,
+    /// Optional per-project run cap (`None` means no cap).
+    pub initial_max_concurrent: Option<u32>,
     /// Watch mode started successfully on launch.
     pub initial_watch_active: bool,
     /// Legacy: the pre-daemon dashboard's disk-observer mode. No backend
@@ -345,7 +346,7 @@ impl Default for LaunchContext {
                 toast: true,
                 bell: false,
             },
-            initial_max_concurrent: 2,
+            initial_max_concurrent: Some(2),
             initial_watch_active: false,
             observer_mode: false,
             watch_error: None,

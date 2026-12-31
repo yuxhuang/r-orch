@@ -209,9 +209,10 @@ pub(super) async fn cleanup(
     deps: &Dependencies,
     lease: &Lease,
     effects: &Effects,
-    intent: Option<orch_core::store::intents::Intent>,
-    window: &mut Window,
-    stopping: &CancellationToken,
+    intent: orch_core::store::intents::Intent,
+    (window, stopping): (&mut Window, &CancellationToken),
+    removed: &std::sync::atomic::AtomicBool,
+    check_open: impl FnOnce() -> Result<bool>,
 ) -> Result<()> {
     if !effects.remove {
         return Ok(());
@@ -225,7 +226,6 @@ pub(super) async fn cleanup(
         return Err(StoreError::StaleEpoch.into());
     }
     drop(view);
-    let intent = intent.ok_or(StoreError::StaleEpoch)?;
     if intent.payload
         != (orch_core::store::intents::IntentPayload::WorkspaceRemove {
             task: lease.task.clone(),
@@ -234,9 +234,17 @@ pub(super) async fn cleanup(
     {
         return Err(StoreError::StaleEpoch.into());
     }
-    deps.workspace
-        .cleanup_for_task(&lease.task, effects.branch.as_deref())
-        .await?;
+    let stop_armed = check_open()?;
+    // The ticket's attempt owner serializes cleanup and intent completion.
+    // During Stop, carry a successful cleanup to a retry of its intent write
+    // without giving the checked tools another operation to settle.
+    use std::sync::atomic::Ordering;
+    if !stop_armed || !removed.load(Ordering::Relaxed) {
+        deps.workspace
+            .cleanup_for_task(&lease.task, effects.branch.as_deref())
+            .await?;
+        removed.store(true, Ordering::Relaxed);
+    }
     let now = deps.clock.now_ms();
     let mut done = intent.clone();
     done.done_at = Some(now);

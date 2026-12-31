@@ -13,6 +13,7 @@ fn mode(path: &Path) -> u32 {
 
 // The shell, rather than the multithreaded test process, sets the mask.
 fn under_umask(cmd: &Command, umask: &str) -> Command {
+    switch_fixture::check_launch(cmd);
     let mut wrapped = Command::new("/bin/sh");
     wrapped
         .env_clear()
@@ -51,6 +52,21 @@ fn command(sandbox: &Sandbox, root: &Path) -> Command {
 fn run(sandbox: &Sandbox, root: &Path, args: &[&str], mask: &str) -> std::process::Output {
     let mut cmd = command(sandbox, root);
     cmd.args(args);
+    output_with_deadline(under_umask(&cmd, mask), CALL)
+}
+
+/// [`run`] with the data home pinned to `data_home` instead of the one the
+/// fixture derives from the project's name. The project record holds that
+/// path as one line, so a project named with hostile bytes needs a plain one.
+fn run_with_data_home(
+    sandbox: &Sandbox,
+    root: &Path,
+    data_home: &Path,
+    args: &[&str],
+    mask: &str,
+) -> std::process::Output {
+    let mut cmd = command(sandbox, root);
+    cmd.env("ORCH_DATA_HOME", data_home).args(args);
     output_with_deadline(under_umask(&cmd, mask), CALL)
 }
 
@@ -194,9 +210,28 @@ fn t4_advice_preserves_hostile_path_bytes_when_executed_by_posix_sh() {
             Err(error) => panic!("create hostile project path: {error}"),
         }
         fs::create_dir(root.join("home")).unwrap();
-        writable_project(&sandbox, &root);
+        let data_home = sandbox.short_dir().join("data");
+        fs::create_dir(&data_home).unwrap();
+        fs::set_permissions(&data_home, fs::Permissions::from_mode(0o700)).unwrap();
+        let init = run_with_data_home(
+            &sandbox,
+            &root,
+            &data_home,
+            &["init", "--adapter", "shell"],
+            "022",
+        );
+        let refused = text(&init.stderr);
+        if root.to_str().is_none() && init.status.code() == Some(2) && refused.contains("not UTF-8")
+        {
+            eprintln!(
+                "init refuses a non-UTF-8 project path: {refused}; raw-byte quoting is covered by unit tests"
+            );
+            continue;
+        }
+        assert!(init.status.success(), "{refused}");
+        fs::set_permissions(root.join(".orchestry"), fs::Permissions::from_mode(0o775)).unwrap();
         for args in [["daemon", "start"], ["task", "list"]] {
-            let out = run(&sandbox, &root, &args, "002");
+            let out = run_with_data_home(&sandbox, &root, &data_home, &args, "002");
             let stderr = text(&out.stderr);
             assert_eq!(out.status.code(), Some(2), "{stderr}");
             printed_commands_round_trip(&sandbox, &root, &stderr);
@@ -217,8 +252,16 @@ fn t5_init_creation_failure_names_state_directory_and_preserves_dangling_link() 
 
     let out = run(&sandbox, &root, &["init", "--adapter", "shell"], "022");
     let stderr = text(&out.stderr);
-    assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains(state.to_str().unwrap()), "{stderr}");
+    // A link at the state directory is refused before anything is created
+    // (exit 2), naming the entry; it is never followed or replaced.
+    assert_eq!(out.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "symbolic link refused: {:?}",
+            state.file_name().unwrap()
+        )),
+        "{stderr}"
+    );
     assert!(
         fs::symlink_metadata(&state)
             .unwrap()
@@ -227,4 +270,5 @@ fn t5_init_creation_failure_names_state_directory_and_preserves_dangling_link() 
     );
     assert_eq!(fs::read_link(&state).unwrap(), target);
     assert!(!target.exists());
+    assert!(!root.join(".orch-project").exists());
 }

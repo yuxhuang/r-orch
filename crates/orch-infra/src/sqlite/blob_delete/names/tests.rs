@@ -38,17 +38,44 @@ impl tracing::Subscriber for Warnings {
 
 fn fixture() -> (tempfile::TempDir, crate::data_dir::DataDir) {
     let (root, data) = test_data();
-    let mut db = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+    prepare(&data);
+    (root, data)
+}
+
+/// `fixture` on tmpfs, a filesystem the data directory supports, for a walk
+/// that makes a synced COMMIT for each of more than `WINDOW` rows: on disk those
+/// syncs are most of its time. Without `/dev/shm` it is `fixture`.
+fn memory_fixture() -> (tempfile::TempDir, crate::data_dir::DataDir) {
+    use crate::data_dir::{DataDir, Holder, LockKind};
+
+    let Ok(root) = tempfile::tempdir_in("/dev/shm") else {
+        return fixture();
+    };
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .expect("lock the invented store in memory");
+    prepare(&data);
+    (root, data)
+}
+
+fn prepare(data: &crate::data_dir::DataDir) {
+    let mut db = open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
         .expect("open an invented store");
-    migrations::migrate(&data, &mut db).expect("migrate the invented store");
+    migrations::migrate(data, &mut db).expect("migrate the invented store");
     db.execute(
         "INSERT INTO projects VALUES ('p','p','owner','active',0,1),
                                      ('q','q','other','active',0,1)",
         [],
     )
     .expect("create two invented projects");
-    drop(db);
-    (root, data)
 }
 
 fn insert(db: &rusqlite::Connection, project: &str, id: i64) {
@@ -1212,7 +1239,7 @@ async fn the_unlink_needs_a_check_that_covers_the_hash() {
     };
     use orch_core::store::{Caller, Principal, intents::IntentPayload};
 
-    let (_root, data) = fixture();
+    let (_root, data) = memory_fixture();
     let disk = crate::blob::DiskBlobStore::open(data.root()).expect("open invented objects");
     let hash = disk
         .put(b"an invented object with pending deletions")
@@ -1281,6 +1308,14 @@ async fn the_unlink_needs_a_check_that_covers_the_hash() {
             assert_eq!(page.deferred + page.refused + page.unconfirmed, 0);
             settled += page.settled;
             after = page.next.unwrap_or(through);
+            // Storage maintenance checkpoints in production. Without it the log of this walk
+            // outgrows a container's 64 MiB `/dev/shm`.
+            if settled.is_multiple_of(512) {
+                storage
+                    .checkpoint()
+                    .await
+                    .expect("checkpoint the invented log");
+            }
             assert!(after <= expected_end);
             if after == expected_end {
                 break;
