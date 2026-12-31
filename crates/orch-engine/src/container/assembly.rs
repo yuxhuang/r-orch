@@ -11014,6 +11014,1449 @@ mod peer_runtime_tests {
         assert_eq!(*transport.calls.lock().unwrap(), ["pin"]);
         runs.shutdown().await;
     }
+
+    async fn reopen_sqlite_usage_and_totals(
+        root: &std::path::Path,
+        run_id: &str,
+    ) -> (
+        Option<orch_core::RunUsage>,
+        orch_core::store::finish::ProjectTotals,
+    ) {
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic-reopen".into(),
+                    binary_version: "test".into(),
+                    executable: "synthetic".into(),
+                },
+            )
+            .expect("reacquire private data directory"),
+        );
+        let reopened = orch_infra::sqlite::SqliteStorage::open(data, StorageOptions::default())
+            .expect("reopen sqlite storage");
+        let view = reopened
+            .read(caller())
+            .await
+            .expect("read reopened sqlite snapshot");
+        let usage = view
+            .read_run_usage(run_id)
+            .await
+            .expect("read reopened run usage");
+        let totals = view.read_totals().await.expect("read reopened totals");
+        drop(view);
+        reopened
+            .close()
+            .await
+            .expect("close reopened sqlite storage");
+        (usage, totals)
+    }
+
+    #[tokio::test]
+    async fn a_remote_success_stores_reported_usage_and_unknown_stays_null() {
+        use orch_core::{RunUsage, store::finish::ProjectTotals};
+        use orch_domain::{RunStatus, TokenUsage};
+
+        let (temp, runs, transport, faults, r) = fixture().await;
+        orch_core::test_support::assert_hermetic(temp.path());
+        let reported = TokenUsage {
+            input: 42,
+            output: 19,
+            reasoning: 0,
+            total: 999,
+            cache_read: 7,
+            cache_write: 0,
+        };
+        *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+            summary: "remote completed".into(),
+            files_changed: vec!["src/example.rs".into()],
+            branch: None,
+            review_results: None,
+            tokens: Some(reported),
+        };
+        let submitted = runs
+            .submit(r.clone(), request())
+            .expect("admit submit")
+            .wait()
+            .await
+            .expect("join submit");
+        assert!(matches!(submitted.as_ref(), Ok(Phase::Submitted)));
+        bind(&runs, &r).await;
+        signal_finished(&runs, &transport).await;
+
+        let record = finish(&r);
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+
+        let settled = runs
+            .settle(r.clone(), record.clone(), &scheduling)
+            .expect("admit settle")
+            .wait()
+            .await
+            .expect("join settle");
+        assert!(
+            matches!(settled.as_ref(), Ok(Phase::Settled)),
+            "{settled:?}"
+        );
+
+        let expected_usage = RunUsage {
+            tokens_input: Some(42),
+            tokens_output: Some(19),
+            tokens_reasoning: None,
+            tokens_cache_read: Some(7),
+            tokens_cache_write: None,
+            model: None,
+            adapter_version: None,
+        };
+        let expected_totals = ProjectTotals {
+            runs: 1,
+            tasks_completed: 1,
+            tasks_failed: 0,
+            runtime_ms: 0,
+            tokens_input: Some(42),
+            tokens_output: Some(19),
+            tokens_reasoning: None,
+            tokens_cache_read: Some(7),
+            tokens_cache_write: None,
+        };
+
+        let view = transport
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot");
+        assert_eq!(
+            view.read_run_usage("run").await.expect("read stored usage"),
+            Some(expected_usage.clone())
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read stored totals"),
+            expected_totals
+        );
+        let run_row = view
+            .get(EntityKind::Run, "run")
+            .await
+            .expect("read run")
+            .expect("run exists");
+        assert!(matches!(
+            run_row.entity,
+            Entity::Run(ref run) if run.status == RunStatus::Succeeded && run.tokens == Some(reported)
+        ));
+        drop(view);
+
+        // Replaying settlement must acknowledge as already closed with no duplicate accounting.
+        let replayed = runs
+            .settle(r, record, &scheduling)
+            .expect("admit replay settle")
+            .wait()
+            .await
+            .expect("join replay settle");
+        assert!(
+            matches!(replayed.as_ref(), Ok(Phase::AlreadyClosed)),
+            "{replayed:?}"
+        );
+        let view = transport
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot after replay");
+        assert_eq!(
+            view.read_run_usage("run")
+                .await
+                .expect("read usage after replay"),
+            Some(expected_usage.clone())
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read totals after replay"),
+            expected_totals
+        );
+        drop(view);
+
+        runs.shutdown().await;
+        transport
+            .storage
+            .close()
+            .await
+            .expect("close sqlite storage before reopen");
+        drop(runs);
+        drop(transport);
+        drop(faults);
+
+        let (reopened_usage, reopened_totals) =
+            reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+        assert_eq!(reopened_usage, Some(expected_usage));
+        assert_eq!(reopened_totals, expected_totals);
+    }
+
+    #[tokio::test]
+    async fn a_remote_success_with_absent_or_zero_tokens_leaves_usage_and_totals_unknown() {
+        use orch_core::{RunUsage, store::finish::ProjectTotals};
+        use orch_domain::{RunStatus, TokenUsage};
+
+        let zero_only = TokenUsage {
+            input: 0,
+            output: 0,
+            reasoning: 0,
+            total: 123,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        for (label, tokens) in [("absent", None), ("all-zero", Some(zero_only))] {
+            let (temp, runs, transport, faults, r) = fixture().await;
+            orch_core::test_support::assert_hermetic(temp.path());
+            *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+                summary: format!("remote {label}"),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens,
+            };
+            let submitted = runs
+                .submit(r.clone(), request())
+                .expect("admit submit")
+                .wait()
+                .await
+                .expect("join submit");
+            assert!(matches!(submitted.as_ref(), Ok(Phase::Submitted)));
+            bind(&runs, &r).await;
+            signal_finished(&runs, &transport).await;
+
+            let record = finish(&r);
+            let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+
+            let settled = runs
+                .settle(r.clone(), record.clone(), &scheduling)
+                .expect("admit settle")
+                .wait()
+                .await
+                .expect("join settle");
+            assert!(
+                matches!(settled.as_ref(), Ok(Phase::Settled)),
+                "{label}: {settled:?}"
+            );
+
+            let expected_totals = ProjectTotals {
+                runs: 1,
+                tasks_completed: 1,
+                tasks_failed: 0,
+                runtime_ms: 0,
+                tokens_input: None,
+                tokens_output: None,
+                tokens_reasoning: None,
+                tokens_cache_read: None,
+                tokens_cache_write: None,
+            };
+
+            let view = transport
+                .storage
+                .read(caller())
+                .await
+                .expect("read snapshot");
+            assert_eq!(
+                view.read_run_usage("run").await.expect("read usage"),
+                Some(RunUsage::default()),
+                "{label}: usage must stay unknown"
+            );
+            assert_eq!(
+                view.read_totals().await.expect("read totals"),
+                expected_totals,
+                "{label}: no phantom zero totals"
+            );
+            let run_row = view
+                .get(EntityKind::Run, "run")
+                .await
+                .expect("read run")
+                .expect("run exists");
+            assert!(matches!(
+                run_row.entity,
+                Entity::Run(ref run) if run.status == RunStatus::Succeeded && run.tokens == tokens
+            ));
+            drop(view);
+
+            let replayed = runs
+                .settle(r, record, &scheduling)
+                .expect("admit replay settle")
+                .wait()
+                .await
+                .expect("join replay settle");
+            assert!(
+                matches!(replayed.as_ref(), Ok(Phase::AlreadyClosed)),
+                "{label}: {replayed:?}"
+            );
+            runs.shutdown().await;
+            transport
+                .storage
+                .close()
+                .await
+                .expect("close sqlite storage before reopen");
+            drop(runs);
+            drop(transport);
+            drop(faults);
+
+            let (reopened_usage, reopened_totals) =
+                reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+            assert_eq!(reopened_usage, Some(RunUsage::default()), "{label}");
+            assert_eq!(reopened_totals, expected_totals, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_remote_success_handles_all_five_counts_overflow_and_unknown_commit_replay() {
+        use orch_core::{RunUsage, store::finish::ProjectTotals};
+        use orch_domain::{AdapterErrorKind, TokenUsage};
+
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+
+        // 1. All five positive counts across a CommittedUnknown first settle and replay.
+        {
+            let (temp, runs, transport, faults, r) = fixture().await;
+            orch_core::test_support::assert_hermetic(temp.path());
+            let all_five = TokenUsage {
+                input: 11,
+                output: 22,
+                reasoning: 33,
+                total: 66,
+                cache_read: 44,
+                cache_write: 55,
+            };
+            *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+                summary: "all five".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(all_five),
+            };
+            runs.submit(r.clone(), request())
+                .expect("admit submit")
+                .wait()
+                .await
+                .expect("join submit")
+                .as_ref()
+                .as_ref()
+                .expect("submitted");
+            bind(&runs, &r).await;
+            signal_finished(&runs, &transport).await;
+
+            let record = finish(&r);
+            faults
+                .arm(CommitFault::CommittedUnknown)
+                .expect("arm committed-unknown fault");
+            let first = runs
+                .settle(r.clone(), record.clone(), &scheduling)
+                .expect("admit first settle")
+                .wait()
+                .await
+                .expect("join first settle");
+            assert!(matches!(first.as_ref(), Err(Error::Store(_))), "{first:?}");
+
+            let replay = runs
+                .settle(r, record, &scheduling)
+                .expect("admit replay settle")
+                .wait()
+                .await
+                .expect("join replay settle");
+            assert!(
+                matches!(replay.as_ref(), Ok(Phase::AlreadyClosed)),
+                "{replay:?}"
+            );
+            runs.shutdown().await;
+            transport
+                .storage
+                .close()
+                .await
+                .expect("close sqlite storage before reopen");
+            drop(runs);
+            drop(transport);
+            drop(faults);
+
+            let expected_usage = RunUsage {
+                tokens_input: Some(11),
+                tokens_output: Some(22),
+                tokens_reasoning: Some(33),
+                tokens_cache_read: Some(44),
+                tokens_cache_write: Some(55),
+                model: None,
+                adapter_version: None,
+            };
+            let expected_totals = ProjectTotals {
+                runs: 1,
+                tasks_completed: 1,
+                tasks_failed: 0,
+                runtime_ms: 0,
+                tokens_input: Some(11),
+                tokens_output: Some(22),
+                tokens_reasoning: Some(33),
+                tokens_cache_read: Some(44),
+                tokens_cache_write: Some(55),
+            };
+            let (reopened_usage, reopened_totals) =
+                reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+            assert_eq!(reopened_usage, Some(expected_usage));
+            assert_eq!(reopened_totals, expected_totals);
+        }
+
+        // 2. Overflowing u64 counts degrade per field to unknown without failing settlement.
+        {
+            let (temp, runs, transport, faults, r) = fixture().await;
+            orch_core::test_support::assert_hermetic(temp.path());
+            *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+                summary: "overflow".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(TokenUsage {
+                    input: (i64::MAX as u64) + 1,
+                    output: u64::MAX,
+                    reasoning: 5,
+                    total: u64::MAX,
+                    cache_read: 0,
+                    cache_write: 9,
+                }),
+            };
+            runs.submit(r.clone(), request())
+                .expect("admit submit")
+                .wait()
+                .await
+                .expect("join submit")
+                .as_ref()
+                .as_ref()
+                .expect("submitted");
+            bind(&runs, &r).await;
+            signal_finished(&runs, &transport).await;
+
+            let record = finish(&r);
+            let settled = runs
+                .settle(r, record, &scheduling)
+                .expect("admit settle")
+                .wait()
+                .await
+                .expect("join settle");
+            assert!(
+                matches!(settled.as_ref(), Ok(Phase::Settled)),
+                "{settled:?}"
+            );
+            runs.shutdown().await;
+            transport
+                .storage
+                .close()
+                .await
+                .expect("close sqlite storage before reopen");
+            drop(runs);
+            drop(transport);
+            drop(faults);
+
+            let (reopened_usage, reopened_totals) =
+                reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+            assert_eq!(
+                reopened_usage,
+                Some(RunUsage {
+                    tokens_input: None,
+                    tokens_output: None,
+                    tokens_reasoning: Some(5),
+                    tokens_cache_read: None,
+                    tokens_cache_write: Some(9),
+                    model: None,
+                    adapter_version: None,
+                })
+            );
+            assert_eq!(
+                reopened_totals,
+                ProjectTotals {
+                    runs: 1,
+                    tasks_completed: 1,
+                    tasks_failed: 0,
+                    runtime_ms: 0,
+                    tokens_input: None,
+                    tokens_output: None,
+                    tokens_reasoning: Some(5),
+                    tokens_cache_read: None,
+                    tokens_cache_write: Some(9),
+                }
+            );
+        }
+
+        // 3. Non-success outcomes never persist stale caller counts or invent token totals.
+        for outcome in [
+            RemoteOutcome::ReviewFailed {
+                summary: "review required".into(),
+                review_results: vec![],
+            },
+            RemoteOutcome::IntegrationFailed {
+                summary: "integration required".into(),
+                info: "conflict".into(),
+            },
+            RemoteOutcome::Failed {
+                error: "remote error".into(),
+                error_kind: Some(AdapterErrorKind::Unknown),
+            },
+            RemoteOutcome::Cancelled {
+                reason: "remote cancelled".into(),
+            },
+        ] {
+            let (temp, runs, transport, faults, r) = fixture().await;
+            orch_core::test_support::assert_hermetic(temp.path());
+            *transport.terminal.lock().expect("lock terminal outcome") = outcome.clone();
+            runs.submit(r.clone(), request())
+                .expect("admit submit")
+                .wait()
+                .await
+                .expect("join submit")
+                .as_ref()
+                .as_ref()
+                .expect("submitted");
+            bind(&runs, &r).await;
+            signal_finished(&runs, &transport).await;
+
+            let record = finish(&r);
+            let settled = runs
+                .settle(r, record, &scheduling)
+                .expect("admit settle")
+                .wait()
+                .await
+                .expect("join settle");
+            assert!(
+                matches!(settled.as_ref(), Ok(Phase::Settled)),
+                "{outcome:?}: {settled:?}"
+            );
+            runs.shutdown().await;
+            transport
+                .storage
+                .close()
+                .await
+                .expect("close sqlite storage before reopen");
+            drop(runs);
+            drop(transport);
+            drop(faults);
+
+            let (reopened_usage, reopened_totals) =
+                reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+            assert_eq!(reopened_usage, Some(RunUsage::default()), "{outcome:?}");
+            assert_eq!(reopened_totals.tokens_input, None, "{outcome:?}");
+            assert_eq!(reopened_totals.tokens_output, None, "{outcome:?}");
+            assert_eq!(reopened_totals.tokens_reasoning, None, "{outcome:?}");
+            assert_eq!(reopened_totals.tokens_cache_read, None, "{outcome:?}");
+            assert_eq!(reopened_totals.tokens_cache_write, None, "{outcome:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_usage_persists_on_file_store_finish_and_file_store_refuses_peer_reservations() {
+        use orch_core::{
+            RunUsage,
+            store::{
+                StoreError,
+                finish::{FinishOutcome, ProjectTotals, RunOnlyWrite},
+            },
+        };
+        use orch_domain::{TaskStatus, TokenUsage};
+        use orch_infra::storage::v2::FileStorage;
+
+        let temp = tempfile::tempdir().expect("tempdir for file store");
+        orch_core::test_support::assert_hermetic(temp.path());
+        let storage = FileStorage::new(temp.path());
+
+        // FileStorage does not implement restart sessions or peer reservations.
+        let session_refusal = storage
+            .transaction(caller(), Lane::Entities, |u| u.begin_restart_session())
+            .await;
+        assert!(matches!(session_refusal, Err(StoreError::StaleEpoch)));
+
+        let lease = storage
+            .transaction(caller(), Lane::Entities, |u| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = "tsk_file_remote".into();
+                task.status = TaskStatus::InProgress;
+                task.assignee = Some("agent@worker".into());
+                task.attempts = 1;
+                u.create(Entity::Task(Box::new(task)))?;
+                let mut run = orch_core::test_support::make_run();
+                run.id = "run_file_remote".into();
+                run.task_id = "tsk_file_remote".into();
+                run.agent_id = "agent@worker".into();
+                run.attempt = 1;
+                let ClaimedRunOutcome::Granted { lease, .. } = u.allocate_claimed_run(run, 0)?
+                else {
+                    panic!("synthetic file claim must be granted")
+                };
+                Ok(lease)
+            })
+            .await
+            .expect("allocate file-store run");
+
+        let reservation = PeerReservation {
+            lease: lease.clone(),
+            session: 1,
+            controller_id: "controller".into(),
+            alias: "worker".into(),
+            execution_key: "original".into(),
+        };
+        let dummy_session = RestartSession {
+            sequence: 1,
+            identity: "synthetic".into(),
+            lineage: lease.lineage.clone(),
+            previous: None,
+        };
+        let reserve_refusal = storage
+            .transaction(caller(), Lane::Entities, {
+                let dummy_session = dummy_session.clone();
+                let reservation = reservation.clone();
+                move |u| u.reserve_peer(&dummy_session, &reservation)
+            })
+            .await;
+        assert!(matches!(reserve_refusal, Err(StoreError::StaleEpoch)));
+
+        // The finish projection produced by apply_terminal_outcome persists identically
+        // on FileStorage through evaluate_finish + finish_run, with no phantom totals
+        // and no duplicate accounting on replay.
+        let mut record = finish(&reservation);
+        let outcome = RemoteOutcome::Succeeded {
+            summary: "file remote done".into(),
+            files_changed: vec![],
+            branch: None,
+            review_results: None,
+            tokens: Some(TokenUsage {
+                input: 30,
+                output: 0,
+                reasoning: 1_000_000_000_001,
+                total: 500,
+                cache_read: 4,
+                cache_write: 12,
+            }),
+        };
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+        let warnings = PeerUsageWarnings::default();
+        let _other = tracing::Dispatch::new(PeerUsageWarnings::default());
+        {
+            let _logs = tracing::subscriber::set_default(warnings.clone());
+            crate::peer_facade::runtime::test_support::apply_terminal_outcome(
+                &reservation.alias,
+                &mut record,
+                &outcome,
+                &scheduling,
+            )
+            .expect("apply terminal outcome");
+        }
+        let emitted = warnings.taken();
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_eq!(emitted[0].get("peer").map(String::as_str), Some("worker"));
+        assert_eq!(
+            emitted[0].get("run").map(String::as_str),
+            Some("run_file_remote")
+        );
+        assert_eq!(
+            emitted[0].get("field").map(String::as_str),
+            Some("tokens_reasoning")
+        );
+
+        let first = storage
+            .transaction(caller(), Lane::Entities, {
+                let record = record.clone();
+                move |u| {
+                    let evaluated = crate::orchestrator::lifecycle_v2::evaluate_finish(u, &record)?;
+                    u.finish_run(&evaluated, record.policy.now_ms)
+                }
+            })
+            .await
+            .expect("finish on file storage");
+        assert!(matches!(first, FinishOutcome::Finished(_)));
+
+        let replay = storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let evaluated = crate::orchestrator::lifecycle_v2::evaluate_finish(u, &record)?;
+                u.finish_run(&evaluated, record.policy.now_ms)
+            })
+            .await
+            .expect("replay finish on file storage");
+        assert!(matches!(
+            replay,
+            FinishOutcome::RunOnly {
+                wrote: RunOnlyWrite::Nothing,
+                ..
+            }
+        ));
+
+        let reopened = FileStorage::new(temp.path());
+        let view = reopened
+            .read(caller())
+            .await
+            .expect("read reopened file store");
+        assert_eq!(
+            view.read_run_usage("run_file_remote")
+                .await
+                .expect("read file-store usage"),
+            Some(RunUsage {
+                tokens_input: Some(30),
+                tokens_output: None,
+                tokens_reasoning: None,
+                tokens_cache_read: Some(4),
+                tokens_cache_write: Some(12),
+                model: None,
+                adapter_version: None,
+            })
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read file-store totals"),
+            ProjectTotals {
+                runs: 1,
+                tasks_completed: 1,
+                tasks_failed: 0,
+                runtime_ms: 0,
+                tokens_input: Some(30),
+                tokens_output: None,
+                tokens_reasoning: None,
+                tokens_cache_read: Some(4),
+                tokens_cache_write: Some(12),
+            }
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct PeerUsageWarnings(
+        Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<&'static str, String>>>>,
+    );
+
+    impl PeerUsageWarnings {
+        fn taken(&self) -> Vec<std::collections::BTreeMap<&'static str, String>> {
+            std::mem::take(&mut *self.0.lock().expect("read peer usage warnings"))
+        }
+    }
+
+    impl tracing::Subscriber for PeerUsageWarnings {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(std::collections::BTreeMap<&'static str, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name(), value.to_owned());
+                }
+                fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                    self.0.insert(field.name(), value.to_string());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(std::collections::BTreeMap::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .expect("record peer usage warning")
+                .push(fields.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    async fn seed_prior_totals(
+        storage: &orch_infra::sqlite::SqliteStorage,
+        totals: orch_core::store::finish::TotalsDelta,
+    ) {
+        use orch_core::store::finish::{FinishOutcome, RunFinish, RunOutcome, TaskFinish};
+        use orch_domain::{RunStatus, TaskStatus};
+
+        storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = "task_seed".into();
+                task.status = TaskStatus::InProgress;
+                task.assignee = Some("agent_seed".into());
+                task.attempts = 1;
+                let task_rev = u.create(Entity::Task(Box::new(task.clone())))?.revision;
+
+                let mut run = orch_core::test_support::make_run();
+                run.id = "run_seed".into();
+                run.task_id = "task_seed".into();
+                run.agent_id = "agent_seed".into();
+                run.attempt = 1;
+                let ClaimedRunOutcome::Granted { lease, .. } = u.allocate_claimed_run(run, 0)?
+                else {
+                    panic!("seed claim must be granted")
+                };
+
+                let mut done_task = task;
+                done_task.status = TaskStatus::Done;
+                let outcome = u.finish_run(
+                    &RunFinish {
+                        run: lease.run,
+                        lineage: lease.lineage,
+                        epoch: lease.epoch,
+                        outcome: RunOutcome {
+                            status: RunStatus::Succeeded,
+                            finished_at: "2026-11-30T00:00:00Z".into(),
+                            error: None,
+                            error_kind: None,
+                            tokens: None,
+                        },
+                        usage: orch_core::RunUsage::default(),
+                        result: None,
+                        task: Some(TaskFinish {
+                            next: done_task,
+                            expected: task_rev,
+                        }),
+                        agent: None,
+                        retry: None,
+                        totals,
+                        remove_workspace: false,
+                    },
+                    1_795_999_999_000,
+                )?;
+                assert!(
+                    matches!(outcome, FinishOutcome::Finished(_)),
+                    "seed finish must commit: {outcome:?}"
+                );
+                Ok(())
+            })
+            .await
+            .expect("seed prior project totals");
+    }
+
+    #[tokio::test]
+    async fn a_remote_success_at_the_per_field_limit_settles_over_a_near_1e18_total_and_replays_once()
+     {
+        use crate::peer_facade::runtime::test_support::retained;
+        use orch_core::{
+            RunUsage,
+            store::finish::{ProjectTotals, TotalsDelta},
+        };
+        use orch_domain::TokenUsage;
+
+        const LIMIT: u64 = 1_000_000_000_000;
+        const PRIOR: u64 = 999_999_999_999_999_999;
+
+        let (temp, runs, transport, faults, r) = fixture().await;
+        orch_core::test_support::assert_hermetic(temp.path());
+        seed_prior_totals(
+            &transport.storage,
+            TotalsDelta {
+                runs: 1,
+                tasks_completed: 1,
+                tasks_failed: 0,
+                runtime_ms: 0,
+                tokens_input: Some(PRIOR),
+                tokens_output: Some(PRIOR),
+                tokens_reasoning: Some(PRIOR),
+                tokens_cache_read: Some(PRIOR),
+                tokens_cache_write: Some(PRIOR),
+            },
+        )
+        .await;
+
+        let at_limit = TokenUsage {
+            input: LIMIT,
+            output: LIMIT,
+            reasoning: LIMIT,
+            total: LIMIT * 5,
+            cache_read: LIMIT,
+            cache_write: LIMIT,
+        };
+        *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+            summary: "at per-field limit".into(),
+            files_changed: vec![],
+            branch: None,
+            review_results: None,
+            tokens: Some(at_limit),
+        };
+        runs.submit(r.clone(), request())
+            .expect("admit submit")
+            .wait()
+            .await
+            .expect("join submit")
+            .as_ref()
+            .as_ref()
+            .expect("submitted");
+        bind(&runs, &r).await;
+        signal_finished(&runs, &transport).await;
+
+        let record = finish(&r);
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+        let warnings = PeerUsageWarnings::default();
+        let _other = tracing::Dispatch::new(PeerUsageWarnings::default());
+        let settled = {
+            let _logs = tracing::subscriber::set_default(warnings.clone());
+            runs.settle(r.clone(), record.clone(), &scheduling)
+                .expect("admit settle")
+                .wait()
+                .await
+                .expect("join settle")
+        };
+        assert!(
+            matches!(settled.as_ref(), Ok(Phase::Settled)),
+            "{settled:?}"
+        );
+        assert!(
+            warnings.taken().is_empty(),
+            "exact limit must not emit plausibility warnings"
+        );
+        assert_eq!(
+            *transport.calls.lock().expect("lock transport calls"),
+            ["pin", "submit", "ack"]
+        );
+        assert_eq!(retained(&runs, "worker", "original"), (false, false, false));
+
+        let expected_usage = RunUsage {
+            tokens_input: Some(LIMIT as i64),
+            tokens_output: Some(LIMIT as i64),
+            tokens_reasoning: Some(LIMIT as i64),
+            tokens_cache_read: Some(LIMIT as i64),
+            tokens_cache_write: Some(LIMIT as i64),
+            model: None,
+            adapter_version: None,
+        };
+        let expected_totals = ProjectTotals {
+            runs: 2,
+            tasks_completed: 2,
+            tasks_failed: 0,
+            runtime_ms: 0,
+            tokens_input: Some(PRIOR + LIMIT),
+            tokens_output: Some(PRIOR + LIMIT),
+            tokens_reasoning: Some(PRIOR + LIMIT),
+            tokens_cache_read: Some(PRIOR + LIMIT),
+            tokens_cache_write: Some(PRIOR + LIMIT),
+        };
+
+        let view = transport
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot after settle");
+        assert!(
+            view.read_leases().await.expect("read leases").is_empty(),
+            "settlement must free the lease"
+        );
+        let closed_row = view
+            .read_peer_reservation("worker", "original")
+            .await
+            .expect("read reservation")
+            .expect("reservation exists");
+        assert_eq!(closed_row.state, PeerReservationState::Closed);
+        assert_eq!(
+            view.read_run_usage("run").await.expect("read usage"),
+            Some(expected_usage.clone())
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read totals"),
+            expected_totals
+        );
+        drop(view);
+
+        // Replay must report AlreadyClosed without adding to totals again or warning.
+        let replayed = {
+            let _logs = tracing::subscriber::set_default(warnings.clone());
+            runs.settle(r, record, &scheduling)
+                .expect("admit replay settle")
+                .wait()
+                .await
+                .expect("join replay settle")
+        };
+        assert!(
+            matches!(replayed.as_ref(), Ok(Phase::AlreadyClosed)),
+            "{replayed:?}"
+        );
+        assert!(warnings.taken().is_empty());
+        let view = transport
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot after replay");
+        assert!(view.read_leases().await.expect("read leases").is_empty());
+        assert_eq!(
+            view.read_run_usage("run")
+                .await
+                .expect("read usage after replay"),
+            Some(expected_usage.clone())
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read totals after replay"),
+            expected_totals
+        );
+        drop(view);
+
+        runs.shutdown().await;
+        transport
+            .storage
+            .close()
+            .await
+            .expect("close sqlite storage before reopen");
+        drop(runs);
+        drop(transport);
+        drop(faults);
+
+        let (reopened_usage, reopened_totals) =
+            reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+        assert_eq!(reopened_usage, Some(expected_usage));
+        assert_eq!(reopened_totals, expected_totals);
+    }
+
+    #[tokio::test]
+    async fn a_remote_success_above_the_per_field_limit_settles_absent_with_warning_and_replays_once()
+     {
+        use crate::peer_facade::runtime::test_support::retained;
+        use orch_core::{
+            RunUsage,
+            store::finish::{ProjectTotals, TotalsDelta},
+        };
+        use orch_domain::TokenUsage;
+
+        const LIMIT: u64 = 1_000_000_000_000;
+        const PRIOR: u64 = 999_999_999_999_999_999;
+
+        let (temp, runs, transport, faults, r) = fixture().await;
+        orch_core::test_support::assert_hermetic(temp.path());
+        seed_prior_totals(
+            &transport.storage,
+            TotalsDelta {
+                runs: 1,
+                tasks_completed: 1,
+                tasks_failed: 0,
+                runtime_ms: 0,
+                tokens_input: Some(PRIOR),
+                tokens_output: Some(100),
+                tokens_reasoning: None,
+                tokens_cache_read: Some(100),
+                tokens_cache_write: None,
+            },
+        )
+        .await;
+
+        let over_limit = TokenUsage {
+            input: LIMIT + 1,
+            output: LIMIT,
+            reasoning: 0,
+            total: LIMIT * 2 + 1,
+            cache_read: 7,
+            cache_write: 0,
+        };
+        *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+            summary: "limit plus one".into(),
+            files_changed: vec![],
+            branch: None,
+            review_results: None,
+            tokens: Some(over_limit),
+        };
+        runs.submit(r.clone(), request())
+            .expect("admit submit")
+            .wait()
+            .await
+            .expect("join submit")
+            .as_ref()
+            .as_ref()
+            .expect("submitted");
+        bind(&runs, &r).await;
+        signal_finished(&runs, &transport).await;
+
+        let record = finish(&r);
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+        let warnings = PeerUsageWarnings::default();
+        let _other = tracing::Dispatch::new(PeerUsageWarnings::default());
+        let settled = {
+            let _logs = tracing::subscriber::set_default(warnings.clone());
+            runs.settle(r.clone(), record.clone(), &scheduling)
+                .expect("admit settle")
+                .wait()
+                .await
+                .expect("join settle")
+        };
+        assert!(
+            matches!(settled.as_ref(), Ok(Phase::Settled)),
+            "{settled:?}"
+        );
+        assert_eq!(
+            *transport.calls.lock().expect("lock transport calls"),
+            ["pin", "submit", "ack"]
+        );
+        assert_eq!(retained(&runs, "worker", "original"), (false, false, false));
+
+        let emitted = warnings.taken();
+        assert_eq!(
+            emitted.len(),
+            1,
+            "limit + 1 must emit one warning for the over-limit field: {emitted:?}"
+        );
+        assert_eq!(emitted[0].get("peer").map(String::as_str), Some("worker"));
+        assert_eq!(emitted[0].get("run").map(String::as_str), Some("run"));
+        assert_eq!(
+            emitted[0].get("field").map(String::as_str),
+            Some("tokens_input")
+        );
+        assert_eq!(
+            emitted[0].get("reported").map(String::as_str),
+            Some("1000000000001")
+        );
+        assert_eq!(
+            emitted[0].get("limit").map(String::as_str),
+            Some("1000000000000")
+        );
+
+        let expected_usage = RunUsage {
+            tokens_input: None,
+            tokens_output: Some(LIMIT as i64),
+            tokens_reasoning: None,
+            tokens_cache_read: Some(7),
+            tokens_cache_write: None,
+            model: None,
+            adapter_version: None,
+        };
+        let expected_totals = ProjectTotals {
+            runs: 2,
+            tasks_completed: 2,
+            tasks_failed: 0,
+            runtime_ms: 0,
+            tokens_input: Some(PRIOR),
+            tokens_output: Some(100 + LIMIT),
+            tokens_reasoning: None,
+            tokens_cache_read: Some(107),
+            tokens_cache_write: None,
+        };
+
+        let view = transport
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot after settle");
+        assert!(view.read_leases().await.expect("read leases").is_empty());
+        let closed_row = view
+            .read_peer_reservation("worker", "original")
+            .await
+            .expect("read reservation")
+            .expect("reservation exists");
+        assert_eq!(closed_row.state, PeerReservationState::Closed);
+        assert_eq!(
+            view.read_run_usage("run").await.expect("read usage"),
+            Some(expected_usage.clone())
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read totals"),
+            expected_totals
+        );
+        drop(view);
+
+        // Replay must add nothing twice and emit no second warning.
+        let replayed = {
+            let _logs = tracing::subscriber::set_default(warnings.clone());
+            runs.settle(r, record, &scheduling)
+                .expect("admit replay settle")
+                .wait()
+                .await
+                .expect("join replay settle")
+        };
+        assert!(
+            matches!(replayed.as_ref(), Ok(Phase::AlreadyClosed)),
+            "{replayed:?}"
+        );
+        assert!(warnings.taken().is_empty(), "replay must not re-warn");
+        let view = transport
+            .storage
+            .read(caller())
+            .await
+            .expect("read snapshot after replay");
+        assert_eq!(
+            view.read_run_usage("run")
+                .await
+                .expect("read usage after replay"),
+            Some(expected_usage.clone())
+        );
+        assert_eq!(
+            view.read_totals().await.expect("read totals after replay"),
+            expected_totals
+        );
+        drop(view);
+
+        runs.shutdown().await;
+        transport
+            .storage
+            .close()
+            .await
+            .expect("close sqlite storage before reopen");
+        drop(runs);
+        drop(transport);
+        drop(faults);
+
+        let (reopened_usage, reopened_totals) =
+            reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+        assert_eq!(reopened_usage, Some(expected_usage));
+        assert_eq!(reopened_totals, expected_totals);
+    }
+
+    #[tokio::test]
+    async fn a_remote_success_at_i64_max_with_nonempty_total_settles_absent_with_warning_and_preserves_counter_exhausted()
+     {
+        use crate::peer_facade::runtime::test_support::retained;
+        use orch_core::{
+            RunUsage,
+            store::{
+                StoreError,
+                finish::{ProjectTotals, TotalsDelta},
+            },
+        };
+        use orch_domain::TokenUsage;
+
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+
+        // 1. i64::MAX with a non-empty project total settles (old code failed with
+        // CounterExhausted and rolled back settlement), keeps valid sibling fields,
+        // frees lease and reservation, warns once, and replays cleanly.
+        {
+            let (temp, runs, transport, faults, r) = fixture().await;
+            orch_core::test_support::assert_hermetic(temp.path());
+            seed_prior_totals(
+                &transport.storage,
+                TotalsDelta {
+                    runs: 1,
+                    tasks_completed: 1,
+                    tasks_failed: 0,
+                    runtime_ms: 0,
+                    tokens_input: Some(1),
+                    tokens_output: None,
+                    tokens_reasoning: None,
+                    tokens_cache_read: None,
+                    tokens_cache_write: None,
+                },
+            )
+            .await;
+
+            *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+                summary: "i64 max over non-empty total".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(TokenUsage {
+                    input: i64::MAX as u64,
+                    output: 19,
+                    reasoning: 0,
+                    total: i64::MAX as u64,
+                    cache_read: 7,
+                    cache_write: 0,
+                }),
+            };
+            runs.submit(r.clone(), request())
+                .expect("admit submit")
+                .wait()
+                .await
+                .expect("join submit")
+                .as_ref()
+                .as_ref()
+                .expect("submitted");
+            bind(&runs, &r).await;
+            signal_finished(&runs, &transport).await;
+
+            let record = finish(&r);
+            let warnings = PeerUsageWarnings::default();
+            let _other = tracing::Dispatch::new(PeerUsageWarnings::default());
+            let settled = {
+                let _logs = tracing::subscriber::set_default(warnings.clone());
+                runs.settle(r.clone(), record.clone(), &scheduling)
+                    .expect("admit settle")
+                    .wait()
+                    .await
+                    .expect("join settle")
+            };
+            assert!(
+                matches!(settled.as_ref(), Ok(Phase::Settled)),
+                "i64::MAX with non-empty total must settle: {settled:?}"
+            );
+            assert_eq!(
+                *transport.calls.lock().expect("lock transport calls"),
+                ["pin", "submit", "ack"]
+            );
+            assert_eq!(retained(&runs, "worker", "original"), (false, false, false));
+
+            let emitted = warnings.taken();
+            assert_eq!(emitted.len(), 1, "{emitted:?}");
+            assert_eq!(emitted[0].get("peer").map(String::as_str), Some("worker"));
+            assert_eq!(emitted[0].get("run").map(String::as_str), Some("run"));
+            assert_eq!(
+                emitted[0].get("field").map(String::as_str),
+                Some("tokens_input")
+            );
+
+            let expected_usage = RunUsage {
+                tokens_input: None,
+                tokens_output: Some(19),
+                tokens_reasoning: None,
+                tokens_cache_read: Some(7),
+                tokens_cache_write: None,
+                model: None,
+                adapter_version: None,
+            };
+            let expected_totals = ProjectTotals {
+                runs: 2,
+                tasks_completed: 2,
+                tasks_failed: 0,
+                runtime_ms: 0,
+                tokens_input: Some(1),
+                tokens_output: Some(19),
+                tokens_reasoning: None,
+                tokens_cache_read: Some(7),
+                tokens_cache_write: None,
+            };
+
+            let view = transport
+                .storage
+                .read(caller())
+                .await
+                .expect("read snapshot after settle");
+            assert!(view.read_leases().await.expect("read leases").is_empty());
+            assert_eq!(
+                view.read_peer_reservation("worker", "original")
+                    .await
+                    .expect("read reservation")
+                    .expect("reservation exists")
+                    .state,
+                PeerReservationState::Closed
+            );
+            assert_eq!(
+                view.read_run_usage("run").await.expect("read usage"),
+                Some(expected_usage.clone())
+            );
+            assert_eq!(
+                view.read_totals().await.expect("read totals"),
+                expected_totals
+            );
+            drop(view);
+
+            let replayed = {
+                let _logs = tracing::subscriber::set_default(warnings.clone());
+                runs.settle(r, record, &scheduling)
+                    .expect("admit replay settle")
+                    .wait()
+                    .await
+                    .expect("join replay settle")
+            };
+            assert!(
+                matches!(replayed.as_ref(), Ok(Phase::AlreadyClosed)),
+                "{replayed:?}"
+            );
+            assert!(warnings.taken().is_empty());
+
+            runs.shutdown().await;
+            transport
+                .storage
+                .close()
+                .await
+                .expect("close sqlite storage before reopen");
+            drop(runs);
+            drop(transport);
+            drop(faults);
+
+            let (reopened_usage, reopened_totals) =
+                reopen_sqlite_usage_and_totals(temp.path(), "run").await;
+            assert_eq!(reopened_usage, Some(expected_usage));
+            assert_eq!(reopened_totals, expected_totals);
+        }
+
+        // 2. Checked project-total exhaustion (spec 4803) stays CounterExhausted
+        // when a valid in-limit count actually overflows i64::MAX (no saturation).
+        {
+            let (temp, runs, transport, faults, r) = fixture().await;
+            orch_core::test_support::assert_hermetic(temp.path());
+            let near_max = (i64::MAX as u64) - 5;
+            seed_prior_totals(
+                &transport.storage,
+                TotalsDelta {
+                    runs: 1,
+                    tasks_completed: 1,
+                    tasks_failed: 0,
+                    runtime_ms: 0,
+                    tokens_input: Some(near_max),
+                    tokens_output: None,
+                    tokens_reasoning: None,
+                    tokens_cache_read: None,
+                    tokens_cache_write: None,
+                },
+            )
+            .await;
+
+            *transport.terminal.lock().expect("lock terminal outcome") = RemoteOutcome::Succeeded {
+                summary: "valid count overflows near-max total".into(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: Some(TokenUsage {
+                    input: 10,
+                    output: 3,
+                    reasoning: 0,
+                    total: 13,
+                    cache_read: 0,
+                    cache_write: 0,
+                }),
+            };
+            runs.submit(r.clone(), request())
+                .expect("admit submit")
+                .wait()
+                .await
+                .expect("join submit")
+                .as_ref()
+                .as_ref()
+                .expect("submitted");
+            bind(&runs, &r).await;
+            signal_finished(&runs, &transport).await;
+
+            let record = finish(&r);
+            let warnings = PeerUsageWarnings::default();
+            let _other = tracing::Dispatch::new(PeerUsageWarnings::default());
+            let settled = {
+                let _logs = tracing::subscriber::set_default(warnings.clone());
+                runs.settle(r, record, &scheduling)
+                    .expect("admit settle")
+                    .wait()
+                    .await
+                    .expect("join settle")
+            };
+            assert!(
+                matches!(
+                    settled.as_ref(),
+                    Err(Error::Store(StoreError::CounterExhausted))
+                ),
+                "valid in-limit count overflowing i64::MAX total must stay CounterExhausted: {settled:?}"
+            );
+            assert!(warnings.taken().is_empty());
+            assert_eq!(
+                *transport.calls.lock().expect("lock transport calls"),
+                ["pin", "submit"]
+            );
+            let view = transport
+                .storage
+                .read(caller())
+                .await
+                .expect("read snapshot after CounterExhausted");
+            assert_eq!(view.read_leases().await.expect("read leases").len(), 1);
+            assert_eq!(
+                view.read_peer_reservation("worker", "original")
+                    .await
+                    .expect("read reservation")
+                    .expect("reservation exists")
+                    .state,
+                PeerReservationState::Bound
+            );
+            assert_eq!(
+                view.read_totals().await.expect("read totals").tokens_input,
+                Some(near_max)
+            );
+            drop(view);
+
+            runs.shutdown().await;
+            transport
+                .storage
+                .close()
+                .await
+                .expect("close sqlite storage");
+            drop(runs);
+            drop(transport);
+            drop(faults);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -4261,6 +4261,8 @@ proofs. See the [archive recovery contract](../specs/2026-11-20-sqlite-storage.m
    - Pending `process.stop` rows have `done_at` equal to the stamp time. Check all other intent rows and fields for equality.
    - Saved dispatch is `off` with the expected revision. Cover an absent row, a saved `on` row and a saved `off` row.
 
+A restore ends every attempt recorded in the database, so all restart bindings are removed; every row outside the listed changes is reproduced.
+
 Require equality everywhere else. The row comparison must detect drift in `identities` and `identity_tokens`. Check the installed blob set and each blob's hash, `repos/`, the empty spool, the generation file against the installed row, and both exact destination discovery mappings. Staged comparator results leave the installed G4 proof pending.
 
 #### IR-9 restart outcomes
