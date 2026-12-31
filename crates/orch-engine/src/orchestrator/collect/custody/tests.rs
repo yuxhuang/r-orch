@@ -1106,6 +1106,8 @@ enum Taken {
 struct Owner {
     high: u64,
     taken: Vec<Taken>,
+    /// The rows of every accepted fragment, whole.
+    rows: Vec<SequencedEvent>,
     outstanding: bool,
     /// The wait never ends while set.
     hold: bool,
@@ -1135,7 +1137,11 @@ impl ClaimCustody for Owner {
         assert!(!self.outstanding, "a second fragment was handed over");
         self.outstanding = true;
         self.taken.push(match fragment {
-            Handover::Rows(rows) => Taken::Rows(rows.iter().map(|row| row.seq).collect()),
+            Handover::Rows(rows) => {
+                let seqs = rows.iter().map(|row| row.seq).collect();
+                self.rows.extend(rows);
+                Taken::Rows(seqs)
+            }
             Handover::Lost(gap) => Taken::Gap(gap.after_seq, gap.dropped),
         });
         Ok(())
@@ -1426,4 +1432,159 @@ fn a_line_without_a_number_is_only_counted() {
     );
     assert_eq!(collector.buffer.unnumbered(), 1);
     assert_eq!(budget.used(), 0);
+}
+
+/// One claim's inventory below both batch bounds, on tokio's paused clock, for
+/// the age rule of R63. These cases call `submit_due` themselves. What wakes a
+/// collector at the deadline is `Collector::run_handovers`, which is not
+/// visible from here and is not covered by them.
+struct Aging {
+    owner: Arc<std::sync::Mutex<Owner>>,
+    inventory: super::CustodyInventory,
+}
+
+impl Aging {
+    fn new() -> Self {
+        let owner = Arc::new(std::sync::Mutex::new(Owner::default()));
+        let lease = claim("proj", "run").lease().clone();
+        let inventory = super::CustodyInventory::new(
+            &caller("proj"),
+            &lease,
+            &super::CustodyBudget::default(),
+            0,
+            Box::new(owner.clone()),
+        );
+        Self { owner, inventory }
+    }
+
+    fn keep(&mut self, text: &str) {
+        self.inventory
+            .keep(event(text.into()))
+            .expect("number the line");
+    }
+
+    /// Move the paused clock on, then make the direct call.
+    async fn submit_after(&mut self, millis: u64) {
+        tokio::time::advance(Duration::from_millis(millis)).await;
+        self.inventory.submit_due();
+    }
+
+    /// The owner confirms the outstanding fragment.
+    fn confirm(&mut self) {
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            matches!(
+                self.inventory.poll_receipt(cx),
+                std::task::Poll::Ready(Some(_))
+            ),
+            "no fragment was outstanding"
+        );
+    }
+
+    /// Every fragment the owner has accepted so far.
+    fn fragments(&self) -> usize {
+        self.owner.lock().expect("scripted owner").taken.len()
+    }
+
+    /// Every row the owner has accepted so far.
+    fn rows(&self) -> Vec<SequencedEvent> {
+        self.owner.lock().expect("scripted owner").rows.clone()
+    }
+}
+
+fn numbered(seq: u64, text: &str) -> SequencedEvent {
+    SequencedEvent {
+        seq,
+        event: event(text.into()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_second_event_leaves_the_oldest_events_deadline_in_place() {
+    let mut aging = Aging::new();
+    let first_arrived = tokio::time::Instant::now();
+    aging.keep("first");
+    aging.submit_after(100).await;
+    aging.keep("second");
+
+    assert_eq!(
+        aging.inventory.handover_at(),
+        Some(first_arrived + Duration::from_millis(250))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_handed_over_while_the_oldest_event_is_249_ms_old() {
+    let mut aging = Aging::new();
+    aging.keep("first");
+    aging.submit_after(100).await;
+    aging.keep("second");
+    aging.submit_after(149).await;
+
+    assert_eq!(aging.fragments(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn both_events_are_handed_over_once_when_the_oldest_is_250_ms_old() {
+    let mut aging = Aging::new();
+    aging.keep("first");
+    aging.submit_after(100).await;
+    aging.keep("second");
+    aging.submit_after(149).await;
+    aging.submit_after(1).await;
+    // Neither a repeated call, nor the receipt, nor quiet time repeats it.
+    aging.submit_after(0).await;
+    aging.confirm();
+    aging.submit_after(1_000).await;
+
+    assert_eq!(
+        (aging.fragments(), aging.rows()),
+        (1, vec![numbered(1, "first"), numbered(2, "second")])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_confirmed_quiet_claim_has_no_deadline() {
+    let mut aging = Aging::new();
+    aging.keep("first");
+    aging.submit_after(250).await;
+    aging.confirm();
+
+    assert_eq!(aging.inventory.handover_at(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_batch_after_a_quiet_span_waits_250_ms_from_its_own_first_event() {
+    let mut aging = Aging::new();
+    aging.keep("first");
+    aging.submit_after(250).await;
+    aging.confirm();
+    aging.submit_after(1_000).await;
+
+    aging.keep("second");
+    aging.submit_after(249).await;
+    let early = aging.fragments();
+    aging.submit_after(1).await;
+
+    assert_eq!(
+        (early, aging.fragments(), aging.rows()),
+        (1, 2, vec![numbered(1, "first"), numbered(2, "second")])
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_kept_during_a_flight_ages_from_its_own_arrival() {
+    let mut aging = Aging::new();
+    aging.keep("first");
+    aging.submit_after(250).await;
+    aging.submit_after(30).await;
+    let second_arrived = tokio::time::Instant::now();
+    aging.keep("second");
+    aging.submit_after(40).await;
+    aging.confirm();
+
+    assert_eq!(
+        aging.inventory.handover_at(),
+        Some(second_arrived + Duration::from_millis(250))
+    );
 }
