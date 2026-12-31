@@ -142,6 +142,11 @@ fn candidates(view: &SchedulerView) -> (Vec<&SchedTask>, bool) {
                     .cmp(&b.task.priority)
                     .then_with(|| a.task.goal_id.is_none().cmp(&b.task.goal_id.is_none()))
                     .then_with(|| b.task.updated_at.cmp(&a.task.updated_at))
+                    // The 1.0 tick's stable sort kept retries ahead of todos on ties.
+                    .then_with(|| {
+                        (a.task.status != TaskStatus::Retrying)
+                            .cmp(&(b.task.status != TaskStatus::Retrying))
+                    })
                     .then_with(|| a.ordinal.cmp(&b.ordinal))
                     .then_with(|| a.task.id.cmp(&b.task.id))
             });

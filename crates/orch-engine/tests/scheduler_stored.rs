@@ -285,7 +285,13 @@ async fn open_totals_span_pages_and_match_the_store(storage: &dyn Storage) {
         (Cancelled, 8),
     ] {
         for _ in 0..n {
-            tasks.push(task(&format!("tsk_{:03}", tasks.len()), status));
+            let mut row = task(&format!("tsk_{:03}", tasks.len()), status);
+            // Keep todos ahead of retries at every page size while preserving
+            // stored order within each status.
+            if status == Todo {
+                row.priority = 2;
+            }
+            tasks.push(row);
         }
     }
     assert_eq!(tasks.len(), 250);

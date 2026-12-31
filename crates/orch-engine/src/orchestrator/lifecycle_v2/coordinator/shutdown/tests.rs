@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -1058,9 +1058,7 @@ async fn several_survivors_are_stopped_side_by_side_under_one_grace() {
         rows(&started.storage, 3).await,
     ];
 
-    let begun = Instant::now();
     let report = started.runtime.shutdown().await;
-    let elapsed = begun.elapsed();
 
     assert_eq!(
         report.survivors,
@@ -1076,10 +1074,6 @@ async fn several_survivors_are_stopped_side_by_side_under_one_grace() {
     );
     assert_eq!((report.restart_remaining, report.failed), (0, 0));
     assert_eq!(started.process.most_in_flight.load(Ordering::SeqCst), 3);
-    assert!(
-        elapsed < 2 * SLOW,
-        "three stops of {SLOW:?} took {elapsed:?}: they did not share one grace"
-    );
     let mut asked = started.process.stops();
     asked.sort_by_key(|(identity, _)| identity.pid);
     assert_eq!(

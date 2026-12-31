@@ -4,12 +4,22 @@ mod protocol3_support;
 
 use orch_core::storage::ContextEntry;
 use orch_core::store::attention::AttentionFacts;
-use orch_core::store::{Entity, EntityKind, Lane, Storage, StorageExt, StoreError, UnitOfWork};
+use orch_core::store::{
+    ConfigEntry, Entity, EntityKind, Lane, Storage, StorageExt, StoreError, TemplateEntry,
+    UnitOfWork,
+};
+use orch_daemon::ops::OpContext;
+use orch_daemon::ops::authorization::Authority;
 use orch_daemon::ops::protocol3::{
-    Executed, ack_attention, execute_reference_change as execute_change, get_versioned,
-    store_error, update_entity, versioned,
+    Executed, ack_attention, dispatch_get_reply, execute_reference_change as execute_change,
+    get_versioned, list_page_at, store_error, update_entity, versioned,
+};
+use orch_domain::{
+    Goal, GoalStatus, Message, MessageChannel, MessageStatus, Team, TeamMember, TeamMemberRole,
+    TeamStatus,
 };
 use orch_proto::error::{ErrorCode, Execution, exit};
+use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
 use orch_proto::v3::revision::Revision;
 use protocol3_support::*;
 use serde_json::Value;
@@ -27,55 +37,264 @@ fn retitled(id: &str, title: &str) -> Entity {
 #[tokio::test]
 async fn entities_carry_a_revision() {
     let storage = Counting::new();
+    assert_entity_revisions(storage.as_ref()).await;
+}
+
+async fn assert_entity_revisions(storage: &impl Storage) {
     let me = owner("me", "p");
-    let context = ContextEntry {
-        key: "k".into(),
-        value: "v".into(),
-        created_at: "2025-01-01T00:00:00.000Z".into(),
-        updated_at: "2025-01-01T00:00:00.000Z".into(),
-        ttl_ms: None,
-        expires_at: None,
+    let session = OpContext::new(Session {
+        caller: SessionCaller {
+            kind: CallerKind::Cli,
+            agent_id: None,
+            pid: None,
+        },
+        mode: SessionMode::Normal,
+    });
+    let authority = Authority {
+        project: "p",
+        caller: &me,
+        session: Some(&session),
+        lease: None,
     };
-    let entities = [
-        Entity::Task(Box::new(task("tsk_1"))),
-        Entity::Agent(Box::new(make_agent())),
-        Entity::Run(Box::new(make_run())),
-        Entity::Context(context),
-        Entity::Config(orch_core::store::ConfigEntry {
-            key: "c".into(),
-            value: "1".into(),
-        }),
-        Entity::Template(orch_core::store::TemplateEntry {
-            name: "t".into(),
-            body: "b".into(),
-        }),
-    ];
-    for entity in entities {
-        let (kind, id) = (entity.kind(), entity.id().to_owned());
+    for (revision, marker) in [(1, "created"), (2, "changed"), (3, "changed again")] {
         storage
             .transaction(me.clone(), Lane::Entities, move |unit| {
-                unit.create(entity).map(|_| ())
+                for (entity, ..) in revision_rows(marker) {
+                    if revision == 1 {
+                        unit.create(entity)?;
+                    } else {
+                        update_entity(unit, entity, rev(revision - 1))?;
+                    }
+                }
+                Ok(())
             })
             .await
-            .unwrap();
-        let got = get_versioned(&*storage, me.clone(), kind, &id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(got.revision.get(), 1, "{kind:?}: 1 at creation");
-        let json = serde_json::to_value(&got).unwrap();
-        assert_eq!(json["revision"], 1, "{kind:?}");
-        assert!(
-            got.entity.as_object().unwrap().get("revision").is_none(),
-            "{kind:?}: the entity has no revision field of its own to clash with"
+            .expect("commit the fixture rows");
+        for (entity, field, lists) in revision_rows(marker) {
+            let kind = entity.kind();
+            let id = entity.id();
+            let got = get_versioned(storage, me.clone(), kind, id)
+                .await
+                .expect("read the versioned row")
+                .expect("the fixture row exists");
+            assert_eq!(got.revision.get(), revision, "{kind:?}");
+            assert!(
+                got.entity.get("revision").is_none(),
+                "{kind:?}: the revision belongs to the wire wrapper"
+            );
+            let wire = serde_json::to_value(&got).expect("encode the point projection");
+            assert_eq!(wire["revision"], revision, "{kind:?}");
+            let payload = match kind {
+                EntityKind::Config => Value::String(Value::from(marker).to_string()),
+                _ => Value::from(marker),
+            };
+            assert_eq!(wire[field], payload, "{kind:?}");
+
+            let key = match kind {
+                EntityKind::Context | EntityKind::Config => "key",
+                EntityKind::Template => "name",
+                _ => "id",
+            };
+            assert_eq!(wire[key], id, "{kind:?}");
+            for request in lists {
+                let page = list_page_at(storage, me.clone(), &frame(request), T0)
+                    .await
+                    .expect("read the versioned page");
+                let wire = serde_json::to_value(page).expect("encode the page projection");
+                let [row] = wire["items"].as_array().expect("a page of rows").as_slice() else {
+                    panic!("{request}: expected exactly one fixture row");
+                };
+                assert_eq!(row[key], id, "{request}");
+                assert_eq!(row["revision"], revision, "{request}");
+                assert_eq!(row[field], marker, "{request}");
+            }
+        }
+
+        let goal = point_body(
+            storage,
+            &authority,
+            r#"{"op":"goal.get","args":{"id":"goal_1"}}"#,
+        )
+        .await;
+        assert_eq!(goal["goal"]["id"], "goal_1");
+        assert_eq!(goal["goal"]["revision"], revision);
+        assert_eq!(goal["goal"]["title"], marker);
+        let [task] = goal["tasks"].as_array().expect("goal tasks").as_slice() else {
+            panic!("goal.get: expected exactly one task");
+        };
+        assert_eq!(task["id"], "tsk_1");
+        assert_eq!(task["revision"], revision);
+        assert_eq!(task["title"], marker);
+
+        let team = point_body(
+            storage,
+            &authority,
+            r#"{"op":"team.for_agent","args":{"agent_id":"agt_test1"}}"#,
+        )
+        .await;
+        assert_eq!(team["id"], "team_1");
+        assert_eq!(team["revision"], revision);
+        assert_eq!(team["name"], marker);
+
+        let config = point_body(
+            storage,
+            &authority,
+            r#"{"op":"config.get","args":{"key":"project.name"}}"#,
+        )
+        .await;
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "key": "project.name", "value": marker, "revision": revision,
+            })
         );
     }
+    for key in ["project", "project.description"] {
+        let request = format!(r#"{{"op":"config.get","args":{{"key":"{key}"}}}}"#);
+        let config = point_body(storage, &authority, &request).await;
+        assert_eq!(config["key"], key);
+        assert!(config.get("revision").is_none(), "{key} has no stored row");
+    }
     assert!(
-        get_versioned(&*storage, me, EntityKind::Task, "missing")
+        get_versioned(storage, me, EntityKind::Task, "missing")
             .await
-            .unwrap()
+            .expect("read a missing row")
             .is_none()
     );
+}
+
+async fn point_body(storage: &impl Storage, authority: &Authority<'_>, request: &str) -> Value {
+    let reply = dispatch_get_reply(storage, authority, &frame(request), 1)
+        .await
+        .unwrap_or_else(|error| panic!("{request}: {error:?}"));
+    let mut lines = reply.lines();
+    let line = lines.next().expect("one terminal frame");
+    assert!(lines.next().is_none(), "{request}: one terminal frame");
+    let mut frame: Value = serde_json::from_slice(&line).expect("decode the terminal frame");
+    frame
+        .as_object_mut()
+        .expect("a reply object")
+        .remove("ok")
+        .expect("a successful reply body")
+}
+
+type RevisionRow = (Entity, &'static str, &'static [&'static str]);
+
+fn revision_rows(marker: &str) -> [RevisionRow; 9] {
+    const AT: &str = "2025-01-01T00:00:00.000Z";
+    let mut task = task("tsk_1");
+    task.title = marker.into();
+    task.goal_id = Some("goal_1".into());
+    let mut agent = make_agent();
+    agent.name = marker.into();
+    let mut run = make_run();
+    run.task_id = task.id.clone();
+    run.prompt = marker.into();
+    let goal = Goal {
+        id: "goal_1".into(),
+        title: marker.into(),
+        description: String::new(),
+        status: GoalStatus::Active,
+        assignee: None,
+        created_at: AT.into(),
+        updated_at: None,
+    };
+    let team = Team {
+        id: "team_1".into(),
+        name: marker.into(),
+        description: None,
+        status: TeamStatus::Active,
+        members: vec![TeamMember {
+            agent_id: agent.id.clone(),
+            role: TeamMemberRole::Lead,
+            joined_at: AT.into(),
+        }],
+        task_pool: Vec::new(),
+        lead_agent_id: agent.id.clone(),
+        created_at: AT.into(),
+        updated_at: AT.into(),
+        config: Default::default(),
+    };
+    let message = Message {
+        id: "msg_1".into(),
+        channel: MessageChannel::Direct,
+        from_agent_id: "cli".into(),
+        to_agent_id: Some(agent.id.clone()),
+        subject: "fixture subject".into(),
+        body: marker.into(),
+        created_at: AT.into(),
+        expires_at: None,
+        status: MessageStatus::Pending,
+        delivered_at: None,
+        team_id: None,
+        reply_to: None,
+    };
+    [
+        (
+            Entity::Goal(Box::new(goal)),
+            "title",
+            &[r#"{"op":"goal.list","args":{}}"#],
+        ),
+        (
+            Entity::Task(Box::new(task)),
+            "title",
+            &[
+                r#"{"op":"task.list","args":{}}"#,
+                r#"{"op":"goal.tasks","args":{"id":"goal_1"}}"#,
+            ],
+        ),
+        (
+            Entity::Agent(Box::new(agent)),
+            "name",
+            &[r#"{"op":"agent.list","args":{}}"#],
+        ),
+        (
+            Entity::Team(Box::new(team)),
+            "name",
+            &[r#"{"op":"team.list","args":{}}"#],
+        ),
+        (
+            Entity::Run(Box::new(run)),
+            "prompt",
+            &[r#"{"op":"run.list","args":{}}"#],
+        ),
+        (
+            Entity::Message(Box::new(message)),
+            "body",
+            &[
+                r#"{"op":"message.list","args":{}}"#,
+                r#"{"op":"message.inbox","args":{"agent_id":"agt_test1"}}"#,
+            ],
+        ),
+        (
+            Entity::Context(ContextEntry {
+                key: "k".into(),
+                value: marker.into(),
+                created_at: AT.into(),
+                updated_at: AT.into(),
+                ttl_ms: None,
+                expires_at: None,
+            }),
+            "value",
+            &[r#"{"op":"context.list","args":{}}"#],
+        ),
+        (
+            Entity::Config(ConfigEntry {
+                key: "project.name".into(),
+                value: Value::from(marker).to_string(),
+            }),
+            "value",
+            &[],
+        ),
+        (
+            Entity::Template(TemplateEntry {
+                name: "t".into(),
+                body: marker.into(),
+            }),
+            "body",
+            &[],
+        ),
+    ]
 }
 
 #[tokio::test]
@@ -934,6 +1153,15 @@ mod sqlite {
     async fn reopened(storage: SqliteStorage, data: &Arc<DataDir>) -> SqliteStorage {
         storage.close().await.unwrap();
         SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn entities_carry_a_revision_in_native_storage() {
+        let root = tempfile::tempdir().expect("a private SQLite fixture directory");
+        let storage = SqliteStorage::open(data(&root), StorageOptions::default())
+            .expect("open fixture storage");
+        assert_entity_revisions(&storage).await;
+        storage.close().await.expect("close fixture storage");
     }
 
     /// Synthetic retitle callback with an explicitly supplied expected revision.

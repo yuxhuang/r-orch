@@ -13,9 +13,13 @@ pub mod stop_record;
 #[allow(dead_code, reason = "T23 stopped command wiring remains held")]
 pub(crate) mod stopped;
 
+use crate::process::manager::signal_target;
 use confined::{ConfinedDir, ConfinedError, FileAccess};
+use nix::errno::Errno;
 use nix::fcntl::{AtFlags, Flock, FlockArg};
+use nix::sys::signal::kill;
 use nix::sys::stat::{FileStat, fstat, fstatat};
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
@@ -318,15 +322,30 @@ fn private_dir(dir: &ConfinedDir) -> Result<(), DataDirError> {
     private_entry(&fstat(dir).map_err(io::Error::from)?)
 }
 
-fn read_holder(mut file: File) -> io::Result<String> {
-    // The winner may still be publishing its record. Never invent a holder
-    // or modify its inode when the bounded reread ends.
+fn read_holder(file: File) -> io::Result<String> {
+    read_holder_with(file, has_ended)
+}
+
+/// Only the system's "no such process" says that a holder ended. Any other
+/// answer, or a pid that names no single process, leaves its record standing.
+fn has_ended(pid: u32) -> bool {
+    signal_target(pid).is_some_and(|pid| {
+        // Signal number 0 delivers nothing.
+        matches!(kill(Pid::from_raw(pid), None), Err(Errno::ESRCH))
+    })
+}
+
+fn read_holder_with(mut file: File, mut ended: impl FnMut(u32) -> bool) -> io::Result<String> {
+    // The winner may still be publishing its record, and until it does the
+    // record of an ended holder can still be there. Never invent a holder or
+    // modify its inode when the bounded reread ends. This chooses only the text
+    // of the refusal, never who holds the lock.
     let mut text = String::new();
     for _ in 0..40 {
         text.clear();
         file.rewind()?;
         (&mut file).take(4097).read_to_string(&mut text)?;
-        if serde_json::from_str::<Holder>(&text).is_ok() {
+        if serde_json::from_str::<Holder>(&text).is_ok_and(|holder| !ended(holder.pid)) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -693,6 +712,104 @@ mod import_guard_tests {
         assert!(!contender(&path));
         drop(data);
         assert!(contender(&path));
+    }
+}
+
+#[cfg(test)]
+mod holder_reread_tests {
+    use super::*;
+
+    /// Linux pids end at 2^22, so this one names no process.
+    const ENDED_PID: u32 = i32::MAX as u32;
+
+    fn record(pid: u32) -> Vec<u8> {
+        holder_record(&Holder {
+            kind: LockKind::Daemon,
+            pid,
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "test".into(),
+        })
+        .expect("a small holder record")
+    }
+
+    fn quoted(record: &[u8]) -> String {
+        format!("{:?}", std::str::from_utf8(record).expect("UTF-8 record"))
+    }
+
+    fn lock_with(pid: u32) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let path = temp.path().join("orch.lock");
+        std::fs::write(&path, record(pid)).expect("write the record");
+        (temp, path)
+    }
+
+    fn open(path: &Path) -> File {
+        File::open(path).expect("open the lock file")
+    }
+
+    #[test]
+    fn an_ended_record_is_reread_until_the_winner_names_itself() {
+        let (_temp, path) = lock_with(11);
+        let mut asked = Vec::new();
+        let found = read_holder_with(open(&path), |pid| {
+            asked.push(pid);
+            if pid == 11 {
+                // The winner publishes only after the old record has been judged.
+                std::fs::write(&path, record(22)).expect("publish the winner");
+            }
+            pid == 11
+        })
+        .expect("read the holder");
+        assert_eq!(found, quoted(&record(22)));
+        assert_eq!(asked, [11, 22]);
+    }
+
+    #[test]
+    fn a_record_that_stays_ended_is_returned_at_the_bound() {
+        let (_temp, path) = lock_with(11);
+        let mut reads = 0;
+        let found = read_holder_with(open(&path), |_| {
+            reads += 1;
+            true
+        })
+        .expect("read the holder");
+        assert_eq!(found, quoted(&record(11)));
+        assert_eq!(reads, 40);
+        assert_eq!(std::fs::read(&path).expect("read back"), record(11));
+    }
+
+    #[test]
+    fn a_live_record_is_returned_at_once() {
+        let (_temp, path) = lock_with(11);
+        let mut reads = 0;
+        let found = read_holder_with(open(&path), |_| {
+            reads += 1;
+            false
+        })
+        .expect("read the holder");
+        assert_eq!(found, quoted(&record(11)));
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn only_a_missing_process_has_ended() {
+        assert!(has_ended(ENDED_PID));
+        assert!(!has_ended(std::process::id()));
+        // PID 1 is known to be alive regardless of signal permission.
+        assert!(!has_ended(1));
+        // Neither names a single process, so nothing is known to have ended.
+        assert!(!has_ended(0));
+        assert!(!has_ended(u32::MAX));
+    }
+
+    #[test]
+    fn the_holder_read_asks_the_system_whether_the_holder_ended() {
+        let (_temp, path) = lock_with(ENDED_PID);
+        let started = std::time::Instant::now();
+        let found = read_holder(open(&path)).expect("read the holder");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(40 * 25));
+        assert_eq!(found, quoted(&record(ENDED_PID)));
     }
 }
 
