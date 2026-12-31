@@ -12666,3 +12666,440 @@ printf x > marker; /usr/bin/git add marker; /usr/bin/git -c user.name=Synthetic 
         }
     }
 }
+
+/// Lose the first Claims answer after the real writer has entered its unit.
+struct LostPlannedClaim {
+    inner: Arc<dyn Storage>,
+    committed: bool,
+    claims: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Storage for LostPlannedClaim {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        if lane != Lane::Claims || self.claims.fetch_add(1, Ordering::SeqCst) != 0 {
+            return self.inner.write(caller, lane, work).await;
+        }
+        if self.committed {
+            self.inner.write(caller.clone(), lane, work).await?;
+            self.inner
+                .transaction(caller, Lane::Entities, |unit| {
+                    assert_eq!(unit.delete_expired_request_keys(i64::MAX, 10)?, 1);
+                    Ok(())
+                })
+                .await?;
+        } else {
+            let answer = self
+                .inner
+                .write(
+                    caller,
+                    lane,
+                    Box::new(move |unit| {
+                        work(unit)?;
+                        Err(StoreError::InvalidCursor)
+                    }),
+                )
+                .await;
+            assert!(matches!(answer, Err(StoreError::InvalidCursor)));
+        }
+        Err(StoreError::Backend(orch_core::Error::other(
+            "synthetic lost reservation answer",
+        )))
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_lost_planned_commit_with_an_expired_key_fences_the_next_tick() {
+    lost_planned_claim_fences_the_next_tick(true).await;
+}
+
+#[tokio::test]
+async fn a_lost_planned_rollback_fences_the_next_tick() {
+    lost_planned_claim_fences_the_next_tick(false).await;
+}
+
+struct PlannedTickFixture {
+    fixture: Fixture,
+    provider: Arc<crate::scheduler::stored::Provider<Arc<SqliteStorage>>>,
+    controls: Arc<crate::joined_controls::Controls>,
+}
+
+impl PlannedTickFixture {
+    async fn new(exhausted: bool) -> Self {
+        use crate::scheduler::stored::{AdmissionPolicy, Provider};
+        use orch_core::test_support::{make_agent, make_task};
+
+        let fixture = Fixture::new("sqlite").await;
+        fixture
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                for (task, agent, priority) in
+                    [("tsk_first", "agt_first", 1), ("tsk_next", "agt_next", 2)]
+                {
+                    unit.create(Entity::Agent(Box::new(Agent {
+                        id: agent.into(),
+                        name: agent.into(),
+                        ..make_agent()
+                    })))?;
+                    let mut selected = Task {
+                        id: task.into(),
+                        priority,
+                        assignee: Some(agent.into()),
+                        ..make_task()
+                    };
+                    if exhausted {
+                        selected.status = TaskStatus::Retrying;
+                        selected.attempts = selected.max_attempts;
+                    }
+                    let next_attempt = selected.attempts + 1;
+                    unit.create(Entity::Task(Box::new(selected)))?;
+                    if exhausted {
+                        unit.put_retry(&orch_core::store::retries::Retry {
+                            task: task.into(),
+                            attempt: next_attempt,
+                            due_at: 0,
+                            error: "synthetic failure before the tick".into(),
+                        })?;
+                    }
+                }
+                if exhausted {
+                    unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                        key: crate::run_cap::KEY.into(),
+                        value: "1".into(),
+                    }))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed two independent pairs for one seat");
+        let provider = Arc::new(
+            Provider::bind(
+                Arc::new(fixture.sqlite.clone().expect("SQLite planner")),
+                caller(),
+                AdmissionPolicy::new(),
+            )
+            .expect("the fixture owner"),
+        );
+        let controls = Arc::new(crate::joined_controls::Controls::new(
+            std::time::Instant::now,
+        ));
+        controls.step(|book, seen| book.activate(seen));
+        Self {
+            fixture,
+            provider,
+            controls,
+        }
+    }
+
+    async fn plan(&self, skip_first: bool) -> (Dispatch, start::PlanFence) {
+        use crate::scheduler::{
+            LegacyScheduler,
+            stored::{AdmittedPlan, Pass, PlanInput},
+        };
+        use orch_core::scheduler::Request;
+
+        let mut skipped = BTreeSet::new();
+        if skip_first {
+            skipped.insert("tsk_first".into());
+        }
+        let AdmittedPlan::Proposed(evidence) = self
+            .provider
+            .plan_admitted(
+                LegacyScheduler,
+                PlanInput {
+                    caller: &caller(),
+                    request: Request::Tick,
+                    pass: &Pass {
+                        origin: Origin::Owner,
+                        controller: None,
+                        below_disk_floor: false,
+                        skip_tasks: &skipped,
+                        skip_agents: &BTreeSet::new(),
+                    },
+                    page_limit: 1,
+                    now_ms: 10_000,
+                },
+            )
+            .await
+            .expect("read tick input")
+        else {
+            panic!("an eligible pair must be present, skip first: {skip_first}");
+        };
+        let request = Dispatch {
+            task: evidence.pair.task_id.clone(),
+            agent: evidence.pair.agent_id.clone(),
+            key: if skip_first {
+                "synthetic-next-start"
+            } else {
+                "synthetic-first-start"
+            }
+            .into(),
+            explicit: false,
+        };
+        let provider = self.provider.clone();
+        (
+            request,
+            start::PlanFence::new(evidence, move |evidence| {
+                provider.plan_context_is_current(evidence)
+            }),
+        )
+    }
+
+    fn open_ticket(&self) -> Arc<Launch> {
+        Arc::new(
+            Launch::open(
+                self.controls.clone(),
+                Origin::Owner,
+                crate::joined_controls::Row::Off,
+            )
+            .expect("owner admission"),
+        )
+    }
+
+    async fn close(&self) {
+        self.fixture
+            .sqlite
+            .as_ref()
+            .expect("SQLite fixture")
+            .close()
+            .await
+            .expect("close synthetic store");
+    }
+}
+
+async fn lost_planned_claim_fences_the_next_tick(committed: bool) {
+    use crate::joined_controls::Certainty;
+    use crate::orchestrator::lifecycle_v2::finish::disposal_test_spool;
+
+    let proof = PlannedTickFixture::new(false).await;
+    let fixture = &proof.fixture;
+    let faults = Arc::new(LostPlannedClaim {
+        inner: fixture.storage.clone(),
+        committed,
+        claims: AtomicUsize::new(0),
+    });
+    let mut deps = cascade_dependencies(fixture, fixture.root.path()).await;
+    deps.storage = faults.clone();
+    let runtime = Runtime::new(deps, disposal_test_spool(fixture).await, "synthetic".into())
+        .expect("in-process claim coordinator");
+    let first = proof.open_ticket();
+    let (request, evidence) = proof.plan(false).await;
+    assert_eq!(request.task, "tsk_first");
+    let (send, receive) = oneshot::channel();
+    let abandoned = criterion_within(
+        "admit first tick",
+        runtime.start_planned(request, first.clone(), send, evidence),
+    )
+    .await
+    .expect("first worker admitted");
+    drop(receive);
+    drop(abandoned);
+
+    // Join the original worker, independently of either dropped reply.
+    criterion_within("original admission drains", runtime.drain()).await;
+    assert!(runtime.continuations.claims_held());
+    assert_eq!(
+        first.sample().certainty(Certainty::NotExecuted),
+        Certainty::Unknown
+    );
+    assert!(first.sample().runs.is_empty());
+    let view = fixture
+        .storage
+        .read(caller())
+        .await
+        .expect("durable reservation snapshot");
+    let lease = view
+        .read_lease("tsk_first")
+        .await
+        .expect("first lease lookup");
+    assert_eq!(lease.is_some(), committed);
+    let intents = view
+        .read_pending_intents(0, 16)
+        .await
+        .expect("pending intents");
+    assert_eq!(intents.len(), usize::from(committed));
+    if let Some(lease) = &lease {
+        let stored = view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .expect("run lookup")
+            .expect("owned run");
+        assert!(
+            matches!(stored.entity, Entity::Run(run) if run.status == RunStatus::Preparing && run.attempt == 1)
+        );
+        assert!(
+            matches!(&intents[0].payload, orch_core::store::intents::IntentPayload::ProcessStart { run } if run == &lease.run)
+        );
+    }
+    drop(view);
+
+    let follow = proof.open_ticket();
+    let (request, evidence) = proof.plan(true).await;
+    assert_eq!(request.task, "tsk_next");
+    let (send, _) = oneshot::channel();
+    let next = criterion_within(
+        "fresh tick at the original reservation fence",
+        runtime.start_planned(request, follow.clone(), send, evidence),
+    )
+    .await;
+    assert!(matches!(next, Err(Error::WorkerLost)));
+    assert_eq!(
+        follow.sample().certainty(Certainty::NotExecuted),
+        Certainty::NotExecuted
+    );
+    assert_eq!(faults.claims.load(Ordering::SeqCst), 1);
+    let _ = criterion_within("stop the coordinator", runtime.shutdown()).await;
+    let view = fixture
+        .storage
+        .read(caller())
+        .await
+        .expect("read after Stop");
+    assert_eq!(
+        view.read_lease("tsk_first")
+            .await
+            .expect("first lease after Stop"),
+        lease
+    );
+    assert!(
+        view.read_lease("tsk_next")
+            .await
+            .expect("next lease after Stop")
+            .is_none()
+    );
+    assert_eq!(
+        view.read_pending_intents(0, 16)
+            .await
+            .expect("intents after Stop"),
+        intents
+    );
+    drop(view);
+    proof.close().await;
+}
+
+#[tokio::test]
+async fn an_overloaded_tick_cannot_spend_retry_and_only_the_current_plan_can_exhaust() {
+    use crate::orchestrator::lifecycle_v2::finish::disposal_test_spool;
+    use crate::scheduler::stored::{AdmissionPolicy, Refresh};
+
+    let proof = PlannedTickFixture::new(true).await;
+    let fixture = &proof.fixture;
+    let footprint = || async {
+        let view = fixture
+            .storage
+            .read(caller())
+            .await
+            .expect("claim snapshot");
+        (
+            view.get(EntityKind::Task, "tsk_first")
+                .await
+                .expect("first task"),
+            view.get(EntityKind::Task, "tsk_next")
+                .await
+                .expect("second task"),
+            view.read_retry("tsk_first").await.expect("first retry"),
+            view.read_retry("tsk_next").await.expect("second retry"),
+            view.read_leases().await.expect("leases"),
+            view.read_pending_intents(0, 16).await.expect("intents"),
+        )
+    };
+    let before = footprint().await;
+    assert!(before.2.is_some() && before.3.is_some());
+    let runtime = Runtime::new(
+        cascade_dependencies(fixture, fixture.root.path()).await,
+        disposal_test_spool(fixture).await,
+        "synthetic".into(),
+    )
+    .expect("in-process claim coordinator");
+    let gate = runtime.serial.lock().await;
+    let (request, evidence) = proof.plan(false).await;
+    let original = proof.open_ticket();
+    let (send, _began) = oneshot::channel();
+    let pending = criterion_within(
+        "register the original proposal",
+        runtime.start_planned(request, original.clone(), send, evidence),
+    )
+    .await
+    .expect("first worker owns the sole reservation");
+    let (request, evidence) = proof.plan(true).await;
+    assert_eq!(request.task, "tsk_next");
+    let competitor = proof.open_ticket();
+    let (send, _began) = oneshot::channel();
+    let refused = criterion_within(
+        "refuse the overloaded proposal",
+        runtime.start_planned(request, competitor.clone(), send, evidence),
+    )
+    .await;
+    assert!(matches!(refused, Err(Error::Full)));
+    assert!(!competitor.sample().effect_possible);
+    assert_eq!(footprint().await, before);
+
+    assert_eq!(
+        proof
+            .provider
+            .refresh(&caller(), AdmissionPolicy::new())
+            .await
+            .expect("refresh admitted context"),
+        Refresh::Fenced,
+    );
+    drop(gate);
+    let stale = criterion_within("the queued proposal sees the new context", pending.wait())
+        .await
+        .expect("typed stale result");
+    assert!(
+        matches!(stale.as_ref(), Ok(Outcome::Blocked(Blocked::Unavailable))),
+        "{stale:?}"
+    );
+    assert!(!original.sample().effect_possible);
+    assert_eq!(footprint().await, before);
+
+    let (request, evidence) = proof.plan(false).await;
+    let current = proof.open_ticket();
+    let (send, _began) = oneshot::channel();
+    let winner = criterion_within(
+        "admit the fresh proposal",
+        runtime.start_planned(request, current.clone(), send, evidence),
+    )
+    .await
+    .expect("fresh worker can use the seat");
+    let settled = criterion_within("commit only the fresh exhaustion", winner.wait())
+        .await
+        .expect("typed exhaustion result");
+    assert!(
+        matches!(settled.as_ref(), Ok(Outcome::Exhausted(1))),
+        "{settled:?}"
+    );
+    assert!(current.sample().effect_possible);
+    assert!(current.sample().runs.is_empty());
+    let after = footprint().await;
+    assert!(
+        matches!(after.0, Some(Record { entity: Entity::Task(task), .. }) if task.status == TaskStatus::Failed)
+    );
+    assert_eq!(after.1, before.1);
+    assert_eq!(after.2, None);
+    assert_eq!(after.3, before.3);
+    assert_eq!(after.4, before.4);
+    assert_eq!(after.5, before.5);
+    assert_eq!(runtime.shutdown().await.failed, 0);
+    proof.close().await;
+}

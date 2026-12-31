@@ -436,6 +436,7 @@ pub(crate) mod typed {
                 StartError::PrepareUnknown {
                     primary,
                     settlement,
+                    ..
                 } => Self::PrepareUnknown {
                     primary: Store::of(primary),
                     settlement: settlement.as_deref().map(Store::of),
@@ -779,6 +780,23 @@ impl Lifecycle {
         Ok(Job(self.inner.dispatch(request.into()).await?))
     }
     /// Start under a launch's controls with separate start and completion replies.
+    pub(crate) async fn start_planned(
+        &self,
+        request: Request,
+        launch: Arc<Launch>,
+        evidence: Box<crate::scheduler::stored::PlanEvidence>,
+        current: impl Fn(&crate::scheduler::stored::PlanEvidence) -> bool + Send + Sync + 'static,
+    ) -> Result<(StartReceipt, Job), Error> {
+        let (send, response) = oneshot::channel();
+        let plan = super::start::PlanFence::new(evidence, current);
+        let job = self
+            .inner
+            .start_planned(request.into(), launch, send, plan)
+            .await?;
+        Ok((StartReceipt(response), Job(job)))
+    }
+
+    #[cfg(test)]
     pub(crate) async fn start_controlled(
         &self,
         request: Request,

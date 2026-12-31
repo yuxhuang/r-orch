@@ -154,10 +154,6 @@ where
     }
 
     /// Check the exact context on the writer, after replay and before effects.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the joined writer consumes the evidence in C2")
-    )]
     pub(crate) fn plan_context_is_current(&self, evidence: &PlanEvidence) -> bool {
         self.admission.stands()(&evidence.admitted)
     }

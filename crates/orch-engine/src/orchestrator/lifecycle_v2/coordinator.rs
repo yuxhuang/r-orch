@@ -337,16 +337,19 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
     }
 }
 
-/// Fatal closes new admission. A claim already waiting for the gate is refused
-/// too, for good, only if a child of the failed run may still run: the agent's,
-/// with no reap proof, or a criterion command's.
+/// Fatal closes new admission. A claim already waiting at the gate also
+/// stays fenced while a child may still run or this start's reservation
+/// remains unproved.
 fn keeps_claims_held(
     failure: Option<WorkerFailure>,
     agent_unreaped: bool,
     result: &Result<Outcome>,
 ) -> bool {
     failure == Some(WorkerFailure::Fatal)
-        && (agent_unreaped || matches!(result, Err(Error::Reap { .. })))
+        && (agent_unreaped
+            || matches!(result, Err(Error::Reap { .. }))
+            || matches!(result, Err(Error::Start(error))
+                if error.has_unsettled_plan()))
 }
 
 /// What accompanies a stop: the adapter's own error when the child ended
@@ -1613,7 +1616,8 @@ impl Runtime {
         if caller.project != self.deps.caller.project {
             return Err(StoreError::StaleEpoch.into());
         }
-        self.dispatch_as(request, None, Origin::Owner, None).await
+        self.dispatch_as(request, None, Origin::Owner, None, None)
+            .await
     }
 
     /// [`Self::dispatch`] under the start controls of one launch request.
@@ -1624,9 +1628,10 @@ impl Runtime {
         launch: Option<Arc<Launch>>,
     ) -> Result<Job> {
         let origin = launch.as_deref().map_or(Origin::Automatic, Launch::origin);
-        self.dispatch_as(request, launch, origin, None).await
+        self.dispatch_as(request, launch, origin, None, None).await
     }
 
+    #[cfg(test)]
     pub(super) async fn start_controlled(
         &self,
         request: Dispatch,
@@ -1634,7 +1639,19 @@ impl Runtime {
         began: oneshot::Sender<Began>,
     ) -> Result<Job> {
         let origin = launch.origin();
-        self.dispatch_as(request, Some(launch), origin, Some(began))
+        self.dispatch_as(request, Some(launch), origin, Some(began), None)
+            .await
+    }
+
+    pub(super) async fn start_planned(
+        &self,
+        request: Dispatch,
+        launch: Arc<Launch>,
+        began: oneshot::Sender<Began>,
+        plan: start::PlanFence,
+    ) -> Result<Job> {
+        let origin = launch.origin();
+        self.dispatch_as(request, Some(launch), origin, Some(began), Some(plan))
             .await
     }
 
@@ -1644,6 +1661,7 @@ impl Runtime {
         launch: Option<Arc<Launch>>,
         origin: Origin,
         mut began: Option<oneshot::Sender<Began>>,
+        plan: Option<start::PlanFence>,
     ) -> Result<Job> {
         #[cfg(test)]
         if let Some(command) = self
@@ -1767,7 +1785,13 @@ impl Runtime {
         }
         if let Some(launch) = launch {
             // A new control: nothing has set it.
-            let _ = control.gate.set(Arc::new(start::Gate::new(launch)));
+            let _ = control.gate.set(Arc::new(start::Gate::new(
+                launch,
+                origin,
+                plan,
+                self.deps.clock.clone(),
+                self.deps.inbound.clone(),
+            )));
         }
         cancels.insert(request.task.clone(), control.clone());
         let deps = self.deps.clone();
@@ -2330,6 +2354,21 @@ pub(super) async fn rows(
         request.cursor = Some(next);
     }
 }
+fn publish_exhaustion(deps: &Dependencies, events: Vec<orch_domain::OrchestratorEvent>) -> Outcome {
+    let affected = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                orch_domain::OrchestratorEvent::TaskStatusChanged { .. }
+            )
+        })
+        .count();
+    for event in events {
+        deps.events.emit(event);
+    }
+    Outcome::Exhausted(affected)
+}
 async fn select(
     deps: &Dependencies,
     request: &Dispatch,
@@ -2370,15 +2409,7 @@ async fn select(
         Ok(tasks) => tasks,
         Err(blocked) => return Ok(Err(blocked)),
     };
-    let preapproval = match view.get(EntityKind::Config, "preapproval").await? {
-        Some(Record {
-            entity: Entity::Config(entry),
-            ..
-        }) => {
-            serde_json::from_str::<bool>(&entry.value).map_err(|_| StoreError::Unrepresentable)?
-        }
-        _ => false,
-    };
+    let preapproval = start::preapproval(view.get(EntityKind::Config, "preapproval").await?)?;
     let agents = rows(view.as_ref(), Filter::Agents)
         .await?
         .into_iter()
@@ -2734,12 +2765,21 @@ async fn execute(
         Ok(selected) => selected,
         Err(reason) => return Ok(Outcome::Blocked(reason)),
     };
+    if controls
+        .as_ref()
+        .is_some_and(|controls| !controls.matches_selection(&selected.task, &selected.agent))
+    {
+        return Ok(Outcome::Blocked(Blocked::Unavailable));
+    }
     let Entity::Task(task) = &selected.task.entity else {
         unreachable!()
     };
     let Entity::Agent(agent) = &selected.agent.entity else {
         unreachable!()
     };
+    if let Some(controls) = &controls {
+        controls.bind_preapproval(selected.preapproval);
+    }
     let task = task.clone();
     let agent = agent.clone();
     let clock = Instant::now();
@@ -3018,6 +3058,10 @@ async fn execute(
                 PrepareOutcome::Replay(receipt) => Outcome::Replay(receipt),
                 PrepareOutcome::AtCapacity => Outcome::AtCapacity,
                 PrepareOutcome::Controlled(refusal) => Outcome::Blocked(Blocked::Controls(refusal)),
+                PrepareOutcome::ExhaustionCommitted(events) => {
+                    drop(gate);
+                    publish_exhaustion(&deps, events)
+                }
                 PrepareOutcome::Exhausted(row) => {
                     // The exhaustion is a further durable write of a start: it
                     // passes final admission again, a gated one on its own seat.
@@ -3056,19 +3100,7 @@ async fn execute(
                     }
                     let events = written?;
                     drop(gate);
-                    let affected = events
-                        .iter()
-                        .filter(|event| {
-                            matches!(
-                                event,
-                                orch_domain::OrchestratorEvent::TaskStatusChanged { .. }
-                            )
-                        })
-                        .count();
-                    for event in events {
-                        deps.events.emit(event);
-                    }
-                    Outcome::Exhausted(affected)
+                    publish_exhaustion(&deps, events)
                 }
                 _ => Outcome::Blocked(Blocked::Unavailable),
             });
@@ -3108,8 +3140,13 @@ async fn execute(
             return settled;
         }
         Err(error) => {
+            if error.has_unsettled_plan() {
+                // Already queued workers also consult the hold under the serial
+                // gate. Set it before relinquishing that gate.
+                control.hold_reap_admission();
+            }
             // A claim refused by the stop is no start failure: nothing was written.
-            if fence.as_ref().is_some_and(|fence| fence.refused()) {
+            if !error.has_unsettled_plan() && fence.as_ref().is_some_and(|fence| fence.refused()) {
                 return Err(Error::elapsed_stopped(None, None));
             }
             return Err(Error::Start(Box::new(error)));
