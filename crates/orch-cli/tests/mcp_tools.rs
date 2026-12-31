@@ -32,6 +32,8 @@ use mcp_common::{
     error_code, initialized_project, initialized_project_unowned, orch_command, output_of,
     read_tail, spawn_bounded, tool_text, wait_until,
 };
+use orch_core::clock::{Clock, iso_from_epoch_ms};
+use orch_infra::clock::SystemClock;
 use orch_proto::error::{ErrorCode, Execution};
 use serde_json::{Value, json};
 
@@ -1657,18 +1659,30 @@ fn seed_run(
 const OLD: &str = "2020-01-01T00:00:00.000Z";
 const FUTURE: &str = "2099-01-01T00:00:00.000Z";
 
+/// A recent completed run with strictly increasing event times inside it.
+fn recent_run_times<const N: usize>() -> (String, [String; N], String) {
+    let started = SystemClock.now_ms() - 86_400_000;
+    let events = std::array::from_fn(|index| iso_from_epoch_ms(started + index as i64 + 1));
+    let finished = started + N as i64 + 1;
+    (
+        iso_from_epoch_ms(started),
+        events,
+        iso_from_epoch_ms(finished),
+    )
+}
+
 #[test]
 fn logs_with_a_run_id_returns_its_last_fifty_events_like_the_cli() {
     let mut fx = Fx::new();
-    let stamps: Vec<&str> = (0..60).map(|_| OLD).collect();
+    let (started, stamps, finished) = recent_run_times::<60>();
     seed_run(
         fx.root(),
         "run_a",
         "tsk_1",
         "agt_1",
-        OLD,
-        Some(OLD),
-        &stamps,
+        &started,
+        Some(&finished),
+        &stamps.each_ref().map(String::as_str),
     );
     let events = fx.ok("logs", json!({"run_id": "run_a"}));
     assert_eq!(events.as_array().expect("events").len(), 50);
@@ -1744,7 +1758,16 @@ fn logs_since_with_a_run_id_drops_events_older_than_the_window() {
 #[test]
 fn logs_selector_precedence_is_run_id_then_task_then_agent() {
     let mut fx = Fx::new();
-    seed_run(fx.root(), "run_a", "tsk_1", "agt_1", OLD, Some(OLD), &[OLD]);
+    let (started, [event], finished) = recent_run_times();
+    seed_run(
+        fx.root(),
+        "run_a",
+        "tsk_1",
+        "agt_1",
+        &started,
+        Some(&finished),
+        &[&event],
+    );
     let by_run = fx.ok(
         "logs",
         json!({"run_id": "run_a", "task": "tsk_1", "agent": "agt_1"}),
@@ -2792,14 +2815,15 @@ fn read_only_mode_serves_every_read_tool_with_real_entities() {
         .to_owned();
     fx.cli_plain(&["context", "set", "k", "v"]);
     fx.cli_plain(&["msg", "send", &agent, "hello", "--from", "cli"]);
+    let (started, stamps, finished) = recent_run_times::<2>();
     seed_run(
         fx.root(),
         "run_a",
         &task,
         &agent,
-        OLD,
-        Some(OLD),
-        &[OLD, OLD],
+        &started,
+        Some(&finished),
+        &stamps.each_ref().map(String::as_str),
     );
 
     let mut covered: Vec<String> = Vec::new();

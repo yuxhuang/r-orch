@@ -26,6 +26,9 @@ const PROJECT: &str = "usage-accounting";
 const AGENT: &str = "agt_usage0001";
 const SUCCESS: &str = "tsk_usage0001";
 const FAILURE: &str = "tsk_usage0002";
+const TIMED_OUT: &str = "tsk_usage0003";
+/// Its own agent, so only the run that must time out has a short deadline.
+const TIMED_AGENT: &str = "agt_usage0002";
 const BOUND: Duration = Duration::from_secs(30);
 
 fn caller() -> Caller {
@@ -97,6 +100,19 @@ async fn seed(storage: &SqliteStorage) {
             agent.id = AGENT.into();
             agent.adapter = "codex".into();
             agent.config.model = Some("synthetic-requested-model".into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+
+            let mut task = make_task();
+            task.id = TIMED_OUT.into();
+            task.workspace_mode = Some(WorkspaceMode::Shared);
+            task.max_attempts = 1;
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = make_agent();
+            agent.id = TIMED_AGENT.into();
+            agent.name = "synthetic timed agent".into();
+            agent.adapter = "codex".into();
+            agent.config.model = Some("synthetic-requested-model".into());
+            agent.config.timeout_ms = Some(5_000);
             unit.create(Entity::Agent(Box::new(agent)))?;
             Ok(())
         })
@@ -172,7 +188,7 @@ printf '%s\n' "${1:-missing}" >> "$HOME/arrivals"
 case "${1:-}" in
     --version)
         printf 'codex synthetic-v%s\n' "$GENERATION"
-        [ "$GENERATION" = 1 ]
+        [ "$GENERATION" != 2 ]
         ;;
     exec)
         /bin/cat >/dev/null
@@ -180,6 +196,10 @@ case "${1:-}" in
         if [ "$GENERATION" = 1 ]; then
             printf '%s\n' '{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"synthetic result"}}'
             printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":7}}'
+        elif [ "$GENERATION" = 3 ]; then
+            printf '%s\n' '{"type":"turn.failed","error":{"message":"synthetic partial"},"model":"synthetic-timed-model","usage":{"input_tokens":13,"output_tokens":0}}'
+            # Stays up past the deadline; ends with the test directory otherwise.
+            while [ -f "$0" ]; do /bin/sleep 0.02; done
         else
             printf '%s\n' '{"type":"turn.failed","error":{"message":"synthetic failure"},"model":"synthetic-reported-model","usage":{"input_tokens":0,"cached_input_tokens":3}}'
             exit 1
@@ -239,7 +259,7 @@ async fn run_generation(
     root: &Path,
     image: &Path,
     data: Arc<DataDir>,
-    task: &str,
+    (task, agent): (&str, &str),
     status: RunStatus,
     generation: &str,
 ) -> String {
@@ -263,15 +283,16 @@ async fn run_generation(
     // the ordinary held launch and is the positive control for its ledger.
     let diagnostic = CodexAdapter::new(Arc::new(SnapshotEnvProcessManager::new(environment)));
     let result = diagnostic.test().await;
-    assert_eq!(result.ok, generation == "1", "{result:?}");
+    assert_eq!(result.ok, generation != "2", "{result:?}");
     if result.ok {
-        assert_eq!(result.version.as_deref(), Some("codex synthetic-v1"));
+        let version = format!("codex synthetic-v{generation}");
+        assert_eq!(result.version.as_deref(), Some(version.as_str()));
     }
 
     let finished = native
         .dispatch(NativeDispatch {
             task: task.into(),
-            agent: AGENT.into(),
+            agent: agent.into(),
             key: format!("synthetic-usage-{generation}"),
             explicit: false,
         })
@@ -310,20 +331,50 @@ async fn native_codex_finishes_keep_sql_null_across_diagnostics_and_physical_reo
         drop(storage);
         watch_version_writes(&data);
 
-        let success = run_generation(root, &image, data, SUCCESS, RunStatus::Succeeded, "1").await;
+        let success = run_generation(
+            root,
+            &image,
+            data,
+            (SUCCESS, AGENT),
+            RunStatus::Succeeded,
+            "1",
+        )
+        .await;
         assert_eq!(arrivals(root), "--version\nexec\n--version\n");
 
         let data = reacquire(root).await;
         assert_eq!(committed_run(&data, SUCCESS, RunStatus::Succeeded), success);
-        let failure = run_generation(root, &image, data, FAILURE, RunStatus::Failed, "2").await;
+        let failure =
+            run_generation(root, &image, data, (FAILURE, AGENT), RunStatus::Failed, "2").await;
         assert_eq!(
             arrivals(root),
             "--version\nexec\n--version\n--version\nexec\n--version\n"
         );
 
+        // A successful diagnostic knows this version before and after the
+        // deadline ends the run, and the run keeps none of it.
+        let data = reacquire(root).await;
+        let timed_out = run_generation(
+            root,
+            &image,
+            data,
+            (TIMED_OUT, TIMED_AGENT),
+            RunStatus::TimedOut,
+            "3",
+        )
+        .await;
+        assert_eq!(
+            arrivals(root),
+            "--version\nexec\n--version\n--version\nexec\n--version\n--version\nexec\n--version\n"
+        );
+
         let data = reacquire(root).await;
         assert_eq!(committed_run(&data, SUCCESS, RunStatus::Succeeded), success);
         assert_eq!(committed_run(&data, FAILURE, RunStatus::Failed), failure);
+        assert_eq!(
+            committed_run(&data, TIMED_OUT, RunStatus::TimedOut),
+            timed_out
+        );
         assert_eq!(version_write_count(&data), 0);
         let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
         let view = storage.read(caller()).await.unwrap();
@@ -342,6 +393,15 @@ async fn native_codex_finishes_keep_sql_null_across_diagnostics_and_physical_reo
                 model: Some("synthetic-reported-model".into()),
                 tokens_input: Some(0),
                 tokens_cache_read: Some(3),
+                ..RunUsage::default()
+            })
+        );
+        assert_eq!(
+            view.read_run_usage(&timed_out).await.unwrap(),
+            Some(RunUsage {
+                model: Some("synthetic-timed-model".into()),
+                tokens_input: Some(13),
+                tokens_output: Some(0),
                 ..RunUsage::default()
             })
         );
