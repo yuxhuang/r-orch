@@ -6,6 +6,7 @@ use crate::orchestrator::lifecycle_v2::outbound::{
     Dispatched, Request,
     tests::{ALIAS, Link, REMOTE, Stops, full, is_elapsed_stopped},
 };
+use crate::peer_facade::PeerFacade as _;
 use orch_core::store::{Entity, EntityKind, Filter, Lane, StorageExt};
 use orch_domain::{AgentStatus, RemoteConfig, RemoteStatus, TaskStatus};
 use orch_infra::storage::remote::FileRemoteStore;
@@ -23,7 +24,7 @@ struct Entry {
     root: tempfile::TempDir,
     engine: Inactive,
     link: Arc<Link>,
-    /// The publisher: its live health lease is what makes a status online.
+    /// Writes the directory files that the transport would.
     publisher: FileRemoteStore,
 }
 
@@ -101,11 +102,6 @@ async fn start_with(root: tempfile::TempDir, data: Arc<DataDir>, elapsed: Elapse
         .install(link.clone(), link.clone(), recovered)
         .unwrap();
     let publisher = FileRemoteStore::new(paths.clone());
-    // The file daemon's liveness is not this slice's concern: a lock held by
-    // this live process stands in for it, as the directory's own tests do.
-    tokio::fs::write(paths.lock_path(), std::process::id().to_string())
-        .await
-        .unwrap();
     Entry {
         root,
         engine,
@@ -127,9 +123,18 @@ impl Entry {
                 .unwrap();
         }
         self.publisher
-            .write_status(&status(online, agents))
+            .write_status(&status(online, agents.clone()))
             .await
             .unwrap();
+        // The scripted link tells the alias view what a transport would.
+        let facade = &self.engine.facade;
+        let registry = facade.remotes().await.expect("remotes");
+        let ticket = facade
+            .link_begin(&registry[0], facade.link_numbers()[ALIAS])
+            .expect("link attempt");
+        if online {
+            facade.link_ready(&ticket, &status(online, agents));
+        }
     }
     async fn seed(&self, id: &str, edit: impl FnOnce(&mut orch_domain::Task) + Send + 'static) {
         let id = id.to_owned();

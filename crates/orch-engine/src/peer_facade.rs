@@ -9,6 +9,8 @@
 //! an unknown commit into permission to repeat an effect. Normal shutdown joins
 //! complete state phases; dropping transport revokes authority and aborts tasks.
 
+use std::collections::BTreeMap;
+
 use async_trait::async_trait;
 use orch_core::{error::Result, remote::RemoteRecovery};
 use orch_domain::{Agent, Message, RemoteConfig, RemoteStatus};
@@ -52,6 +54,19 @@ pub trait PeerFacade: Send + Sync {
         ))
     }
     async fn remotes(&self) -> Result<Vec<RemoteConfig>>;
+    /// Registration numbers, taken before [`Self::remotes`] is called; an
+    /// absent alias has 0. A link holds the number it was read under.
+    fn link_numbers(&self) -> BTreeMap<String, u64>;
+    /// Begin one link attempt, before it dials. `None` when the registration
+    /// read under `number` was removed or changed, or is being removed. Online
+    /// state is for display and selection only and grants no authority.
+    fn link_begin(&self, expected: &RemoteConfig, number: u64) -> Option<LinkTicket>;
+    /// The Pong fence passed and `status` is published.
+    fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus);
+    /// The attempt ended, however it ended.
+    fn link_gone(&self, ticket: &LinkTicket);
+    /// The peer acknowledged a Cancel. It says nothing about the process.
+    fn stop_acknowledged(&self, alias: &str, key: &str);
     async fn local_agents(&self) -> Result<Vec<Agent>>;
     async fn read_status(&self, alias: &str) -> Result<Option<RemoteStatus>>;
     /// Publish only while the exact registration still exists. A removed or
@@ -90,6 +105,11 @@ pub use runtime::R39ClaimBarrier;
 /// Inbound native state: the held owner serving one admitted controller.
 #[path = "peer_facade_native.rs"]
 pub(crate) mod inbound;
+
+/// Which aliases have a live link in this process.
+#[path = "peer_facade_alias.rs"]
+pub(crate) mod alias;
+pub use alias::LinkTicket;
 
 #[path = "peer_facade_worker.rs"]
 mod worker;

@@ -20,7 +20,10 @@ use orch_core::{
     },
 };
 use orch_domain::{LinkState, Message, MessageStatus, RemoteConfig, RemotePhase, RemoteStatus};
-use orch_engine::joined_controls::{Acceptance, Accepted};
+use orch_engine::{
+    joined_controls::{Acceptance, Accepted},
+    peer_facade::LinkTicket,
+};
 use orch_infra::storage::remote::{metadata_text, validate_snapshot};
 
 /// A peer's display name and OS, as they appear in `orch remote status`.
@@ -1139,7 +1142,11 @@ impl SessionHealth {
     }
 }
 
-struct Links(BTreeMap<String, (RemoteConfig, crate::Shutdown, AbortOnDrop)>);
+struct Links(BTreeMap<String, (Registration, crate::Shutdown, AbortOnDrop)>);
+
+/// What a link task was started for: the registry value and the number it was
+/// read under.
+type Registration = (RemoteConfig, u64);
 
 pub(crate) async fn manage(ctx: Context, hub: Arc<LinkHub>) {
     manage_owner(ctx.into(), hub).await;
@@ -1157,6 +1164,10 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
             () = ctx.stop.cancelled() => break,
             _ = tick.tick() => {}
         }
+        // Before the registry read, so an entry read here is never newer than
+        // the number its link holds.
+        let numbers = ctx.link_numbers();
+        let number = |alias: &str| numbers.get(alias).copied().unwrap_or(0);
         let configs = match ctx.configs().await {
             Ok(configs) => configs,
             Err(error) => {
@@ -1170,7 +1181,9 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
         let removed: Vec<_> = links
             .0
             .iter()
-            .filter(|(_, (old, _, _))| !configs.iter().any(|c| c == old))
+            .filter(|(alias, ((old, held), _, _))| {
+                !configs.iter().any(|c| c == old) || number(alias) != *held
+            })
             .map(|(alias, _)| alias.clone())
             .collect();
         for alias in removed {
@@ -1215,8 +1228,11 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
                 let mut link_ctx = ctx.clone();
                 link_ctx.fork_link();
                 let stop = link_ctx.stop.clone();
-                let task = tokio::spawn(run_link(link_ctx, hub.clone(), config.clone()));
-                links.0.insert(alias, (config, stop, AbortOnDrop(task)));
+                let held = number(&alias);
+                let task = tokio::spawn(run_link(link_ctx, hub.clone(), config.clone(), held));
+                links
+                    .0
+                    .insert(alias, ((config, held), stop, AbortOnDrop(task)));
             }
         }
     }
@@ -1238,7 +1254,16 @@ async fn blocked() -> bool {
     }
 }
 
-async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig) {
+/// One attempt's place in the owner's alias view, withdrawn however the
+/// attempt ends: error, abort, panic or stop.
+struct Attempt<'a>(&'a LinkContext, LinkTicket);
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        self.0.link_gone(&self.1);
+    }
+}
+
+async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig, number: u64) {
     struct Offline<'a>(&'a LinkContext, &'a str);
     impl Drop for Offline<'_> {
         fn drop(&mut self) {
@@ -1286,6 +1311,15 @@ async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig) {
                 () = tokio::time::sleep(Duration::from_millis(250)) => {}
             }
         }
+        let Some(ticket) = ctx.link_begin(&config, number) else {
+            // Removed, changed or being removed. The manager replaces this
+            // task once it has read the new registration.
+            tokio::select! {
+                () = ctx.stop.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(250)) => continue,
+            }
+        };
+        let attempt = Attempt(&ctx, ticket);
         // Published before the dial, not after it: a link that is failing is
         // the one an operator asks about, and until the dial returns this is
         // all there is to tell them.
@@ -1294,7 +1328,8 @@ async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig) {
         status.attempts = status.attempts.saturating_add(1);
         persist_status(&ctx, &config, &status).await;
         let mut health = SessionHealth::default();
-        let result = session(&ctx, &hub, &config, &mut status, &mut health).await;
+        let result = session(&ctx, &hub, &attempt, &config, &mut status, &mut health).await;
+        drop(attempt);
         status.online = false;
         ctx.offline(&config.alias);
         if ctx.stop.is_stopping() {
@@ -1346,15 +1381,33 @@ async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig) {
     }
 }
 
-async fn persist_status(ctx: &LinkContext, config: &RemoteConfig, status: &RemoteStatus) {
-    if let Err(error) = ctx.publish_status(config, status).await {
-        ctx.status_error(&status.alias, &error);
+/// Whether the status was published.
+async fn persist_status(ctx: &LinkContext, config: &RemoteConfig, status: &RemoteStatus) -> bool {
+    let published = ctx.publish_status(config, status).await;
+    if let Err(error) = &published {
+        ctx.status_error(&status.alias, error);
+    }
+    published.is_ok()
+}
+
+/// Publish a connected link's status. Once the link has passed its Pong fence,
+/// a published status is also what the owner's view shows as online.
+async fn publish_connected(
+    attempt: &Attempt<'_>,
+    config: &RemoteConfig,
+    status: &RemoteStatus,
+    fenced: bool,
+) {
+    let ctx = attempt.0;
+    if persist_status(ctx, config, status).await && fenced {
+        ctx.link_ready(&attempt.1, status);
     }
 }
 
 async fn session(
     ctx: &LinkContext,
     hub: &Arc<LinkHub>,
+    attempt: &Attempt<'_>,
     config: &RemoteConfig,
     status: &mut RemoteStatus,
     health: &mut SessionHealth,
@@ -1512,7 +1565,7 @@ async fn session(
                         }
                     }
                 }
-                persist_status(ctx, config, status).await;
+                publish_connected(attempt, config, status, sync.fenced).await;
                 last_poll = Instant::now();
                 frames_before_outbox = None;
             }
@@ -1536,8 +1589,18 @@ async fn session(
                     if matches!(&frame, Frame::Pong) && !sync.fenced {
                         sync.fence(hub, config, authority_generation);
                         health.fenced_at = Some(Instant::now());
-                        let mut authority = hub.authority.lock().unwrap_or_else(|e| e.into_inner());
-                        if authority.generation(&config.alias) == Some(authority_generation) { authority.ready(&config.alias); }
+                        let current = {
+                            let mut authority = hub.authority.lock().unwrap_or_else(|e| e.into_inner());
+                            let current = authority.generation(&config.alias) == Some(authority_generation);
+                            if current {
+                                authority.ready(&config.alias);
+                            }
+                            current
+                        };
+                        status.last_seen = Some(ctx.now_iso());
+                        if current {
+                            publish_connected(attempt, config, status, true).await;
+                        }
                     }
                     status.last_seen = Some(ctx.now_iso());
                     match frame {
@@ -1545,7 +1608,7 @@ async fn session(
                             pending_ack.receive(ctx, &config.alias, id, reason).await?;
                         }
                         frame => {
-                            handle_frame(ctx, hub, (config, authority_generation), status, frame, &mut writer, &mut sync).await?;
+                            handle_frame(attempt, hub, (config, authority_generation), status, frame, &mut writer, &mut sync).await?;
                         }
                     }
                 }
@@ -1691,7 +1754,7 @@ impl SyncProgress {
 }
 
 async fn handle_frame(
-    ctx: &LinkContext,
+    attempt: &Attempt<'_>,
     hub: &LinkHub,
     connection: (&RemoteConfig, u64),
     status: &mut RemoteStatus,
@@ -1699,6 +1762,7 @@ async fn handle_frame(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     sync: &mut SyncProgress,
 ) -> Result<()> {
+    let ctx = attempt.0;
     let (config, authority_generation) = connection;
     match frame {
         Frame::Ping => ctx.write(writer, &Frame::Pong).await.map_err(net_error)?,
@@ -1706,7 +1770,7 @@ async fn handle_frame(
         Frame::Agents { agents } => {
             validate_snapshot(&agents)?;
             status.agents = agents;
-            persist_status(ctx, config, status).await;
+            publish_connected(attempt, config, status, sync.fenced).await;
         }
         Frame::SyncState { mut items } => {
             sync.synced = true;
@@ -1914,7 +1978,10 @@ async fn handle_frame(
             hub.state_witness
                 .record(authority_generation, &config.alias, &exec_key, &state);
         }
-        Frame::CancelAck { exec_key } => hub.cancel_ack(&config.alias, &exec_key),
+        Frame::CancelAck { exec_key } => {
+            hub.cancel_ack(&config.alias, &exec_key);
+            ctx.stop_acknowledged(&config.alias, &exec_key);
+        }
         // The worker owns the mirror from here on: the request is no longer
         // merely dispatched, whatever happens to this link.
         Frame::Submitted {
@@ -2311,9 +2378,11 @@ mod tests {
                 next_retry_at: None,
                 attempts: 0,
             };
+            let ctx: LinkContext = ctx.into();
             let _ = session(
-                &ctx.into(),
+                &ctx,
                 &hub,
+                &Attempt(&ctx, LinkTicket::default()),
                 &config,
                 &mut status,
                 &mut SessionHealth::default(),
@@ -2443,9 +2512,11 @@ mod tests {
                 next_retry_at: None,
                 attempts: 1,
             };
+            let session_ctx: LinkContext = session_ctx.into();
             let result = session(
-                &session_ctx.into(),
+                &session_ctx,
                 &hub,
+                &Attempt(&session_ctx, LinkTicket::default()),
                 &session_config,
                 &mut status,
                 &mut SessionHealth::default(),
@@ -4315,6 +4386,248 @@ mod tests {
                 Some(RemoteRunEvent::Unknown)
             ));
             assert_eq!(hub.active("w1"), vec!["run1".to_owned()]);
+        }
+    }
+
+    /// What the link tells its owner about an alias (T24 8c-2, V3 and V4).
+    mod alias_view {
+        use super::*;
+        use orch_engine::peer_facade::{PeerFacade, PeerStartup};
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Owner {
+            config: Mutex<Option<RemoteConfig>>,
+            number: AtomicU64,
+            published: AtomicUsize,
+            refuse_publish: AtomicBool,
+            panic_publish: AtomicBool,
+            events: Mutex<Vec<String>>,
+        }
+        impl Owner {
+            fn note(&self, event: String) {
+                self.events.lock().expect("events").push(event);
+            }
+            fn events(&self) -> Vec<String> {
+                self.events.lock().expect("events").clone()
+            }
+        }
+        #[async_trait]
+        impl PeerFacade for Owner {
+            async fn prepare(&self) -> Result<PeerStartup> {
+                Err(Error::other("unused"))
+            }
+            async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
+                Ok(self
+                    .config
+                    .lock()
+                    .expect("config")
+                    .clone()
+                    .into_iter()
+                    .collect())
+            }
+            fn link_numbers(&self) -> BTreeMap<String, u64> {
+                BTreeMap::from([("w1".into(), self.number.load(Ordering::SeqCst))])
+            }
+            fn link_begin(&self, _: &RemoteConfig, number: u64) -> Option<LinkTicket> {
+                self.note(format!("begin {number}"));
+                Some(LinkTicket::default())
+            }
+            fn link_ready(&self, _: &LinkTicket, status: &RemoteStatus) {
+                if !self.events().iter().any(|event| event.starts_with("ready")) {
+                    self.note(format!("ready {:?}", status.instance_id));
+                }
+            }
+            fn link_gone(&self, _: &LinkTicket) {
+                self.note("gone".into());
+            }
+            fn stop_acknowledged(&self, alias: &str, key: &str) {
+                self.note(format!("acknowledged {alias} {key}"));
+            }
+            async fn local_agents(&self) -> Result<Vec<orch_domain::Agent>> {
+                Ok(vec![])
+            }
+            async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
+                Ok(None)
+            }
+            async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<()> {
+                assert!(
+                    !self.panic_publish.load(Ordering::SeqCst),
+                    "scripted session panic"
+                );
+                self.published.fetch_add(1, Ordering::SeqCst);
+                if self.refuse_publish.load(Ordering::SeqCst) {
+                    return Err(Error::other("status write refused"));
+                }
+                Ok(())
+            }
+            fn offline(&self, _: &str) {}
+            fn now_ms(&self) -> i64 {
+                0
+            }
+            fn report_error(&self, _: &str, _: &str) {}
+            async fn outbox(&self, _: &str) -> Result<Vec<Message>> {
+                Ok(vec![])
+            }
+            async fn ingest(&self, _: &str, _: Message) -> Result<Option<Option<String>>> {
+                Ok(None)
+            }
+            async fn acknowledge_message(&self, _: &str, _: &str, _: Option<&str>) -> Result<()> {
+                Ok(())
+            }
+            async fn enqueue_message(&self, _: &Message) -> Result<()> {
+                Ok(())
+            }
+            async fn message_delivered(&self, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+        }
+
+        async fn peer() -> (tokio::net::TcpListener, Arc<Owner>, LinkContext) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let owner = Arc::new(Owner::default());
+            *owner.config.lock().expect("config") = Some(RemoteConfig {
+                alias: "w1".into(),
+                addr: listener.local_addr().expect("address").to_string(),
+                added_at: "now".into(),
+            });
+            let ctx = LinkContext::native(
+                owner.clone(),
+                crate::Shutdown::default(),
+                "controller-id".into(),
+                "controller".into(),
+            );
+            (listener, owner, ctx)
+        }
+
+        fn link(owner: &Arc<Owner>, ctx: &LinkContext) -> AbortOnDrop {
+            let config = owner
+                .config
+                .lock()
+                .expect("config")
+                .clone()
+                .expect("registered");
+            let hub = Arc::new(LinkHub::native(owner.clone()));
+            AbortOnDrop(tokio::spawn(run_link(ctx.clone(), hub, config, 0)))
+        }
+
+        /// Accept, welcome and answer the Sync, but hold the Pong back.
+        async fn synced(listener: &tokio::net::TcpListener) -> BufReader<tokio::net::TcpStream> {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut read = BufReader::new(socket);
+            welcome(&mut read).await;
+            assert!(matches!(
+                read_frame(&mut read).await.expect("frame"),
+                Some(Frame::Sync { .. })
+            ));
+            assert!(matches!(
+                read_frame(&mut read).await.expect("frame"),
+                Some(Frame::Ping)
+            ));
+            write_frame(read.get_mut(), &Frame::SyncState { items: vec![] })
+                .await
+                .expect("sync state");
+            read
+        }
+
+        async fn until(what: &str, mut holds: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !holds() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect(what);
+        }
+
+        fn saw(owner: &Owner, prefix: &str) -> bool {
+            owner.events().iter().any(|event| event.starts_with(prefix))
+        }
+
+        #[tokio::test]
+        async fn a_link_is_ready_only_after_the_pong_and_gone_with_its_session() {
+            let (listener, owner, ctx) = peer().await;
+            let _link = link(&owner, &ctx);
+            let mut read = synced(&listener).await;
+            // Connecting, then the online status of the handshake.
+            until("online status published", || {
+                owner.published.load(Ordering::SeqCst) >= 2
+            })
+            .await;
+            assert_eq!(owner.events(), ["begin 0"], "no Pong, not ready");
+
+            write_frame(read.get_mut(), &Frame::Pong)
+                .await
+                .expect("pong");
+            until("ready", || saw(&owner, "ready")).await;
+            assert_eq!(owner.events()[1], "ready Some(\"worker-id\")");
+
+            write_frame(
+                read.get_mut(),
+                &Frame::CancelAck {
+                    exec_key: "run1".into(),
+                },
+            )
+            .await
+            .expect("cancel ack");
+            until("acknowledgement", || saw(&owner, "acknowledged w1 run1")).await;
+            assert!(!saw(&owner, "gone"));
+            drop(read);
+            until("gone", || saw(&owner, "gone")).await;
+        }
+
+        #[tokio::test]
+        async fn a_refused_status_publication_is_not_ready() {
+            let (listener, owner, ctx) = peer().await;
+            owner.refuse_publish.store(true, Ordering::SeqCst);
+            let _link = link(&owner, &ctx);
+            let mut read = synced(&listener).await;
+            write_frame(read.get_mut(), &Frame::Pong)
+                .await
+                .expect("pong");
+            // Past the publications of the handshake, the fence and a poll.
+            until("further publications", || {
+                owner.published.load(Ordering::SeqCst) >= 4
+            })
+            .await;
+            assert!(!saw(&owner, "ready"));
+
+            owner.refuse_publish.store(false, Ordering::SeqCst);
+            until("ready once published", || saw(&owner, "ready")).await;
+        }
+
+        #[tokio::test]
+        async fn a_panicking_session_withdraws_its_attempt() {
+            let (listener, owner, ctx) = peer().await;
+            let mut link = link(&owner, &ctx);
+            let mut read = synced(&listener).await;
+            write_frame(read.get_mut(), &Frame::Pong)
+                .await
+                .expect("pong");
+            until("ready", || saw(&owner, "ready")).await;
+
+            owner.panic_publish.store(true, Ordering::SeqCst);
+            assert!((&mut link.0).await.expect_err("panics").is_panic());
+            assert!(saw(&owner, "gone"));
+        }
+
+        #[tokio::test]
+        async fn an_equal_entry_under_a_new_number_replaces_the_link() {
+            let (listener, owner, ctx) = peer().await;
+            let stop = ctx.stop.clone();
+            let hub = Arc::new(LinkHub::native(owner.clone()));
+            let manager = AbortOnDrop(tokio::spawn(manage_owner(ctx, hub)));
+            let _first = synced(&listener).await;
+            assert_eq!(owner.events(), ["begin 0"]);
+
+            // Same bytes in the registry; only the number moved.
+            owner.number.store(1, Ordering::SeqCst);
+            let _second = synced(&listener).await;
+            assert_eq!(owner.events(), ["begin 0", "gone", "begin 1"]);
+            stop.stop();
+            drop(manager);
         }
     }
 }
