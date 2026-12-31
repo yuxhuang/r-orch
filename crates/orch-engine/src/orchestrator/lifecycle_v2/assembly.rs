@@ -121,6 +121,7 @@ pub(crate) struct Lifecycle {
     inner: Arc<coordinator::Runtime>,
     cancellation: Arc<cancel::Transaction>,
     pause: pause::Transaction,
+    stops: super::process_stop::Stops,
 }
 
 /// The actual R37 and R38 entries over a test's own coordinator and authority,
@@ -143,6 +144,7 @@ impl Lifecycle {
             inner: Arc::new(inner),
             cancellation,
             pause,
+            stops: Default::default(),
         }
     }
 
@@ -770,6 +772,7 @@ impl Lifecycle {
             inner: Arc::new(inner),
             cancellation,
             pause,
+            stops: Default::default(),
         })
     }
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Job, Error> {
@@ -826,6 +829,16 @@ impl Lifecycle {
         order: &cancel::Order,
     ) -> impl Future<Output = orch_core::store::Result<Option<cancel::Outcome>>> + Send + 'a {
         self.cancellation.answered(order)
+    }
+
+    pub(crate) async fn stop_cancelled(&self, stop: &(u64, String)) -> bool {
+        self.inner
+            .stop_cancelled(&self.stops, stop.0, &stop.1)
+            .await
+    }
+
+    pub(crate) fn close_cancel_stops(&self) {
+        self.stops.close();
     }
     /// Settle the exact retained execution before opening its final unit.
     pub(crate) async fn stop_agent(

@@ -1,19 +1,173 @@
-//! Inactive R28 replay. The committed intent and its named run supply stop
+//! Inactive cancellation and R28 replay. The committed intent and its named run supply stop
 //! authority after the cancellation transaction releases the lease. A run that
 //! still holds a lease is not signalled, and its intent stays pending.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 use orch_core::{
     clock::Clock,
     process::{HeldProcessManager, IdentifiedStop, ProcessIdentity, ProcessStart},
     store::{
         Caller, Entity, EntityKind, Lane, Result, Storage, StorageExt, StoreError,
-        intents::{FinishOutcome, IntentPayload, check_bound},
+        intents::{FinishOutcome, Intent, IntentPayload, check_bound},
     },
 };
+use tokio_util::sync::CancellationToken;
 
 const STOP_GRACE: Duration = Duration::from_secs(5);
+// Includes the Linux performer's five-second grace and ten-second reap bound,
+// with a separate ceiling on readback and settlement.
+const CANCEL_BOUND: Duration = Duration::from_secs(16);
+
+type Attempt = tokio::sync::OnceCell<bool>;
+type StopKey = (u64, String);
+
+/// Live cancellations and their key replays share an in-flight attempt for
+/// the same committed intent. After an unresolved attempt, a later retry can
+/// try again. Startup uses the same performer before admissions open.
+#[derive(Default)]
+pub(super) struct Stops {
+    active: Mutex<HashMap<StopKey, Weak<Attempt>>>,
+    shutdown: CancellationToken,
+}
+
+impl Stops {
+    pub(super) fn close(&self) {
+        self.shutdown.cancel();
+    }
+
+    fn attempt(&self, key: &StopKey) -> Arc<Attempt> {
+        let mut active = self.active.lock().expect("cancel stop attempts");
+        active.retain(|_, attempt| attempt.strong_count() != 0);
+        if let Some(attempt) = active.get(key).and_then(Weak::upgrade) {
+            return attempt;
+        }
+        let attempt = Arc::new(Attempt::new());
+        active.insert(key.clone(), Arc::downgrade(&attempt));
+        attempt
+    }
+
+    async fn settle(
+        &self,
+        key: &StopKey,
+        attempt: &Attempt,
+        run: impl Future<Output = bool>,
+    ) -> bool {
+        *attempt
+            .get_or_init(|| async {
+                let answer = tokio::select! {
+                    biased;
+                    () = self.shutdown.cancelled() => false,
+                    answer = run => answer,
+                };
+                // Already-attached callers still hold the result. A later retry
+                // must look at durable state again, even before those callers wake.
+                self.active
+                    .lock()
+                    .expect("cancel stop attempts")
+                    .remove(key);
+                answer
+            })
+            .await
+    }
+
+    pub(super) async fn cancel(
+        &self,
+        deps: &super::coordinator::Dependencies,
+        authority: &crate::container::restart_authority::Authority,
+        id: u64,
+        run: &str,
+    ) -> bool {
+        let key = (id, run.to_owned());
+        let attempt = self.attempt(&key);
+        self.settle(&key, &attempt, async {
+            tokio::time::timeout(CANCEL_BOUND, async {
+                let storage = deps.storage.as_ref();
+                let caller = &deps.caller;
+                let view = storage.read(caller.clone()).await?;
+                let row = view.read_intent(id).await?;
+                drop(view);
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                let IntentPayload::ProcessStop { run: named } = &row.payload else {
+                    return Ok(false);
+                };
+                if named != run {
+                    return Ok(false);
+                }
+                if row.done_at.is_some() {
+                    return Ok(true);
+                }
+                perform(
+                    storage,
+                    caller,
+                    deps.process.as_ref(),
+                    deps.clock.as_ref(),
+                    &row,
+                    |identity| identity.is_some() && authority.sample().is_ok(),
+                )
+                .await
+                .map_err(|reason| StoreError::InvalidIntent(reason.into()))?;
+                Ok::<_, StoreError>(true)
+            })
+            .await
+            .is_ok_and(|result| matches!(result, Ok(true)))
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn different_runs_never_share_an_attempt_for_the_same_intent_number() {
+        let stops = Stops::default();
+        let other = (1, "other_run".into());
+        let committed = (1, "committed_run".into());
+        let conflicting = stops.attempt(&other);
+        let first = stops.attempt(&committed);
+        let duplicate = stops.attempt(&committed);
+        assert!(!Arc::ptr_eq(&conflicting, &first));
+        assert!(Arc::ptr_eq(&first, &duplicate));
+        assert!(!stops.settle(&other, &conflicting, async { false }).await);
+        assert!(stops.settle(&committed, &first, async { true }).await);
+        assert!(
+            stops
+                .settle(&committed, &duplicate, async {
+                    panic!("duplicate must reuse the first result")
+                })
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn immediate_retry_uses_a_fresh_attempt_while_a_sibling_keeps_the_old_result() {
+        let stops = Stops::default();
+        let key = (1, "committed_run".into());
+        let first = stops.attempt(&key);
+        let sibling = stops.attempt(&key);
+        assert!(Arc::ptr_eq(&first, &sibling));
+        assert!(!stops.settle(&key, &first, async { false }).await);
+        drop(first);
+        let retry = stops.attempt(&key);
+        assert!(!Arc::ptr_eq(&sibling, &retry));
+        assert!(stops.settle(&key, &retry, async { true }).await);
+        assert!(
+            !stops
+                .settle(&key, &sibling, async {
+                    panic!("the attached sibling must retain the failed result")
+                })
+                .await
+        );
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReplayPage {
@@ -57,47 +211,55 @@ pub(crate) async fn replay_page(
     drop(view);
 
     for row in rows {
-        let IntentPayload::ProcessStop { ref run } = row.payload else {
-            continue;
-        };
-        let id = row.id;
-        let evidence = if row.payload.validate().is_ok() {
-            recorded_identity(storage, caller, run).await
-        } else {
-            Err("invalid stop intent")
-        };
-        let result = match evidence {
-            Ok(None) => Ok(()), // An agreeing legacy PID has no start authority.
-            Ok(Some(identity)) => match processes.stop_identified(&identity, STOP_GRACE).await {
-                Ok(
-                    IdentifiedStop::Stopped | IdentifiedStop::NotRunning | IdentifiedStop::Replaced,
-                ) => Ok(()),
-                Err(_) => Err("identified stop unresolved"),
-            },
-            Err(reason) => Err(reason),
-        };
-        if let Err(reason) = result {
-            tracing::warn!(intent_id = id, reason, "process.stop intent retained");
-            report.retained += 1;
+        if !matches!(row.payload, IntentPayload::ProcessStop { .. }) {
             continue;
         }
-        let now = clock.now_ms();
-        match storage
-            .transaction(caller.clone(), Lane::Entities, move |unit| {
-                unit.finish_intent(id, now)
-            })
-            .await
-        {
-            Ok(FinishOutcome::Finished | FinishOutcome::AlreadyDone) => report.finished += 1,
-            Err(_) => {
-                // This includes an unknown commit outcome. A later pass reads
-                // committed state before repeating any effect.
-                tracing::warn!(intent_id = id, "process.stop completion unconfirmed");
+        match perform(storage, caller, processes, clock, &row, |_| true).await {
+            Ok(()) => report.finished += 1,
+            Err(reason) => {
+                tracing::warn!(intent_id = row.id, reason, "process.stop intent retained");
                 report.retained += 1;
             }
         }
     }
     Ok(report)
+}
+
+async fn perform(
+    storage: &dyn Storage,
+    caller: &Caller,
+    processes: &dyn HeldProcessManager,
+    clock: &dyn Clock,
+    row: &Intent,
+    authorized: impl FnOnce(Option<&ProcessIdentity>) -> bool + Send,
+) -> std::result::Result<(), &'static str> {
+    let IntentPayload::ProcessStop { run } = &row.payload else {
+        return Err("not a stop intent");
+    };
+    row.payload.validate().map_err(|_| "invalid stop intent")?;
+    let identity = recorded_identity(storage, caller, run).await?;
+    if !authorized(identity.as_ref()) {
+        return Err("stop authority lost");
+    }
+    if let Some(identity) = identity {
+        match processes.stop_identified(&identity, STOP_GRACE).await {
+            Ok(IdentifiedStop::Stopped | IdentifiedStop::NotRunning | IdentifiedStop::Replaced) => {
+            }
+            Err(_) => return Err("identified stop unresolved"),
+        }
+    }
+    let id = row.id;
+    let now = clock.now_ms();
+    match storage
+        .transaction(caller.clone(), Lane::Entities, move |unit| {
+            unit.finish_intent(id, now)
+        })
+        .await
+    {
+        Ok(FinishOutcome::Finished | FinishOutcome::AlreadyDone) => Ok(()),
+        // A later pass reads committed state before repeating any effect.
+        Err(_) => Err("process.stop completion unconfirmed"),
+    }
 }
 
 async fn recorded_identity(

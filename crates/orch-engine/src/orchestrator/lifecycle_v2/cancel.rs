@@ -14,7 +14,7 @@ use orch_core::{
         UnitOfWork, WriteWork,
         intents::IntentPayload,
         leases::Lease,
-        request_keys::{KeyCheck, RequestScope},
+        request_keys::{KeyCheck, MAX_RESULT_BYTES, RequestScope},
     },
 };
 use orch_domain::{AgentStatus, RunStatus, Task, TaskStatus, can_transition};
@@ -83,6 +83,79 @@ pub(crate) struct Seen {
     pub(crate) status: OnceLock<TaskStatus>,
     /// Behind [`Outcome::Replay`].
     pub(crate) stored: OnceLock<Option<String>>,
+    /// The identified stop committed with this cancellation, if any.
+    pub(crate) stop: OnceLock<(u64, String)>,
+}
+
+// Private receipt metadata. The wire reply is still returned verbatim. A
+// replay that could not keep its reply must still keep the stop reference.
+const STOP_RECEIPT: &str = "\0stop:";
+
+fn stop_prefix(id: u64, run: &str) -> String {
+    format!("{STOP_RECEIPT}{id}:{run}:")
+}
+
+fn reply_budget(prefix_bytes: usize) -> Result<usize, StoreError> {
+    (MAX_RESULT_BYTES - 1)
+        .checked_sub(prefix_bytes)
+        .ok_or(StoreError::Unrepresentable)
+}
+
+#[cfg(test)]
+#[test]
+fn stop_receipt_requires_room_for_its_marker() {
+    assert_eq!(reply_budget(MAX_RESULT_BYTES - 1).expect("marker fits"), 0);
+    assert!(matches!(
+        reply_budget(MAX_RESULT_BYTES),
+        Err(StoreError::Unrepresentable)
+    ));
+}
+
+fn store_reply(
+    unit: &mut dyn UnitOfWork,
+    scope: &RequestScope,
+    hash: &str,
+    now: i64,
+    reply: &str,
+    stop: &(u64, String),
+) -> Result<(), StoreError> {
+    let prefix = stop_prefix(stop.0, &stop.1);
+    let remaining = reply_budget(prefix.len())?;
+    let stored = if reply.len() <= remaining {
+        format!("{prefix}+{reply}")
+    } else {
+        format!("{prefix}-")
+    };
+    unit.store_request_key(scope, OP, hash, &stored, now)
+}
+
+impl Seen {
+    fn replay(&self, stored: String) -> Result<(), StoreError> {
+        let reply = if let Some(receipt) = stored.strip_prefix(STOP_RECEIPT) {
+            let mut parts = receipt.splitn(3, ':');
+            let (Some(id), Some(run), Some(reply)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(StoreError::Unrepresentable);
+            };
+            let id = id.parse().map_err(|_| StoreError::Unrepresentable)?;
+            let reply = if reply == "-" {
+                None
+            } else {
+                Some(
+                    reply
+                        .strip_prefix('+')
+                        .ok_or(StoreError::Unrepresentable)?
+                        .to_owned(),
+                )
+            };
+            let _ = self.stop.set((id, run.to_owned()));
+            reply
+        } else {
+            Some(stored)
+        };
+        let _ = self.stored.set(reply);
+        Ok(())
+    }
 }
 
 impl From<Request> for Order {
@@ -205,7 +278,7 @@ impl Transaction {
                 }
                 Ok(match unit.check_request_key(&scope, OP, &hash, now)? {
                     KeyCheck::Replay(stored) => {
-                        let _ = seen.stored.set(Some(stored));
+                        seen.replay(stored)?;
                         Some(Outcome::Replay)
                     }
                     KeyCheck::ReplayWithoutResult => {
@@ -363,7 +436,16 @@ impl Transaction {
                 let Some(current) = unit.get_lease(&id)? else {
                     return Ok(false);
                 };
-                Ok(same_lease(&current, &lease) && Execution::of(unit, current)?.is_some())
+                if !same_lease(&current, &lease) {
+                    return Ok(false);
+                }
+                let Some(execution) = Execution::of(unit, current)? else {
+                    return Ok(false);
+                };
+                if key.is_some() {
+                    execution.check_stop_receipt()?;
+                }
+                Ok(true)
             })
             .await
     }
@@ -412,7 +494,7 @@ impl Transaction {
             if let Some((scope, hash)) = &key {
                 match unit.check_request_key(scope, OP, hash, now)? {
                     KeyCheck::Replay(stored) => {
-                        let _ = seen.stored.set(Some(stored));
+                        seen.replay(stored)?;
                         return Ok(Outcome::Replay);
                     }
                     KeyCheck::ReplayWithoutResult => {
@@ -457,6 +539,11 @@ impl Transaction {
                 return Ok(Outcome::NotCancellable);
             }
 
+            if key.is_some()
+                && let Some(execution) = &execution
+            {
+                execution.check_stop_receipt()?;
+            }
             if let (Some(execution), Some((_, collector))) = (&execution, retained) {
                 let collector = collector.ok_or(StoreError::StaleEpoch)?;
                 collector.sample_release(unit, &execution.lease.run)?;
@@ -465,15 +552,22 @@ impl Transaction {
             task.updated_at = iso_from_epoch_ms(now);
             let written = unit.update(Entity::Task(task), row.revision)?;
             unit.delete_retry(&id)?;
-            if let Some(execution) = execution {
-                execution.end(unit, now)?;
-            }
+            let stop = match execution {
+                Some(execution) => execution.end(unit, now)?,
+                None => None,
+            };
             let Entity::Task(task) = &written.entity else {
                 return Err(StoreError::Unrepresentable);
             };
             let reply = result(task, written.revision)?;
             if let Some((scope, hash)) = &key {
-                unit.store_request_key(scope, OP, hash, &reply, now)?;
+                match &stop {
+                    Some(stop) => store_reply(unit, scope, hash, now, &reply, stop)?,
+                    None => unit.store_request_key(scope, OP, hash, &reply, now)?,
+                }
+            }
+            if let Some(stop) = stop {
+                let _ = seen.stop.set(stop);
             }
             Ok(Outcome::Cancelled)
         })
@@ -651,7 +745,7 @@ impl StopExecution {
         self.task.updated_at = iso_from_epoch_ms(now);
         unit.update(Entity::Task(self.task), self.task_revision)?;
         reply(unit)?;
-        self.execution.end(unit, now)
+        self.execution.end(unit, now).map(drop)
     }
 }
 
@@ -695,9 +789,25 @@ impl Execution {
         &self.lease
     }
 
+    fn check_stop_receipt(&self) -> Result<(), StoreError> {
+        let Entity::Run(run) = &self.run.entity else {
+            return Err(StoreError::Unrepresentable);
+        };
+        // The intent number is allocated by the write. Reserve enough room
+        // for its largest representation and the omitted-result marker.
+        if run.pid.is_some() && run.process_start.is_some() {
+            reply_budget(stop_prefix(u64::MAX, "").len() + run.id.len())?;
+        }
+        Ok(())
+    }
+
     /// End the run, free the agent and release the lease. No workspace removal
     /// is asked for: the directory stays.
-    pub(super) fn end(self, unit: &mut dyn UnitOfWork, now: i64) -> Result<(), StoreError> {
+    pub(super) fn end(
+        self,
+        unit: &mut dyn UnitOfWork,
+        now: i64,
+    ) -> Result<Option<(u64, String)>, StoreError> {
         let (Entity::Run(mut run), Entity::Agent(mut agent)) = (self.run.entity, self.agent.entity)
         else {
             return Err(StoreError::Unrepresentable);
@@ -707,17 +817,21 @@ impl Execution {
         // A start that recorded no PID aborts its own held child once the
         // lease is gone, and replay could never complete a stop for it.
         let recorded = run.pid.is_some();
+        let identified = run.process_start.is_some();
         let id = run.id.clone();
         unit.update(Entity::Run(run), self.run.revision)?;
         agent.status = AgentStatus::Idle;
         agent.current_task = None;
         unit.update(Entity::Agent(agent), self.agent.revision)?;
-        if recorded {
+        let stop = if recorded {
             // The port takes the intent only while the lease still names it.
-            unit.add_intent(&IntentPayload::ProcessStop { run: id }, now)?;
-        }
+            let intent = unit.add_intent(&IntentPayload::ProcessStop { run: id.clone() }, now)?;
+            identified.then_some((intent.id, id))
+        } else {
+            None
+        };
         unit.release_lease(&self.lease.task, &self.lease.lineage, self.lease.epoch)?;
-        Ok(())
+        Ok(stop)
     }
 }
 

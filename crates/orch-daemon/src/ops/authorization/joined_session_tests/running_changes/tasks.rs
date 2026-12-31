@@ -1212,6 +1212,30 @@ fn joined_task_cancel_ends_a_leased_run_and_stores_one_stop() {
     within(exercise_leased_cancel);
 }
 
+#[test]
+fn joined_task_cancel_reports_a_committed_cancel_with_unconfirmed_exit() {
+    within(|| async {
+        let fixture = Fixture::new(vec![task_row("tsk_cancel", "todo")]).await;
+        let request = request(
+            "task.cancel",
+            "unconfirmed-stop",
+            json!({"id": "tsk_cancel"}),
+        );
+        let error = fixture
+            .admit(&request)
+            .run_task_cancel(|_, _| async { Ok(orch_engine::TaskCancelled::StopUnconfirmed) })
+            .await
+            .expect_err("unconfirmed exit must give an error");
+        assert_eq!(error.code, ErrorCode::General);
+        assert_eq!(error.execution, Execution::Completed);
+        assert_eq!(
+            error.message.as_str(),
+            "Cancellation is recorded, but the worker's exit is still unconfirmed"
+        );
+        fixture.finish().await;
+    });
+}
+
 /// Every operation with a request that would otherwise apply.
 fn each_operation(key: &str) -> [RequestFrame3; 7] {
     let on = |op: &str, id: &str| request(op, &format!("{key}-{op}"), json!({"id": id}));

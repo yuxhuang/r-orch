@@ -1,6 +1,6 @@
 //! Linux parent of the private installed-image held launch exchange.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -46,7 +46,7 @@ pub fn with_release_deadline<T>(deadline: tokio::time::Instant, release: impl Fn
     RELEASE_DEADLINE.sync_scope(deadline, release)
 }
 
-type Registry = Arc<Mutex<BTreeMap<u32, Weak<Control>>>>;
+type Registry = Arc<Mutex<HashMap<ProcessIdentity, Weak<Control>>>>;
 
 /// Synthetic E723 P3 boundary counters for one invented fixture. Present only
 /// with `test-support`; never part of a normal or release build.
@@ -455,26 +455,20 @@ pub struct LinuxHeldProcessManager {
 }
 
 impl LinuxHeldProcessManager {
+    fn registered(&self, identity: &ProcessIdentity) -> Option<Arc<Control>> {
+        self.children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(identity)
+            .and_then(Weak::upgrade)
+    }
+
     /// Retain cleanup across a release/delivery transaction. Assembly disarms
     /// only after ordinary supervision accepts the exact child's handle.
     fn owned_control(&self, identity: &ProcessIdentity) -> Result<Arc<Control>> {
-        let control = self
-            .children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&identity.pid)
-            .and_then(Weak::upgrade)
-            .ok_or_else(|| Error::other("held child is not owned"))?;
-        if control
-            .identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            != Some(identity)
-        {
-            return Err(Error::other("held child identity differs"));
-        }
-        Ok(control)
+        self.registered(identity)
+            .filter(|control| !control.reaped.load(Ordering::SeqCst))
+            .ok_or_else(|| Error::other("held child is not owned"))
     }
     /// A cleanup guard for this exact child. It can be taken again for as long
     /// as the native reaper owns the child, so a caller that was told the reap
@@ -492,21 +486,18 @@ impl LinuxHeldProcessManager {
     /// again. Never a statement that a child is gone.
     pub fn unresolved_reaps(&self) -> Vec<ProcessIdentity> {
         let children = self.children.lock().unwrap_or_else(|e| e.into_inner());
-        children
-            .values()
-            .filter_map(Weak::upgrade)
-            .filter(|control| {
-                control.unresolved.load(Ordering::SeqCst)
-                    && matches!(*control.completion.borrow(), Completion::Pending)
+        let mut pending: Vec<_> = children
+            .iter()
+            .filter(|(_, control)| {
+                control.upgrade().is_some_and(|control| {
+                    control.unresolved.load(Ordering::SeqCst)
+                        && !control.reaped.load(Ordering::SeqCst)
+                })
             })
-            .filter_map(|control| {
-                control
-                    .identity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone()
-            })
-            .collect()
+            .map(|(identity, _)| identity.clone())
+            .collect();
+        pending.sort_by(|a, b| (a.pid, a.start.as_str()).cmp(&(b.pid, b.start.as_str())));
+        pending
     }
 
     /// Bind before release; the capability retains the original native worker,
@@ -1465,6 +1456,9 @@ struct Control {
     signal_closed: AtomicBool,
     aborted: AtomicBool,
     released: AtomicBool,
+    // The wait has returned, so there is no child to retain for cleanup.
+    // Identified stops keep reading the registry until proof publication.
+    reaped: AtomicBool,
     exit: ExitSignal,
     completion: watch::Receiver<Completion>,
     identity: Mutex<Option<ProcessIdentity>>,
@@ -1651,6 +1645,7 @@ impl LinuxHeldProcessManager {
             signal_closed: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             released: AtomicBool::new(false),
+            reaped: AtomicBool::new(false),
             exit,
             completion,
             identity: Mutex::new(None),
@@ -1800,8 +1795,9 @@ impl LinuxHeldProcessManager {
                         &hooks,
                     )
                 };
-                match prepared {
+                let identity = match prepared {
                     Ok(owner) => {
+                        let identity = owner.identity.clone();
                         #[cfg(any(test, feature = "test-support"))]
                         let mut owner = owner;
                         #[cfg(any(test, feature = "test-support"))]
@@ -1825,7 +1821,7 @@ impl LinuxHeldProcessManager {
                         children
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .insert(pid, Arc::downgrade(&thread_control));
+                            .insert(identity.clone(), Arc::downgrade(&thread_control));
                         #[cfg(any(test, feature = "test-support"))]
                         if faults.lose_reply.swap(false, Ordering::SeqCst) {
                             // The held child goes with its cancellation; the
@@ -1837,6 +1833,7 @@ impl LinuxHeldProcessManager {
                         }
                         #[cfg(not(any(test, feature = "test-support")))]
                         let _ = send.send(LaunchReply::Held(HeldChild::new(Box::new(owner))));
+                        identity
                     }
                     Err(error) => {
                         // Refuse any further stop or signal, then answer at
@@ -1879,7 +1876,7 @@ impl LinuxHeldProcessManager {
                         );
                         return;
                     }
-                }
+                };
                 let mut term_deadline = None;
                 let status = loop {
                     #[cfg(any(test, feature = "test-support"))]
@@ -1966,16 +1963,7 @@ impl LinuxHeldProcessManager {
                     #[cfg(any(test, feature = "test-support"))]
                     &faults,
                 );
-                {
-                    let mut registry = children.lock().unwrap_or_else(|e| e.into_inner());
-                    if registry
-                        .get(&pid)
-                        .and_then(Weak::upgrade)
-                        .is_some_and(|owner| Arc::ptr_eq(&owner, &thread_control))
-                    {
-                        registry.remove(&pid);
-                    }
-                }
+                thread_control.reaped.store(true, Ordering::SeqCst);
                 // Idle observers can read the test record as soon as admission returns.
                 #[cfg(test)]
                 {
@@ -1998,6 +1986,16 @@ impl LinuxHeldProcessManager {
                             .unwrap_or_else(|e| e.into_inner())
                             .clone(),
                     );
+                }
+                // Keep the exact owner visible through proof publication.
+                // An identified stop arriving here must await that proof.
+                let mut registry = children.lock().unwrap_or_else(|e| e.into_inner());
+                if registry
+                    .get(&identity)
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|owner| Arc::ptr_eq(&owner, &thread_control))
+                {
+                    registry.remove(&identity);
                 }
             })
             .map_err(|error| {
@@ -2055,35 +2053,13 @@ impl LinuxHeldProcessManager {
         identity: &ProcessIdentity,
         grace: Duration,
     ) -> Result<IdentifiedStop> {
-        let owned = self
-            .children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&identity.pid)
-            .and_then(Weak::upgrade);
-        let observed = self.observe(identity.pid)?;
-        if observed
-            .as_ref()
-            .is_some_and(|start| start != &identity.start)
-        {
-            return Ok(IdentifiedStop::Replaced);
-        }
-        let Some(control) = owned else {
-            return if observed.is_none() {
-                Ok(IdentifiedStop::NotRunning)
-            } else {
-                stop_recorded(identity, grace, self.reap_return).await
+        let Some(control) = self.registered(identity) else {
+            return match self.observe(identity.pid)? {
+                None => Ok(IdentifiedStop::NotRunning),
+                Some(start) if start != identity.start => Ok(IdentifiedStop::Replaced),
+                Some(_) => stop_recorded(identity, grace, self.reap_return).await,
             };
         };
-        if control
-            .identity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            != Some(identity)
-        {
-            return Ok(IdentifiedStop::Replaced);
-        }
         control.request_stop(grace);
         // The stop asks for at most `grace` before the reaper kills, so the
         // caller waits that and the return bound, and no longer.
@@ -4327,7 +4303,7 @@ for phase in ['setup','held','recorded']:
                 .children
                 .lock()
                 .unwrap()
-                .get(&identity.pid)
+                .get(&identity)
                 .and_then(Weak::upgrade)
                 .is_some()
         );
@@ -4687,6 +4663,7 @@ for phase in ['setup','held','recorded']:
             signal_closed: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             released: AtomicBool::new(true),
+            reaped: AtomicBool::new(false),
             exit,
             completion,
             identity: Mutex::new(Some(identity.clone())),
@@ -4804,7 +4781,16 @@ for phase in ['setup','held','recorded']:
         assert!(work.is_idle());
         assert_eq!(proof.state(), Completion::Pending);
         assert_eq!(child.exit.try_get(), None);
+        let identified = manager.stop_identified(&proof.identity, Duration::ZERO);
+        tokio::pin!(identified);
+        assert!(futures::poll!(&mut identified).is_pending());
         faults.resume_reap();
+        assert_eq!(
+            within("identified stop proof", identified)
+                .await
+                .expect("identified stop completes with its original reap"),
+            IdentifiedStop::Stopped
+        );
         let outcome = within("the proof", guard.prove_reap()).await.unwrap();
         assert_eq!(proof.state(), Completion::Reaped(outcome));
         assert_eq!(within("the advisory", child.exit.wait()).await, outcome);

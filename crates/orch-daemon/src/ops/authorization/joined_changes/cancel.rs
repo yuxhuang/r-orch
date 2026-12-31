@@ -22,8 +22,7 @@ use crate::ops::write_evidence::{self, Witness};
 
 impl AdmittedChange {
     /// Run one admitted cancellation. `None` leaves any other request. Success
-    /// says the cancellation and its stop intent are stored, not that a
-    /// process has ended.
+    /// confirms the stored cancellation and the exit of its identified worker.
     pub(in crate::ops::authorization) async fn run_task_cancel<F>(
         self,
         cancel: impl FnOnce(Caller, CancelTask) -> F,
@@ -60,10 +59,18 @@ impl AdmittedChange {
             }),
         };
         let caller = self.caller;
+        let (notice, committed) = tokio::sync::oneshot::channel();
+        let cancel =
+            TaskCancelled::with_commit_notice(notice, async move { cancel(caller, request).await });
         let settled = async move {
-            match cancel(caller, request).await {
+            match cancel.await {
                 Ok(TaskCancelled::Applied(reply)) => Ok(Executed::Applied(reply)),
                 Ok(TaskCancelled::Replayed(reply)) => Ok(Executed::Replayed(reply)),
+                Ok(TaskCancelled::StopUnconfirmed) => Err(ErrorBody::new(
+                    ErrorCode::General,
+                    "Cancellation is recorded, but the worker's exit is still unconfirmed",
+                    Execution::Completed,
+                )),
                 Ok(TaskCancelled::KeyConflict) => Err(not_done(
                     ErrorCode::Conflict,
                     "this request key was used with a different request",
@@ -102,12 +109,119 @@ impl AdmittedChange {
                 }
             }
         };
-        controls::settle_with_hint("task.cancel", &self.cancelled, settled)
+        settle_cancel(&self.cancelled, committed, settled)
             .await
             .map(Some)
     }
 }
 
+async fn settle_cancel(
+    cancelled: &std::sync::atomic::AtomicBool,
+    committed: tokio::sync::oneshot::Receiver<TaskCancelled>,
+    settled: impl Future<Output = Result<Executed, ErrorBody>>,
+) -> Result<Executed, ErrorBody> {
+    tokio::pin!(settled);
+    let mut waiting_for_exit = false;
+    let phase = controls::settle_with_hint("task.cancel", cancelled, async {
+        tokio::select! {
+            biased;
+            notice = committed => match notice {
+                Ok(TaskCancelled::Applied(reply)) => {
+                    waiting_for_exit = true;
+                    Ok(Executed::Applied(reply))
+                }
+                Ok(TaskCancelled::Replayed(reply)) => {
+                    waiting_for_exit = true;
+                    Ok(Executed::Replayed(reply))
+                }
+                _ => settled.as_mut().await,
+            },
+            answer = settled.as_mut() => answer,
+        }
+    })
+    .await;
+    if waiting_for_exit {
+        settled.await
+    } else {
+        phase
+    }
+}
+
 fn not_done(code: ErrorCode, message: &str) -> ErrorBody {
     ErrorBody::new(code, message, Execution::NotExecuted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_engine::container::operation::OperationBoundary;
+    use std::{sync::atomic::AtomicBool, time::Duration};
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn cancel_publishes_before_the_exit_wait_and_leaves_the_gate_open() {
+        let boundary = Arc::new(OperationBoundary::new());
+        let mut commits = boundary.subscribe_commits();
+        let (notice, committed) = oneshot::channel();
+        let (exit, reaped) = oneshot::channel();
+        let first = tokio::spawn({
+            let boundary = Arc::clone(&boundary);
+            async move {
+                controls::with_write_hints(
+                    &boundary,
+                    settle_cancel(&AtomicBool::default(), committed, async {
+                        notice
+                            .send(TaskCancelled::Applied("cancelled".into()))
+                            .expect("commit observer");
+                        reaped.await.expect("exit released");
+                        Ok(Executed::Applied("cancelled".into()))
+                    }),
+                )
+                .await
+            }
+        });
+        let seq = tokio::time::timeout(Duration::from_secs(2), commits.recv())
+            .await
+            .expect("commit published before exit")
+            .expect("commit sequence");
+        assert!(!first.is_finished());
+        let read = tokio::time::timeout(Duration::from_secs(2), boundary.run(false, async {}))
+            .await
+            .expect("snapshot acquires the gate while the original caller waits");
+        assert_eq!(read.commit_seq, seq);
+
+        let (notice, committed) = oneshot::channel();
+        let (entered, joined) = oneshot::channel();
+        let duplicate = tokio::spawn({
+            let boundary = Arc::clone(&boundary);
+            async move {
+                controls::with_write_hints(
+                    &boundary,
+                    settle_cancel(&AtomicBool::default(), committed, async {
+                        notice
+                            .send(TaskCancelled::Replayed(Some("cancelled".into())))
+                            .expect("replay observer");
+                        entered.send(()).expect("duplicate reached the wait");
+                        std::future::pending().await
+                    }),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), joined)
+            .await
+            .expect("duplicate enters before exit")
+            .expect("duplicate admitted");
+        assert!(!duplicate.is_finished());
+        duplicate.abort();
+        assert!(matches!(duplicate.await, Err(error) if error.is_cancelled()));
+        exit.send(()).expect("publish exit");
+        let done = first.await.expect("first caller answered");
+        assert!(matches!(done.value, Ok(Executed::Applied(reply)) if reply == "cancelled"));
+        assert_eq!(done.commit_seq, seq);
+        assert!(matches!(
+            commits.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+    }
 }

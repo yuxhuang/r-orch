@@ -2103,6 +2103,18 @@ impl Runtime {
     pub(super) fn authority(&self) -> Option<&Arc<Authority>> {
         self.authority.as_ref()
     }
+
+    pub(super) async fn stop_cancelled(
+        &self,
+        stops: &super::process_stop::Stops,
+        id: u64,
+        run: &str,
+    ) -> bool {
+        match &self.authority {
+            Some(authority) => stops.cancel(&self.deps, authority, id, run).await,
+            None => false,
+        }
+    }
     /// R37 for a task that this runtime may be running: the run's retained
     /// output is settled before the cancel releases its lease. `gate` is the
     /// transition gate, which the release keeps until it has its answer and has
