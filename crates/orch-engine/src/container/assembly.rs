@@ -13328,6 +13328,99 @@ mod reregistered_during_an_attempt {
 }
 
 #[cfg(test)]
+mod request_handle_peer_online {
+    use super::*;
+    use crate::peer_facade::PeerFacade;
+
+    #[tokio::test]
+    async fn the_handle_answers_from_the_live_links_without_a_project_lock() {
+        let root = super::tests::fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).expect("state directory");
+        let paths = orch_infra::storage::Paths::new(root.path());
+        let files = orch_infra::storage::remote::FileRemoteStore::new(paths.clone());
+        let config = orch_domain::RemoteConfig {
+            alias: "invented".into(),
+            addr: "127.0.0.1:7690".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+        };
+        files.add(config.clone()).await.expect("register a peer");
+        let data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &super::tests::holder())
+                .expect("data directory"),
+        );
+        let inner = super::build_inactive_sqlite(
+            root.path().into(),
+            data,
+            Caller {
+                project: "handle-peer-online".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            },
+            super::tests::image(root.path()),
+            super::tests::environment(root.path()),
+            super::tests::seams(root.path()),
+        )
+        .await
+        .expect("the joined owner builds");
+        let runtime = NativeRuntime::over(inner);
+        let handle = runtime.joined_request_handle();
+        // The calls a link manager makes. Nothing dials and nothing is given out.
+        let links = runtime.owner();
+        let status = orch_domain::RemoteStatus {
+            alias: config.alias.clone(),
+            addr: config.addr.clone(),
+            online: true,
+            last_seen: None,
+            last_error: None,
+            peer_name: None,
+            instance_id: None,
+            os: None,
+            agents: vec![],
+            peer_version: None,
+            link_state: orch_domain::LinkState::Online,
+            next_retry_at: None,
+            attempts: 0,
+        };
+        let ready = async || {
+            let numbers = links.link_numbers();
+            links.remotes().await.expect("read the registry");
+            let number = numbers.get(&config.alias).copied().unwrap_or(0);
+            let ticket = links
+                .link_begin(&config, number)
+                .expect("the registration is current");
+            links.link_ready(&ticket, &status);
+            ticket
+        };
+
+        assert!(!handle.peer_online(&config.alias), "no link yet");
+        let ticket = ready().await;
+        assert!(handle.peer_online(&config.alias));
+        assert!(!paths.lock_path().exists(), "no 1.0 lock stands in");
+        links.link_gone(&ticket);
+        assert!(!handle.peer_online(&config.alias), "the link ended");
+
+        // Removed and added again, equal in every byte, while its link is up.
+        let old = ready().await;
+        files.remove(&config.alias).await.expect("remove the peer");
+        links.remotes().await.expect("see the removal");
+        assert!(!handle.peer_online(&config.alias), "removed");
+        files.add(config.clone()).await.expect("add the peer again");
+        links.remotes().await.expect("see the new entry");
+        links.link_ready(&old, &status);
+        assert!(!handle.peer_online(&config.alias), "an old link");
+
+        ready().await;
+        assert!(handle.peer_online(&config.alias));
+        runtime.shutdown().await;
+        assert!(
+            !handle.peer_online(&config.alias),
+            "a stopped owner has no live link"
+        );
+    }
+}
+
+#[cfg(test)]
 mod native_facade_tests {
     use super::*;
     use crate::peer_facade::PeerFacade;
@@ -13441,6 +13534,11 @@ pub(crate) mod native_facade {
         drain: tokio::sync::Mutex<()>,
     }
     impl NativeFacade {
+        /// Whether `alias` has a live link. For display only; it authorizes nothing.
+        pub(super) fn link_online(&self, alias: &str) -> bool {
+            self.aliases.online(alias)
+        }
+
         /// The typed failures of every transport cleanup this owner retained.
         pub(super) async fn drain_cleanup(&self) -> Vec<Arc<PeerWorkerCleanupFailure>> {
             self.inbound.drain_cleanup().await

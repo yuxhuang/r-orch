@@ -363,6 +363,12 @@ pub(super) trait Runtime: Sync {
 
     fn follow_events(&self, caller: &Caller) -> Result<Self::LogStream, NativeReadError>;
 
+    /// Whether this process has a live link to `alias`, for `remote.status`.
+    /// A runtime that owns no transport has none.
+    fn peer_online(&self, _alias: &str) -> bool {
+        false
+    }
+
     fn database_records(
         &self,
         _caller: Caller,

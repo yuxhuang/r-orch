@@ -154,10 +154,6 @@ impl AliasTable {
             .filter(|_| entry.registered.as_ref() == Some(expected))
     }
 
-    #[allow(
-        dead_code,
-        reason = "inactive until the joined router asks it for remote.status"
-    )]
     pub(crate) fn online(&self, alias: &str) -> bool {
         self.entries()
             .get(alias)

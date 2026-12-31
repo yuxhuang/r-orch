@@ -11,8 +11,7 @@ pub(super) async fn run(
         .run_remote_status_with(
             |caller, work| runtime.read(caller, when_pinned(pin, work)),
             || host.remote_status_files(),
-            // The inactive front owns no peer transport or live links.
-            |_| false,
+            |alias| runtime.peer_online(alias),
         )
         .await
 }

@@ -67,6 +67,14 @@ impl JoinedRequestHandle {
         let _ = self.owner.admit(|owner| owner.wake_automatic());
     }
 
+    /// Whether this process has a live link to `alias`. A sealed, stopping or
+    /// gone owner has none. For display only; it authorizes nothing.
+    pub fn peer_online(&self, alias: &str) -> bool {
+        self.owner
+            .admit(|owner| owner.facade.link_online(alias))
+            .unwrap_or(false)
+    }
+
     /// Open the served owner's launch log, and register a batch if requested.
     pub fn open_launch(
         &self,
