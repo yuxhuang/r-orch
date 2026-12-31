@@ -1,1 +1,1 @@
-Release the selected peer link pin when an inactive remote claim ends in replay, exhaustion, refusal or key conflict without creating a reservation, while preserving the pin on unknown commits and committed creations and leaving LinkHub forwarding pending (#1611).
+Release the selected peer link pin when an inactive remote claim ends in replay, exhaustion, refusal or key conflict without creating a reservation, while preserving the pin on unknown commits and committed creations and forwarding pin release through LinkHub (#1611).
