@@ -297,3 +297,262 @@ mod joined {
         assert_ne!(after[3], before[3], "the dead run was not settled");
     }
 }
+
+mod event_recovery {
+    use super::super::{check_inactive_start, start_check::StartCheck};
+    use super::*;
+    use crate::run_events::RunEventSequence;
+    use orch_core::store::Storage;
+    use orch_domain::{RunEvent, RunEventType};
+    use orch_infra::data_dir::stop_record::{self, StopRange};
+    use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+    const RUN: &str = "run_recovery1";
+
+    struct Fixture {
+        root: tempfile::TempDir,
+        data: Arc<DataDir>,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let root = fixture_root();
+            std::fs::create_dir(root.path().join(".orchestry")).expect("initialize the project");
+            let data = invented_data(root.path());
+            open(&data).close().await.expect("close the offline store");
+            Self { root, data }
+        }
+
+        fn record(&self) -> std::path::PathBuf {
+            self.root.path().join("data/spool/events-at-stop")
+        }
+
+        fn seed(&self, last: u64, foreign: bool) -> Vec<u8> {
+            let db = open_connection(&self.data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("read the fixture lineage");
+            let mut lineage: String = db
+                .query_row(
+                    "SELECT value FROM daemon_config WHERE key='lineage'",
+                    [],
+                    |row| row.get(0),
+                )
+                .expect("read the current lineage");
+            if foreign {
+                let first = if lineage.starts_with('0') { "1" } else { "0" };
+                lineage.replace_range(..1, first);
+            }
+            stop_record::publish(
+                self.data.root(),
+                &lineage,
+                vec![StopRange {
+                    project: caller().project,
+                    run: RUN.into(),
+                    first: 1,
+                    last,
+                }],
+            )
+            .expect("publish the fixture record");
+            std::fs::read(self.record()).expect("read the original record")
+        }
+
+        fn rows(&self) -> (i64, i64, i64) {
+            open_connection(&self.data, ConnectionRole::Reader, Synchronous::Normal)
+                .expect("reopen the fixture database")
+                .query_row(
+                    "SELECT (SELECT count(*) FROM restart_sessions),
+                            (SELECT count(*) FROM run_event_gaps),
+                            (SELECT coalesce(max(after_seq+dropped),0) FROM run_event_gaps)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .expect("read the restart and gap rows")
+        }
+
+        async fn start(&self, check: StartCheck) -> Result<super::super::Inactive> {
+            check_inactive_start(self.root.path(), self.data.clone(), caller(), check).await
+        }
+
+        async fn reopen(self) -> Self {
+            let Self { root, data } = self;
+            drop(data);
+            let data = super::super::tests::reacquire(&root.path().join("data")).await;
+            Self { root, data }
+        }
+    }
+
+    fn accept() -> StartCheck {
+        Box::new(|_| Box::pin(async { Ok(()) }))
+    }
+
+    #[tokio::test]
+    async fn inactive_start_replays_gaps_before_numbering_and_never_twice() {
+        for last in [4, i64::MAX as u64] {
+            let mut fx = Fixture::new().await;
+            let original = fx.seed(last, false);
+            // A general storage open is an offline caller and leaves the spool alone.
+            open(&fx.data)
+                .close()
+                .await
+                .expect("close the offline store");
+            assert_eq!(
+                std::fs::read(fx.record()).expect("record in place"),
+                original
+            );
+            assert_eq!(fx.rows(), (0, 0, 0));
+
+            for sessions in [1, 2] {
+                let start = fx
+                    .start(accept())
+                    .await
+                    .expect("the inactive startup succeeds");
+                assert!(!fx.record().exists());
+                assert_eq!(fx.rows(), (sessions, 1, last as i64));
+                let snapshot = start
+                    .storage
+                    .read(caller())
+                    .await
+                    .expect("read the started store");
+                let mut sequence = RunEventSequence::restart(snapshot.as_ref(), RUN, 0)
+                    .await
+                    .expect("resume from the surviving gap");
+                let event = RunEvent {
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    event_type: RunEventType::AgentOutput,
+                    data: serde_json::json!({"text": "synthetic"}),
+                };
+                if last < i64::MAX as u64 {
+                    assert_eq!(
+                        sequence
+                            .handover(event)
+                            .expect("assign the first free number")
+                            .seq,
+                        last + 1
+                    );
+                } else {
+                    assert_eq!(sequence.handover(event.clone()), Err(event));
+                }
+                drop(snapshot);
+                start
+                    .storage
+                    .close()
+                    .await
+                    .expect("close the inactive store");
+                drop(start);
+                fx = fx.reopen().await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inactive_start_discards_unusable_records_without_writing_gaps() {
+        for kind in ["absent", "damaged", "foreign"] {
+            let fx = Fixture::new().await;
+            match kind {
+                "damaged" => {
+                    std::fs::write(fx.record(), b"damaged record").expect("plant damaged data")
+                }
+                "foreign" => {
+                    fx.seed(4, true);
+                }
+                _ => {}
+            }
+            let start = fx
+                .start(accept())
+                .await
+                .expect("the inactive startup succeeds");
+            assert!(!fx.record().exists());
+            assert_eq!(fx.rows(), (1, 0, 0));
+            start
+                .storage
+                .close()
+                .await
+                .expect("close the inactive store");
+        }
+    }
+
+    #[tokio::test]
+    async fn inactive_start_refusals_preserve_the_record_and_do_not_begin_a_session() {
+        for kind in ["early", "unsupported", "read", "write", "downstream"] {
+            let fx = Fixture::new().await;
+            let original = match kind {
+                "unsupported" => {
+                    let input = br#"{"version":2}"#.to_vec();
+                    std::fs::write(fx.record(), &input).expect("plant an unsupported record");
+                    Some(input)
+                }
+                "read" => {
+                    std::fs::create_dir(fx.record()).expect("plant an unreadable record entry");
+                    None
+                }
+                _ => Some(fx.seed(4, false)),
+            };
+            let db = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("open the fixture writer");
+            match kind {
+                "write" => db
+                    .execute_batch(
+                        "CREATE TRIGGER refuse_gap BEFORE INSERT ON run_event_gaps
+                     BEGIN SELECT RAISE(ABORT,'synthetic gap refusal'); END;",
+                    )
+                    .expect("arm a gap refusal"),
+                "downstream" => db
+                    .execute_batch(
+                        "CREATE TRIGGER refuse_session BEFORE INSERT ON restart_sessions
+                     BEGIN SELECT RAISE(ABORT,'synthetic session refusal'); END;",
+                    )
+                    .expect("arm a session refusal"),
+                _ => {}
+            }
+            drop(db);
+            let check: StartCheck = if kind == "early" {
+                Box::new(|_| Box::pin(async { Err(Error::other("synthetic start check refusal")) }))
+            } else {
+                accept()
+            };
+            let error = fx
+                .start(check)
+                .await
+                .err()
+                .expect("startup refuses")
+                .to_string();
+            let diagnostic = match kind {
+                "early" => "synthetic start check refusal",
+                "unsupported" => "version 2 record",
+                "read" => "could not be read",
+                "write" => "synthetic gap refusal",
+                _ => "SQLite storage operation failed",
+            };
+            assert!(error.contains(diagnostic), "{kind}: {error}");
+            if kind == "downstream" {
+                assert!(!fx.record().exists());
+                assert_eq!(fx.rows(), (0, 1, 4));
+                let fx = fx.reopen().await;
+                open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("reopen the fixture writer")
+                    .execute_batch("DROP TRIGGER refuse_session")
+                    .expect("remove the downstream refusal");
+                let start = fx
+                    .start(accept())
+                    .await
+                    .expect("restart after downstream refusal");
+                assert!(!fx.record().exists());
+                assert_eq!(fx.rows(), (1, 1, 4));
+                start
+                    .storage
+                    .close()
+                    .await
+                    .expect("close the inactive store");
+            } else {
+                if let Some(original) = original {
+                    assert_eq!(
+                        std::fs::read(fx.record()).expect("original bytes remain"),
+                        original
+                    );
+                } else {
+                    assert!(fx.record().is_dir());
+                }
+                assert_eq!(fx.rows(), (0, 0, 0));
+            }
+        }
+    }
+}

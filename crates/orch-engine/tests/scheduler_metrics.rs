@@ -1,5 +1,8 @@
 //! R57 recorder coverage over paged snapshots from both storage adapters.
 
+mod file_ticks;
+
+use file_ticks::FileTicks;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,16 +12,15 @@ use orch_core::scheduler::{Request, RetryWait, SchedAgent, SchedTask, Scheduler,
 use orch_core::store::retries::{Retry, RetryRead};
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot, Record, Sort,
-    Storage, StorageExt,
+    StorageExt,
 };
 use orch_core::test_support::{make_agent, make_task};
 use orch_domain::TaskStatus::{self, Cancelled, Done, Failed, InProgress, Retrying, Review, Todo};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickRecorder};
-use orch_engine::scheduler::stored::{TickSettings, assemble_snapshot_view};
+use orch_engine::scheduler::stored::{TickSettings, TickStore, assemble_snapshot_view};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
-use orch_infra::storage::v2::FileStorage;
 
 const PAGE_SIZE: usize = 2;
 const TASKS: [(&str, TaskStatus); 9] = [
@@ -63,7 +65,7 @@ fn caller() -> Caller {
     }
 }
 
-async fn seed(storage: &dyn Storage) {
+async fn seed(storage: &dyn TickStore) {
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             for (id, status) in TASKS {
@@ -121,7 +123,7 @@ async fn records(
     records
 }
 
-async fn tick_view(storage: &dyn Storage, task_count: usize, now_ms: i64) -> SchedulerView {
+async fn tick_view(storage: &dyn TickStore, task_count: usize, now_ms: i64) -> SchedulerView {
     let snapshot = storage.read(caller()).await.unwrap();
     let tasks = records(
         snapshot.as_ref(),
@@ -171,7 +173,7 @@ fn task_ids(view: &SchedulerView) -> Vec<&str> {
     view.tasks.iter().map(|row| row.task.id.as_str()).collect()
 }
 
-async fn advance_statuses(storage: &dyn Storage) {
+async fn advance_statuses(storage: &dyn TickStore) {
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             for (id, status) in [
@@ -193,7 +195,7 @@ async fn advance_statuses(storage: &dyn Storage) {
         .unwrap();
 }
 
-async fn remove_tasks(storage: &dyn Storage) {
+async fn remove_tasks(storage: &dyn TickStore) {
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             for (id, _) in TASKS {
@@ -233,7 +235,7 @@ fn assert_tick(
     );
 }
 
-async fn paged_ticks_replace_counts_and_preserve_dispatch(storage: &dyn Storage) {
+async fn paged_ticks_replace_counts_and_preserve_dispatch(storage: &dyn TickStore) {
     seed(storage).await;
     let mut recorder = TickRecorder::new(ScriptedClock(Mutex::new(
         [30, 37, 90, 101, 110, 112].into(),
@@ -290,7 +292,7 @@ async fn paged_ticks_replace_counts_and_preserve_dispatch(storage: &dyn Storage)
     assert_tick(&mut recorder, &empty, 2, [0, 0, 0, 0], &[]);
 }
 
-async fn membership_detects_missing_and_repeated_rows(storage: &dyn Storage) {
+async fn membership_detects_missing_and_repeated_rows(storage: &dyn TickStore) {
     seed(storage).await;
     let expected_ids = TASKS.map(|(id, _)| id);
     let complete = tick_view(storage, TASKS.len(), 0).await;
@@ -343,7 +345,7 @@ fn retry_rows() -> [Retry; 4] {
     })
 }
 
-async fn seed_retries(storage: &dyn Storage) {
+async fn seed_retries(storage: &dyn TickStore) {
     storage
         .transaction(caller(), Lane::Entities, |unit| {
             for (id, status) in [
@@ -377,7 +379,7 @@ async fn seed_retries(storage: &dyn Storage) {
         .unwrap();
 }
 
-async fn stored_retries(storage: &dyn Storage) -> Vec<Retry> {
+async fn stored_retries(storage: &dyn TickStore) -> Vec<Retry> {
     let snapshot = storage.read(caller()).await.unwrap();
     let mut rows = Vec::new();
     let mut after = None;
@@ -406,8 +408,8 @@ async fn stored_retries(storage: &dyn Storage) -> Vec<Retry> {
     panic!("retry fixture pagination exceeded {max_reads} reads");
 }
 
-async fn retry_tick_view(storage: &dyn Storage, now_ms: i64) -> SchedulerView {
-    let snapshot = storage.read(caller()).await.unwrap();
+async fn retry_tick_view(storage: &dyn TickStore, now_ms: i64) -> SchedulerView {
+    let snapshot = storage.tick_snapshot(caller()).await.unwrap();
     assemble_snapshot_view(
         snapshot.as_ref(),
         RETRY_PAGE,
@@ -423,7 +425,7 @@ async fn retry_tick_view(storage: &dyn Storage, now_ms: i64) -> SchedulerView {
 // after the wall clock stepped back, and at its deadline again. The todo
 // control has higher priority. Due retries and agents follow their respective
 // stored order.
-async fn a_retry_deadline_decides_dispatch_across_a_wall_clock_rollback(storage: &dyn Storage) {
+async fn a_retry_deadline_decides_dispatch_across_a_wall_clock_rollback(storage: &dyn TickStore) {
     seed_retries(storage).await;
     let before = stored_retries(storage).await;
     assert_eq!(before, retry_rows(), "stored retries, in due order");
@@ -519,7 +521,7 @@ macro_rules! on_both_stores {
             #[tokio::test]
             async fn on_files() {
                 let root = tempfile::tempdir().unwrap();
-                super::$scenario(&FileStorage::new(root.path())).await;
+                super::$scenario(&FileTicks::new(root.path())).await;
             }
 
             #[tokio::test]

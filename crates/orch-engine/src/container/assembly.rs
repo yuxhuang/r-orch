@@ -73,6 +73,7 @@ use crate::{
     events::{EventBus, EventSubscription},
     joined_controls::{BookLines, SetRefusal, Setting},
     orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
+    peer_facade::alias::AliasTable,
     scheduler::metrics::TickSample,
 };
 use tokio::{
@@ -2942,27 +2943,72 @@ async fn time_build<T>(build: impl Future<Output = T>) -> (tokio::time::Instant,
 #[cfg(test)]
 pub(crate) use stop_tests::with_stop_test_runtime;
 
-/// The persisted remote projection and controller id the outbound entry reads,
-/// injected here so the entry names no concrete store.
+/// The remote projection and controller id the outbound entry reads, injected
+/// here so the entry names no concrete store. Liveness is the alias table's:
+/// the files' own online flag needs a 1.0 lock that this daemon never holds.
 struct PersistedRemote {
-    directory: orch_infra::storage::remote::RemoteAgentDirectory,
     metadata: orch_infra::storage::remote::FileRemoteStore,
+    aliases: Arc<AliasTable>,
+}
+
+impl PersistedRemote {
+    /// Each alias's agents from its ready link, or offline from its last
+    /// published record, shaped as `RemoteAgentDirectory` shapes them. `None`
+    /// once more than `limit` exist.
+    async fn collect(
+        &self,
+        limit: Option<usize>,
+    ) -> Result<Option<Vec<(orch_domain::Agent, Option<String>)>>> {
+        let mut observed = Vec::new();
+        for config in self.metadata.list().await? {
+            let (status, online) = match self.aliases.view(&config) {
+                Some(view) => (view, true),
+                None => match self.metadata.read_status_snapshot(&config.alias).await? {
+                    Some(last) => (last, false),
+                    None => continue,
+                },
+            };
+            for mut agent in status.agents {
+                if limit.is_some_and(|limit| observed.len() >= limit) {
+                    return Ok(None);
+                }
+                agent.id = format!("{}@{}", agent.id, config.alias);
+                agent.name = format!("{}@{}", agent.name, config.alias);
+                agent.adapter = "remote".into();
+                agent.autonomous = Some(false);
+                agent.remote = Some(orch_domain::RemoteRef {
+                    alias: config.alias.clone(),
+                    online,
+                });
+                if !online {
+                    agent.status = orch_domain::AgentStatus::Offline;
+                }
+                observed.push((agent, status.instance_id.clone()));
+            }
+        }
+        Ok(Some(observed))
+    }
 }
 
 #[async_trait::async_trait]
 impl crate::orchestrator::lifecycle_v2::outbound::RemoteReads for PersistedRemote {
     async fn observe(&self) -> Result<Vec<(orch_domain::Agent, Option<String>)>> {
-        self.directory.observe().await
+        Ok(self.collect(None).await?.unwrap_or_default())
     }
     async fn roster(&self, limit: usize) -> Result<Option<Vec<orch_domain::Agent>>> {
         Ok(self
-            .directory
-            .observe_at_most(limit)
+            .collect(Some(limit))
             .await?
             .map(|rows| rows.into_iter().map(|(agent, _)| agent).collect()))
     }
     async fn controller_id(&self) -> Result<String> {
         self.metadata.peer_id().await
+    }
+    fn numbers(&self) -> std::collections::BTreeMap<String, u64> {
+        self.aliases.numbers()
+    }
+    fn unchanged(&self, alias: &str, number: u64) -> bool {
+        self.aliases.unchanged(alias, number)
     }
 }
 
@@ -3230,6 +3276,18 @@ async fn build_gated(
         }
         return Err(store_error(error));
     }
+    let (written, removed) = match SqliteStorage::recover_startup_event_gaps(data.clone()).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            if let Err(close_error) = storage.close().await {
+                tracing::warn!(%close_error, "could not close storage after a refused start");
+            }
+            return Err(error);
+        }
+    };
+    if written != 0 || removed != 0 {
+        tracing::info!(written, removed, "recovered event gaps at startup");
+    }
     #[cfg(test)]
     let begun = match elapsed.source {
         Some(source) => {
@@ -3304,6 +3362,8 @@ async fn build_gated(
         .await
         .map_err(|e| Error::other(e.to_string()))?,
     );
+    // One table: the links write it, outbound selection reads it.
+    let aliases = Arc::new(AliasTable::default());
     let outbound = Arc::new(
         crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
             storage.clone(),
@@ -3311,8 +3371,8 @@ async fn build_gated(
             lifecycle.clone(),
             peer.clone(),
             Arc::new(PersistedRemote {
-                directory: orch_infra::storage::remote::RemoteAgentDirectory::new(paths.clone()),
                 metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+                aliases: aliases.clone(),
             }),
             Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
             Arc::new(orch_infra::skills::FileSkillLoader::new()),
@@ -3337,6 +3397,7 @@ async fn build_gated(
         clock.clone(),
         events.clone(),
         inbound,
+        aliases,
     ));
     Ok(Inactive {
         facade,
@@ -6663,6 +6724,30 @@ mod served_switch_tests {
 #[cfg(test)]
 mod start_check_tests;
 
+/// Exercise startup with an invented project, without constructing a served owner.
+#[cfg(test)]
+async fn check_inactive_start(
+    root: &std::path::Path,
+    data: Arc<DataDir>,
+    caller: Caller,
+    check: start_check::StartCheck,
+) -> Result<Inactive> {
+    build_gated(
+        root.to_path_buf(),
+        data,
+        caller,
+        tests::image(root),
+        tests::environment(root),
+        tests::seams(root),
+        Arc::default(),
+        ElapsedSeam::default(),
+        Some(check),
+        TestSeam::default(),
+        None,
+    )
+    .await
+}
+
 /// The checked start on an invented folder, for `start_check_tests`: the
 /// reachability guard keeps the owner's name out of that file.
 #[cfg(test)]
@@ -8862,6 +8947,7 @@ mod remote_entry {
             Dispatched, Request,
             tests::{ALIAS, Link, REMOTE, full},
         },
+        peer_facade::PeerFacade as _,
     };
     use orch_core::{
         remote::RemoteSubmit,
@@ -8904,9 +8990,6 @@ mod remote_entry {
     }
 
     struct Served {
-        /// Dropping the publisher withdraws the health lease, and the remote
-        /// then reads as offline.
-        _publisher: FileRemoteStore,
         _root: tempfile::TempDir,
         runtime: NativeRuntime,
         link: Arc<Link>,
@@ -8953,30 +9036,33 @@ mod remote_entry {
         agent.id = "w-agent".into();
         agent.name = "WAgent".into();
         agent.capabilities = vec!["linux".into()];
+        let status = RemoteStatus {
+            alias: ALIAS.into(),
+            addr: "127.0.0.1:7690".into(),
+            online: true,
+            last_seen: None,
+            last_error: None,
+            peer_name: Some("worker".into()),
+            instance_id: Some("worker-instance-1".into()),
+            os: Some("linux".into()),
+            agents: vec![agent],
+            peer_version: None,
+            link_state: orch_domain::LinkState::Online,
+            next_retry_at: None,
+            attempts: 0,
+        };
         directory
-            .write_status(&RemoteStatus {
-                alias: ALIAS.into(),
-                addr: "127.0.0.1:7690".into(),
-                online: true,
-                last_seen: None,
-                last_error: None,
-                peer_name: Some("worker".into()),
-                instance_id: Some("worker-instance-1".into()),
-                os: Some("linux".into()),
-                agents: vec![agent],
-                peer_version: None,
-                link_state: orch_domain::LinkState::Online,
-                next_retry_at: None,
-                attempts: 0,
-            })
+            .write_status(&status)
             .await
             .expect("the remote is advertised");
-        // A lock held by this live process stands in for the publisher.
-        tokio::fs::write(paths.lock_path(), std::process::id().to_string())
-            .await
-            .expect("the publisher reads as live");
+        // The scripted link reports itself ready, as the transport would.
+        let registry = engine.facade.remotes().await.expect("the registry");
+        let ticket = engine
+            .facade
+            .link_begin(&registry[0], 0)
+            .expect("the registered alias");
+        engine.facade.link_ready(&ticket, &status);
         Served {
-            _publisher: directory,
             runtime: NativeRuntime::served(engine).expect("the served form"),
             link,
             _root: root,
@@ -13003,6 +13089,338 @@ mod inbound_tests {
 }
 
 #[cfg(test)]
+mod persisted_remote_tests {
+    use super::*;
+    use crate::orchestrator::lifecycle_v2::outbound::RemoteReads as _;
+    use orch_domain::{AgentStatus, LinkState, RemoteConfig, RemoteStatus};
+    use orch_infra::storage::{Paths, remote::FileRemoteStore};
+
+    /// V2: the 1.0 lock is absent, as it always is for a joined daemon.
+    #[tokio::test]
+    async fn a_ready_link_is_online_without_a_project_lock() {
+        let root = tempfile::tempdir().expect("an invented project");
+        std::fs::create_dir(root.path().join(".orchestry")).expect("state directory");
+        let paths = Paths::new(root.path());
+        let store = FileRemoteStore::new(paths.clone());
+        let config = RemoteConfig {
+            alias: "w1".into(),
+            addr: "127.0.0.1:7690".into(),
+            added_at: "2026-10-15T00:00:00Z".into(),
+        };
+        store.add(config.clone()).await.expect("register");
+        let status = RemoteStatus {
+            alias: "w1".into(),
+            addr: config.addr.clone(),
+            online: true,
+            last_seen: None,
+            last_error: None,
+            peer_name: None,
+            instance_id: Some("orch_synthetic".into()),
+            os: None,
+            agents: vec![orch_core::test_support::make_agent()],
+            peer_version: None,
+            link_state: LinkState::Online,
+            next_retry_at: None,
+            attempts: 0,
+        };
+        store.write_status(&status).await.expect("publish");
+        let aliases = Arc::new(AliasTable::default());
+        let reads = PersistedRemote {
+            metadata: FileRemoteStore::new(paths),
+            aliases: aliases.clone(),
+        };
+        let online = |rows: &[(orch_domain::Agent, Option<String>)]| {
+            let [(agent, instance)] = rows else {
+                panic!("one projected agent: {rows:?}");
+            };
+            assert_eq!(agent.id, "agt_test1@w1");
+            assert_eq!(instance.as_deref(), Some("orch_synthetic"));
+            let online = agent.remote.as_ref().expect("remote").online;
+            assert_eq!(agent.status == AgentStatus::Offline, !online);
+            online
+        };
+
+        // The published record alone is the offline roster.
+        assert!(!online(&reads.observe().await.expect("observe")));
+
+        let numbers = aliases.numbers();
+        aliases.observe(&numbers, std::slice::from_ref(&config));
+        let ticket = aliases.link_begin(&config, 0).expect("registered");
+        aliases.link_ready(&ticket, &status);
+        assert!(online(&reads.observe().await.expect("observe")));
+        assert_eq!(
+            reads.roster(1).await.expect("roster").map(|r| r.len()),
+            Some(1)
+        );
+        assert_eq!(reads.roster(0).await.expect("roster"), None);
+
+        aliases.link_gone(&ticket);
+        assert!(!online(&reads.observe().await.expect("observe")));
+    }
+}
+
+/// V4 at selection: an alias removed and registered again, equal in every
+/// byte, while one attempt is under way. Only its number tells.
+#[cfg(test)]
+mod reregistered_during_an_attempt {
+    use super::{ElapsedSeam, build_with};
+    use crate::{
+        container::EngineSeams,
+        orchestrator::lifecycle_v2::outbound::{
+            Dispatched, Outbound, RemoteReads, Request,
+            tests::{ALIAS, CONTROLLER, INSTANCE, Link, REMOTE, caller, full, projection},
+        },
+    };
+    use orch_core::store::{Entity, Lane, StorageExt};
+    use orch_domain::Agent;
+    use std::{
+        collections::BTreeMap,
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    /// The directory never changes; the number moves at one scripted look.
+    #[derive(Clone, Default)]
+    struct Reads {
+        /// Move before this directory read answers; 0 is never.
+        at_observe: usize,
+        /// Move after this many calls of `unchanged`; 0 is never.
+        after_checks: usize,
+        observed: Arc<AtomicUsize>,
+        checked: Arc<AtomicUsize>,
+        number: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl RemoteReads for Reads {
+        async fn observe(&self) -> orch_core::Result<Vec<(Agent, Option<String>)>> {
+            if self.observed.fetch_add(1, Ordering::SeqCst) + 1 == self.at_observe {
+                self.number.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(vec![(projection(), Some(INSTANCE.into()))])
+        }
+        async fn roster(&self, _: usize) -> orch_core::Result<Option<Vec<Agent>>> {
+            Ok(Some(vec![projection()]))
+        }
+        async fn controller_id(&self) -> orch_core::Result<String> {
+            Ok(CONTROLLER.into())
+        }
+        fn numbers(&self) -> BTreeMap<String, u64> {
+            let number = self.number.load(Ordering::SeqCst) as u64;
+            BTreeMap::from([(ALIAS.into(), number)])
+        }
+        fn unchanged(&self, _: &str, number: u64) -> bool {
+            let same = number == self.number.load(Ordering::SeqCst) as u64;
+            if self.checked.fetch_add(1, Ordering::SeqCst) + 1 == self.after_checks {
+                self.number.fetch_add(1, Ordering::SeqCst);
+            }
+            same
+        }
+    }
+
+    async fn attempt(reads: Reads) -> (Dispatched, Vec<String>) {
+        let root = tempfile::tempdir().expect("an invented project");
+        let path = root.path();
+        std::fs::create_dir(path.join(".orchestry")).expect("state directory");
+        let image = path.join("unused-held-image");
+        std::fs::write(&image, "#!/bin/sh\nexit 127\n").expect("image");
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let data = orch_infra::data_dir::DataDir::acquire(
+            &path.join("data"),
+            &orch_infra::data_dir::Holder {
+                kind: orch_infra::data_dir::LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            },
+        )
+        .expect("data directory");
+        let owner = build_with(
+            path.into(),
+            Arc::new(data),
+            caller(),
+            image,
+            orch_infra::process::EnvSnapshot {
+                base: vec![("HOME".into(), path.as_os_str().into())],
+                forced: vec![],
+            },
+            EngineSeams {
+                global_config_path: Some(path.join("global.yml")),
+                claude_prompt_directory: Some(path.join("prompts")),
+                ..Default::default()
+            },
+            ElapsedSeam::default(),
+        )
+        .await
+        .expect("an inactive owner");
+        let link = Link::new(
+            owner.storage.clone(),
+            owner.peer.take_issuer().expect("the one issuer"),
+        );
+        owner.peer.prepare().await.expect("no earlier original");
+        owner
+            .peer
+            .install(link.clone(), link.clone(), Vec::new())
+            .expect("the scripted link");
+        owner
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = "tsk_a".into();
+                task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+                unit.create(Entity::Task(Box::new(task))).map(|_| ())
+            })
+            .await
+            .expect("the task");
+        let outbound = Outbound::new(
+            owner.storage.clone(),
+            caller(),
+            owner.lifecycle.clone(),
+            owner.peer.clone(),
+            Arc::new(reads),
+            Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
+            Arc::new(orch_infra::skills::FileSkillLoader::new()),
+            orch_domain::default_config(),
+            Arc::new(orch_core::test_support::FixedClock::at(1_700_000_000_000)),
+            Arc::new(orch_core::test_support::SeqIdGenerator::new()),
+            Arc::new(crate::events::EventBus::new()),
+        );
+        let answer = outbound
+            .dispatch(Request {
+                task: "tsk_a".into(),
+                agent: REMOTE.into(),
+                key: full("reregistered"),
+                explicit: false,
+            })
+            .await
+            .expect("a decided request");
+        let calls = link.calls();
+        owner.shutdown().await;
+        (answer, calls)
+    }
+
+    #[tokio::test]
+    async fn the_old_attempt_is_refused_at_each_later_look() {
+        // The passing twin: nothing moves, so the claim is made and sent.
+        let (answer, calls) = attempt(Reads::default()).await;
+        assert!(matches!(answer, Dispatched::Submitted { .. }), "{answer:?}");
+        assert_eq!(calls.len(), 2, "a pin and a Submit: {calls:?}");
+
+        // Moved while the prompt rendered, and after the last recheck.
+        let during_render = Reads {
+            at_observe: 2,
+            ..Reads::default()
+        };
+        let before_claim = Reads {
+            after_checks: 1,
+            ..Reads::default()
+        };
+        for reads in [during_render, before_claim] {
+            let (answer, calls) = attempt(reads).await;
+            assert_eq!(answer, Dispatched::Blocked("unavailable"));
+            assert_eq!(calls, Vec::<String>::new(), "no pin or Submit");
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_handle_peer_online {
+    use super::*;
+    use crate::peer_facade::PeerFacade;
+
+    #[tokio::test]
+    async fn the_handle_answers_from_the_live_links_without_a_project_lock() {
+        let root = super::tests::fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).expect("state directory");
+        let paths = orch_infra::storage::Paths::new(root.path());
+        let files = orch_infra::storage::remote::FileRemoteStore::new(paths.clone());
+        let config = orch_domain::RemoteConfig {
+            alias: "invented".into(),
+            addr: "127.0.0.1:7690".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+        };
+        files.add(config.clone()).await.expect("register a peer");
+        let data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &super::tests::holder())
+                .expect("data directory"),
+        );
+        let inner = super::build_inactive_sqlite(
+            root.path().into(),
+            data,
+            Caller {
+                project: "handle-peer-online".into(),
+                principal: Principal::Owner {
+                    identity: "synthetic".into(),
+                },
+            },
+            super::tests::image(root.path()),
+            super::tests::environment(root.path()),
+            super::tests::seams(root.path()),
+        )
+        .await
+        .expect("the joined owner builds");
+        let runtime = NativeRuntime::over(inner);
+        let handle = runtime.joined_request_handle();
+        // The calls a link manager makes. Nothing dials and nothing is given out.
+        let links = runtime.owner();
+        let status = orch_domain::RemoteStatus {
+            alias: config.alias.clone(),
+            addr: config.addr.clone(),
+            online: true,
+            last_seen: None,
+            last_error: None,
+            peer_name: None,
+            instance_id: None,
+            os: None,
+            agents: vec![],
+            peer_version: None,
+            link_state: orch_domain::LinkState::Online,
+            next_retry_at: None,
+            attempts: 0,
+        };
+        let ready = async || {
+            let numbers = links.link_numbers();
+            links.remotes().await.expect("read the registry");
+            let number = numbers.get(&config.alias).copied().unwrap_or(0);
+            let ticket = links
+                .link_begin(&config, number)
+                .expect("the registration is current");
+            links.link_ready(&ticket, &status);
+            ticket
+        };
+
+        assert!(!handle.peer_online(&config.alias), "no link yet");
+        let ticket = ready().await;
+        assert!(handle.peer_online(&config.alias));
+        assert!(!paths.lock_path().exists(), "no 1.0 lock stands in");
+        links.link_gone(&ticket);
+        assert!(!handle.peer_online(&config.alias), "the link ended");
+
+        // Removed and added again, equal in every byte, while its link is up.
+        let old = ready().await;
+        files.remove(&config.alias).await.expect("remove the peer");
+        links.remotes().await.expect("see the removal");
+        assert!(!handle.peer_online(&config.alias), "removed");
+        files.add(config.clone()).await.expect("add the peer again");
+        links.remotes().await.expect("see the new entry");
+        links.link_ready(&old, &status);
+        assert!(!handle.peer_online(&config.alias), "an old link");
+
+        ready().await;
+        assert!(handle.peer_online(&config.alias));
+        runtime.shutdown().await;
+        assert!(
+            !handle.peer_online(&config.alias),
+            "a stopped owner has no live link"
+        );
+    }
+}
+
+#[cfg(test)]
 mod native_facade_tests {
     use super::*;
     use crate::peer_facade::PeerFacade;
@@ -13063,8 +13481,9 @@ pub(crate) mod native_facade {
         reason = "private inactive runtime; FULL acceptance remains held"
     )]
     use crate::peer_facade::{
-        PeerController, PeerFacade, PeerStartup, PeerWorker, PeerWorkerCleanup,
-        PeerWorkerCleanupFailure, PeerWorkerReply, PeerWorkerRequest, runtime::PeerRuns,
+        LinkTicket, PeerController, PeerFacade, PeerStartup, PeerWorker, PeerWorkerCleanup,
+        PeerWorkerCleanupFailure, PeerWorkerReply, PeerWorkerRequest, alias::AliasTable,
+        runtime::PeerRuns,
     };
     use async_trait::async_trait;
     use orch_core::{
@@ -13109,10 +13528,17 @@ pub(crate) mod native_facade {
         clock: Arc<dyn Clock>,
         events: Arc<crate::events::EventBus>,
         inbound: Arc<crate::peer_facade::inbound::Inbound>,
+        /// Which aliases have a live link; the outbound reads share it.
+        aliases: Arc<AliasTable>,
         work: Mutex<Work>,
         drain: tokio::sync::Mutex<()>,
     }
     impl NativeFacade {
+        /// Whether `alias` has a live link. For display only; it authorizes nothing.
+        pub(super) fn link_online(&self, alias: &str) -> bool {
+            self.aliases.online(alias)
+        }
+
         /// The typed failures of every transport cleanup this owner retained.
         pub(super) async fn drain_cleanup(&self) -> Vec<Arc<PeerWorkerCleanupFailure>> {
             self.inbound.drain_cleanup().await
@@ -13143,6 +13569,7 @@ pub(crate) mod native_facade {
             clock: Arc<dyn Clock>,
             events: Arc<crate::events::EventBus>,
             inbound: Arc<crate::peer_facade::inbound::Inbound>,
+            aliases: Arc<AliasTable>,
         ) -> Self {
             Self {
                 storage,
@@ -13153,6 +13580,7 @@ pub(crate) mod native_facade {
                 clock,
                 events,
                 inbound,
+                aliases,
                 work: Mutex::default(),
                 drain: tokio::sync::Mutex::new(()),
             }
@@ -13329,8 +13757,25 @@ pub(crate) mod native_facade {
             Ok(record)
         }
         async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
-            self.metadata.list().await
+            let captured = self.aliases.numbers();
+            let registry = self.metadata.list().await?;
+            self.aliases.observe(&captured, &registry);
+            Ok(registry)
         }
+        fn link_numbers(&self) -> std::collections::BTreeMap<String, u64> {
+            self.aliases.numbers()
+        }
+        fn link_begin(&self, expected: &RemoteConfig, number: u64) -> Option<LinkTicket> {
+            self.aliases.link_begin(expected, number)
+        }
+        fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus) {
+            self.aliases.link_ready(ticket, status);
+        }
+        fn link_gone(&self, ticket: &LinkTicket) {
+            self.aliases.link_gone(ticket);
+        }
+        // No stop is owed yet, so no mark waits for this acknowledgement.
+        fn stop_acknowledged(&self, _alias: &str, _key: &str) {}
         async fn local_agents(&self) -> Result<Vec<Agent>> {
             let view = self
                 .storage
@@ -13359,11 +13804,11 @@ pub(crate) mod native_facade {
             &self,
             expected: &RemoteConfig,
             status: &RemoteStatus,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.metadata
                 .publish_registered_status(expected, status)
                 .await
-                .map(|_| ())
+                .map(|outcome| outcome == orch_infra::storage::remote::Publication::Published)
         }
         fn offline(&self, alias: &str) {
             self.metadata.mark_link_offline(alias);
@@ -13719,6 +14164,7 @@ pub(crate) mod native_facade {
                 clock,
                 events,
                 inbound,
+                Arc::default(),
             ));
             (facade, faults)
         }
@@ -14212,6 +14658,60 @@ pub(crate) mod native_facade {
                 facade.peer.prepare().await.unwrap().is_empty(),
                 "metadata cannot invent native execution authority"
             );
+        }
+
+        #[tokio::test]
+        async fn native_facade_reports_a_revoked_publication_under_a_current_ticket() {
+            let (_temp, facade) = fixture().await;
+            let first = RemoteConfig {
+                alias: "worker".into(),
+                addr: "127.0.0.1:1".into(),
+                added_at: "2020-01-01T00:00:00.000Z".into(),
+            };
+            facade.metadata.add(first.clone()).await.unwrap();
+            let status = RemoteStatus {
+                alias: first.alias.clone(),
+                addr: first.addr.clone(),
+                online: true,
+                last_seen: None,
+                last_error: None,
+                peer_name: None,
+                instance_id: None,
+                os: None,
+                agents: vec![],
+                peer_version: None,
+                link_state: Default::default(),
+                next_retry_at: None,
+                attempts: 0,
+            };
+            let number = facade.link_numbers().get("worker").copied().unwrap_or(0);
+            facade.remotes().await.expect("observed registry");
+            let ticket = facade
+                .link_begin(&first, number)
+                .expect("a registration under its own number");
+            assert!(
+                facade
+                    .publish_status(&first, &status)
+                    .await
+                    .expect("publication")
+            );
+
+            // The registry changes before the link manager reads it again.
+            facade.metadata.remove("worker").await.expect("remove");
+            let mut replacement = first.clone();
+            replacement.addr = "127.0.0.1:2".into();
+            facade.metadata.add(replacement).await.expect("add");
+            assert!(
+                !facade
+                    .publish_status(&first, &status)
+                    .await
+                    .expect("a revoked publication is not an error")
+            );
+
+            // The alias table has not seen the change and would still take
+            // this ticket, so only the answer above keeps the link unready.
+            facade.link_ready(&ticket, &status);
+            assert!(facade.link_online("worker"));
         }
 
         #[tokio::test]

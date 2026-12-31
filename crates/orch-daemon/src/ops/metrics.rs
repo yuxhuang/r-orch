@@ -78,7 +78,16 @@ pub(super) fn tick_reply(
 }
 
 #[cfg(test)]
+#[path = "../../../orch-engine/tests/file_ticks/mod.rs"]
+#[expect(
+    unreachable_pub,
+    reason = "the file is shared with the orch-engine tests"
+)]
+mod file_ticks;
+
+#[cfg(test)]
 mod tests {
+    use super::file_ticks::FileTicks;
     use std::cell::Cell;
     use std::num::NonZeroU64;
     use std::sync::Arc;
@@ -87,16 +96,15 @@ mod tests {
 
     use orch_core::scheduler::SchedTask;
     use orch_core::store::leases::Lease;
-    use orch_core::store::{Caller, Entity, Lane, Principal, Storage, StorageExt};
+    use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt};
     use orch_domain::{Task, TaskStatus};
     use orch_engine::scheduler::LegacyScheduler;
     use orch_engine::scheduler::metrics::{
         MonotonicClock, OpenTasks as EngineOpenTasks, TickRecorder,
     };
-    use orch_engine::scheduler::stored::{MeasuredTick, TickSettings};
+    use orch_engine::scheduler::stored::{MeasuredTick, TickSettings, TickStore};
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
-    use orch_infra::storage::v2::FileStorage;
     use orch_proto::error::{ErrorCode, Execution};
     use orch_proto::frame::RequestId;
     use orch_proto::handshake::{Caller as SessionCaller, CallerKind, Session, SessionMode};
@@ -185,7 +193,7 @@ mod tests {
         String::from_utf8(lines.remove(0)).unwrap()
     }
 
-    async fn owner_reads_absence_then_the_sample(storage: &dyn Storage) {
+    async fn owner_reads_absence_then_the_sample(storage: &dyn TickStore) {
         use TaskStatus::{Done, InProgress, Retrying, Review, Todo};
 
         let me = owner("p");
@@ -217,7 +225,7 @@ mod tests {
             concat!(r#"{"id":7,"ok":{"last_tick":null},"commit_seq":42}"#, "\n")
         );
 
-        let snapshot = storage.read(me.clone()).await.unwrap();
+        let snapshot = storage.tick_snapshot(me.clone()).await.unwrap();
         measured
             .tick_snapshot(snapshot.as_ref(), 0, TickSettings::default())
             .await
@@ -316,7 +324,7 @@ mod tests {
     #[tokio::test]
     async fn owner_reads_absence_then_the_sample_on_files() {
         let root = tempfile::tempdir().unwrap();
-        owner_reads_absence_then_the_sample(&FileStorage::new(root.path())).await;
+        owner_reads_absence_then_the_sample(&FileTicks::new(root.path())).await;
     }
 
     #[tokio::test]

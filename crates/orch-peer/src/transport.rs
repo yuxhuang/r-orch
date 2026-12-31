@@ -1,6 +1,6 @@
 //! Shared outbound context; legacy state phases retain their original ordering.
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     future::pending,
     sync::Arc,
     time::Duration,
@@ -10,7 +10,7 @@ use orch_core::error::{Error, Result};
 use orch_domain::{
     Agent, DomainError, Message, MessageChannel, MessageStatus, RemoteConfig, RemoteStatus,
 };
-use orch_engine::peer_facade::PeerFacade;
+use orch_engine::peer_facade::{LinkTicket, PeerFacade};
 use tokio::{io::AsyncWrite, time::Instant};
 
 use crate::{Context, Shutdown, protocol::Frame};
@@ -189,6 +189,35 @@ impl LinkContext {
             }
         }
     }
+    // The legacy engine reads liveness from its files, so it keeps no alias
+    // view: every attempt is admitted under the number 0.
+    pub(crate) fn link_numbers(&self) -> BTreeMap<String, u64> {
+        match &self.services {
+            Services::Legacy(_) => BTreeMap::new(),
+            Services::Native(owner) => owner.link_numbers(),
+        }
+    }
+    pub(crate) fn link_begin(&self, config: &RemoteConfig, number: u64) -> Option<LinkTicket> {
+        match &self.services {
+            Services::Legacy(_) => Some(LinkTicket::default()),
+            Services::Native(owner) => owner.link_begin(config, number),
+        }
+    }
+    pub(crate) fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus) {
+        if let Services::Native(owner) = &self.services {
+            owner.link_ready(ticket, status);
+        }
+    }
+    pub(crate) fn link_gone(&self, ticket: &LinkTicket) {
+        if let Services::Native(owner) = &self.services {
+            owner.link_gone(ticket);
+        }
+    }
+    pub(crate) fn stop_acknowledged(&self, alias: &str, key: &str) {
+        if let Services::Native(owner) = &self.services {
+            owner.stop_acknowledged(alias, key);
+        }
+    }
     pub(crate) async fn read_status(&self, alias: &str) -> Result<Option<RemoteStatus>> {
         match &self.services {
             Services::Legacy(ctx) => ctx.ordered(false, ctx.store.read_status(alias)).await,
@@ -199,12 +228,12 @@ impl LinkContext {
         &self,
         config: &RemoteConfig,
         status: &RemoteStatus,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         match &self.services {
             Services::Legacy(ctx) => ctx
                 .ordered(true, ctx.store.publish_registered_status(config, status))
                 .await
-                .map(|_| ()),
+                .map(|outcome| outcome == orch_infra::storage::remote::Publication::Published),
             Services::Native(owner) => owner.publish_status(config, status).await,
         }
     }

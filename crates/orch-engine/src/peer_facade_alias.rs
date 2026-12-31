@@ -1,0 +1,368 @@
+//! Which peer aliases have a live link in this process (T24 8c-2, D2).
+//!
+//! The 1.0 files cannot say this for a daemon that holds no `orchestry.lock`,
+//! so the answer is a fact of this process. Every method takes one mutex over
+//! memory only: no I/O, file or writer is used inside it. The view shows and
+//! selects peers; it authorizes nothing, since a claim still pins its link.
+//!
+//! **Read the numbers first, then the registry.** An attempt that reuses the
+//! value it read presents the number it captured before that read, and loses if
+//! the alias was removed or changed since, also when the new entry is equal in
+//! every byte.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use orch_domain::{RemoteConfig, RemoteStatus};
+
+/// One link attempt's hold on an alias. Only the newest attempt of the current
+/// registration can show or withdraw the alias.
+#[derive(Debug, Clone, Default)]
+pub struct LinkTicket {
+    alias: String,
+    number: u64,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Removing {
+    /// One removal owns the alias until it settles.
+    Owned,
+    /// Its result is unknown: held until a later registry read.
+    Unsettled,
+}
+
+#[derive(Default)]
+struct Entry {
+    /// Rises on every removal that may have happened and every seen change.
+    number: u64,
+    registered: Option<RemoteConfig>,
+    removing: Option<Removing>,
+    generation: u64,
+    /// What the ready link of the newest attempt last published.
+    view: Option<RemoteStatus>,
+}
+
+impl Entry {
+    /// Nothing captured or published before this stays usable.
+    fn supersede(&mut self, registered: Option<RemoteConfig>) {
+        self.number += 1;
+        self.registered = registered;
+        self.view = None;
+    }
+
+    fn current(&self, ticket: &LinkTicket) -> bool {
+        self.number == ticket.number && self.generation == ticket.generation
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AliasTable(Mutex<BTreeMap<String, Entry>>);
+
+impl AliasTable {
+    fn entries(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The registration numbers to capture before reading the registry. An
+    /// alias that is absent here has the number 0.
+    pub(crate) fn numbers(&self) -> BTreeMap<String, u64> {
+        self.entries()
+            .iter()
+            .map(|(alias, entry)| (alias.clone(), entry.number))
+            .collect()
+    }
+
+    /// Record one registry read that started after `captured` was taken. A
+    /// value that differs from the one seen before supersedes the alias. A read
+    /// that a removal or another change has overtaken says nothing about it.
+    pub(crate) fn observe(&self, captured: &BTreeMap<String, u64>, registry: &[RemoteConfig]) {
+        let mut entries = self.entries();
+        for config in registry {
+            entries.entry(config.alias.clone()).or_default();
+        }
+        for (alias, entry) in entries.iter_mut() {
+            if entry.number != captured.get(alias).copied().unwrap_or(0) {
+                continue;
+            }
+            if entry.removing == Some(Removing::Unsettled) {
+                entry.removing = None;
+            }
+            let listed = registry.iter().find(|config| config.alias == *alias);
+            if entry.registered.is_none() {
+                entry.registered = listed.cloned();
+            } else if entry.registered.as_ref() != listed {
+                entry.supersede(listed.cloned());
+            }
+        }
+    }
+
+    /// Whether an attempt that captured `number` may still use `alias`.
+    pub(crate) fn unchanged(&self, alias: &str, number: u64) -> bool {
+        self.entries().get(alias).map_or(number == 0, |entry| {
+            entry.number == number && entry.removing.is_none()
+        })
+    }
+
+    /// A ticket for the registration that was read as `expected` under
+    /// `number`, or `None` if that registration is gone, changed or being
+    /// removed. A new ticket supersedes the earlier ones of the alias.
+    pub(crate) fn link_begin(&self, expected: &RemoteConfig, number: u64) -> Option<LinkTicket> {
+        let mut entries = self.entries();
+        let entry = entries.get_mut(&expected.alias)?;
+        if entry.removing.is_some()
+            || entry.number != number
+            || entry.registered.as_ref() != Some(expected)
+        {
+            return None;
+        }
+        entry.generation += 1;
+        entry.view = None;
+        Some(LinkTicket {
+            alias: expected.alias.clone(),
+            number,
+            generation: entry.generation,
+        })
+    }
+
+    /// The link of `ticket` passed its Pong fence and published `status`.
+    pub(crate) fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus) {
+        if let Some(entry) = self.entries().get_mut(&ticket.alias)
+            && entry.current(ticket)
+        {
+            entry.view = Some(status.clone());
+        }
+    }
+
+    pub(crate) fn link_gone(&self, ticket: &LinkTicket) {
+        if let Some(entry) = self.entries().get_mut(&ticket.alias)
+            && entry.current(ticket)
+        {
+            entry.view = None;
+        }
+    }
+
+    /// What the ready link of exactly this registration shows.
+    pub(crate) fn view(&self, expected: &RemoteConfig) -> Option<RemoteStatus> {
+        let entries = self.entries();
+        let entry = entries.get(&expected.alias)?;
+        entry
+            .view
+            .clone()
+            .filter(|_| entry.registered.as_ref() == Some(expected))
+    }
+
+    pub(crate) fn online(&self, alias: &str) -> bool {
+        self.entries()
+            .get(alias)
+            .is_some_and(|entry| entry.view.is_some())
+    }
+
+    /// Take sole ownership of removing `alias`, or `None` while another removal
+    /// holds it. Until it settles no link and no claim is given.
+    #[allow(dead_code, reason = "inactive until 8c-3 gives remote.remove to it")]
+    pub(crate) fn begin_removal(self: &Arc<Self>, alias: &str) -> Option<Removal> {
+        let mut entries = self.entries();
+        let entry = entries.entry(alias.into()).or_default();
+        if entry.removing.is_some() {
+            return None;
+        }
+        entry.removing = Some(Removing::Owned);
+        Some(Removal {
+            table: self.clone(),
+            alias: alias.into(),
+            settled: false,
+        })
+    }
+}
+
+/// The one owner of an alias removal. Dropping it unsettled, by a panic or a
+/// lost job, counts as an unknown result.
+#[allow(dead_code, reason = "inactive until 8c-3 gives remote.remove to it")]
+pub(crate) struct Removal {
+    table: Arc<AliasTable>,
+    alias: String,
+    settled: bool,
+}
+
+#[allow(dead_code, reason = "inactive until 8c-3 gives remote.remove to it")]
+impl Removal {
+    /// The registry was definitely not edited.
+    pub(crate) fn refused(mut self) {
+        self.settle(|entry| entry.removing = None);
+    }
+
+    /// The registry edit is known to have happened.
+    pub(crate) fn ended(mut self) {
+        self.settle(|entry| {
+            entry.supersede(None);
+            entry.removing = None;
+        });
+    }
+
+    fn settle(&mut self, change: impl FnOnce(&mut Entry)) {
+        self.settled = true;
+        if let Some(entry) = self.table.entries().get_mut(&self.alias) {
+            change(entry);
+        }
+    }
+}
+
+impl Drop for Removal {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.settle(|entry| {
+                entry.supersede(None);
+                entry.removing = Some(Removing::Unsettled);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orch_domain::LinkState;
+
+    fn config(alias: &str) -> RemoteConfig {
+        RemoteConfig {
+            alias: alias.into(),
+            addr: "127.0.0.1:7690".into(),
+            added_at: "2026-10-15T00:00:00Z".into(),
+        }
+    }
+
+    fn status(alias: &str) -> RemoteStatus {
+        RemoteStatus {
+            alias: alias.into(),
+            addr: "127.0.0.1:7690".into(),
+            online: true,
+            last_seen: None,
+            last_error: None,
+            peer_name: None,
+            instance_id: Some("orch_synthetic".into()),
+            os: None,
+            agents: vec![],
+            peer_version: None,
+            link_state: LinkState::Online,
+            next_retry_at: None,
+            attempts: 0,
+        }
+    }
+
+    /// The capture, read and begin of one link attempt.
+    fn attempt(table: &AliasTable, alias: &str) -> Option<LinkTicket> {
+        let numbers = table.numbers();
+        table.observe(&numbers, &[config(alias)]);
+        table.link_begin(&config(alias), numbers.get(alias).copied().unwrap_or(0))
+    }
+
+    #[test]
+    fn a_link_is_online_only_between_ready_and_gone() {
+        let table = AliasTable::default();
+        let ticket = attempt(&table, "w1").expect("a registered alias");
+        assert!(!table.online("w1"), "a dial or handshake is not online");
+
+        table.link_ready(&ticket, &status("w1"));
+        assert!(table.online("w1"));
+        assert_eq!(table.view(&config("w1")), Some(status("w1")));
+
+        table.link_gone(&ticket);
+        assert!(!table.online("w1"));
+        assert_eq!(table.view(&config("w1")), None);
+    }
+
+    #[test]
+    fn a_superseded_attempt_changes_nothing() {
+        let table = AliasTable::default();
+        let old = attempt(&table, "w1").expect("the first attempt");
+        let new = attempt(&table, "w1").expect("the reconnect");
+
+        table.link_ready(&old, &status("w1"));
+        assert!(!table.online("w1"), "an old generation shows nothing");
+
+        table.link_ready(&new, &status("w1"));
+        table.link_gone(&old);
+        assert!(table.online("w1"), "an old generation withdraws nothing");
+    }
+
+    #[test]
+    fn an_equal_entry_added_after_a_removal_refuses_the_old_attempt() {
+        let table = Arc::new(AliasTable::default());
+        // The attempt picks the entry and pauses before it begins its link.
+        let numbers = table.numbers();
+        table.observe(&numbers, &[config("w1")]);
+        let captured = numbers.get("w1").copied().unwrap_or(0);
+        let ready = table.link_begin(&config("w1"), captured).expect("live");
+        table.link_ready(&ready, &status("w1"));
+
+        table.begin_removal("w1").expect("free").ended();
+        assert!(!table.online("w1"), "a removed alias keeps no view");
+        // The same bytes are registered again and read again.
+        let new = attempt(&table, "w1").expect("the new registration");
+
+        assert!(table.link_begin(&config("w1"), captured).is_none());
+        assert!(!table.unchanged("w1", captured));
+        table.link_ready(&ready, &status("w1"));
+        assert!(!table.online("w1"), "the old ticket shows nothing");
+        table.link_ready(&new, &status("w1"));
+        assert!(table.online("w1"));
+    }
+
+    #[test]
+    fn a_removal_has_one_owner_and_admits_nothing_until_it_settles() {
+        let table = Arc::new(AliasTable::default());
+        let ticket = attempt(&table, "w1").expect("registered");
+        table.link_ready(&ticket, &status("w1"));
+
+        let removal = table.begin_removal("w1").expect("free");
+        assert!(table.begin_removal("w1").is_none(), "one owner");
+        assert!(attempt(&table, "w1").is_none(), "no new link");
+        assert!(!table.unchanged("w1", 0), "no claim");
+
+        removal.refused();
+        assert!(table.unchanged("w1", 0), "a refusal changes no number");
+        assert!(table.online("w1"), "nor the link");
+        assert!(table.begin_removal("w1").is_some());
+    }
+
+    #[test]
+    fn an_unknown_removal_holds_until_a_later_registry_read() {
+        let table = Arc::new(AliasTable::default());
+        let ticket = attempt(&table, "w1").expect("registered");
+        table.link_ready(&ticket, &status("w1"));
+        let before = table.numbers();
+
+        drop(table.begin_removal("w1").expect("free"));
+        assert!(!table.online("w1"));
+        // A read that began before the removal cannot settle it.
+        table.observe(&before, &[config("w1")]);
+        assert!(table.begin_removal("w1").is_none());
+        assert!(attempt(&table, "w1").is_some(), "a later read settles it");
+        assert!(table.begin_removal("w1").is_some(), "the user may repeat");
+    }
+
+    #[test]
+    fn a_seen_change_of_the_value_supersedes_the_captured_number() {
+        let table = AliasTable::default();
+        let ticket = attempt(&table, "w1").expect("registered");
+        table.link_ready(&ticket, &status("w1"));
+        let captured = table.numbers();
+
+        let mut moved = config("w1");
+        moved.addr = "127.0.0.1:7691".into();
+        table.observe(&captured, &[moved.clone()]);
+
+        assert!(!table.online("w1"));
+        assert!(!table.unchanged("w1", 0));
+        assert!(table.link_begin(&config("w1"), 0).is_none());
+        let number = table.numbers()["w1"];
+        assert!(table.link_begin(&moved, number).is_some());
+
+        // Disappearance from the registry is a change too.
+        table.observe(&table.numbers(), &[]);
+        assert!(table.link_begin(&moved, number).is_none());
+    }
+}

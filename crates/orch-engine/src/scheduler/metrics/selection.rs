@@ -2,10 +2,11 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use orch_core::scheduler::{Decision, Request, Scheduler, SchedulerView};
-use orch_core::store::Storage;
 
 use super::{MonotonicClock, TickRecorder};
-use crate::scheduler::stored::{Pass, Planned, Provider, Selection, StoredInputError};
+use crate::scheduler::stored::{
+    AdmittedPlan, Pass, PlanInput, Planned, Provider, Selection, StoredInputError, TickStore,
+};
 
 /// Where one decision is measured until the recorder takes it.
 type Staged<C> = Arc<Mutex<Option<TickRecorder<C>>>>;
@@ -46,7 +47,7 @@ impl<C: MonotonicClock> TickRecorder<C> {
     ) -> Result<Option<Selection<RecordedScheduler<S, C>>>, StoredInputError>
     where
         H: Deref<Target = T>,
-        T: Storage + ?Sized,
+        T: TickStore + ?Sized,
         S: Scheduler,
     {
         let (scheduler, measurement) = self.staged(scheduler);
@@ -120,7 +121,7 @@ impl<C: MonotonicClock> RecordedPass<'_, C> {
     ) -> Result<Planned, StoredInputError>
     where
         H: Deref<Target = T>,
-        T: Storage + ?Sized,
+        T: TickStore + ?Sized,
         S: Scheduler,
     {
         if self.recorded {
@@ -132,6 +133,32 @@ impl<C: MonotonicClock> RecordedPass<'_, C> {
         let planned = provider
             .plan(scheduler, page_limit, request, pass, now_ms)
             .await?;
+        self.recorded = self.recorder.adopt(&measurement);
+        Ok(planned)
+    }
+
+    /// Record the first completed joined plan and hand off its original
+    /// evidence. A failed evidence read leaves the previous sample in place.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "C2 connects the existing joined route")
+    )]
+    pub(crate) async fn plan_admitted<H, T, S>(
+        &mut self,
+        provider: &Provider<H>,
+        scheduler: S,
+        input: PlanInput<'_>,
+    ) -> Result<AdmittedPlan, StoredInputError>
+    where
+        H: Deref<Target = T>,
+        T: TickStore + ?Sized,
+        S: Scheduler,
+    {
+        if self.recorded {
+            return provider.plan_admitted(scheduler, input).await;
+        }
+        let (scheduler, measurement) = self.recorder.staged(scheduler);
+        let planned = provider.plan_admitted(scheduler, input).await?;
         self.recorded = self.recorder.adopt(&measurement);
         Ok(planned)
     }

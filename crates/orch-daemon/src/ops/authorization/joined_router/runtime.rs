@@ -197,6 +197,10 @@ impl Runtime for HandleRuntime {
         self.handle.follow_events(caller)
     }
 
+    fn peer_online(&self, alias: &str) -> bool {
+        self.handle.peer_online(alias)
+    }
+
     fn database_records(
         &self,
         caller: Caller,

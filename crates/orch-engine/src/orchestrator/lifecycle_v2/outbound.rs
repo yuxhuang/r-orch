@@ -19,9 +19,12 @@
 //! spool, metadata/liveness publication for a native daemon, cancellation.
 //! A claim that cannot send leaves its reservation held, and nothing submits
 //! it again.
-use std::sync::{
-    Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use orch_core::{
@@ -154,6 +157,16 @@ pub(crate) trait RemoteReads: Send + Sync {
     async fn roster(&self, limit: usize) -> orch_core::Result<Option<Vec<Agent>>>;
     /// This controller's own peer id.
     async fn controller_id(&self) -> orch_core::Result<String>;
+    /// Each alias's registration number, taken before [`Self::observe`] so
+    /// that a selection cannot survive a removal and an equal re-add. A
+    /// supplier that keeps none never changes one.
+    fn numbers(&self) -> BTreeMap<String, u64> {
+        BTreeMap::new()
+    }
+    /// Whether `alias` still has the captured `number` and no removal runs.
+    fn unchanged(&self, _alias: &str, _number: u64) -> bool {
+        true
+    }
 }
 
 /// The native outbound entry. Constructed beside the lifecycle it shares its
@@ -425,6 +438,8 @@ impl Outbound {
         {
             return blocked(reason);
         }
+        // Read before the directory is: see `RemoteReads::numbers`.
+        let numbers = self.remote.numbers();
         let (projection, instance) = match self.resolve(task, &request.agent).await? {
             Ok(selected) => selected,
             Err(reason) => return blocked(reason),
@@ -441,6 +456,7 @@ impl Outbound {
         };
         let worker_agent = worker_agent.to_owned();
         let remote_alias = remote_ref.alias.clone();
+        let number = numbers.get(&remote_alias).copied().unwrap_or(0);
         let workspace = format!("remote:{remote_alias}");
         let mut agents = Vec::new();
         for row in coordinator::rows(view.as_ref(), Filter::Agents)
@@ -481,7 +497,11 @@ impl Outbound {
         // Last look before the claim: the directory and link may have changed
         // while the prompt rendered. The pin inside the claim is the link
         // check, and it holds the worker instance selected here.
-        if self.recheck(task, &projection, &instance).await?.is_err() {
+        if self
+            .recheck(task, &projection, &instance, number)
+            .await?
+            .is_err()
+        {
             return blocked(Blocked::Unavailable);
         }
         let controller = self.remote.controller_id().await.map_err(remote)?;
@@ -573,7 +593,10 @@ impl Outbound {
                 {
                     return Some(Err(Error(coordinator::Error::elapsed_stopped(None, None))));
                 }
-                match self.recheck(task, &input.projection, &instance).await {
+                match self
+                    .recheck(task, &input.projection, &instance, number)
+                    .await
+                {
                     Ok(Ok(())) => None,
                     Ok(Err(())) => Some(blocked(Blocked::Unavailable)),
                     Err(error) => Some(Err(error)),
@@ -598,6 +621,10 @@ impl Outbound {
         // claim and no Submit exist.
         if self.drain.is_sealed() {
             return blocked(Blocked::Controls(joined_controls::Refusal::ShuttingDown));
+        }
+        // A removal may have begun since the last look; no await follows it.
+        if !self.remote.unchanged(&remote_alias, number) {
+            return blocked(Blocked::Unavailable);
         }
         let job = self
             .peer
@@ -727,19 +754,27 @@ impl Outbound {
     }
 
     /// The selected projection must still be the one the directory shows:
-    /// same ID, alias, availability, eligibility and declared worker instance.
+    /// same ID, alias, availability, eligibility and declared worker instance,
+    /// under the registration it was selected from.
     async fn recheck(
         &self,
         task: &Task,
         selected: &Agent,
         instance: &str,
+        number: u64,
     ) -> Result<std::result::Result<(), ()>> {
         let observed = self.remote.observe().await.map_err(remote)?;
-        Ok(if still_selected(&observed, task, selected, instance) {
-            Ok(())
-        } else {
-            Err(())
-        })
+        let registered = selected
+            .remote
+            .as_ref()
+            .is_some_and(|remote| self.remote.unchanged(&remote.alias, number));
+        Ok(
+            if registered && still_selected(&observed, task, selected, instance) {
+                Ok(())
+            } else {
+                Err(())
+            },
+        )
     }
 }
 

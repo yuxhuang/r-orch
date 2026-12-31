@@ -230,3 +230,35 @@ async fn joined_remote_status_rejects_bad_or_oversized_registry_without_a_report
     }
     storage.close().await.expect("settle fixture storage");
 }
+
+#[tokio::test]
+async fn joined_remote_status_asks_the_runtime_which_peers_are_online() {
+    let root = tempfile::tempdir().expect("an invented project");
+    let mut runtime = with_database(root.path());
+    runtime.linked = Some("linked");
+    let storage = Arc::clone(runtime.storage.as_ref().expect("fixture database"));
+    let (front, _) = front(root.path(), runtime);
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize peer files");
+    let files = orch_infra::storage::remote::FileRemoteStore::new(paths);
+    let remote = |alias: &str| RemoteConfig {
+        alias: alias.into(),
+        addr: "invented:7690".into(),
+        added_at: "2026-01-01T00:00:00Z".into(),
+    };
+    for alias in ["linked", "other"] {
+        files
+            .add(remote(alias))
+            .await
+            .expect("register a fixture peer");
+    }
+
+    let wire = request(&front, "remote.status", "{}", true, false)
+        .await
+        .expect("read the served status");
+    let status: RemoteStatusReport = serde_json::from_value(wire).expect("1.0 report shape");
+    assert!(status.remotes[0].online, "{status:?}");
+    assert_eq!(status.remotes[0].link_state, LinkState::Online);
+    assert_eq!(status.remotes[1], offline(remote("other")));
+    storage.close().await.expect("settle fixture storage");
+}

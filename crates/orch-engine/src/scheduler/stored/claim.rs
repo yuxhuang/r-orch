@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::scheduler::{
-    Assignment, Decision, LeasePhase, LeaseView, Request, RetryWait, SchedAgent, SchedTask,
-    Scheduler, SchedulerView,
+    Assignment, Decision, Held, HoldReason, LeasePhase, LeaseView, Request, RetryWait, SchedAgent,
+    SchedTask, Scheduler, SchedulerView,
 };
 use orch_core::store::attention::{DeadlineGate, RetryDeletionRoute, RetryOperation};
 use orch_core::store::leases::{ClaimedRunOutcome, Lease};
@@ -39,12 +39,14 @@ use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Revision, Sort,
     Storage, StorageExt, StoreError, UnitOfWork,
 };
-use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
+use orch_domain::{AgentStatus, GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context, Pass};
 use super::{
-    PageSource, StoredInputError, TickSettings, TickSource, sched_agent, slots, snapshot_view, walk,
+    PageSource, Revisions, StoredInputError, TickSettings, TickSnapshot, TickSource, TickStore,
+    sched_agent, slots, snapshot_view, walk,
 };
+use crate::joined_controls::Origin;
 use crate::orchestrator::retry_deletion;
 use crate::run_cap;
 
@@ -96,7 +98,7 @@ pub async fn select<H, T, S>(
 ) -> Result<Option<Selection<S>>, StoredInputError>
 where
     H: Deref<Target = T>,
-    T: Storage + ?Sized,
+    T: TickStore + ?Sized,
     S: Scheduler,
 {
     let Some(admitted) = admission.current() else {
@@ -108,7 +110,7 @@ where
     let read = |list| move |source| StoredInputError::Read { list, source };
     let snapshot = admission
         .store()
-        .read(admitted.caller.clone())
+        .tick_snapshot(admitted.caller.clone())
         .await
         .map_err(read("snapshot"))?;
     let settings = admitted.policy.tick.clone();
@@ -132,6 +134,7 @@ where
     };
     let goal_seen = match &chosen.task.goal_id {
         Some(id) => snapshot
+            .rows()
             .get(EntityKind::Goal, id)
             .await
             .map_err(read("goals"))?
@@ -178,6 +181,51 @@ pub enum Planned {
     Decided(Decision),
 }
 
+/// Inputs to the inactive joined planner. The receiving provider compares the
+/// authenticated caller before opening the snapshot.
+pub(crate) struct PlanInput<'a> {
+    pub(crate) caller: &'a Caller,
+    pub(crate) request: Request,
+    pub(crate) pass: &'a Pass<'a>,
+    pub(crate) page_limit: usize,
+    pub(crate) now_ms: i64,
+}
+
+#[derive(Debug)]
+pub(crate) enum AdmittedPlan {
+    NotAdmitted,
+    NoPair,
+    Proposed(
+        #[cfg_attr(not(test), expect(dead_code, reason = "C2 accepts this proposal"))]
+        Box<PlanEvidence>,
+    ),
+}
+
+/// The proposal from one snapshot. Only the joined writer can reserve it.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the joined writer consumes the evidence in C2")
+)]
+pub(crate) struct PlanEvidence {
+    pub(crate) pair: Assignment,
+    pub(crate) task: RowMark,
+    pub(crate) agent: RowMark,
+    pub(crate) goal_seen: bool,
+    pub(crate) exhausted: bool,
+    pub(crate) request: Request,
+    pub(crate) origin: Origin,
+    pub(crate) controller: Option<String>,
+    pub(crate) admitted: Arc<Context>,
+}
+
+struct PlanningView {
+    admitted: Arc<Context>,
+    snapshot: Box<dyn TickSnapshot>,
+    view: SchedulerView,
+    revisions: Revisions,
+}
+
 /// What `scheduler` gives for `request` over one snapshot of the admitted store,
 /// read `page_limit` rows a page, with the facts of `pass`. It writes nothing.
 /// A refused walk gives no decision; a refused request reads nothing.
@@ -191,18 +239,129 @@ pub(super) async fn plan<H, T, S>(
 ) -> Result<Planned, StoredInputError>
 where
     H: Deref<Target = T>,
-    T: Storage + ?Sized,
+    T: TickStore + ?Sized,
     S: Scheduler,
 {
-    let Some(admitted) = admission.current() else {
+    let Some(planning) = planning_view(admission, page_limit, &request, pass, now_ms).await? else {
         return Ok(Planned::NotAdmitted);
     };
-    if pass.below_disk_floor || !admitted.policy.admits_from(pass.origin, &request) {
-        return Ok(Planned::NotAdmitted);
+    Ok(Planned::Decided(scheduler.decide(&planning.view)))
+}
+
+pub(super) async fn plan_admitted<H, T, S>(
+    scheduler: S,
+    admission: &Admission<H>,
+    input: PlanInput<'_>,
+) -> Result<AdmittedPlan, StoredInputError>
+where
+    H: Deref<Target = T>,
+    T: TickStore + ?Sized,
+    S: Scheduler,
+{
+    let PlanInput {
+        request,
+        pass,
+        page_limit,
+        now_ms,
+        ..
+    } = input;
+    let Some(planning) = planning_view(admission, page_limit, &request, pass, now_ms).await? else {
+        return Ok(AdmittedPlan::NotAdmitted);
+    };
+    let decision = scheduler.decide(&planning.view);
+    let (pair, exhausted) = if let Some(pair) = decision.assignments.into_iter().next() {
+        (pair, false)
+    } else if let Some(pair) = exhaustion_pair(&decision.held, &planning.view, pass) {
+        (pair, true)
+    } else {
+        return Ok(AdmittedPlan::NoPair);
+    };
+    let (Some(task), Some(agent), Some(&task_revision), Some(&agent_revision)) = (
+        planning
+            .view
+            .tasks
+            .iter()
+            .find(|row| row.task.id == pair.task_id),
+        planning
+            .view
+            .agents
+            .iter()
+            .find(|row| row.agent.id == pair.agent_id),
+        planning.revisions.tasks.get(&pair.task_id),
+        planning.revisions.agents.get(&pair.agent_id),
+    ) else {
+        return Ok(AdmittedPlan::NoPair);
+    };
+    let goal_seen = match &task.task.goal_id {
+        Some(id) => planning
+            .snapshot
+            .rows()
+            .get(EntityKind::Goal, id)
+            .await
+            .map_err(|source| StoredInputError::Read {
+                list: "goals",
+                source,
+            })?
+            .is_some(),
+        None => false,
+    };
+    Ok(AdmittedPlan::Proposed(Box::new(PlanEvidence {
+        pair,
+        task: (task_revision, task.ordinal),
+        agent: (agent_revision, agent.ordinal),
+        goal_seen,
+        exhausted,
+        request,
+        origin: pass.origin,
+        controller: pass.controller.clone(),
+        admitted: planning.admitted,
+    })))
+}
+
+/// Keep the joined route's exhaustion order and exact assignee semantics.
+/// The local idle agent comes from the same ordered rows as the decision.
+fn exhaustion_pair(holds: &[Held], view: &SchedulerView, pass: &Pass<'_>) -> Option<Assignment> {
+    holds.iter().find_map(|held| {
+        if held.reason != HoldReason::FinalFailureUnrecorded
+            || pass.skip_tasks.contains(&held.task_id)
+        {
+            return None;
+        }
+        let task = view.tasks.iter().find(|row| row.task.id == held.task_id)?;
+        let agent = view.agents.iter().find(|row| {
+            let agent = &row.agent;
+            agent.status == AgentStatus::Idle
+                && agent.current_task.is_none()
+                && agent.remote.is_none()
+                && task.task.assignee.as_ref().is_none_or(|id| id == &agent.id)
+        })?;
+        Some(Assignment {
+            task_id: held.task_id.clone(),
+            agent_id: agent.agent.id.clone(),
+        })
+    })
+}
+
+async fn planning_view<H, T>(
+    admission: &Admission<H>,
+    page_limit: usize,
+    request: &Request,
+    pass: &Pass<'_>,
+    now_ms: i64,
+) -> Result<Option<PlanningView>, StoredInputError>
+where
+    H: Deref<Target = T>,
+    T: TickStore + ?Sized,
+{
+    let Some(admitted) = admission.current() else {
+        return Ok(None);
+    };
+    if pass.below_disk_floor || !admitted.policy.admits_from(pass.origin, request) {
+        return Ok(None);
     }
     let snapshot = admission
         .store()
-        .read(admitted.caller.clone())
+        .tick_snapshot(admitted.caller.clone())
         .await
         .map_err(|source| StoredInputError::Read {
             list: "snapshot",
@@ -212,15 +371,21 @@ where
         paused_goals: admitted.policy.tick.paused_goals.clone(),
         controller: pass.controller.clone(),
     };
-    let (mut view, _) = snapshot_view(snapshot.as_ref(), page_limit, now_ms, settings).await?;
-    narrow(snapshot.as_ref(), page_limit, &request, &mut view).await?;
+    let (mut view, revisions) =
+        snapshot_view(snapshot.as_ref(), page_limit, now_ms, settings).await?;
+    narrow(snapshot.as_ref(), page_limit, request, &mut view).await?;
     // Only now: a lease's locality was read with every agent, and a skipped
     // task's place holder must not count against the limit.
     view.agents
         .retain(|agent| !pass.skip_agents.contains(&agent.agent.id));
     view.leases
         .extend(pass.skip_tasks.iter().map(|task| passed_over(task)));
-    Ok(Planned::Decided(scheduler.decide(&view)))
+    Ok(Some(PlanningView {
+        admitted,
+        snapshot,
+        view,
+        revisions,
+    }))
 }
 
 /// A lease that holds `task` and nothing else, so that it is not offered and its

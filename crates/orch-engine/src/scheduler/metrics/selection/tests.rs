@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use orch_core::store::fake::FakeStorage;
 use orch_core::store::retries::Retry;
-use orch_core::store::{Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, StorageExt};
+use orch_core::store::{
+    Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, Storage, StorageExt,
+};
 use orch_core::test_support::{FixedClock, make_agent, make_task};
 use orch_domain::TaskStatus::{InProgress, Retrying, Review, Todo};
 
@@ -69,6 +71,75 @@ async fn put_cap(storage: &dyn Storage, value: &'static str) {
 }
 
 #[tokio::test]
+async fn the_joined_plan_records_its_first_decision_and_keeps_the_proposal() {
+    let store = FakeStorage::default();
+    let task = make_task();
+    let agent = make_agent();
+    let expected = (task.id.clone(), agent.id.clone());
+    store
+        .transaction(owner(), Lane::Entities, |unit| {
+            unit.create(Entity::Task(Box::new(task)))?;
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            Ok(())
+        })
+        .await
+        .expect("the planning rows are stored");
+    let caller = owner();
+    let provider =
+        Provider::bind(&store, caller.clone(), AdmissionPolicy::new()).expect("an owner");
+    let witness = Witness::default();
+    let mut recorder = TickRecorder::new(witness.clone());
+    let none = BTreeSet::new();
+    let facts = Pass {
+        origin: Origin::Automatic,
+        controller: None,
+        below_disk_floor: false,
+        skip_tasks: &none,
+        skip_agents: &none,
+    };
+    let mut pass = recorder.pass();
+    for now_ms in [DUE, DUE - 1] {
+        let plan = pass
+            .plan_admitted(
+                &provider,
+                witness.clone(),
+                PlanInput {
+                    caller: &caller,
+                    request: Request::Tick,
+                    pass: &facts,
+                    page_limit: 1,
+                    now_ms,
+                },
+            )
+            .await
+            .expect("complete planning evidence");
+        let AdmittedPlan::Proposed(evidence) = plan else {
+            panic!("expected a proposal: {plan:?}")
+        };
+        assert_eq!(
+            (
+                evidence.pair.task_id.as_str(),
+                evidence.pair.agent_id.as_str()
+            ),
+            (expected.0.as_str(), expected.1.as_str())
+        );
+        assert_eq!(
+            pass.sample().expect("the first sample stays").duration,
+            Duration::from_millis(7)
+        );
+    }
+    assert_eq!(
+        witness.0.lock().expect("an unpoisoned witness").1,
+        [
+            Touch::Read(0),
+            Touch::Decide(DUE),
+            Touch::Read(7),
+            Touch::Decide(DUE - 1)
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_pass_records_its_first_decided_plan_alone() {
     let store = FakeStorage::default();
     let storage: &dyn Storage = &store;
@@ -80,7 +151,7 @@ async fn a_pass_records_its_first_decided_plan_alone() {
         })
         .await
         .expect("seeded");
-    let provider = Provider::bind(storage, owner(), AdmissionPolicy::new()).expect("an owner");
+    let provider = Provider::bind(&store, owner(), AdmissionPolicy::new()).expect("an owner");
     let witness = Witness::default();
     let mut recorder = TickRecorder::new(witness.clone());
     let none = BTreeSet::new();
@@ -207,7 +278,7 @@ async fn stored_selection_records_once_across_writer_refusal() {
     let task_before = before.get(EntityKind::Task, "tsk_retry").await.unwrap();
     drop(before);
 
-    let provider = Provider::bind(storage, owner(), AdmissionPolicy::new()).unwrap();
+    let provider = Provider::bind(&store, owner(), AdmissionPolicy::new()).unwrap();
     let witness = Witness::default();
     let mut recorder = TickRecorder::new(witness.clone());
     let selection = recorder

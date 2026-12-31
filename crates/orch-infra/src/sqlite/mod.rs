@@ -200,6 +200,7 @@ pub use events::{
     ProducerHeld, RefusedRows, Rejected, Submission, SubmitFailure, TransactionReport,
 };
 pub use read_pool::{CheckpointObservation, ReadPool};
+pub use retry_message::{RetryDeadline, RetryDeadlinePage};
 pub use writer::contain::CallbackPanic;
 pub use writer::expiry::{ExpirySubmitError, ExpiryWriter};
 pub use writer::failure::{
@@ -362,8 +363,9 @@ pub use storage::{
     BootstrapSnapshot, CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd, DueJob,
     DueTimeStore, ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES,
     MAX_ATTACHED_WRITE_BYTES, PeerRoute, PendingBlobPage, PublishedAttachments, RetainedWrite,
-    SavedDispatch, SavedDispatchStore, SnapshotRetirement, SqliteStorage, StorageOptions,
-    VerifiedFacts, VerifiedStatus, VerifyOptions, WriteAttempt, import_working_bytes,
+    SavedDispatch, SavedDispatchStore, SnapshotRetirement, SqliteStorage, SqliteTickSnapshot,
+    StorageOptions, VerifiedFacts, VerifiedStatus, VerifyOptions, WriteAttempt,
+    import_working_bytes,
 };
 
 #[cfg(test)]

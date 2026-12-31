@@ -6,10 +6,11 @@
 mod timing;
 
 use super::super::stop::{
-    BeforeStep, Recovery, StopReport, StopTiming, recover, recover_stop_record, stop, stop_with,
+    BeforeStep, RecoverError, Recovery, RecoveryProbe, StopReport, StopTiming, recover,
+    recover_stop_record, recover_with, stop, stop_with,
 };
 use super::*;
-use crate::data_dir::stop_record::{self, Step, StopRange};
+use crate::data_dir::stop_record::{self, RetireError, RetireStep, Step, StopRange};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
@@ -467,17 +468,412 @@ async fn the_stop_record_is_removed_only_after_its_gap_rows_are_durable() {
 
 #[tokio::test]
 async fn a_start_repeated_after_a_kill_writes_each_gap_once() {
-    let fx = Fixture::new();
+    use crate::process::gate::{SpawnSite, reserve_spawn};
+    use crate::process::{EnvSnapshot, SnapshotEnvProcessManager};
+    use orch_core::process::{ProcessManager, Signal, SpawnOptions, StdioMode};
+
+    const RECOVERY_CHILD: &str = "STOP_RECOVERY_CHILD_ROOT";
+    const CUT: &str = "STOP_RECOVERY_CUT";
+    if let Some(root) = std::env::var_os(RECOVERY_CHILD) {
+        let root = std::path::PathBuf::from(root);
+        let cut = std::env::var(CUT).expect("name the child's recovery gate");
+        assert!(matches!(cut.as_str(), "before commit" | "before unlink"));
+        let interrupt = |at: &str| {
+            if cut == at {
+                assert!(root.join("data/spool/events-at-stop").is_file());
+                std::fs::write(root.join("recovery-reached"), at).expect("record the gate reached");
+                nix::sys::signal::raise(nix::sys::signal::Signal::SIGKILL)
+                    .expect("kill the recovery child");
+                unreachable!("SIGKILL cannot return");
+            }
+        };
+        let data = acquire_stopped(&root);
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Full)
+            .expect("open the child recovery connection");
+        let _ = recover_with(
+            &data,
+            &mut conn,
+            &RecoveryProbe {
+                before_commit: Some(&|| interrupt("before commit")),
+                before_retire: Some(&|step| {
+                    if step == RetireStep::Unlink {
+                        interrupt("before unlink");
+                    }
+                    Ok(())
+                }),
+                ..RecoveryProbe::default()
+            },
+        )
+        .expect("the child must reach its gate");
+        panic!("the gate did not interrupt recovery");
+    }
+
+    let mut fx = Fixture::new();
     let mut claims = [fx.custody()];
     given(&mut claims[0], 4);
     halted(&fx, &mut claims).await;
-    let stopped = record_bytes(&fx).unwrap();
-    assert_eq!(start(&fx).written, 1);
-    // The process ended after the commit and before the removal.
-    plant(&fx, &stopped);
+    let stopped = record_bytes(&fx).expect("Stop published the original record");
+    let (_, module) = module_path!().split_once("::").expect("test module path");
+    let test = format!("{module}::a_start_repeated_after_a_kill_writes_each_gap_once");
+    for (cut, gaps) in [("before commit", vec![]), ("before unlink", vec![(0, 4)])] {
+        let Fixture {
+            _root: root,
+            data,
+            claim,
+        } = fx;
+        drop(data);
+        let executable = std::env::current_exe().expect("find this test binary");
+        let directory = root.path().to_str().expect("the fixture uses a UTF-8 path");
+        let manager = SnapshotEnvProcessManager::new(EnvSnapshot::default());
+        let reservation = tokio::time::timeout(WATCHDOG, reserve_spawn(SpawnSite::Launch))
+            .await
+            .expect("reserve the native process gate");
+        let child = reservation
+            .run(|| {
+                manager.spawn(
+                    executable.to_str().expect("the test binary path is UTF-8"),
+                    &[test.clone(), "--exact".into()],
+                    SpawnOptions {
+                        cwd: root.path().into(),
+                        stdin: StdioMode::Ignore,
+                        env: [
+                            (RECOVERY_CHILD.into(), directory.into()),
+                            (CUT.into(), cut.into()),
+                            ("HOME".into(), directory.into()),
+                            ("TMPDIR".into(), directory.into()),
+                        ]
+                        .into(),
+                        ..SpawnOptions::default()
+                    },
+                )
+            })
+            .expect("start the synthetic recovery child through the native gate");
+        let status = match tokio::time::timeout(WATCHDOG, child.exit.wait()).await {
+            Ok(status) if status.is_affirmed() => status,
+            _ => {
+                let _ =
+                    tokio::time::timeout(WATCHDOG, child.exit.signal_group(Signal::Kill).outcome())
+                        .await;
+                let reaped = tokio::time::timeout(WATCHDOG, child.exit.wait()).await;
+                if !reaped.is_ok_and(|status| status.is_affirmed()) {
+                    panic!(
+                        "child exit unconfirmed; fixture retained at {}",
+                        root.keep().display()
+                    );
+                }
+                panic!("the synthetic recovery child missed the {cut} gate");
+            }
+        };
+        assert_eq!(
+            status.signal,
+            Some(nix::sys::signal::Signal::SIGKILL as i32)
+        );
+        assert_eq!(
+            std::fs::read(root.path().join("recovery-reached")).expect("read the gate witness"),
+            cut.as_bytes()
+        );
+        fx = Fixture {
+            data: Arc::new(acquire_stopped(root.path())),
+            _root: root,
+            claim,
+        };
+        assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+        assert_eq!(fx.coverage(), (vec![], gaps));
+    }
     let repeated = start(&fx);
     assert_eq!((repeated.written, repeated.retired), (0, true));
+    assert_eq!(record_bytes(&fx), None);
+    assert_eq!(start(&fx).written, 0);
     assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+}
+
+fn acquire_stopped(root: &std::path::Path) -> DataDir {
+    DataDir::acquire(
+        &root.join("data"),
+        &crate::data_dir::Holder {
+            kind: crate::data_dir::LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .expect("reopen the stopped fixture")
+}
+
+#[test]
+fn retirement_failures_preserve_exactly_once_gap_recovery() {
+    for (failure, file_returns) in [
+        (RetireStep::Unlink, false),
+        (RetireStep::SyncDir, false),
+        (RetireStep::SyncDir, true),
+    ] {
+        let mut fx = Fixture::new();
+        let stopped = publish_recovery_range(&fx);
+        let mut conn = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Full)
+            .expect("open recovery writer");
+        let recovery = recover_with(
+            &fx.data,
+            &mut conn,
+            &RecoveryProbe {
+                before_retire: Some(&|step| {
+                    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+                    assert_eq!(
+                        record_bytes(&fx).as_deref(),
+                        (step != RetireStep::SyncDir).then_some(stopped.as_slice())
+                    );
+                    if step == failure {
+                        return Err(std::io::Error::other("synthetic retirement failure"));
+                    }
+                    Ok(())
+                }),
+                ..RecoveryProbe::default()
+            },
+        )
+        .expect("durable rows let startup continue");
+        drop(conn);
+        assert_eq!((recovery.written, recovery.retired), (1, false));
+        let error = recovery.retire_error.expect("report the failed operation");
+        match failure {
+            RetireStep::Read => unreachable!("this test fails unlink or sync"),
+            RetireStep::Unlink => {
+                assert!(matches!(error, RetireError::Unlink(_)));
+                assert!(error.to_string().contains("could not unlink"));
+                assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+            }
+            RetireStep::SyncDir => {
+                assert!(matches!(error, RetireError::SyncDir(_)));
+                assert!(error.to_string().contains("spool/ sync failed"));
+                assert_eq!(record_bytes(&fx), None);
+                if file_returns {
+                    // Model the directory entry surviving a power loss after the failed sync.
+                    plant(&fx, &stopped);
+                }
+            }
+        }
+        let Fixture {
+            _root: root,
+            data,
+            claim,
+        } = fx;
+        drop(data);
+        fx = Fixture {
+            data: Arc::new(acquire_stopped(root.path())),
+            _root: root,
+            claim,
+        };
+        let recovered = start(&fx);
+        assert_eq!(recovered.written, 0);
+        assert_eq!(
+            recovered.retired,
+            file_returns || failure == RetireStep::Unlink
+        );
+        assert_eq!(start(&fx).written, 0);
+        assert_eq!(record_bytes(&fx), None);
+        assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    }
+}
+
+#[test]
+fn typed_retirement_reread_refusals_refuse_recovery() {
+    use crate::data_dir::confined::ConfinedError;
+    use crate::data_dir::stop_record::StopRecordError;
+
+    let mut recovery = Recovery {
+        record: None,
+        removed: 0,
+        written: 1,
+        retired: false,
+        retire_error: None,
+    };
+    let name = "events-at-stop";
+    for refusal in [
+        ConfinedError::InvalidName(name.into()),
+        ConfinedError::Symlink(name.into()),
+        ConfinedError::WrongType(name.into()),
+        ConfinedError::HardLink(name.into()),
+    ] {
+        let expected = std::mem::discriminant(&refusal);
+        let retirement = Err(RetireError::Check(StopRecordError::Read(refusal)));
+        let result = recovery.record_retirement(retirement);
+        assert!(matches!(
+            result,
+            Err(RecoverError::Record(StopRecordError::Read(error)))
+                if std::mem::discriminant(&error) == expected
+        ));
+        assert!(!recovery.retired);
+        assert!(recovery.retire_error.is_none());
+    }
+}
+
+#[test]
+fn a_retirement_reread_failure_after_full_commit_defers_retirement() {
+    reread_failure_preserves_durable_coverage(false);
+}
+
+#[test]
+fn a_retirement_reread_failure_after_complete_checkpoint_defers_retirement() {
+    reread_failure_preserves_durable_coverage(true);
+}
+
+fn reread_failure_preserves_durable_coverage(checkpoint: bool) {
+    use crate::data_dir::confined::ConfinedError;
+    use crate::data_dir::stop_record::StopRecordError;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let stopped = publish_recovery_range(&fx);
+    let path = record_path(&fx);
+    let database_copy = |name| {
+        let copy = fx._root.path().join(name);
+        std::fs::copy(fx.data.database_path(), &copy).expect("copy the database without its WAL");
+        Connection::open(copy)
+            .expect("open the database copy")
+            .query_row("SELECT count(*) FROM run_event_gaps", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count gaps in the database copy")
+    };
+    let mut normal = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("keep the WAL open during recovery");
+    if checkpoint {
+        let weaker = recover(&fx.data, &mut normal).expect("write a gap without retiring");
+        assert_eq!((weaker.written, weaker.retired), (1, false));
+        assert_eq!(database_copy("before-checkpoint.db"), 0);
+    }
+
+    let mut full = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Full)
+        .expect("open the FULL recovery writer");
+    let recovery = recover_with(
+        &fx.data,
+        &mut full,
+        &RecoveryProbe {
+            before_retire: Some(&|step| {
+                assert_eq!(step, RetireStep::Read);
+                assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+                assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+                if checkpoint {
+                    assert_eq!(database_copy("after-checkpoint.db"), 1);
+                }
+                // Make the real confined reread fail without replacing the record.
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            }),
+            ..RecoveryProbe::default()
+        },
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore read access to the original record");
+    let recovery = recovery.expect("durable coverage lets startup continue");
+    assert_eq!(
+        (recovery.written, recovery.retired),
+        (usize::from(!checkpoint), false)
+    );
+    let error = recovery.retire_error.expect("report deferred verification");
+    assert!(
+        error
+            .to_string()
+            .contains("could not verify spool/events-at-stop for retirement")
+    );
+    assert!(matches!(
+        error,
+        RetireError::Check(StopRecordError::Read(ConfinedError::Io(error)))
+            if error.kind() == ErrorKind::PermissionDenied
+    ));
+    assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+    drop(full);
+    drop(normal);
+
+    let Fixture {
+        _root: root,
+        data,
+        claim,
+    } = fx;
+    drop(data);
+    let fx = Fixture {
+        data: Arc::new(acquire_stopped(root.path())),
+        _root: root,
+        claim,
+    };
+    assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    let retried = start(&fx);
+    assert_eq!((retried.written, retried.retired), (0, true));
+    assert!(retried.retire_error.is_none());
+    assert_eq!(record_bytes(&fx), None);
+    assert_eq!(start(&fx).written, 0);
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+}
+
+fn publish_recovery_range(fx: &Fixture) -> Vec<u8> {
+    stop_record::publish(
+        fx.data.root(),
+        &fx.claim.lease.lineage,
+        vec![StopRange {
+            project: "p".into(),
+            run: "run".into(),
+            first: 1,
+            last: 4,
+        }],
+    )
+    .expect("publish the original record");
+    record_bytes(fx).expect("read the published bytes")
+}
+
+#[test]
+fn uncertain_gap_commit_checks_disk_and_keeps_the_record() {
+    for visible in [false, true] {
+        let fx = Fixture::new();
+        let stopped = publish_recovery_range(&fx);
+        if !visible {
+            fx.write(|tx| {
+                tx.execute_batch(
+                    "CREATE TABLE recovery_parent(id INTEGER PRIMARY KEY);
+                     CREATE TABLE recovery_child(id INTEGER REFERENCES recovery_parent
+                         DEFERRABLE INITIALLY DEFERRED);
+                     CREATE TRIGGER fail_gap_commit AFTER INSERT ON run_event_gaps BEGIN
+                         INSERT INTO recovery_child VALUES (1);
+                     END;",
+                )?;
+                Ok(())
+            })
+            .expect("install a constraint that refuses COMMIT");
+        }
+        let mut conn = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Full)
+            .expect("open recovery writer");
+        let error = recover_with(
+            &fx.data,
+            &mut conn,
+            &RecoveryProbe {
+                lose_commit_answer: visible,
+                ..RecoveryProbe::default()
+            },
+        )
+        .expect_err("an uncertain commit refuses startup");
+        drop(conn);
+        let message = error.to_string();
+        assert!(
+            message.contains(if visible {
+                "gap coverage visible"
+            } else {
+                "gap coverage incomplete"
+            }),
+            "{message}"
+        );
+        assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+        assert_eq!(fx.coverage().1, if visible { vec![(0, 4)] } else { vec![] });
+        if !visible {
+            fx.write(|tx| {
+                tx.execute_batch("DROP TRIGGER fail_gap_commit")?;
+                Ok(())
+            })
+            .expect("remove the synthetic constraint");
+        }
+        assert_eq!(start(&fx).written, usize::from(!visible));
+        assert_eq!(start(&fx).written, 0);
+        assert_eq!(record_bytes(&fx), None);
+        assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    }
 }
 
 #[tokio::test]

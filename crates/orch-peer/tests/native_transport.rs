@@ -17,7 +17,7 @@ use orch_core::store::{
     request_keys::KeyCheck,
 };
 use orch_domain::{Agent, Message, RemoteConfig, RemoteStatus};
-use orch_engine::peer_facade::{PeerFacade, PeerStartup};
+use orch_engine::peer_facade::{LinkTicket, PeerFacade, PeerStartup};
 use orch_infra::sqlite::SqliteStorage;
 use orch_peer::{
     NativePeerRuntime,
@@ -82,14 +82,23 @@ impl PeerFacade for Owner {
     async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
         Ok(vec![self.config.clone()])
     }
+    fn link_numbers(&self) -> std::collections::BTreeMap<String, u64> {
+        Default::default()
+    }
+    fn link_begin(&self, _: &RemoteConfig, _: u64) -> Option<LinkTicket> {
+        Some(LinkTicket::default())
+    }
+    fn link_ready(&self, _: &LinkTicket, _: &RemoteStatus) {}
+    fn link_gone(&self, _: &LinkTicket) {}
+    fn stop_acknowledged(&self, _: &str, _: &str) {}
     async fn local_agents(&self) -> Result<Vec<Agent>> {
         Ok(vec![])
     }
     async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
         Ok(None)
     }
-    async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<()> {
-        Ok(())
+    async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<bool> {
+        Ok(true)
     }
     fn offline(&self, _: &str) {}
     fn now_ms(&self) -> i64 {
@@ -2547,6 +2556,21 @@ mod r39 {
         async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
             self.inner.remotes().await
         }
+        fn link_numbers(&self) -> std::collections::BTreeMap<String, u64> {
+            self.inner.link_numbers()
+        }
+        fn link_begin(&self, expected: &RemoteConfig, number: u64) -> Option<LinkTicket> {
+            self.inner.link_begin(expected, number)
+        }
+        fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus) {
+            self.inner.link_ready(ticket, status);
+        }
+        fn link_gone(&self, ticket: &LinkTicket) {
+            self.inner.link_gone(ticket);
+        }
+        fn stop_acknowledged(&self, alias: &str, key: &str) {
+            self.inner.stop_acknowledged(alias, key);
+        }
         async fn local_agents(&self) -> Result<Vec<Agent>> {
             self.inner.local_agents().await.inspect_err(|error| {
                 self.link
@@ -2560,7 +2584,7 @@ mod r39 {
             &self,
             expected: &RemoteConfig,
             status: &RemoteStatus,
-        ) -> Result<()> {
+        ) -> Result<bool> {
             self.inner.publish_status(expected, status).await
         }
         fn offline(&self, alias: &str) {

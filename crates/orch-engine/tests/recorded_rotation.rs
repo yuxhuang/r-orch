@@ -1,6 +1,9 @@
 //! R56/R57: stored decisions and their recorded samples across a claim
 //! refusal, finish and reopen. The recorder lives across store instances.
 
+mod file_ticks;
+
+use file_ticks::FileTicks;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,10 +25,9 @@ use orch_domain::{AgentStatus, RunStatus, Task};
 use orch_engine::orchestrator::claim_v2::{self, ClaimRequest, ClaimResult, Refusal};
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::MonotonicClock;
-use orch_engine::scheduler::stored::{MeasuredTick, TickSettings};
+use orch_engine::scheduler::stored::{MeasuredTick, TickSettings, TickSnapshot, TickStore};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
-use orch_infra::storage::v2::FileStorage;
 
 const FIRST: &str = "tsk_first";
 const NEXT: &str = "tsk_next";
@@ -105,7 +107,7 @@ impl Scheduler for TimedScheduler<'_> {
 
 async fn tick(
     recorder: &mut MeasuredTick<TimedScheduler<'_>, &DecisionClock>,
-    snapshot: &dyn ReadSnapshot,
+    snapshot: &dyn TickSnapshot,
     expected_pair: Option<(&str, &str)>,
     counts: [u64; 4],
     duration_ms: u64,
@@ -256,14 +258,14 @@ async fn change_open_statuses(storage: &dyn Storage) {
         .unwrap();
 }
 
-async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
+async fn scenario<S: TickStore>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
     let storage = open();
     seed(&storage).await;
     let clock = DecisionClock::default();
     let mut recorder = MeasuredTick::new(TimedScheduler(&clock), &clock).with_page_limit(2);
     assert!(recorder.last().is_none());
 
-    let snapshot = storage.read(caller()).await.unwrap();
+    let snapshot = storage.tick_snapshot(caller()).await.unwrap();
     let decision = tick(
         &mut recorder,
         snapshot.as_ref(),
@@ -272,7 +274,7 @@ async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
         1,
     )
     .await;
-    let request = claim_request(snapshot.as_ref(), decision, REFUSED_RUN).await;
+    let request = claim_request(snapshot.rows(), decision, REFUSED_RUN).await;
     let initial_sample = recorder.last().unwrap().clone();
     drop(snapshot);
 
@@ -289,9 +291,10 @@ async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
         .await
         .unwrap();
 
-    let snapshot = storage.read(caller()).await.unwrap();
+    let snapshot = storage.tick_snapshot(caller()).await.unwrap();
     assert!(
         snapshot
+            .rows()
             .get(EntityKind::Run, REFUSED_RUN)
             .await
             .unwrap()
@@ -305,7 +308,7 @@ async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
         2,
     )
     .await;
-    let next_request = claim_request(snapshot.as_ref(), decision, FINISHED_RUN).await;
+    let next_request = claim_request(snapshot.rows(), decision, FINISHED_RUN).await;
     assert_eq!(next_request.agent_revision, request.agent_revision);
     assert_eq!(next_request.task_revision, request.task_revision);
     drop(snapshot);
@@ -324,7 +327,7 @@ async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
         ),
         (FIRST, AGENT_B, FINISHED_RUN),
     );
-    let snapshot = storage.read(caller()).await.unwrap();
+    let snapshot = storage.tick_snapshot(caller()).await.unwrap();
     tick(&mut recorder, snapshot.as_ref(), None, [0, 2, 1, 1], 3).await;
     drop(snapshot);
 
@@ -333,10 +336,15 @@ async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
     close(storage).await;
 
     let storage = open();
-    let snapshot = storage.read(caller()).await.unwrap();
-    assert!(snapshot.read_leases().await.unwrap().is_empty());
+    let snapshot = storage.tick_snapshot(caller()).await.unwrap();
+    assert!(snapshot.rows().read_leases().await.unwrap().is_empty());
     for id in [AGENT_B, AGENT_A] {
-        let row = snapshot.get(EntityKind::Agent, id).await.unwrap().unwrap();
+        let row = snapshot
+            .rows()
+            .get(EntityKind::Agent, id)
+            .await
+            .unwrap()
+            .unwrap();
         let Entity::Agent(agent) = row.entity else {
             panic!("expected agent {id}");
         };
@@ -367,7 +375,7 @@ async fn scenario<S: Storage>(open: impl Fn() -> S, close: impl AsyncFn(S)) {
 async fn recorded_tick_tracks_tied_rotation_across_refusal_and_reopen_on_files() {
     let root = tempfile::tempdir().unwrap();
     scenario(
-        || FileStorage::new(root.path()),
+        || FileTicks::new(root.path()),
         async |storage| drop(storage),
     )
     .await;

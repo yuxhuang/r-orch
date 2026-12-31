@@ -4,8 +4,9 @@ use orch_core::error::{Error, Result};
 use orch_core::store::leases::restart::{PeerAuthority, PeerLink};
 use orch_domain::{Agent, Message, RemoteConfig, RemoteStatus};
 use orch_engine::peer_facade::{
-    PeerController, PeerFacade, PeerStartup, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup,
-    PeerWorkerCleanupFailure, PeerWorkerReply as Reply, PeerWorkerRequest as Request,
+    LinkTicket, PeerController, PeerFacade, PeerStartup, PeerWorker, PeerWorkerAdmission,
+    PeerWorkerCleanup, PeerWorkerCleanupFailure, PeerWorkerReply as Reply,
+    PeerWorkerRequest as Request,
 };
 use orch_infra::storage::{paths::Paths, remote::FileRemoteStore};
 use orch_peer::{
@@ -88,6 +89,15 @@ impl PeerFacade for Owner {
     async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
         Ok(self.remotes.lock().unwrap().clone())
     }
+    fn link_numbers(&self) -> std::collections::BTreeMap<String, u64> {
+        Default::default()
+    }
+    fn link_begin(&self, _: &RemoteConfig, _: u64) -> Option<LinkTicket> {
+        Some(LinkTicket::default())
+    }
+    fn link_ready(&self, _: &LinkTicket, _: &RemoteStatus) {}
+    fn link_gone(&self, _: &LinkTicket) {}
+    fn stop_acknowledged(&self, _: &str, _: &str) {}
     async fn local_agents(&self) -> Result<Vec<Agent>> {
         if self.pause_poll.swap(false, Ordering::SeqCst) {
             self.poll_entered.add_permits(1);
@@ -102,8 +112,8 @@ impl PeerFacade for Owner {
     async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
         Ok(None)
     }
-    async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<()> {
-        Ok(())
+    async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<bool> {
+        Ok(true)
     }
     fn offline(&self, _: &str) {}
     fn now_ms(&self) -> i64 {

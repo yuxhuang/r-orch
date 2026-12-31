@@ -13,7 +13,7 @@
 //! tasks and agents it asks the first page for the total, and refuses the lists
 //! unless the rows read are exactly that many, each once, in strictly rising
 //! stored position. Retries have no total: the walk refuses a page that breaks
-//! the [`RetryPage`] contract (a `next` that is not the cursor after the last
+//! the [`RetryDeadlinePage`] contract (a `next` that is not the cursor after the last
 //! row, an empty page after a promised one, more rows than the limit) and rows
 //! that repeat or fall out of order. It cannot see a row that a store drops
 //! while keeping that evidence consistent. A failed read, a short walk and a
@@ -36,7 +36,7 @@
 //! promise about what it is given.
 //!
 //! Besides the tasks and agents, [`MeasuredTick::tick_snapshot`] reads the
-//! leases, the status of the run each lease names, every retry and the
+//! leases, the status of the run each lease names, every retry deadline and the
 //! project's agent limit ([`crate::run_cap`]) from the same snapshot, and the
 //! peer association or else the agent of a lease says whether it holds a local
 //! slot. It does not guess what it cannot read: a lease that no peer
@@ -44,6 +44,10 @@
 //! locality and refuses the tick, and so does a limit that cannot be read.
 //! Paused goals and the controller are not stored with these; the caller
 //! supplies them in [`TickSettings`].
+//!
+//! Retries are read as deadlines alone, never as whole rows. No port has that
+//! read: it is the storage's own, behind [`TickStore`], so a store without one
+//! cannot be ticked, and no diagnostic is opened by a tick.
 //!
 //! A [`Provider`] also plans a pass ([`Provider::plan`]): every pair and hold of
 //! one snapshot for the facts of a [`Pass`], without a claim. It has no
@@ -56,9 +60,10 @@ use orch_core::scheduler::{
     Decision, LeaseView, Request, RetryWait, SchedAgent, SchedTask, Scheduler, SchedulerView,
 };
 use orch_core::store::leases::{Lease, restart::PeerReservationRecord};
-use orch_core::store::retries::{MAX_DUE_RETRIES, RetryCursor, RetryPage};
+use orch_core::store::retries::{MAX_DUE_RETRIES, RetryCursor};
 use orch_core::store::{
-    Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Revision, Sort, StoreError,
+    Caller, Entity, EntityKind, Filter, Page, PageRequest, ReadSnapshot, Record, Revision, Sort,
+    Storage, StoreError,
 };
 
 use super::metrics::{MonotonicClock, TickRecorder, TickSample};
@@ -69,6 +74,7 @@ mod admission;
 mod claim;
 mod provider;
 pub use admission::{Admission, AdmissionPolicy, Pass};
+pub(crate) use claim::{AdmittedPlan, PlanEvidence, PlanInput};
 pub use claim::{ClaimAttempt, Planned, Selection, select};
 pub use provider::{Provider, Refresh};
 
@@ -87,8 +93,96 @@ impl<T: ReadSnapshot + ?Sized> PageSource for T {
     }
 }
 
+/// The task and deadline of one stored retry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryDeadline {
+    /// The task waiting for its retry.
+    pub task: String,
+    /// Milliseconds since the Unix epoch.
+    pub due_at: i64,
+}
+
+/// One page of [`TickSnapshot::retry_deadlines`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryDeadlinePage {
+    /// The rows, ascending in (deadline, task id as bytes).
+    pub rows: Vec<RetryDeadline>,
+    /// The cursor after the last row. Only a full page with further rows
+    /// supplies a cursor.
+    pub next: Option<RetryCursor>,
+}
+
+/// One committed state of a store, with the read a tick needs that no
+/// [`ReadSnapshot`] has.
+#[async_trait]
+pub trait TickSnapshot: Send + Sync {
+    /// The snapshot itself, for every other read of the tick.
+    fn rows(&self) -> &dyn ReadSnapshot;
+    /// One page of every retry's task and deadline, from the same state as
+    /// [`Self::rows`], ascending in (deadline, task id as bytes), after an
+    /// exclusive cursor. No diagnostic is read.
+    async fn retry_deadlines(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryDeadlinePage, StoreError>;
+}
+
+/// A store that can be ticked. The default implementation is deliberately
+/// absent: nothing falls back to reading whole retries.
+#[async_trait]
+pub trait TickStore: Storage {
+    /// [`Storage::read`], as a snapshot a tick can walk.
+    async fn tick_snapshot(&self, caller: Caller) -> Result<Box<dyn TickSnapshot>, StoreError>;
+}
+
+/// The in-memory double of this crate's tests. It keeps no object a read
+/// could open, so its whole rows stand for the deadline read.
+#[cfg(test)]
+mod fake_store {
+    use orch_core::store::fake::FakeStorage;
+    use orch_core::store::retries::RetryRead;
+
+    use super::*;
+
+    struct Snapshot(Box<dyn ReadSnapshot>);
+
+    #[async_trait]
+    impl TickSnapshot for Snapshot {
+        fn rows(&self) -> &dyn ReadSnapshot {
+            self.0.as_ref()
+        }
+
+        async fn retry_deadlines(
+            &self,
+            after: Option<&RetryCursor>,
+            limit: usize,
+        ) -> Result<RetryDeadlinePage, StoreError> {
+            let page = RetryRead::read_retries(self.0.as_ref(), after, limit).await?;
+            Ok(RetryDeadlinePage {
+                rows: page
+                    .rows
+                    .into_iter()
+                    .map(|row| RetryDeadline {
+                        task: row.task,
+                        due_at: row.due_at,
+                    })
+                    .collect(),
+                next: page.next,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl TickStore for FakeStorage {
+        async fn tick_snapshot(&self, caller: Caller) -> Result<Box<dyn TickSnapshot>, StoreError> {
+            Ok(Box::new(Snapshot(self.read(caller).await?)))
+        }
+    }
+}
+
 /// What a stored tick reads of a snapshot besides the pages: the leases, the
-/// run a lease names and the retries. Every [`ReadSnapshot`] is one; like
+/// run a lease names and the retry deadlines. Every [`TickSnapshot`] is one; like
 /// [`PageSource`], a double that wraps a snapshot can fail a read or reshape a
 /// result without implementing the rest of the read port.
 #[async_trait]
@@ -99,14 +193,13 @@ pub trait TickSource: PageSource {
     async fn leases(&self) -> Result<Vec<Lease>, StoreError>;
     /// The stored run of that id, whatever its kind turns out to be.
     async fn run(&self, id: &str) -> Result<Option<Record>, StoreError>;
-    /// One page of every retry, as [`RetryRead::read_retries`].
-    ///
-    /// [`RetryRead::read_retries`]: orch_core::store::retries::RetryRead::read_retries
-    async fn retries(
+    /// One page of every retry deadline, as
+    /// [`TickSnapshot::retry_deadlines`].
+    async fn retry_deadlines(
         &self,
         after: Option<&RetryCursor>,
         limit: usize,
-    ) -> Result<RetryPage, StoreError>;
+    ) -> Result<RetryDeadlinePage, StoreError>;
     /// The [`run_cap::KEY`] row, or `None` when the project stores none.
     async fn run_cap(&self) -> Result<Option<Record>, StoreError>;
     /// The peer association recorded under `alias` and `execution_key`, as
@@ -121,25 +214,32 @@ pub trait TickSource: PageSource {
 }
 
 #[async_trait]
-impl<T: ReadSnapshot + ?Sized> TickSource for T {
+impl PageSource for dyn TickSnapshot + '_ {
+    async fn list(&self, filter: &Filter, page: &PageRequest) -> Result<Page<Record>, StoreError> {
+        ReadSnapshot::list(self.rows(), filter, page).await
+    }
+}
+
+#[async_trait]
+impl TickSource for dyn TickSnapshot + '_ {
     async fn leases(&self) -> Result<Vec<Lease>, StoreError> {
-        orch_core::store::leases::LeaseRead::read_leases(self).await
+        orch_core::store::leases::LeaseRead::read_leases(self.rows()).await
     }
 
     async fn run(&self, id: &str) -> Result<Option<Record>, StoreError> {
-        ReadSnapshot::get(self, EntityKind::Run, id).await
+        ReadSnapshot::get(self.rows(), EntityKind::Run, id).await
     }
 
-    async fn retries(
+    async fn retry_deadlines(
         &self,
         after: Option<&RetryCursor>,
         limit: usize,
-    ) -> Result<RetryPage, StoreError> {
-        orch_core::store::retries::RetryRead::read_retries(self, after, limit).await
+    ) -> Result<RetryDeadlinePage, StoreError> {
+        TickSnapshot::retry_deadlines(self, after, limit).await
     }
 
     async fn run_cap(&self) -> Result<Option<Record>, StoreError> {
-        ReadSnapshot::get(self, EntityKind::Config, run_cap::KEY).await
+        ReadSnapshot::get(self.rows(), EntityKind::Config, run_cap::KEY).await
     }
 
     async fn peer_reservation(
@@ -147,7 +247,12 @@ impl<T: ReadSnapshot + ?Sized> TickSource for T {
         alias: &str,
         execution_key: &str,
     ) -> Result<Option<PeerReservationRecord>, StoreError> {
-        orch_core::store::leases::LeaseRead::read_peer_reservation(self, alias, execution_key).await
+        orch_core::store::leases::LeaseRead::read_peer_reservation(
+            self.rows(),
+            alias,
+            execution_key,
+        )
+        .await
     }
 }
 
@@ -164,7 +269,7 @@ pub enum Defect {
     #[error("a page with no rows named a next page")]
     EmptyPage,
     /// The rows end short of the total or pass it, or a page that meets it
-    /// names another.
+    /// names another. A continuing retry page must also fill its own limit.
     #[error("the pages do not end at the total: {read} rows read of {total}")]
     Count { total: u64, read: u64 },
     #[error("row {0} was read twice")]
@@ -444,28 +549,26 @@ async fn lease_views<P: TickSource + ?Sized>(
     Ok(views)
 }
 
-/// Every retry of the snapshot, earliest deadline first, or the reason the
-/// pages that came back do not hold together as one walk. The store gives no
-/// total, so nothing here proves that no row is missing; what a walk can refuse
-/// is evidence that contradicts the [`RetryPage`] contract:
+/// The wait of every retry of the snapshot, earliest deadline first, or the
+/// reason the pages that came back do not hold together as one walk. The store
+/// gives no total, so nothing here proves that no row is missing; what a walk
+/// can refuse is evidence that contradicts the [`RetryDeadlinePage`] contract:
 ///
 /// - a page with more rows than the limit asked for;
 /// - rows that repeat a task or do not rise strictly in (deadline, task);
 /// - a `next` that is not the cursor after the last row of its page, whether
 ///   it skips ahead, falls back or ties on the wrong task;
+/// - a continuing page with fewer rows than the effective limit;
 /// - a page that was promised by the one before it and has no rows, whether
 ///   it names a further page or ends the walk.
 ///
-/// An empty first page that ends the walk and a final page of exactly the
-/// limit are valid, and rows tied on a deadline continue by task. A store that
-/// drops a row and keeps all of this consistent is not detected.
+/// A nonempty final page may have any length up to the limit. An empty first
+/// page that ends the walk is also valid, and rows tied on a deadline continue
+/// by task. A store that drops a row and keeps all of this consistent is not
+/// detected.
 ///
-/// The scheduler needs only the task and the deadline, but a store returns each
-/// retry with its whole diagnostic, however large, so a tick reads every
-/// diagnostic of the snapshot once, a page at a time, and keeps none: the
-/// waits it returns hold the two fields. A diagnostic that cannot be read
-/// refuses the whole tick (`Read`, list `retries`) until it is repaired; the
-/// tick is not decided without it and no sample is recorded.
+/// The deadline read opens no diagnostic, so one that cannot be read does not
+/// hold back the tick; it fails the readers that ask for it.
 async fn retry_waits<P: TickSource + ?Sized>(
     source: &P,
     page_limit: usize,
@@ -480,7 +583,7 @@ async fn retry_waits<P: TickSource + ?Sized>(
     let mut after: Option<RetryCursor> = None;
     loop {
         let page = source
-            .retries(after.as_ref(), limit)
+            .retry_deadlines(after.as_ref(), limit)
             .await
             .map_err(|source| StoredInputError::Read {
                 list: "retries",
@@ -511,14 +614,25 @@ async fn retry_waits<P: TickSource + ?Sized>(
             {
                 return Err(incomplete(Defect::OutOfOrder(retry.task.clone())));
             }
-            waits.push(RetryWait::from(retry));
+            waits.push(RetryWait {
+                task_id: retry.task.clone(),
+                due_at_ms: retry.due_at,
+            });
         }
         let Some(next) = page.next else {
             return Ok(waits);
         };
         // `rows` is not empty here: an empty page with a `next` was refused.
-        if page.rows.last().map(RetryCursor::after).as_ref() != Some(&next) {
+        let last = page.rows.last();
+        if !last.is_some_and(|row| row.due_at == next.due_at && row.task == next.task) {
             return Err(incomplete(Defect::NotContinued));
+        }
+        // A cursor promises more rows, so this page had to fill its limit.
+        if page.rows.len() < limit {
+            return Err(incomplete(Defect::Count {
+                total: limit as u64,
+                read: page.rows.len() as u64,
+            }));
         }
         after = Some(next);
     }
@@ -628,7 +742,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
-    use orch_core::store::retries::Retry;
     use orch_core::store::{Cursor, Entity};
     use orch_core::test_support::{make_agent, make_task};
     use orch_domain::{Goal, GoalStatus, Task, TaskStatus};
@@ -1007,7 +1120,7 @@ mod tests {
 
     // ── Continuation evidence of a retry walk ───────────────────────────────
     //
-    // `RetryPage` promises that `next` is the cursor after the last row and is
+    // `RetryDeadlinePage` promises that `next` is the cursor after the last row and is
     // `Some` exactly when a row follows. A walk that is shown otherwise is
     // refused before it decides, reads the clock or touches the sample.
 
@@ -1015,12 +1128,12 @@ mod tests {
     /// pages are scripted, recording what each retry read asked for.
     struct Wire {
         lists: Script,
-        retries: Mutex<VecDeque<Result<RetryPage, StoreError>>>,
+        retries: Mutex<VecDeque<Result<RetryDeadlinePage, StoreError>>>,
         asked: Mutex<Vec<(Option<RetryCursor>, usize)>>,
     }
 
     impl Wire {
-        fn new(retries: Vec<Result<RetryPage, StoreError>>) -> Self {
+        fn new(retries: Vec<Result<RetryDeadlinePage, StoreError>>) -> Self {
             Self {
                 lists: Script::new(vec![
                     page(Vec::new(), false, Some(0)),
@@ -1065,11 +1178,11 @@ mod tests {
             panic!("no lease names a peer's agent")
         }
 
-        async fn retries(
+        async fn retry_deadlines(
             &self,
             after: Option<&RetryCursor>,
             limit: usize,
-        ) -> Result<RetryPage, StoreError> {
+        ) -> Result<RetryDeadlinePage, StoreError> {
             self.asked.lock().unwrap().push((after.cloned(), limit));
             self.retries
                 .lock()
@@ -1079,26 +1192,30 @@ mod tests {
         }
     }
 
-    fn due(task: &str, due_at: i64) -> Retry {
-        Retry {
+    fn due(task: &str, due_at: i64) -> RetryDeadline {
+        RetryDeadline {
             task: task.into(),
-            attempt: 1,
             due_at,
-            error: "synthetic".into(),
         }
     }
 
-    fn after(retry: &Retry) -> Option<RetryCursor> {
-        Some(RetryCursor::after(retry))
+    fn after(row: &RetryDeadline) -> Option<RetryCursor> {
+        Some(RetryCursor {
+            task: row.task.clone(),
+            due_at: row.due_at,
+        })
     }
 
-    fn retry_page(rows: Vec<Retry>, next: Option<RetryCursor>) -> Result<RetryPage, StoreError> {
-        Ok(RetryPage { rows, next })
+    fn retry_page(
+        rows: Vec<RetryDeadline>,
+        next: Option<RetryCursor>,
+    ) -> Result<RetryDeadlinePage, StoreError> {
+        Ok(RetryDeadlinePage { rows, next })
     }
 
     /// The waits a walk over `pages` returns at a limit of two, and what it asked.
     async fn accepted(
-        pages: Vec<Result<RetryPage, StoreError>>,
+        pages: Vec<Result<RetryDeadlinePage, StoreError>>,
     ) -> (Vec<(String, i64)>, Vec<(Option<RetryCursor>, usize)>) {
         let wire = Wire::new(pages);
         let view = assemble_snapshot_view(&wire, 2, 0, TickSettings::default())
@@ -1127,7 +1244,7 @@ mod tests {
     /// incomplete list of retries without a decision, a clock read or a new
     /// sample, and without asking for a page past the scripted ones. Returns
     /// the defect and how many pages the walk read.
-    async fn refused(pages: Vec<Result<RetryPage, StoreError>>) -> (Defect, usize) {
+    async fn refused(pages: Vec<Result<RetryDeadlinePage, StoreError>>) -> (Defect, usize) {
         let scripted = pages.len();
         let clock = Ticks(Mutex::new([10, 14].into()));
         let decided = Counted::default();

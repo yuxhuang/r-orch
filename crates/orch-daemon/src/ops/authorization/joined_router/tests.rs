@@ -253,6 +253,8 @@ fn joined_router_prepares_the_flag_used_by_request_cancel() {
 /// order.
 #[derive(Default)]
 pub(super) struct Refusing {
+    /// The one alias this runtime has a live link to.
+    pub(super) linked: Option<&'static str>,
     calls: Mutex<Vec<&'static str>>,
     /// The failure a read answers with, when it is not a refusal to start: an
     /// answer lost after the runtime admitted the work.
@@ -419,6 +421,10 @@ impl Runtime for Refusing {
     }
 
     type LogStream = EventSubscription;
+
+    fn peer_online(&self, alias: &str) -> bool {
+        self.linked == Some(alias)
+    }
 
     fn follow_events(&self, _caller: &Caller) -> Result<Self::LogStream, NativeReadError> {
         self.note("follow_events");

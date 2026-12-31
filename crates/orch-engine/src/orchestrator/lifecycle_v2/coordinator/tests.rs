@@ -6642,6 +6642,19 @@ mod peer_contest {
             .peer
             .install(transport.clone(), transport.clone(), vec![])
             .unwrap();
+        // The scripted link reports itself ready, as the transport would.
+        use crate::peer_facade::PeerFacade as _;
+        let facade = &owner.facade;
+        let registry = facade.remotes().await.expect("the registry");
+        let ticket = facade
+            .link_begin(&registry[0], facade.link_numbers()[ALIAS])
+            .expect("link attempt");
+        let status = facade
+            .read_status(ALIAS)
+            .await
+            .expect("status read")
+            .expect("the published status");
+        facade.link_ready(&ticket, &status);
         transport
     }
 

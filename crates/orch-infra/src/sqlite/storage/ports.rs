@@ -428,6 +428,44 @@ impl RequestKeyWrite for Unit<'_, '_> {
     }
 }
 use orch_core::store::retries::*;
+/// One pooled read snapshot with the deadline read a scheduler tick needs. It
+/// is no port: [`SqliteStorage::read_tick`] is its only source.
+pub struct SqliteTickSnapshot(Snapshot);
+
+impl SqliteTickSnapshot {
+    /// The snapshot itself, for every other read of the tick.
+    pub fn rows(&self) -> &dyn ReadSnapshot {
+        &self.0
+    }
+
+    /// One page of this project's retry deadlines from the same committed
+    /// state as [`Self::rows`], without reading a diagnostic.
+    pub async fn retry_deadlines(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> store::Result<crate::sqlite::RetryDeadlinePage> {
+        let after = after.cloned();
+        self.0
+            .call(move |view| {
+                crate::sqlite::retry_message::read_deadlines(
+                    view.tx,
+                    &view.caller.project,
+                    after.as_ref(),
+                    limit,
+                )
+            })
+            .await
+    }
+}
+
+impl SqliteStorage {
+    /// [`Storage::read`], keeping the concrete snapshot.
+    pub async fn read_tick(&self, caller: Caller) -> store::Result<SqliteTickSnapshot> {
+        Ok(SqliteTickSnapshot(self.snapshot(caller).await?))
+    }
+}
+
 #[async_trait]
 impl RetryRead for Snapshot {
     async fn read_retry(&self, task: &str) -> store::Result<Option<Retry>> {

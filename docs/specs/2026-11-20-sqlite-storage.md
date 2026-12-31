@@ -11058,8 +11058,8 @@ whole retry rows, native local start still walks diagnostics, and the attention 
 [ADR 0020 decision 13](../decisions/0020-storage-consumer-contracts.md#decision) records the change. The
 [plan](../plans/2026-11-20-sqlite-storage.md#paged-retry-dispatch-qualification) owns qualification.
 
-- **Scheduler.** Require a project-scoped `RetryRead` page of task IDs and deadlines, in ascending UTC
-  millisecond deadline and bytewise task-ID order. Use the existing 1–1,000 limit and exclusive key cursor.
+- **Scheduler.** Require a project-scoped page of task IDs and deadlines, the storage's own read behind the
+  engine's seam, in ascending UTC millisecond deadline and bytewise task-ID order. Use the existing 1–1,000 limit and exclusive key cursor.
   Validate selected scheduling metadata (nonempty task ID, positive `u32` attempt and nonnegative deadline).
   Use lookahead only to determine whether another row exists. Return the last selected key as the next cursor
   only when another row exists. Walk one fixed snapshot to completion and release it before admission awaits.

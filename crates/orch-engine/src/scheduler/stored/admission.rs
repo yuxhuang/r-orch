@@ -93,8 +93,8 @@ impl AdmissionPolicy {
 }
 
 /// What a caller samples once for a pass and hands to each
-/// [`Provider::plan`](super::Provider::plan) of it. None of it is kept, and none
-/// of it is authority: whatever starts a planned pair decides again.
+/// [`Provider::plan`](super::Provider::plan) of it. These facts can narrow the
+/// view but never authorize a start.
 #[derive(Debug, Clone)]
 pub struct Pass<'a> {
     /// Who asks.
@@ -115,10 +115,10 @@ pub struct Pass<'a> {
 /// One set of facts. Its allocation is its identity: a selection keeps it
 /// alive, so no later one can be mistaken for it.
 #[derive(Debug)]
-pub(super) struct Context {
-    pub(super) caller: Caller,
-    pub(super) policy: AdmissionPolicy,
-    pub(super) dispatch_revision: Option<u64>,
+pub(crate) struct Context {
+    pub(crate) caller: Caller,
+    pub(crate) policy: AdmissionPolicy,
+    pub(crate) dispatch_revision: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -133,17 +133,17 @@ struct Slot {
     caller: Caller,
 }
 
-/// The daemon's admission of claims on one open store. `store` is any handle
-/// to it, such as an `Arc<dyn Storage>`.
+/// The daemon's admission of claims on one open store. The provider takes a
+/// handle to a [`TickStore`](super::TickStore), such as an `Arc<dyn TickStore>`.
 ///
 /// Outside this module's parent, only a [`Provider`](super::Provider) builds
 /// one or puts new facts in it. This compiles:
 ///
 /// ```
-/// use orch_core::store::{Caller, Storage};
-/// use orch_engine::scheduler::stored::{AdmissionPolicy, Provider};
+/// use orch_core::store::Caller;
+/// use orch_engine::scheduler::stored::{AdmissionPolicy, Provider, TickStore};
 ///
-/// fn bind<'a>(store: &'a dyn Storage, owner: Caller, policy: AdmissionPolicy) {
+/// fn bind(store: &dyn TickStore, owner: Caller, policy: AdmissionPolicy) {
 ///     let _ = Provider::bind(store, owner, policy);
 /// }
 /// ```
