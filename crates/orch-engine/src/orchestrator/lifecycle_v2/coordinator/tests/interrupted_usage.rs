@@ -2026,6 +2026,200 @@ async fn idle_handover_driver_wakes_and_rearms_without_another_line() {
     }
 }
 
+/// The storage's own claim behind the observer. What storage accepted reaches
+/// `observed`, and each answered wait is announced on `confirmed`. The claim
+/// is held by inference and reached through function pointers: this file may
+/// not name the concrete storage crate (ENGINE_INFRA_SITES).
+struct Forwarding<C> {
+    claim: C,
+    number: fn(&mut C) -> Option<u64>,
+    rows: fn(&mut C, Vec<SequencedEvent>) -> std::result::Result<(), Box<Refused>>,
+    settled: fn(&mut C) -> futures::future::BoxFuture<'_, orch_core::store::Result<()>>,
+    observed: ObservedHandover,
+    confirmed: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+#[async_trait::async_trait]
+impl<C: Send> ClaimCustody for Forwarding<C> {
+    fn number(&mut self) -> Option<u64> {
+        (self.number)(&mut self.claim)
+    }
+
+    fn submit(&mut self, fragment: Handover) -> std::result::Result<(), Box<Refused>> {
+        let Handover::Rows(rows) = fragment else {
+            panic!("the pair must not be handed over as a loss");
+        };
+        let accepted = rows.clone();
+        (self.rows)(&mut self.claim, rows)?;
+        self.observed.submit(Handover::Rows(accepted))
+    }
+
+    fn seal(&mut self) -> orch_core::store::Result<()> {
+        panic!("nothing here cuts the open claim")
+    }
+
+    async fn settled(&mut self) -> orch_core::store::Result<()> {
+        (self.settled)(&mut self.claim).await?;
+        let _ = self.confirmed.send(());
+        Ok(())
+    }
+}
+
+/// The leases, rows and gaps that storage holds for the run now.
+async fn standing(storage: &dyn Storage) -> (Vec<Lease>, Vec<SequencedEvent>, Vec<EventGap>) {
+    let view = storage.read(caller()).await.expect("read the live run");
+    (
+        view.read_leases().await.expect("read the leases"),
+        view.read_events(RUN, 0, 3).await.expect("read the rows"),
+        view.read_event_gaps(RUN).await.expect("read the gaps"),
+    )
+}
+
+/// R63.b through one armed driver over the storage's own claim. The paused
+/// clock times the deadline. It runs on real time for storage's answers, which
+/// come from the writer's thread. Lease expiry and renewal are not exercised.
+#[tokio::test]
+async fn two_arrivals_reach_storage_once_at_the_oldest_deadline_under_one_lease() {
+    let fixture = Fixture::new("sqlite").await;
+    let held = steady_authority(&fixture, "sqlite").await;
+    let lease = claimed(held.storage.as_ref()).await;
+    assert_eq!(
+        standing(held.storage.as_ref()).await,
+        (vec![lease.clone()], vec![], vec![])
+    );
+
+    let claim = fixture
+        .sqlite
+        .as_ref()
+        .expect("the SQLite fixture")
+        .custody_owner()
+        .expect("get the writer's custody owner")
+        .claim(&caller(), &lease, 0)
+        .expect("claim the stored lease");
+    let (submitted, mut fragments) = tokio::sync::mpsc::unbounded_channel();
+    let (confirmed, mut answers) = tokio::sync::mpsc::unbounded_channel();
+    let forwarding = Forwarding {
+        claim,
+        number: |claim| claim.number(),
+        rows: |claim, rows| {
+            claim.rows(rows).map_err(|refused| {
+                let refused = *refused;
+                Box::new(Refused {
+                    error: refused.error,
+                    fragment: Handover::Rows(refused.rows),
+                })
+            })
+        },
+        settled: |claim| Box::pin(claim.settled()),
+        observed: ObservedHandover { high: 0, submitted },
+        confirmed,
+    };
+    let inventory = CustodyInventory::new(
+        &caller(),
+        &lease,
+        &CustodyBudget::default(),
+        0,
+        Box::new(forwarding),
+    );
+    let mut collector = Collector::retaining(inventory, 0);
+    let shared = collector.share();
+    let pair = [
+        SequencedEvent {
+            seq: 1,
+            event: orch_domain::RunEvent {
+                timestamp: "2025-01-01T00:00:00.000Z".into(),
+                event_type: orch_domain::RunEventType::AgentOutput,
+                data: serde_json::json!("synthetic first line"),
+            },
+        },
+        SequencedEvent {
+            seq: 2,
+            event: orch_domain::RunEvent {
+                timestamp: "2025-01-01T00:00:00.100Z".into(),
+                event_type: orch_domain::RunEventType::ToolCall,
+                data: serde_json::json!({ "name": "synthetic_tool", "input": { "index": 2 } }),
+            },
+        },
+    ];
+    let stored = (vec![lease.clone()], pair.to_vec(), vec![]);
+
+    tokio::time::pause();
+    {
+        let mut driver = pin!(shared.run_handovers());
+        let mut observe = pin!(async {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(fragments.try_recv().is_err(), "empty intake is disarmed");
+
+            let first = tokio::time::Instant::now();
+            assert_eq!(
+                collector.keep(pair[0].event.clone()).expect("first line"),
+                Some(1)
+            );
+            // The driver is polled here and arms on the first line alone.
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+            assert_eq!(
+                collector.keep(pair[1].event.clone()).expect("second line"),
+                Some(2)
+            );
+            // And here it takes the second line's notification, at 100 ms.
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_millis(149)).await;
+            assert!(fragments.try_recv().is_err(), "nothing leaves at 249 ms");
+            assert_eq!(collector.inventory(), 2);
+            assert!(collector.owes_settlement());
+
+            let fragment =
+                tokio::time::timeout_at(first + Duration::from_millis(252), fragments.recv())
+                    .await
+                    .expect("the driver wakes at the oldest line's deadline")
+                    .expect("the claim still owns the sender");
+            // The timer wheel rounds a deadline up to its next millisecond.
+            assert!(
+                (Duration::from_millis(250)..=Duration::from_millis(251))
+                    .contains(&first.elapsed())
+            );
+            // A paused clock would jump ahead of the writer's answer.
+            tokio::time::resume();
+            let Handover::Rows(rows) = fragment else {
+                panic!("the pair must reach storage as rows");
+            };
+            assert_eq!(rows, pair);
+
+            tokio::time::timeout(CLEANUP_WAIT, answers.recv())
+                .await
+                .expect("storage answers for the pair")
+                .expect("the claim still owns the sender");
+            assert!(!collector.owes_settlement(), "both lines are confirmed");
+            assert_eq!(collector.inventory(), 0);
+            assert_eq!(collector.handover_in_flight(), Some(false), "still open");
+            assert_eq!(standing(held.storage.as_ref()).await, stored);
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(fragments.try_recv().is_err(), "the pair leaves once");
+            assert!(
+                answers.try_recv().is_err(),
+                "a quiet claim waits on nothing"
+            );
+            assert_eq!(collector.handover_in_flight(), Some(false), "still open");
+            tokio::time::resume();
+            assert_eq!(standing(held.storage.as_ref()).await, stored);
+        });
+        tokio::select! {
+            biased;
+            never = &mut driver => match never {},
+            () = &mut observe => {},
+        }
+    }
+
+    drop((shared, collector));
+    let reopened = reopen_stored("sqlite", fixture, held).await;
+    assert_eq!(reopened.leases, [lease]);
+    assert_eq!(reopened.events, pair);
+    assert!(reopened.gaps.is_empty());
+}
+
 #[tokio::test]
 async fn retained_handover_offers_the_256th_line_and_orders_r37_before_stop() {
     use super::super::super::cancel;
