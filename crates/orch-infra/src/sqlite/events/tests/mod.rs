@@ -983,3 +983,868 @@ mod async_waits;
 mod producer;
 
 mod retention;
+
+// ---- R61.b bounded indexed search and adjacent isolation ----
+
+const TARGET_PROJECT: &str = "proj-b";
+const TARGET_RUN: &str = "run-b";
+const TARGET_EVENTS: u64 = 2_500;
+const NEIGHBOR_EVENTS: u64 = 600;
+const NEIGHBOR_DECOY_START: u64 = 5_001;
+const NEIGHBOR_DECOY_END: u64 = 5_005;
+const SMALL_RUN: &str = "run-small";
+const SMALL_EVENTS: u64 = 3;
+const TARGET_BLOB_SEQ: u64 = 2_499;
+const NEIGHBOR_BLOB_SEQ: u64 = 5_005;
+const BLOB_EVENT_BYTES: usize = 65_537;
+
+/// Upper bound on SQLite VM steps for a bounded 5-row indexed range or tail
+/// read over the 5,528-row shared fixture (2,500 rows in the target run).
+/// Scanning the target run alone takes tens of thousands of steps.
+const SMALL_WINDOW_MAX_VM_STEPS: i32 = 250;
+/// Upper bound on SQLite VM steps for a single primary-key `blobs` metadata
+/// lookup.
+const BLOB_LOOKUP_MAX_VM_STEPS: i32 = 100;
+
+fn tagged_event(project: &str, run: &str, seq: u64) -> SequencedEvent {
+    SequencedEvent {
+        seq,
+        event: RunEvent {
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            event_type: RunEventType::AgentOutput,
+            data: serde_json::json!({
+                "project": project,
+                "run": run,
+                "seq": seq,
+            }),
+        },
+    }
+}
+
+fn sized_tagged_event(project: &str, run: &str, seq: u64, bytes: usize) -> SequencedEvent {
+    let mut row = tagged_event(project, run, seq);
+    row.event.data = serde_json::json!({
+        "project": project,
+        "run": run,
+        "seq": seq,
+        "text": "",
+    });
+    let overhead = serde_json::to_vec(&row.event)
+        .expect("serialize tagged event overhead")
+        .len();
+    let count = bytes
+        .checked_sub(overhead)
+        .expect("target size exceeds tagged event overhead");
+    row.event.data["text"] = serde_json::Value::String(format!(
+        "{}{}",
+        "é".repeat(count / 2),
+        "a".repeat(count % 2)
+    ));
+    assert_eq!(
+        serde_json::to_vec(&row.event)
+            .expect("serialize sized tagged event")
+            .len(),
+        bytes
+    );
+    row
+}
+
+fn expected_event(project: &str, run: &str, seq: u64, include_blobs: bool) -> SequencedEvent {
+    let is_blob = include_blobs
+        && ((project == TARGET_PROJECT && run == TARGET_RUN && seq == TARGET_BLOB_SEQ)
+            || ((project != TARGET_PROJECT || run != TARGET_RUN) && seq == NEIGHBOR_BLOB_SEQ));
+    if is_blob {
+        sized_tagged_event(project, run, seq, BLOB_EVENT_BYTES)
+    } else {
+        tagged_event(project, run, seq)
+    }
+}
+
+fn expected_slice(
+    project: &str,
+    run: &str,
+    seqs: impl IntoIterator<Item = u64>,
+    include_blobs: bool,
+) -> Vec<SequencedEvent> {
+    seqs.into_iter()
+        .map(|seq| expected_event(project, run, seq, include_blobs))
+        .collect()
+}
+
+/// Shared multi-project, multi-run fixture for R61.b query-plan and isolation
+/// proofs.
+///
+/// Key order in `run_events` (`PRIMARY KEY (project_id, run_id, seq)`):
+/// - `("proj-a", "run-b")` immediately precedes `proj-b`
+/// - `("proj-b", "run-a")` immediately precedes `("proj-b", "run-b")`
+/// - `("proj-b", "run-b")` holds 2,500 events (over 2x `MAX_ROWS`)
+/// - `("proj-b", "run-c")` immediately follows `("proj-b", "run-b")`
+/// - `("proj-b", "run-small")` holds 3 events between `run-c` and `run-z`
+/// - `("proj-b", "run-z")` follows `run-small`
+/// - `("proj-c", "run-b")` immediately follows `proj-b`
+///
+/// Every neighbor carries both `1..=600` and high-sequence decoys
+/// `5001..=5005` so cross-project or cross-run leakage fails both sequence and
+/// payload assertions in either direction.
+struct IndexedFixture {
+    _temp: tempfile::TempDir,
+    path: PathBuf,
+    include_blobs: bool,
+}
+
+fn indexed_fixture(include_blobs: bool) -> (IndexedFixture, DataDir) {
+    let temp = tempfile::tempdir().expect("create temporary fixture directory");
+    let path = temp.path().join("data");
+    let data = acquire(&path);
+    {
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open writer connection for migration");
+        migrate(&data, &mut conn).expect("migrate fresh fixture database");
+    }
+    let disk =
+        include_blobs.then(|| DiskBlobStore::open(data.root()).expect("open fixture blob store"));
+
+    let groups: [(&str, &str, &str, u64, Vec<u64>); 7] = [
+        (
+            "proj-a",
+            TARGET_RUN,
+            "task-pa-rb",
+            1,
+            (1..=NEIGHBOR_EVENTS)
+                .chain(NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END)
+                .collect(),
+        ),
+        (
+            TARGET_PROJECT,
+            "run-a",
+            "task-pb-ra",
+            2,
+            (1..=NEIGHBOR_EVENTS)
+                .chain(NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END)
+                .collect(),
+        ),
+        (
+            TARGET_PROJECT,
+            TARGET_RUN,
+            "task-pb-rb",
+            3,
+            (1..=TARGET_EVENTS).collect(),
+        ),
+        (
+            TARGET_PROJECT,
+            "run-c",
+            "task-pb-rc",
+            4,
+            (1..=NEIGHBOR_EVENTS)
+                .chain(NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END)
+                .collect(),
+        ),
+        (
+            TARGET_PROJECT,
+            SMALL_RUN,
+            "task-pb-rs",
+            5,
+            (1..=SMALL_EVENTS).collect(),
+        ),
+        (
+            TARGET_PROJECT,
+            "run-z",
+            "task-pb-rz",
+            6,
+            (1..=NEIGHBOR_EVENTS)
+                .chain(NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END)
+                .collect(),
+        ),
+        (
+            "proj-c",
+            TARGET_RUN,
+            "task-pc-rb",
+            7,
+            (1..=NEIGHBOR_EVENTS)
+                .chain(NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END)
+                .collect(),
+        ),
+    ];
+
+    with_writer(&data, |writer| {
+        submit(writer, Lane::Events, move |tx| {
+            let lineage = current_lineage(tx);
+            for (project, run, task, epoch, seqs) in groups {
+                lease(tx, project, task, run, &lineage, epoch, "active");
+                let batch = expected_slice(project, run, seqs, include_blobs);
+                let appended = append_with_blobs(
+                    tx,
+                    &owner(project),
+                    run,
+                    &lineage,
+                    epoch,
+                    &batch,
+                    disk.as_ref(),
+                )
+                .expect("seed grouped fixture events");
+                assert_eq!(appended.stored, batch.len());
+                assert_eq!(appended.skipped, 0);
+            }
+            Ok(())
+        })
+        .expect("commit grouped fixture seed")
+    });
+
+    (
+        IndexedFixture {
+            _temp: temp,
+            path,
+            include_blobs,
+        },
+        data,
+    )
+}
+
+#[derive(Clone, Debug)]
+struct TracedStatement {
+    sql: String,
+    expanded_sql: String,
+    fullscan_steps: i32,
+    sorts: i32,
+    autoindexes: i32,
+    vm_steps: i32,
+}
+
+#[derive(Default)]
+struct TraceState {
+    recorded: Vec<TracedStatement>,
+    previous: std::collections::BTreeMap<String, (i32, i32, i32, i32, i32)>,
+}
+
+/// Captures exact SQL statements and per-execution `StatementStatus` deltas
+/// from a real traced SQLite reader connection via `trace_v2`.
+#[derive(Clone, Default)]
+struct StatementTrace {
+    inner: std::sync::Arc<std::sync::Mutex<TraceState>>,
+}
+
+impl StatementTrace {
+    fn attach(&self, conn: &mut Connection) {
+        use rusqlite::StatementStatus;
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+        let inner = std::sync::Arc::clone(&self.inner);
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_PROFILE,
+            Some(move |event: TraceEvent<'_>| {
+                let TraceEvent::Profile(stmt, _) = event else {
+                    return;
+                };
+                let sql = stmt.sql().into_owned();
+                let expanded_sql = stmt
+                    .expanded_sql()
+                    .expect("SQLite expands bound parameters for traced statement");
+                let runs = stmt.get_status(StatementStatus::Run);
+                let fullscan = stmt.get_status(StatementStatus::FullscanStep);
+                let sort = stmt.get_status(StatementStatus::Sort);
+                let autoindex = stmt.get_status(StatementStatus::AutoIndex);
+                let vm = stmt.get_status(StatementStatus::VmStep);
+                let mut guard = inner.lock().expect("lock statement trace");
+                let prev = guard
+                    .previous
+                    .insert(sql.clone(), (runs, fullscan, sort, autoindex, vm));
+                // Cached statements (`prepare_cached`) increment `Run` across calls
+                // and accumulate counters; fresh statements (`prepare`/`query_row`)
+                // start at `Run == 1` with fresh counters.
+                let (pf, ps, pa, pv) = match prev {
+                    Some((pr, pf, ps, pa, pv))
+                        if runs > pr
+                            && fullscan >= pf
+                            && sort >= ps
+                            && autoindex >= pa
+                            && vm >= pv =>
+                    {
+                        (pf, ps, pa, pv)
+                    }
+                    _ => (0, 0, 0, 0),
+                };
+                guard.recorded.push(TracedStatement {
+                    sql,
+                    expanded_sql,
+                    fullscan_steps: fullscan - pf,
+                    sorts: sort - ps,
+                    autoindexes: autoindex - pa,
+                    vm_steps: vm - pv,
+                });
+            }),
+        )
+        .expect("install SQLite profile trace");
+    }
+
+    /// Takes every recorded non-control query statement (`SELECT ...`), leaving
+    /// transaction/pragma bookkeeping out so callers inspect only data queries.
+    fn take_selects(&self) -> Vec<TracedStatement> {
+        let mut guard = self.inner.lock().expect("lock statement trace");
+        std::mem::take(&mut guard.recorded)
+            .into_iter()
+            .filter(|stmt| {
+                let head = stmt.sql.trim_start();
+                head.len() >= 6 && head[..6].eq_ignore_ascii_case("SELECT")
+            })
+            .collect()
+    }
+
+    fn clear(&self) {
+        let mut guard = self.inner.lock().expect("lock statement trace");
+        guard.recorded.clear();
+    }
+}
+
+fn explain_query_plan(conn: &Connection, expanded_sql: &str) -> Vec<String> {
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {expanded_sql}"))
+        .expect("prepare EXPLAIN QUERY PLAN for traced statement");
+    stmt.query_map([], |row| row.get::<_, String>(3))
+        .expect("query EXPLAIN QUERY PLAN detail column")
+        .map(|row| row.expect("read EXPLAIN QUERY PLAN detail"))
+        .collect()
+}
+
+/// Non-brittle structural verifier for SQLite `EXPLAIN QUERY PLAN` + live
+/// `StatementStatus` counters captured from an actual execution.
+///
+/// Checks semantic plan properties rather than verbatim full plan strings:
+/// - no table/index `SCAN` step and `FullscanStep == 0`
+/// - no `TEMP B-TREE` sort step and `Sort == 0`
+/// - no `AUTOMATIC` transient index and `AutoIndex == 0`
+/// - at least one `SEARCH` step on `table` using a primary key or index that
+///   constrains every term in `required_key_terms` (whitespace-normalized)
+/// - `0 < vm_steps <= max_vm_steps`
+fn verify_bounded_indexed_plan(
+    traced: &TracedStatement,
+    plan: &[String],
+    table: &str,
+    required_key_terms: &[&str],
+    max_vm_steps: i32,
+) -> std::result::Result<(), String> {
+    if plan.is_empty() {
+        return Err(format!("empty query plan for `{}`", traced.sql));
+    }
+    for detail in plan {
+        let upper = detail.to_ascii_uppercase();
+        let trimmed = upper.trim_start();
+        if trimmed.starts_with("SCAN ") || upper.contains(" SCAN ") {
+            return Err(format!("unexpected table/index scan in plan: {plan:?}"));
+        }
+        if upper.contains("TEMP B-TREE") {
+            return Err(format!("unexpected temporary B-tree in plan: {plan:?}"));
+        }
+        if upper.contains("AUTOMATIC") {
+            return Err(format!("unexpected automatic index in plan: {plan:?}"));
+        }
+    }
+    if traced.fullscan_steps != 0 {
+        return Err(format!(
+            "expected 0 FullscanStep, observed {} (plan: {plan:?})",
+            traced.fullscan_steps
+        ));
+    }
+    if traced.sorts != 0 {
+        return Err(format!(
+            "expected 0 Sort, observed {} (plan: {plan:?})",
+            traced.sorts
+        ));
+    }
+    if traced.autoindexes != 0 {
+        return Err(format!(
+            "expected 0 AutoIndex, observed {} (plan: {plan:?})",
+            traced.autoindexes
+        ));
+    }
+    let has_indexed_search = plan.iter().any(|detail| {
+        let upper = detail.to_ascii_uppercase();
+        let compact = detail.replace(' ', "");
+        let uses_index = upper.contains("USING PRIMARY KEY")
+            || upper.contains("USING COVERING INDEX")
+            || upper.contains("USING INDEX");
+        upper.contains("SEARCH ")
+            && detail.contains(table)
+            && uses_index
+            && required_key_terms
+                .iter()
+                .all(|term| compact.contains(&term.replace(' ', "")))
+    });
+    if !has_indexed_search {
+        return Err(format!(
+            "expected indexed SEARCH on `{table}` constraining {required_key_terms:?}, got {plan:?}"
+        ));
+    }
+    if traced.vm_steps <= 0 || traced.vm_steps > max_vm_steps {
+        return Err(format!(
+            "expected 0 < VmStep <= {max_vm_steps}, observed {} (plan: {plan:?})",
+            traced.vm_steps
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn range_and_tail_queries_use_bounded_indexed_search_with_project_and_run_isolation() {
+    let (_fx, data) = indexed_fixture(false);
+    let read_pool = ReadPool::open(&data, Synchronous::Normal, 1)
+        .expect("open single-connection read pool for tracing");
+    let trace = StatementTrace::default();
+    read_pool.configure_test_readers(|conn| trace.attach(conn));
+    let explainer = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open independent reader connection for EXPLAIN QUERY PLAN");
+
+    let assert_single_range = |label: &str, max_vm_steps: i32| -> TracedStatement {
+        let selects = trace.take_selects();
+        assert_eq!(
+            selects.len(),
+            1,
+            "{label}: expected 1 SELECT, saw {selects:?}"
+        );
+        let traced = selects[0].clone();
+        let plan = explain_query_plan(&explainer, &traced.expanded_sql);
+        verify_bounded_indexed_plan(
+            &traced,
+            &plan,
+            "run_events",
+            &["project_id=?", "run_id=?", "seq>?"],
+            max_vm_steps,
+        )
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+        traced
+    };
+
+    let assert_single_tail = |label: &str, max_vm_steps: i32| -> TracedStatement {
+        let selects = trace.take_selects();
+        assert_eq!(
+            selects.len(),
+            1,
+            "{label}: expected 1 SELECT, saw {selects:?}"
+        );
+        let traced = selects[0].clone();
+        let plan = explain_query_plan(&explainer, &traced.expanded_sql);
+        verify_bounded_indexed_plan(
+            &traced,
+            &plan,
+            "run_events",
+            &["project_id=?", "run_id=?"],
+            max_vm_steps,
+        )
+        .unwrap_or_else(|err| panic!("{label}: {err}"));
+        traced
+    };
+
+    // 1. Range queries across start, deep seek, boundary end, max bound, and neighbors.
+    let start_rows = snapshot(&read_pool, |tx| {
+        read_events(tx, TARGET_PROJECT, TARGET_RUN, 0, 5).expect("range read from start")
+    });
+    assert_eq!(
+        start_rows,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 1..=5, false)
+    );
+    let start_trace = assert_single_range("range start", SMALL_WINDOW_MAX_VM_STEPS);
+
+    let deep_rows = snapshot(&read_pool, |tx| {
+        read_events(tx, TARGET_PROJECT, TARGET_RUN, 2_400, 5).expect("deep range read")
+    });
+    assert_eq!(
+        deep_rows,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 2_401..=2_405, false)
+    );
+    let deep_trace = assert_single_range("range deep seek", SMALL_WINDOW_MAX_VM_STEPS);
+    // Seeking past 2,400 rows stays O(log N + limit), not O(after_seq).
+    assert!(
+        deep_trace.vm_steps <= start_trace.vm_steps * 2 + 50,
+        "deep seek steps {} scaled unexpectedly vs start steps {}",
+        deep_trace.vm_steps,
+        start_trace.vm_steps
+    );
+
+    let end_short_rows = snapshot(&read_pool, |tx| {
+        read_events(tx, TARGET_PROJECT, TARGET_RUN, 2_497, 10)
+            .expect("short boundary range read at end of run")
+    });
+    assert_eq!(
+        end_short_rows,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 2_498..=2_500, false)
+    );
+    assert_single_range("range end boundary", SMALL_WINDOW_MAX_VM_STEPS);
+
+    let past_end_rows = snapshot(&read_pool, |tx| {
+        read_events(tx, TARGET_PROJECT, TARGET_RUN, TARGET_EVENTS, 10)
+            .expect("range read past end of target run")
+    });
+    assert!(
+        past_end_rows.is_empty(),
+        "adjacent project/run decoys 5001..=5005 must never appear past target end"
+    );
+    assert_single_range("range past end", SMALL_WINDOW_MAX_VM_STEPS);
+
+    // Larger bounded page (500 rows) takes proportionally more VM steps than a
+    // 5-row page, confirming VM steps track rows fetched while staying indexed.
+    let mid_page = snapshot(&read_pool, |tx| {
+        read_events(tx, TARGET_PROJECT, TARGET_RUN, 1_000, 500).expect("500-row range page")
+    });
+    assert_eq!(
+        mid_page,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 1_001..=1_500, false)
+    );
+    let mid_trace = assert_single_range("range 500 rows", 10_000);
+    assert!(
+        mid_trace.vm_steps > deep_trace.vm_steps * 5,
+        "500-row page ({}) should perform measurably more VM steps than 5-row page ({})",
+        mid_trace.vm_steps,
+        deep_trace.vm_steps
+    );
+
+    let max_page = snapshot(&read_pool, |tx| {
+        read_events(tx, TARGET_PROJECT, TARGET_RUN, 1_000, MAX_ROWS)
+            .expect("MAX_ROWS bounded range page")
+    });
+    assert_eq!(
+        max_page,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 1_001..=2_000, false)
+    );
+    assert_single_range("range MAX_ROWS", 20_000);
+
+    // Adjacent projects with the exact same run_id and adjacent runs in the same project.
+    for (project, run, label) in [
+        ("proj-a", TARGET_RUN, "adjacent preceding project range"),
+        ("proj-c", TARGET_RUN, "adjacent following project range"),
+        (TARGET_PROJECT, "run-a", "adjacent preceding run range"),
+        (TARGET_PROJECT, "run-c", "adjacent following run range"),
+    ] {
+        let rows = snapshot(&read_pool, |tx| {
+            read_events(tx, project, run, NEIGHBOR_EVENTS - 2, 10).expect("neighbor range read")
+        });
+        assert_eq!(
+            rows,
+            expected_slice(
+                project,
+                run,
+                [NEIGHBOR_EVENTS - 1, NEIGHBOR_EVENTS]
+                    .into_iter()
+                    .chain(NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END),
+                false,
+            ),
+            "{label}"
+        );
+        assert_single_range(label, SMALL_WINDOW_MAX_VM_STEPS);
+    }
+
+    // Sandwiched missing run and missing project stay empty via indexed search.
+    for (project, run, label) in [
+        (TARGET_PROJECT, "run-missing", "missing run range"),
+        ("proj-bb", TARGET_RUN, "missing project range"),
+    ] {
+        let rows = snapshot(&read_pool, |tx| {
+            read_events(tx, project, run, 0, 10).expect("empty sandwiched range read")
+        });
+        assert!(rows.is_empty(), "{label}");
+        assert_single_range(label, SMALL_WINDOW_MAX_VM_STEPS);
+    }
+
+    // 2. Tail queries across target run, MAX_ROWS bound, short sandwiched run, and neighbors.
+    let small_tail = snapshot(&read_pool, |tx| {
+        read_events_tail(tx, TARGET_PROJECT, TARGET_RUN, 5).expect("5-row tail read")
+    });
+    assert_eq!(
+        small_tail,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 2_496..=2_500, false)
+    );
+    let tail_trace = assert_single_tail("tail 5 rows", SMALL_WINDOW_MAX_VM_STEPS);
+    assert!(
+        tail_trace.vm_steps <= start_trace.vm_steps * 2 + 50,
+        "5-row tail steps {} scaled unexpectedly vs 5-row start steps {}",
+        tail_trace.vm_steps,
+        start_trace.vm_steps
+    );
+
+    let max_tail = snapshot(&read_pool, |tx| {
+        read_events_tail(tx, TARGET_PROJECT, TARGET_RUN, MAX_ROWS)
+            .expect("MAX_ROWS bounded tail read")
+    });
+    assert_eq!(
+        max_tail,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 1_501..=2_500, false)
+    );
+    assert_single_tail("tail MAX_ROWS", 20_000);
+
+    // Small run sandwiched between run-c (605 rows) and run-z (605 rows): requesting
+    // MAX_ROWS stops at its own 3 rows without bleeding backward or forward.
+    let short_tail = snapshot(&read_pool, |tx| {
+        read_events_tail(tx, TARGET_PROJECT, SMALL_RUN, MAX_ROWS)
+            .expect("tail on short sandwiched run")
+    });
+    assert_eq!(
+        short_tail,
+        expected_slice(TARGET_PROJECT, SMALL_RUN, 1..=SMALL_EVENTS, false)
+    );
+    assert_single_tail("tail short sandwiched run", SMALL_WINDOW_MAX_VM_STEPS);
+
+    for (project, run, label) in [
+        ("proj-a", TARGET_RUN, "adjacent preceding project tail"),
+        ("proj-c", TARGET_RUN, "adjacent following project tail"),
+        (TARGET_PROJECT, "run-a", "adjacent preceding run tail"),
+        (TARGET_PROJECT, "run-c", "adjacent following run tail"),
+    ] {
+        let rows = snapshot(&read_pool, |tx| {
+            read_events_tail(tx, project, run, 5).expect("neighbor tail read")
+        });
+        assert_eq!(
+            rows,
+            expected_slice(
+                project,
+                run,
+                NEIGHBOR_DECOY_START..=NEIGHBOR_DECOY_END,
+                false
+            ),
+            "{label}"
+        );
+        assert_single_tail(label, SMALL_WINDOW_MAX_VM_STEPS);
+    }
+
+    for (project, run, label) in [
+        (TARGET_PROJECT, "run-missing", "missing run tail"),
+        ("proj-bb", TARGET_RUN, "missing project tail"),
+    ] {
+        let rows = snapshot(&read_pool, |tx| {
+            read_events_tail(tx, project, run, 10).expect("empty sandwiched tail read")
+        });
+        assert!(rows.is_empty(), "{label}");
+        assert_single_tail(label, SMALL_WINDOW_MAX_VM_STEPS);
+    }
+
+    // 3. Row bounds and zero-SQL short-circuits issue no run_events query.
+    trace.clear();
+    snapshot(&read_pool, |tx| {
+        assert!(matches!(
+            store(read_events(tx, TARGET_PROJECT, TARGET_RUN, 0, 0)),
+            Err(StoreError::InvalidEvents(_))
+        ));
+        assert!(matches!(
+            store(read_events(tx, TARGET_PROJECT, TARGET_RUN, 0, MAX_ROWS + 1)),
+            Err(StoreError::InvalidEvents(_))
+        ));
+        assert!(
+            read_events(tx, TARGET_PROJECT, TARGET_RUN, i64::MAX as u64 + 1, 5)
+                .expect("after_seq past i64::MAX returns empty")
+                .is_empty()
+        );
+        assert!(
+            read_events(tx, TARGET_PROJECT, TARGET_RUN, u64::MAX, 5)
+                .expect("after_seq at u64::MAX returns empty")
+                .is_empty()
+        );
+        assert!(
+            read_events_tail(tx, TARGET_PROJECT, TARGET_RUN, 0)
+                .expect("zero tail returns empty")
+                .is_empty()
+        );
+        assert!(matches!(
+            store(read_events_tail(
+                tx,
+                TARGET_PROJECT,
+                TARGET_RUN,
+                MAX_ROWS + 1
+            )),
+            Err(StoreError::InvalidEvents(_))
+        ));
+    });
+    assert!(
+        trace.take_selects().is_empty(),
+        "invalid bounds, zero tail, and after_seq > i64::MAX must execute zero SQL queries"
+    );
+}
+
+#[test]
+fn query_plan_verifier_rejects_scans_missing_key_prefix_and_temp_sorts() {
+    let (_fx, data) = indexed_fixture(false);
+    let mut reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open reader for negative controls");
+    let trace = StatementTrace::default();
+    trace.attach(reader.for_migration());
+    let explainer = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open explainer for negative controls");
+
+    let run_control = |sql: &str| -> (TracedStatement, Vec<String>) {
+        trace.clear();
+        let mut stmt = reader.prepare(sql).expect("prepare negative control query");
+        let count = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .expect("execute negative control query")
+            .count();
+        assert_eq!(count, 5, "negative control query must return 5 rows: {sql}");
+        drop(stmt);
+        let selects = trace.take_selects();
+        assert_eq!(selects.len(), 1, "negative control traced 1 statement");
+        let traced = selects[0].clone();
+        let plan = explain_query_plan(&explainer, &traced.expanded_sql);
+        (traced, plan)
+    };
+
+    // Control A: full table scan on non-indexed column.
+    let (scan_traced, scan_plan) = run_control(
+        "SELECT seq, type, payload FROM run_events WHERE type = 'agent_output' ORDER BY seq LIMIT 5",
+    );
+    assert!(
+        verify_bounded_indexed_plan(
+            &scan_traced,
+            &scan_plan,
+            "run_events",
+            &["project_id=?", "run_id=?", "seq>?"],
+            SMALL_WINDOW_MAX_VM_STEPS,
+        )
+        .is_err(),
+        "table scan must be rejected: {scan_plan:?}"
+    );
+    assert!(
+        scan_traced.fullscan_steps > 0,
+        "table scan should record FullscanStep > 0"
+    );
+
+    // Control B: missing leading project_id predicate forces a scan across projects.
+    let (missing_project_traced, missing_project_plan) = run_control(
+        "SELECT seq, type, payload FROM run_events WHERE run_id = 'run-b' ORDER BY seq DESC LIMIT 5",
+    );
+    assert!(
+        verify_bounded_indexed_plan(
+            &missing_project_traced,
+            &missing_project_plan,
+            "run_events",
+            &["project_id=?", "run_id=?"],
+            SMALL_WINDOW_MAX_VM_STEPS,
+        )
+        .is_err(),
+        "missing project_id prefix must be rejected: {missing_project_plan:?}"
+    );
+
+    // Control C: indexed prefix but non-indexed sort order triggers TEMP B-TREE.
+    let (temp_sort_traced, temp_sort_plan) = run_control(
+        "SELECT seq, type, payload FROM run_events WHERE project_id = 'proj-b' AND run_id = 'run-b' ORDER BY at DESC LIMIT 5",
+    );
+    assert!(
+        verify_bounded_indexed_plan(
+            &temp_sort_traced,
+            &temp_sort_plan,
+            "run_events",
+            &["project_id=?", "run_id=?"],
+            SMALL_WINDOW_MAX_VM_STEPS,
+        )
+        .is_err(),
+        "temporary B-tree sort must be rejected: {temp_sort_plan:?}"
+    );
+    assert!(
+        temp_sort_traced.sorts > 0,
+        "non-indexed ORDER BY should record Sort > 0"
+    );
+
+    // Control D: expression on seq disables the seq>? range bound and walks earlier rows.
+    let (unindexed_seq_traced, unindexed_seq_plan) = run_control(
+        "SELECT seq, type, payload FROM run_events WHERE project_id = 'proj-b' AND run_id = 'run-b' AND seq + 0 > 2400 ORDER BY seq LIMIT 5",
+    );
+    assert!(
+        verify_bounded_indexed_plan(
+            &unindexed_seq_traced,
+            &unindexed_seq_plan,
+            "run_events",
+            &["project_id=?", "run_id=?", "seq>?"],
+            SMALL_WINDOW_MAX_VM_STEPS,
+        )
+        .is_err(),
+        "unindexed seq expression must be rejected: {unindexed_seq_plan:?}"
+    );
+    assert!(
+        unindexed_seq_traced.vm_steps > 2_000,
+        "unindexed seq filter should scan past 2,400 rows (observed {} steps)",
+        unindexed_seq_traced.vm_steps
+    );
+}
+
+#[test]
+fn byte_budgeted_tail_uses_bounded_indexed_search_and_isolates_neighbors() {
+    let (_fx, data) = indexed_fixture(true);
+    let blobs = DiskBlobStore::open_read_only(data.root()).expect("open read-only blob store");
+    let read_pool = ReadPool::open(&data, Synchronous::Normal, 1)
+        .expect("open single-connection read pool for tail_bytes tracing");
+    let trace = StatementTrace::default();
+    read_pool.configure_test_readers(|conn| trace.attach(conn));
+    let explainer = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open independent explainer for tail_bytes");
+
+    let tail = snapshot(&read_pool, |tx| {
+        super::tail_bytes::read(tx, TARGET_PROJECT, TARGET_RUN, 5, u64::MAX, Some(&blobs))
+            .expect("byte-budgeted tail read with blob row")
+    });
+    assert_eq!(
+        tail,
+        expected_slice(TARGET_PROJECT, TARGET_RUN, 2_496..=2_500, true)
+    );
+    let selects = trace.take_selects();
+    // 1 sizing pass on run_events + 1 blob metadata lookup for seq 2499 + 1 hydration pass on run_events.
+    assert_eq!(
+        selects.len(),
+        3,
+        "expected sizing, blob metadata, and hydration queries, saw {selects:?}"
+    );
+    let mut run_event_queries = 0usize;
+    let mut blob_queries = 0usize;
+    for traced in &selects {
+        let plan = explain_query_plan(&explainer, &traced.expanded_sql);
+        if traced.sql.contains("run_events") {
+            verify_bounded_indexed_plan(
+                traced,
+                &plan,
+                "run_events",
+                &["project_id=?", "run_id=?"],
+                SMALL_WINDOW_MAX_VM_STEPS,
+            )
+            .expect("tail_bytes run_events query must use bounded indexed search");
+            run_event_queries += 1;
+        } else {
+            verify_bounded_indexed_plan(
+                traced,
+                &plan,
+                "blobs",
+                &["project_id=?", "sha256=?"],
+                BLOB_LOOKUP_MAX_VM_STEPS,
+            )
+            .expect("tail_bytes blob lookup must use primary key search");
+            blob_queries += 1;
+        }
+    }
+    assert_eq!((run_event_queries, blob_queries), (2, 1));
+
+    // Short sandwiched run stays isolated from run-c and run-z.
+    let short = snapshot(&read_pool, |tx| {
+        super::tail_bytes::read(
+            tx,
+            TARGET_PROJECT,
+            SMALL_RUN,
+            MAX_ROWS,
+            u64::MAX,
+            Some(&blobs),
+        )
+        .expect("byte-budgeted tail on short sandwiched run")
+    });
+    assert_eq!(
+        short,
+        expected_slice(TARGET_PROJECT, SMALL_RUN, 1..=SMALL_EVENTS, true)
+    );
+    let selects = trace.take_selects();
+    assert_eq!(
+        selects.len(),
+        2,
+        "inline short run runs 2 run_events passes"
+    );
+    for traced in &selects {
+        let plan = explain_query_plan(&explainer, &traced.expanded_sql);
+        verify_bounded_indexed_plan(
+            traced,
+            &plan,
+            "run_events",
+            &["project_id=?", "run_id=?"],
+            SMALL_WINDOW_MAX_VM_STEPS,
+        )
+        .expect("short run tail_bytes query must use bounded indexed search");
+    }
+}
