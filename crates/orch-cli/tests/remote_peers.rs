@@ -710,21 +710,49 @@ impl Peer {
             // status can also survive a restart, so neither proves the saved
             // reservations have been reconciled. Startup stamps state.pid only
             // after recovery has completed; require this owner's stamp.
-            wait_for(
-                &format!("engine owner recovery or exit (listen {listen:?})"),
-                deadline.saturating_duration_since(Instant::now()),
-                &[self],
-                || {
-                    !self
-                        .owner
-                        .borrow_mut()
-                        .as_mut()
-                        .is_some_and(Process::running)
-                        || (text(self.path(".orchestry/orchestry.lock")).trim() == pid.to_string()
-                            && read_json(self.path(".orchestry/state.json"))["pid"] == pid
-                            && self.raw_cli(&["daemon", "status"]).status.success())
-                },
-            );
+            let within = deadline.saturating_duration_since(Instant::now());
+            let wait_began = Instant::now();
+            let wait_deadline = wait_began + within;
+            let state_pid_matches = || read_json(self.path(".orchestry/state.json"))["pid"] == pid;
+            loop {
+                if !self
+                    .owner
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(Process::running)
+                {
+                    break;
+                }
+                let lock_matches =
+                    text(self.path(".orchestry/orchestry.lock")).trim() == pid.to_string();
+                let state_matches = lock_matches.then(state_pid_matches);
+                let status_ok = (state_matches == Some(true))
+                    .then(|| self.raw_cli(&["daemon", "status"]).status.success());
+                if status_ok == Some(true) {
+                    break;
+                }
+                if Instant::now() >= wait_deadline {
+                    // Complete the file observations without another CLI call past the deadline.
+                    let mut unmet = vec!["owner has not exited"];
+                    if !lock_matches {
+                        unmet.push("orchestry.lock does not match the owner PID");
+                    }
+                    if !state_matches.unwrap_or_else(state_pid_matches) {
+                        unmet.push("state.json pid does not match the owner PID");
+                    }
+                    unmet.push(if status_ok == Some(false) {
+                        "daemon status returned unsuccessfully"
+                    } else {
+                        "daemon status success unconfirmed (probe skipped by PID checks)"
+                    });
+                    panic!(
+                        "timed out waiting for engine owner recovery or exit after {:?}: {}",
+                        wait_began.elapsed(),
+                        unmet.join("; ")
+                    );
+                }
+                thread::sleep(POLL);
+            }
             let running = self
                 .owner
                 .borrow_mut()
