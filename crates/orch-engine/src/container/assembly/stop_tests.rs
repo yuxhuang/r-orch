@@ -14,7 +14,7 @@ use orch_core::{
 };
 use orch_domain::{AgentStatus, RunEvent, RunEventType, RunStatus, TaskStatus, WorkspaceMode};
 use orch_infra::sqlite::{
-    ConnectionHandle, ExportRefusal, ExportRefused, FailureSource, FatalCause, Role,
+    ConnectionHandle, CustodyClaim, ExportRefusal, ExportRefused, FailureSource, FatalCause, Role,
     test_support::hook_next_export,
 };
 use std::{
@@ -2493,5 +2493,458 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
 impl Inactive {
     pub(crate) fn held_for_worker_stop_test(&self) -> &LinuxHeldProcessManager {
         &self.held
+    }
+}
+
+// E846: what a stop owes the output of a run that is still being collected.
+//
+// The test is the collector. Its run is claimed in storage with no task or
+// agent behind it, so nothing can be given out, and it is held in the
+// storage's one event custody, which is what a retained collector wraps. The
+// cases that need a worker of the engine's own are in `hosted_dispatch`.
+
+const CUT_RUN: &str = "run_collected_at_stop";
+
+async fn claimed_collector(storage: &SqliteStorage) -> CustodyClaim {
+    let mut run = orch_core::test_support::make_run();
+    run.id = CUT_RUN.into();
+    run.task_id = format!("tsk_of_{CUT_RUN}");
+    run.agent_id = format!("agt_of_{CUT_RUN}");
+    run.status = RunStatus::Running;
+    run.finished_at = None;
+    let lease = storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+            else {
+                panic!("fresh invented claim is blocked");
+            };
+            Ok(lease)
+        })
+        .await
+        .expect("claim the invented run");
+    storage
+        .custody_owner()
+        .expect("the storage's event custody")
+        .claim(&caller(), &lease, 0)
+        .expect("take custody of the invented run")
+}
+
+/// Number the collector's next line, store its row and give the number back.
+async fn keep_line(collector: &mut CustodyClaim, text: &str) -> u64 {
+    let seq = collector.number().expect("custody still numbers output");
+    collector
+        .rows(vec![event(seq, text)])
+        .expect("custody takes the numbered row");
+    collector.settled().await.expect("the row is settled");
+    seq
+}
+
+/// Every number that a row or a gap of the run covers, in order, each as often
+/// as it is covered.
+async fn covered(storage: &SqliteStorage, run: &str) -> Vec<u64> {
+    let view = storage.read(caller()).await.expect("read the stored run");
+    let mut numbers: Vec<u64> = view
+        .read_events(run, 0, 100)
+        .await
+        .expect("read the run's rows")
+        .into_iter()
+        .map(|row| row.seq)
+        .collect();
+    for gap in view
+        .read_event_gaps(run)
+        .await
+        .expect("read the run's gaps")
+    {
+        numbers.extend(gap.after_seq + 1..=gap.after_seq + gap.dropped);
+    }
+    numbers.sort();
+    numbers
+}
+
+fn stop_record_path(root: &Path) -> PathBuf {
+    root.join("data/spool/events-at-stop")
+}
+
+/// What the next start does to a stopped folder before anything is numbered,
+/// by the same call as the product's build: a stop record becomes gap rows.
+async fn recovered(root: &Path) -> SqliteStorage {
+    let data = Arc::new(
+        DataDir::acquire(&root.join("data"), &tests::holder())
+            .expect("the stop released the invented data directory"),
+    );
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+        .expect("reopen stopped storage");
+    SqliteStorage::recover_startup_event_gaps(data)
+        .await
+        .expect("recover the stop record");
+    storage
+}
+
+/// Occupy the storage writer with one admitted write until `release` is sent
+/// or dropped.
+async fn hold_writer(runtime: &NativeRuntime) -> std::sync::mpsc::Sender<()> {
+    let (entered, entry) = oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    {
+        let held = runtime.write(
+            caller(),
+            Box::new(move |_| {
+                entered.send(()).expect("report that the writer entered");
+                // A dropped sender also releases the writer, so a failed
+                // test does not leave it held.
+                let _ = released.recv_timeout(EXPORT_BOUND);
+                Ok(())
+            }),
+        );
+        tokio::pin!(held);
+        assert!(futures::poll!(held.as_mut()).is_pending());
+    }
+    entry.await.expect("the writer enters its transaction");
+    release
+}
+
+/// E846 a. This is also the control for the order of the stop: it fails when
+/// custody is stopped before the owners that still run have ended.
+#[test]
+fn stop_numbers_and_stores_a_line_that_arrives_while_an_owner_still_runs() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open_with_worker(root.path(), caller()).await;
+        let storage = runtime.inner.storage.clone();
+        let mut collector = claimed_collector(&storage).await;
+        assert_eq!(keep_line(&mut collector, "before the stop").await, 1);
+        let (release, receipt) = park_cancel(&runtime, TASK).await;
+        drop(storage);
+
+        let mut steps = watch_request_stop(&runtime);
+        let admitted = tokio::time::Instant::now();
+        let mut stop = runtime.stop_admitted(admitted);
+        assert_eq!(steps.recv().await, Some(RequestStopStep::Quiescing));
+        assert_eq!(
+            steps.recv().await,
+            Some(RequestStopStep::DrainingTransitions)
+        );
+        // Anything the stop started beside its wait has had its first poll.
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+
+        let late = collector.number();
+        assert_eq!(
+            late,
+            Some(2),
+            "custody stopped numbering while the stop still waited on an owner"
+        );
+        collector
+            .rows(vec![event(2, "after the stop was asked")])
+            .expect("custody takes the late row");
+        collector
+            .settled()
+            .await
+            .expect("the late row is settled before the cutoff");
+        release.send(()).expect("end the parked owner");
+        let _ = receipt.await;
+        drop(collector);
+        stop.wait().await.as_ref().expect("the stop completes");
+        assert!(
+            admitted.elapsed() < STOP_BOUND,
+            "the stop ends in its bound"
+        );
+        assert!(
+            !stop_record_path(root.path()).exists(),
+            "a fully stored run needs no stop record"
+        );
+
+        let next = recovered(root.path()).await;
+        let view = next.read(caller()).await.expect("read the stored run");
+        let rows = view
+            .read_events(CUT_RUN, 0, 100)
+            .await
+            .expect("read the run's rows");
+        assert_eq!(
+            rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            [1, 2],
+            "both lines are rows"
+        );
+        drop(view);
+        next.close().await.expect("close the reopened storage");
+    });
+}
+
+/// E846 c: rows or gaps for every number given before the cutoff, when every
+/// owner ends in time.
+#[test]
+fn stop_leaves_a_gap_for_each_number_given_but_not_stored_before_the_cutoff() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open_with_worker(root.path(), caller()).await;
+        let storage = runtime.inner.storage.clone();
+        let mut collector = claimed_collector(&storage).await;
+        assert_eq!(keep_line(&mut collector, "stored").await, 1);
+        assert_eq!(collector.number(), Some(2));
+        assert_eq!(collector.number(), Some(3));
+        drop(storage);
+
+        let outcome = runtime.stop().wait().await.clone();
+        drop(collector);
+        outcome.expect("numbers that were recorded do not fail the stop");
+
+        let next = recovered(root.path()).await;
+        assert_eq!(
+            covered(&next, CUT_RUN).await,
+            [1, 2, 3],
+            "every number given before the cutoff has one row or gap"
+        );
+        next.close().await.expect("close the reopened storage");
+    });
+}
+
+/// E846 c: a line still on its way at the drain deadline, behind a writer that
+/// ends before the stop's bound.
+#[test]
+fn stop_covers_a_line_still_pending_at_the_drain_deadline_once_the_writer_ends() {
+    with_stop_test_runtime(|| async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open_with_worker(root.path(), caller()).await;
+        let storage = runtime.inner.storage.clone();
+        let mut collector = claimed_collector(&storage).await;
+        assert_eq!(keep_line(&mut collector, "stored").await, 1);
+        let release = hold_writer(&runtime).await;
+        assert_eq!(collector.number(), Some(2));
+        collector
+            .rows(vec![event(2, "pending at the deadline")])
+            .expect("custody takes the pending row");
+        let pending = collector.admission_witness();
+        while !pending() {
+            tokio::task::yield_now().await;
+        }
+        drop(storage);
+
+        // Two seconds are left before the drain deadline.
+        let admitted = admitted_ago(8);
+        let mut stop = runtime.stop_admitted(admitted);
+        // The deadline has passed; the writer then ends well inside the bound.
+        tokio::time::sleep_until(admitted + STOP_DRAIN + Duration::from_millis(500)).await;
+        release.send(()).expect("release the held writer");
+        let outcome = stop.wait().await.clone();
+        drop(collector);
+        outcome.expect("a writer that ends in time leaves the stop complete");
+        assert!(
+            admitted.elapsed() < STOP_BOUND,
+            "the stop ends in its bound"
+        );
+
+        let next = recovered(root.path()).await;
+        assert_eq!(
+            covered(&next, CUT_RUN).await,
+            [1, 2],
+            "the pending line has one row or gap"
+        );
+        next.close().await.expect("close the reopened storage");
+    });
+}
+
+/// E846 b and c: with a writer that never ends in time nothing is proven, so
+/// the stop says that it is incomplete, names the run and ends at its bound.
+#[test]
+fn stop_with_a_writer_stuck_to_its_bound_is_incomplete_and_names_the_run() {
+    within_bound(EXPORT_BOUND, || async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open_with_worker(root.path(), caller()).await;
+        let storage = runtime.inner.storage.clone();
+        let mut collector = claimed_collector(&storage).await;
+        assert_eq!(keep_line(&mut collector, "stored").await, 1);
+        let release = hold_writer(&runtime).await;
+        assert_eq!(collector.number(), Some(2));
+        drop(storage);
+
+        let admitted = admitted_ago(9);
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
+        let outcome = stop.wait().await.clone();
+        let answered = tokio::time::Instant::now();
+        let recorded = stop_record_path(root.path()).exists();
+
+        release.send(()).expect("release the stuck writer");
+        drop(collector);
+        drop(
+            returned
+                .await
+                .expect("the settled stop returns the directory"),
+        );
+        drop(freed(&root.path().join("data")).await);
+
+        let failure = outcome.expect_err("a stuck writer leaves the stop incomplete");
+        assert!(
+            answered <= admitted + STOP_BOUND + Duration::from_millis(500),
+            "the stop answers at its bound"
+        );
+        assert!(!failure.directory_free);
+        assert!(!recorded, "no range is proven while the writer may commit");
+        assert!(
+            failure
+                .storage
+                .as_deref()
+                .is_some_and(|text| text.contains(CUT_RUN)),
+            "the incomplete stop names the run whose output may be lost: {failure:?}"
+        );
+    });
+}
+
+/// Cases with a worker of the engine's own. They dispatch through the composed
+/// runtime, so they run in hosted CI only (E696, E715). Leave them out of every
+/// local run: `- test(/^container::assembly::stop_tests::hosted_dispatch::/)`.
+mod hosted_dispatch {
+    use super::*;
+    use orch_infra::process::SystemProcessManager;
+
+    const WORK: &str = "tsk_stop_worker";
+    const WORKER: &str = "agt_stop_worker";
+
+    /// Give one invented task to a shell agent that runs `script`, the test's
+    /// own fake worker, and wait until the script has written `ready`.
+    async fn start_worker(runtime: &NativeRuntime, root: &Path, script: &str) -> NativeJob {
+        create_task(&runtime.inner.storage, WORK, "synthetic stop worker".into()).await;
+        let mut agent = orch_core::test_support::make_agent();
+        agent.id = WORKER.into();
+        agent.adapter = "shell".into();
+        agent.status = AgentStatus::Idle;
+        agent.current_task = None;
+        agent.config.command = Some(script.to_owned());
+        runtime
+            .inner
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.create(Entity::Agent(Box::new(agent))).map(|_| ())
+            })
+            .await
+            .expect("store the fake worker");
+        let job = runtime
+            .dispatch_for_owner(
+                &caller(),
+                NativeDispatch {
+                    task: WORK.into(),
+                    agent: WORKER.into(),
+                    key: "synthetic-stop-worker".into(),
+                    explicit: true,
+                },
+            )
+            .await
+            .expect("dispatch to the fake worker");
+        while !root.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        job
+    }
+
+    async fn only_run(storage: &SqliteStorage) -> String {
+        let runs = run_ids(storage, caller()).await;
+        assert_eq!(runs.len(), 1, "one run was started");
+        runs.into_iter().next().expect("the run")
+    }
+
+    /// The text of every stored row of the run, in number order.
+    async fn lines(storage: &SqliteStorage, run: &str) -> String {
+        let view = storage.read(caller()).await.expect("read the stored run");
+        view.read_events(run, 0, 100)
+            .await
+            .expect("read the run's rows")
+            .into_iter()
+            .map(|row| format!("{}\n", row.event.data))
+            .collect()
+    }
+
+    /// E846 a and c: the collector reads on through the grace and the child
+    /// is reaped as usual.
+    #[test]
+    fn stop_stores_the_line_a_worker_prints_on_term_and_reaps_the_worker() {
+        within_bound(EXPORT_BOUND, || async {
+            let root = tempfile::tempdir().expect("create the invented project");
+            let runtime = open_with_worker(root.path(), caller()).await;
+            let job = start_worker(
+                &runtime,
+                root.path(),
+                "trap 'echo late-line; exit 0' TERM; echo first-line; echo $$ > pid; \
+                 : > ready; while :; do /bin/sleep 0.05; done",
+            )
+            .await;
+
+            let admitted = tokio::time::Instant::now();
+            let outcome = runtime.stop_admitted(admitted).wait().await.clone();
+            drop(job);
+            outcome.expect("a worker that ends on TERM leaves the stop complete");
+            assert!(
+                admitted.elapsed() < STOP_BOUND,
+                "the stop ends in its bound"
+            );
+            let pid: u32 = std::fs::read_to_string(root.path().join("pid"))
+                .expect("read the worker's pid")
+                .trim()
+                .parse()
+                .expect("the worker wrote its pid");
+            // An exited child that nobody has reaped still answers.
+            assert!(!SystemProcessManager.is_alive(pid), "the worker was reaped");
+
+            let storage = &recovered(root.path()).await;
+            let run = only_run(storage).await;
+            let stored = lines(storage, &run).await;
+            assert!(stored.contains("first-line"), "{stored}");
+            assert!(stored.contains("late-line"), "{stored}");
+            let numbers = covered(storage, &run).await;
+            let high = *numbers.last().expect("the run has numbered output");
+            assert_eq!(
+                numbers,
+                (1..=high).collect::<Vec<_>>(),
+                "every number has one row or gap"
+            );
+            storage.close().await.expect("close the reopened storage");
+        });
+    }
+
+    /// E846 b: a worker that ignores TERM is still being collected at the drain
+    /// deadline, so its run is named as possibly having lost output.
+    #[test]
+    fn stop_names_the_run_whose_collector_is_still_open_at_the_drain_deadline() {
+        within_bound(EXPORT_BOUND, || async {
+            let root = tempfile::tempdir().expect("create the invented project");
+            let runtime = open_with_worker(root.path(), caller()).await;
+            let job = start_worker(
+                &runtime,
+                root.path(),
+                "trap '' TERM; echo first-line; : > ready; exec /bin/sleep 25",
+            )
+            .await;
+            let run = only_run(&runtime.inner.storage).await;
+
+            let admitted = tokio::time::Instant::now();
+            let (give_back, returned) = oneshot::channel();
+            let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
+            let outcome = stop.wait().await.clone();
+            let answered = tokio::time::Instant::now();
+            drop(job);
+            drop(
+                returned
+                    .await
+                    .expect("the settled stop returns the directory"),
+            );
+            drop(freed(&root.path().join("data")).await);
+
+            assert!(
+                answered <= admitted + STOP_BOUND + Duration::from_millis(500),
+                "the stop answers in its bound"
+            );
+            let storage = recovered(root.path()).await;
+            let stored = lines(&storage, &run).await;
+            assert!(stored.contains("first-line"), "{stored}");
+            storage.close().await.expect("close the reopened storage");
+            let failure = outcome.expect_err("output may be missing after the cutoff");
+            assert!(
+                failure
+                    .storage
+                    .as_deref()
+                    .is_some_and(|text| text.contains(&run)),
+                "the stop names the run still collected at the cutoff: {failure:?}"
+            );
+        });
     }
 }
