@@ -3,6 +3,9 @@ use super::*;
 
 #[path = "confirm_tests.rs"]
 mod confirm_tests;
+#[cfg(target_os = "linux")]
+#[path = "sr2_tests.rs"]
+mod sr2_tests;
 #[path = "swap_tests.rs"]
 mod swap_tests;
 #[path = "sweep_tests.rs"]
