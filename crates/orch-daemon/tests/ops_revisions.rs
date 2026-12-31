@@ -149,6 +149,33 @@ async fn assert_entity_revisions(storage: &impl Storage) {
             })
         );
     }
+    // Advance only the linked task so copying the goal revision cannot pass.
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            let mut linked = task("tsk_1");
+            linked.goal_id = Some("goal_1".into());
+            linked.title = "task changed independently".into();
+            update_entity(unit, Entity::Task(Box::new(linked)), rev(3))?;
+            Ok(())
+        })
+        .await
+        .expect("commit the linked task update");
+    let goal = point_body(
+        storage,
+        &authority,
+        r#"{"op":"goal.get","args":{"id":"goal_1"}}"#,
+    )
+    .await;
+    assert_eq!(goal["goal"]["id"], "goal_1");
+    assert_eq!(goal["goal"]["revision"], 3, "unchanged goal revision");
+    assert_eq!(goal["goal"]["title"], "changed again");
+    let [linked] = goal["tasks"].as_array().expect("goal tasks").as_slice() else {
+        panic!("goal.get: expected exactly one linked task");
+    };
+    assert_eq!(linked["id"], "tsk_1");
+    assert_eq!(linked["revision"], 4, "independently updated task revision");
+    assert_eq!(linked["title"], "task changed independently");
+
     for key in ["project", "project.description"] {
         let request = format!(r#"{{"op":"config.get","args":{{"key":"{key}"}}}}"#);
         let config = point_body(storage, &authority, &request).await;
