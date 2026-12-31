@@ -134,14 +134,55 @@ pub fn publish(
 
 /// Remove the record, only if it still holds exactly `consumed`. The caller has made the gap rows
 /// of those ranges durable against a loss of power (R139); `false` leaves a newer record.
-pub(crate) fn retire(root: &ConfinedDir, consumed: &StopRecord) -> Result<bool, StopRecordError> {
-    let spool = root.open_dir("spool").map_err(StopRecordError::Read)?;
-    match read(&spool, &consumed.lineage)? {
-        Stored::Record(current) if current == *consumed => remove(&spool)?,
-        Stored::Absent => spool.sync().map_err(StopRecordError::Write)?,
+pub(crate) fn retire(
+    root: &ConfinedDir,
+    consumed: &StopRecord,
+    #[cfg(test)] before: &dyn Fn(RetireStep) -> io::Result<()>,
+) -> Result<bool, RetireError> {
+    let spool = root
+        .open_dir("spool")
+        .map_err(StopRecordError::Read)
+        .map_err(RetireError::Check)?;
+    match read(&spool, &consumed.lineage).map_err(RetireError::Check)? {
+        Stored::Record(current) if current == *consumed => {
+            let unlink = || spool.remove_file(NAME);
+            #[cfg(test)]
+            let unlink = || {
+                before(RetireStep::Unlink)?;
+                unlink()
+            };
+            unlink().map_err(RetireError::Unlink)?;
+        }
+        Stored::Absent => {}
         _ => return Ok(false),
     }
+    let sync = || spool.sync();
+    #[cfg(test)]
+    let sync = || {
+        before(RetireStep::SyncDir)?;
+        sync()
+    };
+    sync().map_err(RetireError::SyncDir)?;
     Ok(true)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RetireError {
+    #[error("could not verify spool/events-at-stop for retirement: {0}")]
+    Check(#[source] StopRecordError),
+    #[error("could not unlink spool/events-at-stop after durable gap recovery: {0}")]
+    Unlink(#[source] ConfinedError),
+    #[error(
+        "spool/events-at-stop is absent after durable gap recovery, but spool/ sync failed: {0}"
+    )]
+    SyncDir(#[source] ConfinedError),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetireStep {
+    Unlink,
+    SyncDir,
 }
 
 fn remove(spool: &ConfinedDir) -> Result<(), StopRecordError> {
@@ -1004,10 +1045,16 @@ mod tests {
         let first = fx.record();
         publish(&fx.root, LINEAGE, vec![range("p", "run", 3, 3)]).unwrap();
         let bytes = fx.bytes();
-        assert!(!retire(&fx.root, &first).unwrap(), "a later stop merged");
+        assert!(
+            !retire(&fx.root, &first, &|_| Ok(())).unwrap(),
+            "a later stop merged"
+        );
         assert_eq!(fx.bytes(), bytes);
-        assert!(retire(&fx.root, &fx.record()).unwrap());
+        assert!(retire(&fx.root, &fx.record(), &|_| Ok(())).unwrap());
         assert!(fx.names().is_empty());
-        assert!(retire(&fx.root, &first).unwrap(), "already retired");
+        assert!(
+            retire(&fx.root, &first, &|_| Ok(())).unwrap(),
+            "already retired"
+        );
     }
 }

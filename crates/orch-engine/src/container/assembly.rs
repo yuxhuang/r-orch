@@ -3230,6 +3230,18 @@ async fn build_gated(
         }
         return Err(store_error(error));
     }
+    let (written, removed) = match SqliteStorage::recover_startup_event_gaps(data.clone()).await {
+        Ok(counts) => counts,
+        Err(error) => {
+            if let Err(close_error) = storage.close().await {
+                tracing::warn!(%close_error, "could not close storage after a refused start");
+            }
+            return Err(error);
+        }
+    };
+    if written != 0 || removed != 0 {
+        tracing::info!(written, removed, "recovered event gaps at startup");
+    }
     #[cfg(test)]
     let begun = match elapsed.source {
         Some(source) => {
@@ -6662,6 +6674,30 @@ mod served_switch_tests {
 
 #[cfg(test)]
 mod start_check_tests;
+
+/// Exercise startup with an invented project, without constructing a served owner.
+#[cfg(test)]
+async fn check_inactive_start(
+    root: &std::path::Path,
+    data: Arc<DataDir>,
+    caller: Caller,
+    check: start_check::StartCheck,
+) -> Result<Inactive> {
+    build_gated(
+        root.to_path_buf(),
+        data,
+        caller,
+        tests::image(root),
+        tests::environment(root),
+        tests::seams(root),
+        Arc::default(),
+        ElapsedSeam::default(),
+        Some(check),
+        TestSeam::default(),
+        None,
+    )
+    .await
+}
 
 /// The checked start on an invented folder, for `start_check_tests`: the
 /// reachability guard keeps the owner's name out of that file.

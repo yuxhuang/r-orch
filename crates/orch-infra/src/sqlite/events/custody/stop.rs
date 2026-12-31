@@ -1,5 +1,5 @@
 //! The custody side of the ordered stop and of the start after it (R139, v3 §5).
-//! Disabled with custody: no served path calls either entry.
+//! Ordered Stop is still inactive. Recovery is called during validated startup.
 //!
 //! Once the writer has ended, a number this process gave that has neither an
 //! event row nor a gap row is proven missing, whatever custody still believed
@@ -322,6 +322,12 @@ pub(super) enum RecoverError {
     Record(#[from] StopRecordError),
     #[error(transparent)]
     Storage(#[from] SqliteError),
+    #[error("spool/events-at-stop gap commit failed ({coverage}); the file is unchanged: {error}")]
+    Commit {
+        coverage: &'static str,
+        #[source]
+        error: rusqlite::Error,
+    },
 }
 
 /// What a start did with the stop record.
@@ -329,12 +335,13 @@ pub(super) enum RecoverError {
 pub(super) struct Recovery {
     /// The usable record that was found. Counters resume above its highs too.
     pub(super) record: Option<StopRecord>,
-    /// Unusable records and scratch files removed.
+    /// Unusable records removed.
     pub(super) removed: usize,
     /// Gap rows this start added.
     pub(super) written: usize,
     /// The record is gone because its rows are durable.
     pub(super) retired: bool,
+    pub(super) retire_error: Option<stop_record::RetireError>,
 }
 
 /// The start after a stop, after migrations and before any number is given.
@@ -347,12 +354,34 @@ pub(super) fn recover(
     data: &DataDir,
     conn: &mut ConnectionHandle<'_>,
 ) -> std::result::Result<Recovery, RecoverError> {
+    recover_with(
+        data,
+        conn,
+        #[cfg(test)]
+        &RecoveryProbe::default(),
+    )
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct RecoveryProbe<'a> {
+    pub(super) before_commit: Option<&'a dyn Fn()>,
+    pub(super) before_retire: Option<&'a dyn Fn(stop_record::RetireStep) -> std::io::Result<()>>,
+    pub(super) lose_commit_answer: bool,
+}
+
+pub(super) fn recover_with(
+    data: &DataDir,
+    conn: &mut ConnectionHandle<'_>,
+    #[cfg(test)] probe: &RecoveryProbe<'_>,
+) -> std::result::Result<Recovery, RecoverError> {
     let loaded = stop_record::load(data.root(), &lineage(conn)?)?;
     let mut recovery = Recovery {
         record: loaded.record,
         removed: loaded.removed,
         written: 0,
         retired: false,
+        retire_error: None,
     };
     let Some(record) = &recovery.record else {
         return Ok(recovery);
@@ -362,19 +391,70 @@ pub(super) fn recover(
         .pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
         .map_err(SqliteError::from)?
         == 2;
-    recovery.written = cover(conn, record)?;
+    let (written, commit) = cover(
+        conn,
+        record,
+        #[cfg(test)]
+        probe.before_commit,
+    )?;
+    #[cfg(test)]
+    let commit = commit.and_then(|()| {
+        if probe.lose_commit_answer {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                None,
+            ));
+        }
+        Ok(())
+    });
+    if let Err(error) = commit {
+        // A separate connection observes what actually committed. Coverage alone
+        // says nothing about syncing, so preserve the replay input on either outcome.
+        let coverage = match committed_coverage(data, record) {
+            Ok(true) => "gap coverage visible",
+            Ok(false) => "gap coverage incomplete",
+            Err(_) => "gap coverage could not be checked",
+        };
+        return Err(RecoverError::Commit { coverage, error });
+    }
+    recovery.written = written;
     // A FULL commit that added a row syncs the log, earlier commits with it. One
     // that added nothing syncs nothing, and the rows it found may come from a
     // weaker commit: they are durable once a checkpoint has copied the whole log.
-    recovery.retired = full
-        && (recovery.written > 0 || copied_all(data)?)
-        && stop_record::retire(data.root(), record)?;
+    if full && (written > 0 || copied_all(data)?) {
+        match stop_record::retire(
+            data.root(),
+            record,
+            #[cfg(test)]
+            probe.before_retire.unwrap_or(&|_| Ok(())),
+        ) {
+            Ok(retired) => recovery.retired = retired,
+            Err(stop_record::RetireError::Check(error)) => return Err(error.into()),
+            Err(error) => recovery.retire_error = Some(error),
+        }
+    }
     Ok(recovery)
+}
+
+fn committed_coverage(data: &DataDir, record: &StopRecord) -> Result<bool> {
+    let mut conn = open_connection(data, ConnectionRole::Reader, Synchronous::Full)?;
+    let snapshot = conn.transaction()?;
+    for range in record.ranges() {
+        let within = Span::new(range.first, range.last)?;
+        if !absent(&snapshot, &range.project, &range.run, within)?.is_empty() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Writes the gap rows of a record in one transaction, none over a committed
 /// event or an existing gap.
-fn cover(conn: &mut ConnectionHandle<'_>, record: &StopRecord) -> Result<usize> {
+fn cover(
+    conn: &mut ConnectionHandle<'_>,
+    record: &StopRecord,
+    #[cfg(test)] before_commit: Option<&dyn Fn()>,
+) -> Result<(usize, rusqlite::Result<()>)> {
     let tx = conn.transaction()?;
     let mut written = 0;
     for range in record.ranges() {
@@ -391,8 +471,11 @@ fn cover(conn: &mut ConnectionHandle<'_>, record: &StopRecord) -> Result<usize> 
             written += 1;
         }
     }
-    tx.commit()?;
-    Ok(written)
+    #[cfg(test)]
+    if let Some(before_commit) = before_commit {
+        before_commit();
+    }
+    Ok((written, tx.commit()))
 }
 
 /// A passive checkpoint that left no frame of the log uncopied (R137).
@@ -404,6 +487,28 @@ fn copied_all(data: &DataDir) -> Result<bool> {
 }
 
 impl SqliteStorage {
+    /// Recover gaps during validated startup before sessions or event numbering.
+    /// Returns the counts of gap rows written and unusable records removed.
+    pub async fn recover_startup_event_gaps(
+        data: Arc<DataDir>,
+    ) -> orch_core::error::Result<(usize, usize)> {
+        tokio::task::spawn_blocking(move || {
+            let recovery = recover_stop_record(&data).map_err(|error| {
+                orch_core::Error::other(format!("stop record recovery: {error}"))
+            })?;
+            if let Some(error) = recovery.retire_error {
+                tracing::warn!(%error, "could not finish retiring the stop record");
+            } else if recovery.record.is_some() && !recovery.retired {
+                tracing::warn!("stop record retirement deferred");
+            }
+            Ok((recovery.written, recovery.removed))
+        })
+        .await
+        .map_err(|error| {
+            orch_core::Error::other(format!("stop record recovery worker ended: {error}"))
+        })?
+    }
+
     /// Apply the existing Stop recovery to a reopened synthetic data directory.
     #[cfg(feature = "test-support")]
     pub fn recover_custody_stop_for_test(data: &DataDir) -> std::result::Result<(), String> {
