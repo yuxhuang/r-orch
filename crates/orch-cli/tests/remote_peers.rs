@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 mod hang;
 const WAIT: Duration = hang::HANG_LIMIT;
 const POLL: Duration = Duration::from_millis(40);
+const CLI_WAIT: Duration = Duration::from_secs(15);
 const TICK_MS: u64 = 100;
 
 fn read_json(path: impl AsRef<Path>) -> Value {
@@ -42,6 +43,47 @@ fn read_json(path: impl AsRef<Path>) -> Value {
 
 fn text(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap_or_default()
+}
+
+fn joined_owner_ready(exit: ExitStatus, stdout: &[u8], pid: u32) -> Result<(), &'static str> {
+    if !exit.success() {
+        return Err("status-refused");
+    }
+    let status: Value = serde_json::from_slice(stdout).map_err(|_| "status-invalid")?;
+    if status["protocol"] != orch_proto::v3::PROTOCOL {
+        return Err("wrong-protocol");
+    }
+    if status["pid"] != pid {
+        return Err("wrong-owner");
+    }
+    if status["ownership"] != "held" {
+        return Err("ownership-not-held");
+    }
+    Ok(())
+}
+
+fn assert_joined_readiness_status_controls() {
+    let status = |code, body: &Value| {
+        let stdout = serde_json::to_vec(body).expect("encode invented status");
+        joined_owner_ready(ExitStatus::from_raw(code << 8), &stdout, 42)
+    };
+    let ready = json!({"pid": 42, "protocol": orch_proto::v3::PROTOCOL, "ownership": "held"});
+    let mut stale = ready.clone();
+    stale["pid"] = json!(41);
+    let mut lost = ready.clone();
+    lost["ownership"] = json!("lost");
+    let mut legacy = ready.clone();
+    legacy["protocol"] = json!(orch_proto::LOCAL_PROTOCOL);
+
+    assert_eq!(status(0, &ready), Ok(()));
+    assert_eq!(status(7, &ready), Err("status-refused"));
+    assert_eq!(status(0, &legacy), Err("wrong-protocol"));
+    assert_eq!(status(0, &stale), Err("wrong-owner"));
+    assert_eq!(status(0, &lost), Err("ownership-not-held"));
+    assert_eq!(
+        joined_owner_ready(ExitStatus::from_raw(0), b"{", 42),
+        Err("status-invalid")
+    );
 }
 
 fn quote(path: &Path) -> String {
@@ -126,6 +168,19 @@ impl Process {
                 text(&self.stdout),
                 text(&self.stderr)
             );
+            pause_until(deadline);
+        }
+    }
+
+    /// Poll a diagnostic child without including its captures in an error.
+    fn diagnostic_exit(&mut self, deadline: Instant) -> Option<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll diagnostic child") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
             pause_until(deadline);
         }
     }
@@ -629,7 +684,7 @@ impl Peer {
         };
         let mut command = self.command(executable);
         command.args(args);
-        self.spawn(command, "cli").output(Duration::from_secs(15))
+        self.spawn(command, "cli").output(CLI_WAIT)
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -669,12 +724,28 @@ impl Peer {
         self.start_with_path(listen, None);
     }
 
+    fn joined_status(&self, pid: u32, deadline: Instant) -> Result<(), &'static str> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("status-deadline");
+        }
+        let mut command = self.command(self.executable());
+        command.args(["daemon", "status", "--json"]);
+        let mut probe = self.spawn(command, "joined-status");
+        let exit = probe
+            .diagnostic_exit(deadline.min(now + CLI_WAIT))
+            .ok_or("status-timed-out")?;
+        let stdout = fs::read(&probe.stdout).map_err(|_| "status-unreadable")?;
+        joined_owner_ready(exit, &stdout, pid)
+    }
+
     /// [`Peer::start`] with the owner's `PATH` replaced.
     fn start_with_path(&self, listen: Option<SocketAddr>, path: Option<&std::ffi::OsStr>) {
         assert!(self.owner.borrow().is_none(), "already running");
         self.release_seed();
         let began = Instant::now();
         let deadline = began + WAIT;
+        let joined = self.path(".orch-project").is_file();
         loop {
             let copied = self.home.join("orch-copy");
             let executable = if copied.exists() {
@@ -697,52 +768,73 @@ impl Peer {
             let process = self.spawn(command, "owner");
             let pid = process.child.id();
             *self.owner.borrow_mut() = Some(process);
-            // The owner lock is acquired before recovery. Cached remote online
-            // status can also survive a restart, so neither proves the saved
-            // reservations have been reconciled. Startup stamps state.pid only
-            // after recovery has completed; require this owner's stamp.
-            let within = deadline.saturating_duration_since(Instant::now());
-            let wait_began = Instant::now();
-            let wait_deadline = wait_began + within;
-            let state_pid_matches = || read_json(self.path(".orchestry/state.json"))["pid"] == pid;
-            loop {
-                if !self
+            if joined {
+                // The joined intake hands ordinary sessions to the status
+                // server only after recovery and READY. Its reply names the
+                // serving PID, so a stale responder cannot satisfy this wait.
+                while self
                     .owner
                     .borrow_mut()
                     .as_mut()
                     .is_some_and(Process::running)
                 {
-                    break;
-                }
-                let lock_matches =
-                    text(self.path(".orchestry/orchestry.lock")).trim() == pid.to_string();
-                let state_matches = lock_matches.then(state_pid_matches);
-                let status_ok = (state_matches == Some(true))
-                    .then(|| self.raw_cli(&["daemon", "status"]).status.success());
-                if status_ok == Some(true) {
-                    break;
-                }
-                if Instant::now() >= wait_deadline {
-                    // Complete the file observations without another CLI call past the deadline.
-                    let mut unmet = vec!["owner has not exited"];
-                    if !lock_matches {
-                        unmet.push("orchestry.lock does not match the owner PID");
+                    match self.joined_status(pid, deadline) {
+                        Ok(()) => break,
+                        Err(phase) => {
+                            assert!(Instant::now() < deadline, "joined owner readiness: {phase}")
+                        }
                     }
-                    if !state_matches.unwrap_or_else(state_pid_matches) {
-                        unmet.push("state.json pid does not match the owner PID");
-                    }
-                    unmet.push(if status_ok == Some(false) {
-                        "daemon status returned unsuccessfully"
-                    } else {
-                        "daemon status success unconfirmed (probe skipped by PID checks)"
-                    });
-                    panic!(
-                        "timed out waiting for engine owner recovery or exit after {:?}: {}",
-                        wait_began.elapsed(),
-                        unmet.join("; ")
-                    );
+                    pause_until(deadline);
                 }
-                thread::sleep(POLL);
+            } else {
+                // The owner lock is acquired before recovery. Cached remote online
+                // status can also survive a restart, so neither proves the saved
+                // reservations have been reconciled. Startup stamps state.pid only
+                // after recovery has completed; require this owner's stamp.
+                let within = deadline.saturating_duration_since(Instant::now());
+                let wait_began = Instant::now();
+                let wait_deadline = wait_began + within;
+                let state_pid_matches =
+                    || read_json(self.path(".orchestry/state.json"))["pid"] == pid;
+                loop {
+                    if !self
+                        .owner
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(Process::running)
+                    {
+                        break;
+                    }
+                    let lock_matches =
+                        text(self.path(".orchestry/orchestry.lock")).trim() == pid.to_string();
+                    let state_matches = lock_matches.then(state_pid_matches);
+                    let status_ok = (state_matches == Some(true))
+                        .then(|| self.raw_cli(&["daemon", "status"]).status.success());
+                    if status_ok == Some(true) {
+                        break;
+                    }
+                    if Instant::now() >= wait_deadline {
+                        // Complete the file observations without another CLI call past the deadline.
+                        let mut unmet = vec!["owner has not exited"];
+                        if !lock_matches {
+                            unmet.push("orchestry.lock does not match the owner PID");
+                        }
+                        if !state_matches.unwrap_or_else(state_pid_matches) {
+                            unmet.push("state.json pid does not match the owner PID");
+                        }
+                        unmet.push(if status_ok == Some(false) {
+                            "daemon status returned unsuccessfully"
+                        } else {
+                            "daemon status success unconfirmed (probe skipped by PID checks)"
+                        });
+                        panic!(
+                            "timed out waiting for engine owner recovery or exit after {:?}: {}",
+                            wait_began.elapsed(),
+                            unmet.join("; ")
+                        );
+                    }
+                    thread::sleep(POLL);
+                }
             }
             let running = self
                 .owner
@@ -1426,6 +1518,7 @@ fn remote_id(agent: &str, alias: &str) -> String {
 /// Force the bind/release race without relying on another test's timing.
 #[test]
 fn occupied_listen_port_retries_after_the_competing_listener_exits() {
+    assert_joined_readiness_status_controls();
     let worker = Peer::new("port-race-worker");
     let competing = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = competing.local_addr().unwrap();
@@ -3330,6 +3423,13 @@ const S2_RESOURCE_PROBE: &str = r###"# Standard library only: Python supplies po
 import atexit, json, os, re, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
+def phase(label):
+    global current_phase
+    current_phase = label
+    print('phase='+label, flush=True)
+
+sys.excepthook = lambda *_: None
+phase('fixture-setup')
 binary = str(Path(sys.argv[1]).resolve())
 mode = sys.argv[2]
 result = {'scenario': mode, 'attempts': 80, 'partial_bytes': 1024*1024-64,
@@ -3404,8 +3504,10 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
         ORCH_SOCKET=socket_dir+'/s', ORCH_TEST_SOCKET_ROOT=socket_dir,
         GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
         RUST_LOG='warn', NO_COLOR='1', TERM='dumb')
+    phase('project-init')
     subprocess.run([binary,'init','--name','s2-regression','--adapter','shell'],
         cwd=root, env=env, check=True, capture_output=True, timeout=8)
+    print('owner='+('joined' if (root/'.orch-project').is_file() else 'legacy'), flush=True)
     # No agents/tasks are created: no adapter or AI CLI can run.
     nofile = 128 if mode == 'flood' else 24
     result['nofile'] = nofile
@@ -3416,6 +3518,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
     stop = threading.Event()
     sockets, files, held = [], [], []
     with log_path.open('w') as log:
+        phase('owner-start')
         # Inherit the runner process group so its timeout guard also kills this child.
         owner = subprocess.Popen([binary,'serve','--listen','127.0.0.1:0','--peer-name','s2-worker'],
             cwd=root, env=env, stdout=log, stderr=log, preexec_fn=limits)
@@ -3434,9 +3537,11 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
         monitor = threading.Thread(target=watchdog)
         monitor.start()
         try:
+            phase('listener-readiness')
             status = root/'.orchestry/remotes/_listener.json'
             await_condition('listener readiness', lambda: status.exists())
             port = int(json.loads(status.read_text())['listen_addr'].rsplit(':',1)[1])
+            phase('baseline')
             controller = Controller(port) if mode == 'flood' else None
             baseline = {'fds':fds(owner.pid),'rss_kib':rss(owner.pid)}
             result['baseline'] = baseline
@@ -3444,6 +3549,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             errors = 0
             payload = b'x' * result['partial_bytes']
             begin = time.monotonic()
+            phase('socket-load')
             for i in range(80):
                 try:
                     s = socket.create_connection(('127.0.0.1',port),timeout=.08)
@@ -3457,6 +3563,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     peak_rss = max(peak_rss,rss(owner.pid))
             result.update(flood_seconds=round(time.monotonic()-begin,3),client_errors=errors)
             if mode == 'flood':
+                phase('resource-bounds')
                 # Ping is a processing barrier on the retained, admitted connection.
                 controller.ping()
                 result['admitted_controller_survived'] = True
@@ -3466,6 +3573,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                 assert during['fds']-baseline['fds'] <= 15, 'unbounded admitted sockets: '+str(result)
                 assert peak_rss-baseline['rss_kib'] < 32*1024, 'unbounded partial-frame RSS: '+str(result)
             else:
+                phase('accept-retries')
                 def retried():
                     return len(re.findall('Peer accept failed; retrying',log_path.read_text())) >= 3
                 await_condition('real EMFILE retries',retried)
@@ -3477,6 +3585,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             for s in held:
                 s.close()
             held.clear()
+            phase('descriptor-drain')
             await_condition('hostile sockets drained',lambda: fds(owner.pid) <= baseline['fds'])
             # A descriptor-count sample can catch a trough while the kernel's
             # backlog still contains closed flood connections. EMFILE may reset
@@ -3501,10 +3610,12 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     del files[before_files:]
                     del sockets[before_sockets:]
                     return False
+            phase('reconnect')
             await_condition('Hello/Sync/Pong after flood', reconnect)
             assert json.loads(status.read_text())['pid'] == owner.pid, 'listener owner changed'
             result['reconnected_without_restart'] = True
             if controller:
+                phase('controller-takeover')
                 # Skip any keepalive sent just before takeover; require EOF fencing.
                 while True:
                     line = controller.f.readline()
@@ -3515,6 +3626,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                 result['same_identity_takeover_fenced_old_controller'] = True
             replacement.close()
             if mode == 'flood':
+                phase('partial-handshake-timeout')
                 await_condition('controller disconnected',lambda: json.loads(status.read_text())['controller_name'] is None)
                 partial = socket.create_connection(('127.0.0.1',port),timeout=2)
                 sockets.append(partial)
@@ -3524,14 +3636,19 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                 assert partial.recv(1) == b'', 'partial Hello never timed out'
                 result['partial_eof_seconds'] = round(time.monotonic()-begin,3)
                 assert 14 <= result['partial_eof_seconds'] <= 17, 'incorrect handshake timeout'
+                phase('new-controller')
                 final = Controller(port,'different-controller')
                 final.ping()
                 final.close()
                 result['new_identity_after_partial_timeout'] = True
+            phase('final-owner-check')
             assert owner.poll() is None, 'engine unexpectedly restarted/exited'
             assert 'watchdog_tripped' not in result, result
             result['passed'] = True
         finally:
+            if sys.exc_info()[0] is not None:
+                print('failure='+current_phase, flush=True)
+            phase('cleanup')
             result['owner_exit_before_cleanup'] = owner.poll()
             for f in files:
                 f.close()
@@ -3544,11 +3661,43 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             monitor.join(timeout=3)
             result['owner_reaped'] = owner.poll() is not None
             result['monitor_stopped'] = not monitor.is_alive()
-            result['owner_log'] = log_path.read_text()
-            # Emit evidence on assertion failure too.
-            print(json.dumps(result,indent=2),flush=True)
 assert not root.exists(), 'temporary project leaked'
 "###;
+
+/// A probe emits fixed labels at its boundaries. Report the first failed
+/// phase, or the last reached one if it exited before recording a failure.
+fn assert_probe_passes(mut process: Process, within: Duration, scenario: &str, phases: &[&str]) {
+    let outcome = match process.diagnostic_exit(Instant::now() + within) {
+        Some(status) if status.success() => return,
+        Some(_) => "failed",
+        None => "timed-out",
+    };
+    let labels = text(&process.stdout);
+    let allowed = |label: &str, value: &str| {
+        label
+            .strip_prefix(value)
+            .and_then(|candidate| phases.iter().copied().find(|phase| *phase == candidate))
+    };
+    let phase = labels
+        .lines()
+        .find_map(|line| allowed(line, "failure="))
+        .or_else(|| {
+            labels
+                .lines()
+                .rev()
+                .find_map(|line| allowed(line, "phase="))
+        })
+        .unwrap_or("child-setup");
+    let owner = labels
+        .lines()
+        .find_map(|line| match line {
+            "owner=joined" => Some("joined"),
+            "owner=legacy" => Some("legacy"),
+            _ => None,
+        })
+        .unwrap_or("owner-unconfirmed");
+    panic!("{scenario}: {outcome}, {owner}, {phase}");
+}
 
 fn s2_resource_probe(scenario: &str) {
     switch_fixture::require_hosted_ci();
@@ -3560,15 +3709,27 @@ fn s2_resource_probe(scenario: &str) {
         env!("CARGO_BIN_EXE_orch"),
         scenario,
     ]);
-    let output = sandbox
-        .spawn(command, "s2-probe")
-        .output(Duration::from_secs(65));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    eprintln!("{stdout}");
-    assert!(
-        output.status.success(),
-        "S2 {scenario}: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_probe_passes(
+        sandbox.spawn(command, "s2-probe"),
+        Duration::from_secs(65),
+        &format!("S2 {scenario}"),
+        &[
+            "fixture-setup",
+            "project-init",
+            "owner-start",
+            "listener-readiness",
+            "baseline",
+            "socket-load",
+            "resource-bounds",
+            "accept-retries",
+            "descriptor-drain",
+            "reconnect",
+            "controller-takeover",
+            "partial-handshake-timeout",
+            "new-controller",
+            "final-owner-check",
+            "cleanup",
+        ],
     );
 }
 
@@ -3804,6 +3965,13 @@ const S1_DISCOVERY_PROBE: &str = r####"#!/usr/bin/env python3
 import atexit, copy, hashlib, json, os, platform, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
+def phase(label):
+    global current_phase
+    current_phase = label
+    print('phase='+label, flush=True)
+
+sys.excepthook = lambda *_: None
+phase('fixture-setup')
 binary = str(Path(sys.argv[1]).resolve())
 mode = sys.argv[2]
 owner_command = sys.argv[3]
@@ -3827,6 +3995,7 @@ def monitor():
     deadline = time.monotonic()+45
     while not stop.wait(.1):
         if time.monotonic() >= deadline:
+            print('failure=watchdog', flush=True)
             result['violations'].append('wall deadline exceeded'); kill_all(); return
         for owner in list(owners):
             if owner.poll() is not None: continue
@@ -3834,6 +4003,7 @@ def monitor():
                 rss = int(subprocess.check_output(['/bin/ps','-o','rss=','-p',str(owner.pid)],text=True,timeout=2).strip())
                 result['peak_rss_kib'] = max(result.get('peak_rss_kib',0),rss)
                 if rss > 262144:
+                    print('failure=watchdog', flush=True)
                     result['violations'].append('owner memory cap exceeded'); kill_all(); return
             except (ValueError,subprocess.CalledProcessError): pass
 
@@ -3883,6 +4053,8 @@ def check(value, label, expected):
     result['checks'].append({'name':label,'passed':not problems,'agent_count':len(rows),
                              'agent_keys':[sorted(a) for a in rows.values()], 'problems':problems})
     result['violations'].extend(label+': '+p for p in problems)
+    if problems:
+        print('failure='+current_phase, flush=True)
 
 def stage_present(value, agents):
     rows={a['id']:a for a in value.get('agents',[])}
@@ -3896,25 +4068,35 @@ class Project:
         # A short private socket directory (sun_path is 104 bytes on macOS).
         self.sockets=tempfile.mkdtemp(prefix='otd-',dir='/tmp');atexit.register(shutil.rmtree,self.sockets,True)
         self.env.update(HOME=str(home),XDG_CONFIG_HOME=str(home/'.config'),ORCHESTRY_GLOBAL_CONFIG_PATH=str(home/'global.yml'),ORCH_SOCKET=self.sockets+'/s',ORCH_TEST_SOCKET_ROOT=self.sockets,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',NO_COLOR='1',TERM='dumb')
+        phase('project-init')
         self.cli('init','--name',name,'--adapter','shell')
+        print('owner='+('joined' if (self.root/'.orch-project').is_file() else 'legacy'), flush=True)
         # Every command but init is a daemon client: seed through a dispatch-off
         # explicit daemon, then stop it before the fixture hand-writes the store.
         self.seeded(lambda: self.add_agents())
+        phase('initial-legacy-index-edit')
         self.change('initial')
     def add_agents(self):
         self.ids=[json.loads(self.cli('agent','add',state+'-stub','--adapter','shell','--command','/usr/bin/true','--approval-policy','auto','--json'))['id'] for state in ['disabled','idle']]
     def seeded(self,action):
+        phase('seed-start')
         log=(self.root/'seed.log').open('a');logs.append(log)
         seed=subprocess.Popen([binary,'daemon','start'],cwd=self.root,env=self.env,stdout=log,stderr=log,start_new_session=True,preexec_fn=limits);seeds.append(seed)
         try:
+            phase('seed-readiness')
             deadline=time.monotonic()+7
             while True:
                 assert seed.poll() is None,'seed daemon exited'
                 if subprocess.run([binary,'daemon','status'],cwd=self.root,env=self.env,capture_output=True,timeout=7).returncode==0: break
                 assert time.monotonic()<deadline,'seed daemon never answered'
                 stop.wait(.05)
+            phase('seed-command')
             action()
+        except BaseException:
+            print('failure='+current_phase, flush=True)
+            raise
         finally:
+            phase('seed-stop')
             try: os.killpg(seed.pid,signal.SIGTERM)
             except ProcessLookupError: pass
             result.setdefault('seed_exit_statuses',[]).append(seed.wait(timeout=7))
@@ -3937,11 +4119,13 @@ class Project:
         self.path('agents/_index.json').write_text(json.dumps(rows))
         self.agents=[copy.deepcopy(a) for a in rows if a['id'] in self.ids]
     def start(self,listen):
+        phase('owner-start')
         log=(self.root/'owner.log').open('w');logs.append(log)
         args=[binary,*owner_command.split(),'--peer-name','controller']
         if listen: args+=['--listen','127.0.0.1:0']
         owner=subprocess.Popen(args,cwd=self.root,env=self.env,stdout=log,stderr=log,start_new_session=True,preexec_fn=limits);owners.append(owner)
         if listen:
+            phase('listener-readiness')
             path=self.path('remotes/_listener.json');await_io('listener published',lambda:load(path).get('listen_addr'))
             return int(load(path)['listen_addr'].rsplit(':',1)[1])
 
@@ -3949,21 +4133,27 @@ thread=threading.Thread(target=monitor,daemon=True);thread.start()
 tmp=tempfile.TemporaryDirectory(prefix='orch-s1-live-');root=Path(tmp.name)
 try:
     peer=Project(root,mode)
+    phase('prepare-peer-record')
     peer.path('remotes').mkdir(exist_ok=True)
     if mode=='worker':
         path=peer.path('remotes/_inbound.json')
         path.write_text(json.dumps({'controller_name':'old','instance_id':'old','connected_since':'now','agents':peer.agents}))
         port=peer.start(True)
+        phase('inbound-startup-scrub')
         # Listener publication follows cache refresh in the fixed runtime.
         check(load(path),'legacy inbound startup scrub',peer.agents)
+        phase('inbound-handshake')
         sock=socket.create_connection(('127.0.0.1',port),timeout=3);stream=connection(sock)
         send(sock,{'t':'hello','proto':1,'instance_id':'synthetic-controller','name':'synthetic-controller','os':'linux','agents':peer.agents})
         check(receive(sock,stream,'welcome'),'worker Welcome',peer.agents)
         check(receive(sock,stream,'agents'),'worker initial Agents',peer.agents)
+        phase('inbound-hello-persistence')
         await_io('inbound Hello persisted',lambda:load(path).get('instance_id')=='synthetic-controller')
         check(load(path),'persisted legacy Hello',peer.agents)
         send(sock,{'t':'sync','active':[]});receive(sock,stream,'sync_state')
+        phase('updated-legacy-index-edit')
         peer.change('updated')
+        phase('inbound-agent-refresh')
         check(receive(sock,stream,'agents',lambda f:stage_present(f,peer.agents)),'worker changed Agents',peer.agents)
         send(sock,{'t':'agents','agents':peer.agents})
         await_io('inbound Agents persisted',lambda:stage_present(load(path),peer.agents))
@@ -3971,6 +4161,7 @@ try:
     elif mode=='controller':
         sink=socket.socket();sockets.append(sink);sink.bind(('127.0.0.1',0));sink.listen();sink.settimeout(7)
         addr='127.0.0.1:'+str(sink.getsockname()[1]);peer.seeded(lambda: peer.cli('remote','add','sink',addr))
+        phase('drain-seed-connections')
         # seeded() has waited for the seed's exit. Close every connection it
         # queued before the owner exists; the final nonblocking accept proves
         # the queue empty, and the reaped seed can never add another one.
@@ -3984,14 +4175,20 @@ try:
         sink.settimeout(7)
         path=peer.path('remotes/sink.json')
         path.write_text(json.dumps({'alias':'sink','addr':addr,'online':True,'last_seen':None,'last_error':None,'peer_name':'old','instance_id':'old','os':'linux','agents':peer.agents}))
-        peer.start(False);sock,_=sink.accept();stream=connection(sock)
+        peer.start(False)
+        phase('outbound-handshake')
+        sock,_=sink.accept();stream=connection(sock)
         check(receive(sock,stream,'hello'),'controller Hello before any Welcome',peer.agents)
+        phase('outbound-startup-scrub')
         check(load(path),'legacy outbound startup scrub',peer.agents)
         send(sock,{'t':'welcome','proto':1,'instance_id':'synthetic-worker','name':'sink','os':'linux','agents':peer.agents})
         receive(sock,stream,'sync');send(sock,{'t':'sync_state','items':[]})
+        phase('outbound-welcome-persistence')
         await_io('Welcome persisted',lambda:load(path).get('instance_id')=='synthetic-worker')
         check(load(path),'persisted legacy Welcome',peer.agents)
+        phase('updated-legacy-index-edit')
         peer.change('updated')
+        phase('outbound-agent-refresh')
         check(receive(sock,stream,'agents',lambda f:stage_present(f,peer.agents)),'controller changed Agents',peer.agents)
         send(sock,{'t':'agents','agents':peer.agents})
         await_io('outbound Agents persisted',lambda:stage_present(load(path),peer.agents))
@@ -3999,19 +4196,19 @@ try:
         assert not peer.path('remotes/_listener.json').exists(),'controller unexpectedly listening'
         result['checks'].append({'name':'controller listener remains disabled','passed':True})
     else: raise AssertionError('unknown scenario')
-except BaseException as error:
-    result['violations'].append(type(error).__name__+': '+str(error))
+except BaseException:
+    print('failure='+current_phase, flush=True)
+    result['violations'].append('probe failed')
 finally:
+    phase('cleanup')
     for stream in streams: stream.close()
     for sock in sockets: sock.close()
     kill_all()
     for owner in owners: owner.wait(timeout=5)
-    result['owner_logs']=[Path(log.name).read_text() for log in logs]
     for log in logs: log.close()
     stop.set();thread.join(timeout=3);tmp.cleanup()
     result['cleanup']={'owners_reaped':all(p.poll() is not None for p in owners),'monitor_stopped':not thread.is_alive(),'temporary_project_removed':not root.exists(),'owner_pids':[p.pid for p in owners]}
 result['passed']=sum(c['passed'] for c in result['checks']);result['failed']=len(result['checks'])-result['passed']
-print(json.dumps(result,indent=2))
 sys.exit(bool(result['violations']))
 "####;
 
@@ -4027,15 +4224,34 @@ fn s1_discovery_probe(direction: &str) {
             direction,
             owner_command,
         ]);
-        let output = sandbox
-            .spawn(command, "s1-probe")
-            .output(Duration::from_secs(55));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        eprintln!("{stdout}");
-        assert!(
-            output.status.success(),
-            "S1 {direction}: {stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
+        assert_probe_passes(
+            sandbox.spawn(command, "s1-probe"),
+            Duration::from_secs(55),
+            &format!("S1 {direction} {owner_command}"),
+            &[
+                "fixture-setup",
+                "project-init",
+                "seed-start",
+                "seed-readiness",
+                "seed-command",
+                "seed-stop",
+                "initial-legacy-index-edit",
+                "prepare-peer-record",
+                "owner-start",
+                "listener-readiness",
+                "inbound-startup-scrub",
+                "inbound-handshake",
+                "inbound-hello-persistence",
+                "updated-legacy-index-edit",
+                "inbound-agent-refresh",
+                "drain-seed-connections",
+                "outbound-handshake",
+                "outbound-startup-scrub",
+                "outbound-welcome-persistence",
+                "outbound-agent-refresh",
+                "watchdog",
+                "cleanup",
+            ],
         );
     }
 }
