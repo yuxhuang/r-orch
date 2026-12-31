@@ -534,7 +534,7 @@ impl EventPrunePass {
             self.lease.check()?;
             let selection = self
                 .storage
-                .select_prunable(self.caller.clone(), cutoff, retention, after)
+                .select_prunable(self.caller.clone(), cutoff, retention, after, dry_run)
                 .await?;
             if dry_run {
                 total.runs += selection.runs.len() as u64;
@@ -590,14 +590,21 @@ impl EventPrunePass {
     ) -> store::Result<Batch> {
         let done = Arc::new(Mutex::new(Batch::default()));
         let staged = done.clone();
+        let storage = self.storage.clone();
         let (result, accounting) = self
             .storage
             .daemon_prune_batch(
                 self.caller.clone(),
                 self.lease.clone(),
                 Box::new(move |unit| {
-                    let batch =
-                        unit.prune_runs(&runs[from..], counted, cutoff, retention, &*clock)?;
+                    let batch = unit.prune_runs(
+                        &runs[from..],
+                        counted,
+                        cutoff,
+                        retention,
+                        &*clock,
+                        &storage,
+                    )?;
                     *staged
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = batch;
@@ -620,6 +627,13 @@ impl EventPrunePass {
 }
 
 impl SqliteStorage {
+    fn custody_protects_from_prune(&self, project: &str, run: &str) -> bool {
+        self.life
+            .as_ref()
+            .and_then(|life| life.custody.get())
+            .is_some_and(|owner| owner.protects_from_prune(project, run))
+    }
+
     /// Reads only, on a pooled snapshot: the dry run goes no further than this.
     async fn select_prunable(
         &self,
@@ -627,7 +641,9 @@ impl SqliteStorage {
         cutoff: i64,
         retention: EventRetention,
         mut after: Option<String>,
+        dry_run: bool,
     ) -> store::Result<Selection> {
+        let storage = self.clone();
         self.snapshot(caller)
             .await?
             .call(move |view| {
@@ -644,6 +660,7 @@ impl SqliteStorage {
                     let disk = &view.shared.disk;
                     if let Some(found) =
                         retention::eligible(view.tx, disk, project, &run, cutoff, retention)?
+                        && !(dry_run && storage.custody_protects_from_prune(project, &run))
                     {
                         let left = retention::count_events(view.tx, project, &run)?;
                         found.total_after(left)?;
@@ -675,6 +692,7 @@ impl Unit<'_, '_> {
         cutoff: i64,
         retention: EventRetention,
         clock: &(dyn Fn() -> Instant + Send + Sync),
+        storage: &SqliteStorage,
     ) -> store::Result<Batch> {
         let (started, before) = (clock(), self.tx.total_changes());
         let mut batch = Batch {
@@ -691,6 +709,12 @@ impl Unit<'_, '_> {
                     return Ok(batch);
                 }
                 port(self.ensure_committable())?;
+                // An earlier selection or handover cannot authorize a delete.
+                // A new fragment cannot commit on this writer between this
+                // check and the delete, and Stop keeps captured ranges pinned.
+                if storage.custody_protects_from_prune(&self.caller.project, run) {
+                    break;
+                }
                 let limit = STATEMENT_EVENTS.min(room as usize);
                 let admit =
                     || first || clock().saturating_duration_since(started) < TRANSACTION_WORK;

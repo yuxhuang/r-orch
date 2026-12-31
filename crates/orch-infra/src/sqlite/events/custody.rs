@@ -226,10 +226,13 @@ struct Custody {
     coverage: Option<settlement::Coverage>,
     reopening: Option<Span>,
     defect: bool,
-    /// The stored high this process started from: it gave what is above.
-    base: u64,
+    /// The stored high at admission, extended only by consecutive proofs.
+    covered_through: u64,
     /// The ordered stop has begun; no number is given any more.
     stopped: bool,
+    /// A captured interval still depends on the rows until the writer ends
+    /// and Stop can publish. A late answer may advance the live floor.
+    stop_captured: bool,
 }
 
 impl Custody {
@@ -247,8 +250,9 @@ impl Custody {
             coverage: None,
             reopening: None,
             defect: false,
-            base: high,
+            covered_through: high,
             stopped: false,
+            stop_captured: false,
         }
     }
 
@@ -419,11 +423,28 @@ impl Custody {
         };
         if prefix.skipped != 0 || prefix.stored.checked_add(missing) != Some(span.len() as usize) {
             self.defect = true;
-        } else if missing != 0 {
+            return;
+        }
+        // With no skips the producer's ordered commit answers identify the
+        // exact prefix. The rest still needs a gap or a presence proof.
+        let first_missing = span.first + prefix.stored as u64;
+        if prefix.stored != 0 {
+            self.confirm(Span {
+                first: span.first,
+                last: first_missing - 1,
+            });
+        }
+        if missing != 0 {
             self.missing(Span {
-                first: span.first + prefix.stored as u64,
+                first: first_missing,
                 last: span.last,
             });
+        }
+    }
+
+    fn confirm(&mut self, span: Span) {
+        if span.first == self.covered_through + 1 {
+            self.covered_through = span.last;
         }
     }
 
@@ -467,8 +488,17 @@ impl Custody {
         {
             return Err(stale());
         }
+        self.confirm_coverage();
         self.coverage = None;
         Ok(())
+    }
+
+    fn confirm_coverage(&mut self) {
+        if let Some(settlement::Coverage::Missing(span) | settlement::Coverage::Unknown(span)) =
+            self.coverage
+        {
+            self.confirm(span);
+        }
     }
 
     fn settlement(&self) -> Result<settlement::Plan> {
@@ -499,6 +529,9 @@ impl Custody {
             return Err(stale());
         }
         seal.settled = true;
+        // A release proof settles the outstanding span, if any. Its high
+        // alone is a cutoff and does not prove the preceding numbers.
+        self.confirm_coverage();
         self.coverage = None;
         self.reopen_if_unheld();
         Ok(())
@@ -532,6 +565,14 @@ impl Custody {
         match outcome {
             Outcome::Unknown => return Ok(()),
             Outcome::Committed => {
+                let cutoff = seal.high;
+                if self.high > cutoff {
+                    // The release unit records exactly this post-cut gap.
+                    self.confirm(Span {
+                        first: cutoff + 1,
+                        last: self.high,
+                    });
+                }
                 self.ended = true;
                 self.seal = None;
                 return Ok(());
@@ -627,11 +668,13 @@ impl Custody {
     }
 
     fn reopened(&mut self, proof: settlement::Proof) -> Result<()> {
-        if !Arc::ptr_eq(&self.claim, &proof.claim)
-            || self.reopening.map(settlement::Cut::Reopen) != Some(proof.cut)
-        {
+        let settlement::Cut::Reopen(span) = proof.cut else {
+            return Err(stale());
+        };
+        if !Arc::ptr_eq(&self.claim, &proof.claim) || self.reopening != Some(span) {
             return Err(stale());
         }
+        self.confirm(span);
         self.reopening = None;
         Ok(())
     }

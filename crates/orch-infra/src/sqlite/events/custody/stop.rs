@@ -1,5 +1,5 @@
 //! The custody side of the ordered stop and of the start after it (R139, v3 §5).
-//! Disabled with custody: nothing calls either entry.
+//! Disabled with custody: no served path calls either entry.
 //!
 //! Once the writer has ended, a number this process gave that has neither an
 //! event row nor a gap row is proven missing, whatever custody still believed
@@ -25,11 +25,11 @@ use crate::sqlite::{
 
 /// The numbers of one claim that this process gave.
 #[derive(Clone)]
-struct Given {
-    project: String,
-    run: String,
+pub(super) struct Given {
+    pub(super) project: String,
+    pub(super) run: String,
     lineage: String,
-    span: Span,
+    pub(super) span: Span,
 }
 
 impl Given {
@@ -40,21 +40,21 @@ impl Given {
 
 /// What one stop did, for the stop report.
 #[derive(Debug, Default)]
-pub(super) struct StopReport {
+pub struct StopReport {
     /// The ranges this stop published.
-    pub(super) recorded: Vec<StopRange>,
+    pub recorded: Vec<StopRange>,
     /// `(project, run)` with numbers neither known committed nor recorded.
-    pub(super) unrecorded: BTreeSet<(String, String)>,
+    pub unrecorded: BTreeSet<(String, String)>,
     /// The first reason for an unrecorded run.
-    pub(super) cause: Option<String>,
+    pub cause: Option<String>,
     /// Stored records that publication removed as unusable.
-    pub(super) replaced: usize,
+    pub replaced: usize,
     /// Every storage worker was joined within the bound.
-    pub(super) closed: bool,
+    pub closed: bool,
 }
 
 impl StopReport {
-    fn lose(&mut self, run: (String, String), cause: &dyn std::fmt::Display) {
+    pub(super) fn lose(&mut self, run: (String, String), cause: &dyn std::fmt::Display) {
         self.unrecorded.insert(run);
         self.cause.get_or_insert_with(|| cause.to_string());
     }
@@ -69,23 +69,52 @@ impl StopReport {
 }
 
 impl Custody {
-    /// No number is given after this. Returns what was given and may still be
-    /// without a row: a committed release has already covered every number.
-    fn stop_numbering(&mut self) -> Option<Given> {
+    /// No number is given after this. Confirmed coverage survives pruning.
+    pub(super) fn stop_numbering(&mut self) -> Option<Given> {
         self.stopped = true;
-        if self.ended || self.high == self.base {
-            return None;
-        }
-        Some(Given {
-            project: self.claim.caller.project.clone(),
-            run: self.claim.lease.run.clone(),
-            lineage: self.claim.lease.lineage.clone(),
-            span: Span {
-                first: self.base + 1,
-                last: self.high,
-            },
+        self.capture_unconfirmed(1, self.high)
+    }
+
+    pub(super) fn capture_unconfirmed(&mut self, first: u64, last: u64) -> Option<Given> {
+        let first = first.max(self.covered_through + 1);
+        (first <= last).then(|| {
+            // Keep this protection even if the producer answers during drain.
+            // Publication follows writer end, and reopen has a fresh registry.
+            self.stop_captured = true;
+            Given {
+                project: self.claim.caller.project.clone(),
+                run: self.claim.lease.run.clone(),
+                lineage: self.claim.lease.lineage.clone(),
+                span: Span { first, last },
+            }
         })
     }
+}
+
+/// Prove overlapping inputs once, without bridging holes between ranges.
+fn union(mut given: Vec<Given>) -> Vec<Given> {
+    given.sort_by(|a, b| {
+        (&a.project, &a.run, &a.lineage, a.span.first).cmp(&(
+            &b.project,
+            &b.run,
+            &b.lineage,
+            b.span.first,
+        ))
+    });
+    let mut joined: Vec<Given> = Vec::with_capacity(given.len());
+    for next in given {
+        if let Some(last) = joined.last_mut()
+            && last.project == next.project
+            && last.run == next.run
+            && last.lineage == next.lineage
+            && next.span.first <= last.span.last + 1
+        {
+            last.span.last = last.span.last.max(next.span.last);
+        } else {
+            joined.push(next);
+        }
+    }
+    joined
 }
 
 /// The ordered stop: exports are sealed, numbering stops, the producer drains
@@ -95,13 +124,13 @@ impl Custody {
 pub(super) async fn stop(
     storage: &SqliteStorage,
     producer: &EventProducer,
-    claims: &mut [Custody],
+    cutoff: impl FnOnce(&mut StopReport) -> Vec<Given>,
     data: Arc<DataDir>,
     drain: Instant,
     bound: Instant,
 ) -> StopReport {
     let unfaulted = Arc::new(|_| Ok(()));
-    stop_with(storage, producer, claims, data, drain, bound, unfaulted).await
+    stop_with(storage, producer, cutoff, data, drain, bound, unfaulted).await
 }
 
 /// What runs before each step of the publication; a test fails or holds one there.
@@ -110,17 +139,15 @@ pub(super) type BeforeStep = Arc<dyn Fn(Step) -> std::io::Result<()> + Send + Sy
 pub(super) async fn stop_with(
     storage: &SqliteStorage,
     producer: &EventProducer,
-    claims: &mut [Custody],
+    cutoff: impl FnOnce(&mut StopReport) -> Vec<Given>,
     data: Arc<DataDir>,
     drain: Instant,
     bound: Instant,
     before: BeforeStep,
 ) -> StopReport {
     storage.seal_exports();
-    let given: Vec<Given> = claims
-        .iter_mut()
-        .filter_map(Custody::stop_numbering)
-        .collect();
+    let mut refused = StopReport::default();
+    let given = union(cutoff(&mut refused));
     producer.close_by(drain).await;
     let mut report = match storage.end_writer_by(drain, bound).await {
         None => StopReport::lose_all(&given, &"the writer did not end by the stop bound"),
@@ -131,6 +158,8 @@ pub(super) async fn stop_with(
             })
         }
     };
+    report.unrecorded.extend(refused.unrecorded);
+    report.cause = refused.cause.or(report.cause);
     report.closed = storage.close_by(bound).await;
     report
 }
@@ -152,7 +181,11 @@ async fn publication(
         .name("orch-stop-record".into())
         .spawn(move || {
             let _turn = turn;
-            let _ = answer.send(publish(&reads, &data, &given, ended, &*before));
+            let report = publish(&reads, &data, &given, ended, &*before);
+            // A caller that saw publication finish can reopen the directory
+            // once the storage closes and it has dropped its own handles.
+            drop((reads, data));
+            let _ = answer.send(report);
         })
         .ok()?;
     tokio::time::timeout_at(bound.into(), answered)
@@ -351,6 +384,14 @@ fn copied_all(data: &DataDir) -> Result<bool> {
 }
 
 impl SqliteStorage {
+    /// Apply the existing Stop recovery to a reopened synthetic data directory.
+    #[cfg(feature = "test-support")]
+    pub fn recover_custody_stop_for_test(data: &DataDir) -> std::result::Result<(), String> {
+        recover_stop_record(data)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
     /// The writer's part of the joined owner's stop, at its drain deadline
     /// (R139): from here no write is admitted, a retried transaction is given up
     /// once `drain` has passed, and so is what is still queued. A statement and a
@@ -358,7 +399,7 @@ impl SqliteStorage {
     /// still commit at `bound`.
     ///
     /// Event custody is not part of this entry: the joined owner holds none. An
-    /// owner that claims event numbers has to end them through `stop_with`.
+    /// owner that claims event numbers has to end them through `CustodyOwner::stop`.
     pub async fn end_writes_by(&self, drain: Instant, bound: Instant) -> bool {
         self.end_writer_by(drain, bound).await.is_some()
     }

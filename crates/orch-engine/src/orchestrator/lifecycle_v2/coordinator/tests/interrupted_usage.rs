@@ -2111,6 +2111,107 @@ async fn retained_handover_offers_the_256th_line_and_orders_r37_before_stop() {
     assert!(stored.gaps.is_empty());
 }
 
+#[tokio::test]
+async fn ordered_stop_seals_the_original_collectors_pending_fragment() {
+    use super::super::super::assembly::recovery_fixture;
+
+    let root = tempfile::tempdir().expect("make the synthetic project");
+    let path = root.path().join("data");
+    let data = recovery_fixture::data(&path);
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+        .expect("open the synthetic SQLite storage");
+    let lease = claimed(&storage).await;
+    let retainer = super::super::super::assembly::retainer(storage.clone());
+    let mut collector = retainer(&caller(), &lease, 0).expect("open the original claim");
+    drop(retainer);
+    let owner = storage.custody_owner().expect("get the collector's owner");
+
+    let (entered, writer_entered) = oneshot::channel();
+    let (release, writer_release) = std::sync::mpsc::channel();
+    let writer = tokio::spawn({
+        let storage = storage.clone();
+        async move {
+            storage
+                .transaction(caller(), Lane::Entities, move |_| {
+                    entered.send(()).expect("announce the writer gate");
+                    writer_release.recv_timeout(CLEANUP_WAIT).map_err(|error| {
+                        StoreError::Backend(orch_core::Error::other(error.to_string()))
+                    })
+                })
+                .await
+        }
+    });
+    writer_entered.await.expect("the writer reaches its gate");
+
+    tokio::time::pause();
+    assert_eq!(
+        collector.keep(marker()).expect("retain a sparse line"),
+        Some(1)
+    );
+    assert!(futures::poll!(pin!(collector.drive_handover())).is_pending());
+    tokio::time::advance(Duration::from_millis(251)).await;
+    assert!(futures::poll!(pin!(collector.drive_handover())).is_ready());
+    assert_eq!(collector.handover_in_flight(), Some(true));
+    assert!(futures::poll!(pin!(collector.drive_handover())).is_pending());
+    assert_eq!(collector.keep(marker()).expect("retain the tail"), Some(2));
+    // Let the carry task reach the producer. Only the explicit writer gate,
+    // which is still held, prevents this admitted fragment from committing.
+    let admitted_by = std::time::Instant::now() + CLEANUP_WAIT;
+    while !storage.custody_fragment_admitted_for_test(&caller(), &lease) {
+        assert!(
+            std::time::Instant::now() < admitted_by,
+            "producer admission"
+        );
+        tokio::task::yield_now().await;
+    }
+    let stopped = {
+        let deadline = std::time::Instant::now() + CLEANUP_WAIT;
+        let mut stopping = pin!(owner.stop(data.clone(), &[], deadline, deadline));
+        assert!(futures::poll!(stopping.as_mut()).is_pending());
+        assert!(
+            matches!(collector.keep(marker()), Err(StoreError::CounterExhausted)),
+            "the original claim must stop numbering before the drain"
+        );
+        assert_eq!(collector.last_sequence(), 2);
+        assert_eq!(collector.handover_in_flight(), Some(true));
+
+        tokio::time::resume();
+        release.send(()).expect("release the writer gate");
+        writer
+            .await
+            .expect("join the writer gate")
+            .expect("the writer completed");
+        stopping.await
+    };
+    assert!(
+        stopped.closed && stopped.unrecorded.is_empty(),
+        "{stopped:?}"
+    );
+    drop((collector, storage, data));
+
+    let data = recovery_fixture::data(&path);
+    SqliteStorage::recover_custody_stop_for_test(&data).expect("recover the Stop record");
+    let storage = SqliteStorage::open(data, StorageOptions::default()).expect("reopen SQLite");
+    let view = storage.read(caller()).await.expect("read the reopened run");
+    assert_eq!(view.read_leases().await.expect("read leases"), [lease]);
+    let rows = view.read_events(RUN, 0, 3).await.expect("read event rows");
+    let gaps = view.read_event_gaps(RUN).await.expect("read event gaps");
+    assert!(
+        rows.iter().map(|row| row.seq).eq([1]),
+        "the drain commits the pending row"
+    );
+    assert_eq!(
+        gaps,
+        [EventGap {
+            after_seq: 1,
+            dropped: 1
+        }],
+        "the tail is recovered exactly once"
+    );
+    drop(view);
+    storage.close().await.expect("close the reopened storage");
+}
+
 /// Lines that the bounded collector had to drop are named exactly, before the
 /// release. For SQLite the already handed-over fragment will keep its numbers
 /// while the filling batch overflows.

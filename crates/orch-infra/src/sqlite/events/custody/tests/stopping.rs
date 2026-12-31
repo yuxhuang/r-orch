@@ -36,7 +36,12 @@ pub(super) async fn halt(
     let stopping = stop(
         storage,
         producer,
-        claims,
+        |_| {
+            claims
+                .iter_mut()
+                .filter_map(Custody::stop_numbering)
+                .collect()
+        },
         fx.data.clone(),
         now + drain,
         now + bound,
@@ -59,7 +64,12 @@ async fn halt_with(
     let stopping = stop_with(
         storage,
         producer,
-        claims,
+        |_| {
+            claims
+                .iter_mut()
+                .filter_map(Custody::stop_numbering)
+                .collect()
+        },
         fx.data.clone(),
         now + SHORT,
         now + bound,
@@ -304,6 +314,64 @@ async fn a_claim_of_another_lineage_is_named_and_not_recorded() {
     let report = halted(&fx, &mut claims).await;
     assert_eq!(report.unrecorded, named(&[("p", "run")]));
     assert_eq!(record_bytes(&fx), None);
+}
+
+#[tokio::test]
+async fn stop_resolves_a_lost_commit_answer_against_the_database() {
+    let fx = Fixture::new();
+    let mut claims = [fx.custody()];
+    let claim = &mut claims[0];
+    given(claim, 3);
+    claim.handed = 3;
+    // The commit landed for part of the batch. Custody receives no proof of
+    // those rows, so Stop still checks the entire span, with a hole in it.
+    fx.write(|tx| seed_events(tx, &[1, 3]))
+        .expect("commit synthetic events");
+    claim.answer(
+        Span::new(1, 3).expect("valid span"),
+        Err(append_failure(0, 3, true)),
+    );
+    assert_eq!(claim.covered_through, 0);
+    let report = halted(&fx, &mut claims).await;
+    assert!(report.unrecorded.is_empty(), "{report:?}");
+    assert_eq!(ranges(&report.recorded), [("p", "run", 2, 2)]);
+    assert_eq!(start(&fx).written, 1);
+    assert_eq!(start(&fx).written, 0);
+    assert_eq!(fx.coverage(), (vec![1, 3], vec![(1, 1)]));
+}
+
+#[tokio::test]
+async fn stop_starts_above_the_stored_high_of_a_resumed_run() {
+    for high in [3, MAX_STORED - 1] {
+        let fx = Fixture::new();
+        fx.write(move |tx| seed_events(tx, &[high as i64]))
+            .expect("store the resumed run's high");
+        let mut claims = [Custody::from_stored(fx.claim.clone(), high)];
+        assert_eq!(claims[0].number().1, Some(high + 1));
+        let report = halted(&fx, &mut claims).await;
+        assert!(report.unrecorded.is_empty(), "{report:?}");
+        assert_eq!(ranges(&report.recorded), [("p", "run", high + 1, high + 1)]);
+        assert_eq!(start(&fx).written, 1);
+        assert_eq!(fx.coverage(), (vec![high as i64], vec![(high as i64, 1)]));
+    }
+}
+
+#[tokio::test]
+async fn stop_does_not_read_a_fully_confirmed_interval() {
+    let fx = Fixture::new();
+    let mut other = fx.claim.clone();
+    other.lease.run = "other-run".into();
+    let mut claims = [fx.custody(), Custody::from_stored(other, 0)];
+    lose(&mut claims[0], 2);
+    fx.settle_fragment(&mut claims[0]);
+    assert_eq!(claims[0].covered_through, 2);
+    repair(&fx, "run");
+    damage(&fx, "run");
+    given(&mut claims[1], 1);
+
+    let report = halted(&fx, &mut claims).await;
+    assert!(report.unrecorded.is_empty(), "{report:?}");
+    assert_eq!(ranges(&report.recorded), [("p", "other-run", 1, 1)]);
 }
 
 #[tokio::test]

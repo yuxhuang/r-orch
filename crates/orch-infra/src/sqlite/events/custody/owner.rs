@@ -17,7 +17,8 @@ use orch_core::store::leases::Lease;
 use orch_core::store::{Caller, Result, StoreError};
 use tokio::task::JoinHandle;
 
-use super::{Claim, Custody, Envelope, MAX_STORED, Span, settlement};
+use super::{Claim, Custody, Envelope, MAX_STORED, Span, settlement, stop};
+use crate::data_dir::{DataDir, stop_record::StopRange};
 use crate::sqlite::events::{EventProducer, EventProducerOptions, ProducerHeld};
 use crate::sqlite::{SqliteError, SqliteStorage, WriterHandle};
 
@@ -46,6 +47,14 @@ pub struct RefusedRows {
 
 type Inventory = Arc<Mutex<Custody>>;
 
+#[derive(Default)]
+struct Registry {
+    stopped: bool,
+    /// By project and run. An inventory stays here when its handle is dropped,
+    /// so no second counter can start for the run.
+    claims: HashMap<(String, String), Inventory>,
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -53,12 +62,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// One for each storage. The storage, its writer and the producer built here
 /// serve every claim.
 pub struct CustodyOwner {
+    storage: SqliteStorage,
     producer: Arc<EventProducer>,
     writer: WriterHandle,
     options: EventProducerOptions,
-    /// By project and run. An inventory stays here when its handle is dropped,
-    /// so no second counter can start for the run.
-    claims: Mutex<HashMap<(String, String), Inventory>>,
+    registry: Mutex<Registry>,
 }
 
 impl CustodyOwner {
@@ -71,10 +79,11 @@ impl CustodyOwner {
         options: EventProducerOptions,
     ) -> std::result::Result<Self, ProducerHeld> {
         Ok(Self {
-            producer: Arc::new(EventProducer::try_new(storage, options.clone())?),
+            producer: Arc::new(EventProducer::try_new(storage.clone(), options.clone())?),
+            storage,
             writer,
             options,
-            claims: Mutex::default(),
+            registry: Mutex::default(),
         })
     }
 
@@ -85,9 +94,12 @@ impl CustodyOwner {
         if high > MAX_STORED {
             return Err(StoreError::Unrepresentable);
         }
-        let mut claims = lock(&self.claims);
+        let mut registry = lock(&self.registry);
+        if registry.stopped {
+            return Err(backend("custody has stopped"));
+        }
         let key = (caller.project.clone(), lease.run.clone());
-        let Entry::Vacant(slot) = claims.entry(key) else {
+        let Entry::Vacant(slot) = registry.claims.entry(key) else {
             return Err(backend("custody already holds this run"));
         };
         let claim = Claim {
@@ -105,6 +117,25 @@ impl CustodyOwner {
         })
     }
 
+    /// Checked by retention on the writer. Neither lookup nor inventory
+    /// inspection waits for a writer receipt, and the locks do not nest.
+    pub(in crate::sqlite) fn protects_from_prune(&self, project: &str, run: &str) -> bool {
+        let inventory = lock(&self.registry)
+            .claims
+            .get(&(project.to_owned(), run.to_owned()))
+            .cloned();
+        inventory.is_some_and(|inventory| {
+            let claim = lock(&inventory);
+            claim.stop_captured || claim.covered_through < claim.high
+        })
+    }
+
+    /// Submit through this owner's producer without starting the receipt poller.
+    #[cfg(test)]
+    pub(super) fn submit_fragment_for_test(&self, claim: &CustodyClaim) {
+        lock(&claim.state).drive(&self.producer);
+    }
+
     /// Stop intake and end the producer by `deadline`. What claims hand over
     /// afterwards is covered by gaps. `true`: this call saw the drain complete
     /// no later than `deadline`. `false`: it did not: the producer had to be
@@ -112,6 +143,85 @@ impl CustodyOwner {
     /// had taken it. After either answer the writer admits no other producer.
     pub async fn close(&self, deadline: Instant) -> bool {
         self.producer.close_by(deadline).await
+    }
+
+    /// Stop this owner's storage in order, recording missing event numbers
+    /// before giving up the storage. `data` is the directory of this storage.
+    /// The caller keeps it alive for publication, including across a retry.
+    /// Tail ranges must name numbers given by the engine after custody.
+    pub async fn stop(
+        &self,
+        data: Arc<DataDir>,
+        tails: &[StopRange],
+        drain: Instant,
+        bound: Instant,
+    ) -> stop::StopReport {
+        stop::stop(
+            &self.storage,
+            &self.producer,
+            |report| self.cutoff(tails, report),
+            data,
+            drain,
+            bound,
+        )
+        .await
+    }
+
+    pub(super) fn cutoff(
+        &self,
+        tails: &[StopRange],
+        report: &mut stop::StopReport,
+    ) -> Vec<stop::Given> {
+        let (claims, tail_claims): (Vec<_>, Vec<_>) = {
+            let mut registry = lock(&self.registry);
+            registry.stopped = true;
+            let tail_claims = tails
+                .iter()
+                .map(|tail| {
+                    registry
+                        .claims
+                        .get(&(tail.project.clone(), tail.run.clone()))
+                        .cloned()
+                })
+                .collect();
+            (registry.claims.values().cloned().collect(), tail_claims)
+        };
+        let mut given: Vec<_> = claims
+            .iter()
+            .filter_map(|claim| lock(claim).stop_numbering())
+            .collect();
+        for (tail, claim) in tails.iter().zip(tail_claims) {
+            if !tail.valid() {
+                report.lose(
+                    (tail.project.clone(), tail.run.clone()),
+                    &"invalid event tail",
+                );
+            } else if let Some(claim) = claim {
+                given.extend(lock(&claim).capture_unconfirmed(tail.first, tail.last));
+            } else {
+                report.lose(
+                    (tail.project.clone(), tail.run.clone()),
+                    &"unknown event tail run",
+                );
+            }
+        }
+        given
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl SqliteStorage {
+    /// Observe the original claim while its fragment is waiting for a receipt.
+    pub fn custody_fragment_admitted_for_test(&self, caller: &Caller, lease: &Lease) -> bool {
+        let owner = self
+            .custody_owner()
+            .expect("the fixture has a custody owner");
+        let inventory = lock(&owner.registry)
+            .claims
+            .get(&(caller.project.clone(), lease.run.clone()))
+            .expect("the fixture registered the original claim")
+            .clone();
+        lock(&inventory).admitted.is_some()
     }
 }
 

@@ -205,6 +205,33 @@ fn seed_events(tx: &Transaction<'_>, seq: &[i64]) -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn coverage_cannot_advance_over_an_unconfirmed_number() {
+    let fx = Fixture::new();
+    let mut claim = fx.custody();
+    assert_eq!(claim.number().1, Some(1));
+    assert_eq!(claim.number().1, Some(2));
+    assert_eq!(claim.number().1, Some(3));
+    claim.handed = 3;
+    claim.answer(
+        Span::new(1, 3).expect("valid span"),
+        Err(append_failure(1, 2, false)),
+    );
+    assert_eq!(claim.covered_through, 1);
+    claim.answer(
+        Span::new(3, 3).expect("valid span after a hole"),
+        Ok(AppendResult {
+            stored: 1,
+            skipped: 0,
+        }),
+    );
+    assert_eq!(claim.covered_through, 1);
+    let withheld = claim
+        .stop_numbering()
+        .expect("the hole remains unconfirmed");
+    assert_eq!(withheld.span, Span { first: 2, last: 3 });
+}
+
 fn append_failure(stored: usize, not_stored: usize, outcome_unknown: bool) -> SubmitFailure {
     SubmitFailure {
         error: StoreError::StaleEpoch,
