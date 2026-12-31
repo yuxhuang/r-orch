@@ -53,6 +53,13 @@ pub trait PeerFacade: Send + Sync {
             "Peer reservation lookup unavailable",
         ))
     }
+    /// Drop transient tracking for a Closed snapshot that the current
+    /// negotiated link has accepted. This confirms no worker process ended.
+    fn retire_closed_reservation(
+        &self,
+        _record: &orch_core::store::leases::restart::PeerReservationRecord,
+    ) {
+    }
     async fn remotes(&self) -> Result<Vec<RemoteConfig>>;
     /// Registration numbers, taken before [`Self::remotes`] is called; an
     /// absent alias has 0. A link holds the number it was read under.

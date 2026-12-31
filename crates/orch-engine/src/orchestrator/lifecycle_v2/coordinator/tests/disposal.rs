@@ -359,6 +359,7 @@ enum Retry {
     Tick,
     Duplicate,
     RefusedCompletion,
+    ArmedCompletion,
     CommittedUnknown,
     RolledBackUnknown,
     CompetingRecovery,
@@ -383,6 +384,11 @@ async fn live_disposal_coalesces_duplicate_start_offers() {
 #[tokio::test]
 async fn live_disposal_rechecks_absence_after_completion_refusal() {
     check(Retry::RefusedCompletion).await;
+}
+
+#[tokio::test]
+async fn armed_stop_retries_only_the_intent_write_after_a_checked_removal() {
+    check(Retry::ArmedCompletion).await;
 }
 
 #[tokio::test]
@@ -509,13 +515,14 @@ async fn check(retry: Retry) {
         entered,
         release_first: tokio::sync::Notify::new(),
     });
+    let refused_completion = matches!(retry, Retry::RefusedCompletion | Retry::ArmedCompletion);
     let writes = Arc::new(CountWrites {
         inner: storage.clone(),
         task: lease.task.clone(),
         run: lease.run.clone(),
         submits: AtomicUsize::new(0),
         executes: Arc::new(AtomicUsize::new(0)),
-        refuse_completion: retry == Retry::RefusedCompletion,
+        refuse_completion: refused_completion,
         finish_footprints: Default::default(),
         cuts: cuts.clone(),
     });
@@ -738,6 +745,12 @@ async fn check(retry: Retry) {
         intent.id
     );
     drop(view);
+    if retry == Retry::ArmedCompletion {
+        runtime.arm_worker_shutdown(
+            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            || {},
+        );
+    }
     if retry == Retry::Duplicate {
         assert!(
             matches!(runtime.dispatch(offer()).await.unwrap().wait().await.unwrap().as_ref(), Ok(Outcome::Replay(Some(run))) if run == "run")
@@ -905,12 +918,7 @@ async fn check(retry: Retry) {
     assert_eq!(writes.executes.load(Ordering::SeqCst), executed);
     assert_eq!(
         writes.submits.load(Ordering::SeqCst),
-        finish_attempts
-            + 1
-            + usize::from(matches!(
-                retry,
-                Retry::RefusedCompletion | Retry::RolledBackUnknown
-            ))
+        finish_attempts + 1 + usize::from(refused_completion || retry == Retry::RolledBackUnknown)
     );
     drop(view);
     assert!(
@@ -1044,4 +1052,330 @@ impl BoundAck {
                 .all(|attempt| attempt == run)
         );
     }
+}
+
+/// Counts calls at the boundary of the real checked worktree manager.
+struct CountCleanup {
+    inner: Arc<dyn TaskWorkspaceManager>,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl TaskWorkspaceManager for CountCleanup {
+    async fn prepare_for_task(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        config: &OrchestratorConfig,
+    ) -> orch_core::Result<LocalWorkspace> {
+        self.inner.prepare_for_task(task, agent, config).await
+    }
+
+    async fn changed_files_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<Vec<String>> {
+        self.inner.changed_files_for_task(task, branch).await
+    }
+
+    async fn merge_back_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<MergeResult> {
+        self.inner.merge_back_for_task(task, branch).await
+    }
+
+    async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        assert_eq!(task, ORIGINAL_TASK);
+        assert!(branch.is_some());
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.cleanup_for_task(task, branch).await
+    }
+}
+
+#[tokio::test]
+async fn armed_stop_drains_the_disposal_held_after_spool_removal() {
+    stop_after_spool_removal(StopDisposal::Live).await;
+}
+
+#[tokio::test]
+async fn armed_stop_retains_the_disposal_when_the_branch_proof_changes() {
+    stop_after_spool_removal(StopDisposal::Stale).await;
+}
+
+#[tokio::test]
+async fn armed_stop_retains_the_disposal_released_at_the_cutoff() {
+    stop_after_spool_removal(StopDisposal::Cutoff).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopDisposal {
+    Live,
+    Stale,
+    Cutoff,
+}
+
+async fn stop_after_spool_removal(scenario: StopDisposal) {
+    use crate::StopPart;
+    use crate::joined_controls::LineEnd;
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use file_native::{Built, NativeFixture, Store};
+
+    let fixture = NativeFixture::new();
+    let root = fixture.root_path();
+    let probe = Arc::new(BoundProbe::default());
+    let ack = BoundAck::install(&probe, Some(BoundReturn::Ordinary));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let forgotten = Arc::new(std::sync::Mutex::new(Vec::new()));
+    {
+        let mut install = probe.install.lock().expect("fixture spool installer");
+        let wrap_ack = install.take().expect("held acknowledgement");
+        let calls = calls.clone();
+        *install = Some(Box::new(move |deps, spool| {
+            deps.workspace = Arc::new(CountCleanup {
+                inner: deps.workspace.clone(),
+                calls,
+            });
+            wrap_ack(deps, spool)
+        }));
+        let forgotten = forgotten.clone();
+        *probe.observe.lock().expect("fixture runtime observer") = Some(Box::new(move |runtime| {
+            *runtime
+                .finish
+                .finish_observer
+                .lock()
+                .expect("finish observer") = Some(Box::new(move |event| {
+                if let FinishEvent::Forgot(run, intent) = event {
+                    forgotten
+                        .lock()
+                        .expect("retired tickets")
+                        .push((run, intent));
+                }
+            }));
+        }));
+    }
+    let Built::Sqlite(owner) = fixture
+        .build(Store::Sqlite, fixture.acquire(), probe, None)
+        .await
+    else {
+        panic!("private SQLite fixture");
+    };
+    seed_bound_children(owner.storage.as_ref()).await;
+    prepare_joined_child_worktree(owner.storage.as_ref()).await;
+    std::fs::write(root.join("original.exit"), b"exit").expect("permit the fixture child to exit");
+    let job = owner
+        .lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("admit fixture child");
+    tokio::time::timeout(HANG_GUARD, ack.return_held())
+        .await
+        .expect("hold after exact spool removal");
+    let view = owner
+        .storage
+        .read(caller())
+        .await
+        .expect("held finish snapshot");
+    let rows = view
+        .read_pending_intents(0, 16)
+        .await
+        .expect("pending removals");
+    let [intent] = rows.as_slice() else {
+        panic!("expected exactly one pending removal: {rows:?}");
+    };
+    assert_eq!(
+        intent.payload,
+        orch_core::store::intents::IntentPayload::WorkspaceRemove {
+            task: ORIGINAL_TASK.into(),
+        }
+    );
+    let terminal = view
+        .get(EntityKind::Task, ORIGINAL_TASK)
+        .await
+        .expect("read task")
+        .expect("terminal task");
+    let Entity::Task(task) = terminal.entity else {
+        panic!("task row")
+    };
+    assert_eq!(task.status, TaskStatus::Done);
+    assert!(
+        task.proof
+            .as_ref()
+            .and_then(|proof| proof.branch.as_ref())
+            .is_some()
+    );
+    let run = ack.0.acknowledged.lock().expect("acknowledged runs")[0].clone();
+    assert!(
+        view.read_lease(ORIGINAL_TASK)
+            .await
+            .expect("held lease snapshot")
+            .is_none()
+    );
+    let run_row = view
+        .get(EntityKind::Run, &run)
+        .await
+        .expect("read run")
+        .expect("finished run");
+    let Entity::Run(run_row) = run_row.entity else {
+        panic!("run row")
+    };
+    let workspace = PathBuf::from(&run_row.workspace_path);
+    assert!(workspace.join("original-output").is_file());
+    assert!(
+        !root
+            .join("data/spool/finish")
+            .join(finish_file_name(&caller().project, &run))
+            .exists()
+    );
+    ack.verify(&run);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    drop(view);
+    if scenario == StopDisposal::Stale {
+        let mut task = task;
+        task.proof.as_mut().expect("change existing proof").branch = Some("other-branch".into());
+        owner
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.update(Entity::Task(task), terminal.revision)
+                    .map(|_| ())
+            })
+            .await
+            .expect("change branch while the original continuation is held");
+    }
+
+    let runtime = (*owner).for_lifecycle_stop_test();
+    let entered = runtime.watch_lifecycle_stop();
+    let told = Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    let (give_back, returned) = oneshot::channel();
+    let mut admitted = tokio::time::Instant::now();
+    if scenario == StopDisposal::Cutoff {
+        // The existing 10 s cutoff has elapsed before releasing the return.
+        admitted -= std::time::Duration::from_secs(10);
+    }
+    let mut stop = runtime.stop_admitted_reporting(
+        admitted,
+        give_back,
+        Arc::new({
+            let told = told.clone();
+            move |part, end, _| {
+                assert!(told.lock().expect("stop lines").insert(part, end).is_none());
+            }
+        }),
+    );
+    tokio::time::timeout(HANG_GUARD, entered)
+        .await
+        .expect("stop begins joining the held lifecycle");
+    ack.release_return();
+    let answer = job.wait().await.expect("held worker returned");
+    let stopped = stop
+        .wait()
+        .await
+        .as_ref()
+        .expect("the stop joined custody and closed storage");
+    assert!(stopped.workspace_outstanding.is_empty());
+    let removed = scenario == StopDisposal::Live;
+    let expected = if removed {
+        LineEnd::Done
+    } else {
+        LineEnd::Failed
+    };
+    let lines = told.lock().expect("stop lines").clone();
+    assert_eq!(
+        (lines[&StopPart::Disposals], lines[&StopPart::Seats]),
+        (expected, expected),
+        "checked cleanup calls: {}",
+        calls.load(Ordering::SeqCst),
+    );
+    assert_eq!(answer.failed(), !removed);
+    let data = returned.await.expect("exclusive directory handed back");
+    let calls_expected = usize::from(removed);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_expected);
+    let expected_forgotten = if removed {
+        vec![(run, intent.id)]
+    } else {
+        vec![]
+    };
+    assert_eq!(
+        *forgotten.lock().expect("retired tickets"),
+        expected_forgotten
+    );
+
+    let (recovery_tx, recovery_rx) = oneshot::channel();
+    let fresh_probe = BoundProbe::installing(
+        {
+            let calls = calls.clone();
+            move |deps, spool| {
+                deps.workspace = Arc::new(CountCleanup {
+                    inner: deps.workspace.clone(),
+                    calls,
+                });
+                spool
+            }
+        },
+        move |runtime| {
+            let _ = recovery_tx.send((runtime.finish.clone(), runtime.continuations.clone()));
+        },
+    );
+    let Built::Sqlite(fresh) = fixture
+        .build(Store::Sqlite, data, fresh_probe.clone(), None)
+        .await
+    else {
+        panic!("reopen private SQLite fixture");
+    };
+    let (finish, continuations) = recovery_rx.await.expect("fresh finish owner");
+    let inventory = finish.report().await;
+    assert_eq!(inventory.unowned_removals, usize::from(!removed));
+    assert_eq!(inventory.refused_replays, 0);
+    assert_eq!(continuations.disposals.len(), 0);
+    let view = fresh
+        .storage
+        .read(caller())
+        .await
+        .expect("reopened SQLite snapshot");
+    let actual = view
+        .read_intent(intent.id)
+        .await
+        .expect("same intent lookup")
+        .expect("same intent");
+    if !removed {
+        assert_eq!(&actual, intent);
+        assert!(workspace.join("original-output").is_file());
+        assert!(finish.removal_pending(ORIGINAL_TASK).await);
+    } else {
+        assert!(actual.done_at.is_some());
+        assert!(!workspace.exists());
+        assert!(!finish.removal_pending(ORIGINAL_TASK).await);
+    }
+    drop(view);
+    if !removed {
+        let mut offer = child_request(ORIGINAL_TASK);
+        offer.key = "fresh-owner-same-task".into();
+        let same = fresh
+            .lifecycle
+            .dispatch(offer)
+            .await
+            .expect("check held task")
+            .wait()
+            .await
+            .expect("held task response");
+        assert_eq!(same.block_kind(), Some(Blocked::Recovery.as_str()));
+    }
+    at_bound_runtime(&fresh.lifecycle, &fresh_probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(
+                runtime
+                    .admit_claim()
+                    .await
+                    .expect("unrelated claim admission")
+                    .is_ok()
+            );
+            send.send(()).expect("admission observed");
+        })
+    })
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), calls_expected);
+    drop((finish, continuations));
+    Built::Sqlite(fresh).close().await;
 }

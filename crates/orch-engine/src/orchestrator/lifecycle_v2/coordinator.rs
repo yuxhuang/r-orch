@@ -1865,7 +1865,7 @@ impl Runtime {
     /// worker holds the same admission gate even if the response is dropped.
     pub(super) async fn resolve_disposal(&self, run: &str, intent: u64) -> Result<DisposalJob> {
         let mut workers = self.workers.lock().await;
-        if self.closed.load(Ordering::Acquire) {
+        if self.closed.load(Ordering::Acquire) || self.finish.shutdown_cutoff().is_some() {
             return Err(Error::Stopped);
         }
         let permit = self.continuations.disposals.reserve(run, intent)?;
@@ -2248,7 +2248,12 @@ impl Runtime {
 
     pub(super) async fn shutdown(&self) -> Report {
         self.closed.store(true, Ordering::Release);
-        self.continuations.disposals.stop();
+        // An armed Stop owns the live tickets until the writer cutoff. An
+        // unarmed shutdown still cancels disposal immediately.
+        let cutoff = self.finish.shutdown_cutoff();
+        if cutoff.is_none() {
+            self.continuations.disposals.stop();
+        }
         {
             let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
             for control in cancels.values() {
@@ -2257,8 +2262,24 @@ impl Runtime {
                 }
             }
         }
-        let _expiry = self.expiry_pass.lock().await;
-        let mut report = self.drain().await;
+        let drain = async {
+            let expiry = self.expiry_pass.lock().await;
+            (expiry, self.drain().await)
+        };
+        tokio::pin!(drain);
+        let (_expiry, mut report) = if let Some(cutoff) = cutoff {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(cutoff) => {
+                    self.continuations.disposals.stop();
+                    drain.await
+                }
+                report = &mut drain => report,
+            }
+        } else {
+            drain.await
+        };
+        self.continuations.disposals.stop();
         report.stopping = true;
         // Every worker is joined, so no new mail task can start.
         drop(self.continuations.mail_writes.write().await);

@@ -216,6 +216,7 @@ impl CancelPhase {
 pub(super) enum RequestStopStep {
     Quiescing,
     DrainingTransitions,
+    JoiningLifecycle,
     WriterEnded(bool),
 }
 
@@ -242,6 +243,29 @@ fn watch_request_stop(
         .lock()
         .expect("Stop phases") = Some(steps);
     seen
+}
+
+impl Inactive {
+    pub(crate) fn for_lifecycle_stop_test(self) -> NativeRuntime {
+        NativeRuntime {
+            inner: Arc::new(self),
+            retained_drain: Default::default(),
+        }
+    }
+}
+
+impl NativeRuntime {
+    pub(crate) fn watch_lifecycle_stop(&self) -> impl Future<Output = ()> + use<> {
+        let mut steps = watch_request_stop(self);
+        async move {
+            while let Some(step) = steps.recv().await {
+                if step == RequestStopStep::JoiningLifecycle {
+                    return;
+                }
+            }
+            panic!("stop did not enter the lifecycle join");
+        }
+    }
 }
 
 fn cancel_request(task: &str) -> CancelTask {

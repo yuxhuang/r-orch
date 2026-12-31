@@ -143,6 +143,9 @@ pub(crate) struct Link {
     link: Mutex<Option<Box<dyn orch_core::store::leases::restart::PeerLink>>>,
     worker: Mutex<String>,
     pinned: Mutex<BTreeMap<String, String>>,
+    legacy_pins: Mutex<std::collections::BTreeSet<String>>,
+    released: Mutex<Vec<(String, String, String)>>,
+    pub(crate) fail_release_pin: std::sync::atomic::AtomicBool,
     pin_launch: Mutex<Option<Arc<Launch>>>,
     pub(crate) refuse_pin: std::sync::atomic::AtomicBool,
     pub(crate) fail_submit: std::sync::atomic::AtomicBool,
@@ -178,6 +181,9 @@ impl Link {
             link: Mutex::default(),
             worker: Mutex::new(INSTANCE.into()),
             pinned: Mutex::default(),
+            legacy_pins: Mutex::default(),
+            released: Mutex::default(),
+            fail_release_pin: Default::default(),
             pin_launch: Mutex::default(),
             refuse_pin: Default::default(),
             fail_submit: Default::default(),
@@ -223,12 +229,20 @@ impl RemoteExecutionAuthority for Link {
         if self.refuse_pin.load(std::sync::atomic::Ordering::Acquire) {
             return Err(orch_core::Error::other("link unavailable"));
         }
-        let worker = self.worker.lock().unwrap().clone();
-        self.pinned.lock().unwrap().insert(key.into(), worker);
+        let worker = self.worker.lock().expect("worker instance").clone();
+        self.pinned
+            .lock()
+            .expect("pinned table")
+            .insert(key.into(), worker);
+        self.legacy_pins
+            .lock()
+            .expect("legacy pin table")
+            .insert(key.into());
         Ok(())
     }
     /// The pin of the real authority: refuses, storing nothing, when the
-    /// instance on the link is not the one the dispatch was selected under.
+    /// instance on the link is not the one the dispatch was selected under, or
+    /// when a pin already exists for the key.
     fn pin_selected(&self, _alias: &str, key: &str, worker: &str) -> orch_core::Result<()> {
         if let Some(launch) = self.pin_launch.lock().expect("launch witness").take() {
             assert!(
@@ -240,12 +254,45 @@ impl RemoteExecutionAuthority for Link {
         if self.refuse_pin.load(std::sync::atomic::Ordering::Acquire) {
             return Err(orch_core::Error::other("link unavailable"));
         }
+        let mut pinned = self.pinned.lock().expect("pinned table");
+        if pinned.contains_key(key) {
+            return Err(orch_core::Error::other(
+                "Original peer submission already attempted, rehydrated or pinned",
+            ));
+        }
         let current = self.worker.lock().unwrap().clone();
         if current != worker {
             return Err(orch_core::Error::other("worker instance replaced"));
         }
-        self.pinned.lock().unwrap().insert(key.into(), current);
+        pinned.insert(key.into(), current);
         Ok(())
+    }
+    fn release_selected_pin(
+        &self,
+        alias: &str,
+        key: &str,
+        worker: &str,
+    ) -> orch_core::Result<bool> {
+        if self
+            .fail_release_pin
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(orch_core::Error::other(
+                "Peer execution authority unavailable",
+            ));
+        }
+        self.released.lock().expect("released pin log").push((
+            alias.into(),
+            key.into(),
+            worker.into(),
+        ));
+        let mut pinned = self.pinned.lock().expect("pinned table");
+        let legacy = self.legacy_pins.lock().expect("legacy pin table");
+        let matches = !legacy.contains(key) && pinned.get(key).is_some_and(|w| w == worker);
+        if matches {
+            pinned.remove(key);
+        }
+        Ok(matches)
     }
     /// Asked before any pin or claim; it records nothing in `calls`.
     fn preflight_original(&self, _: &orch_core::remote::RemoteSubmit) -> orch_core::Result<()> {
@@ -270,7 +317,11 @@ impl RemoteExecutionAuthority for Link {
     ) -> orch_core::Result<RemoteExecuteHandle> {
         let key = request.exec_key.clone();
         self.calls.lock().unwrap().push(format!("submit:{key}"));
-        let pinned = self.pinned.lock().unwrap().remove(&key);
+        let pinned = self.pinned.lock().expect("pinned table").remove(&key);
+        self.legacy_pins
+            .lock()
+            .expect("legacy pin table")
+            .remove(&key);
         if pinned.as_deref() != Some(self.worker.lock().unwrap().as_str()) {
             return Err(orch_core::Error::other("link replaced after the claim"));
         }
@@ -2622,4 +2673,374 @@ async fn a_claim_made_reservation_binds_through_the_trusted_challenge() {
         .unwrap();
     assert!(matches!(discovery.as_slice(), [PeerDiscovery::Bound(b)]
         if b.evidence == f.link.original_binding(ALIAS, "run_a").unwrap()));
+}
+
+#[tokio::test]
+async fn definite_non_creation_claim_outcomes_release_only_this_claims_pin() {
+    use std::sync::atomic::Ordering::Release;
+
+    let f = fixture().await;
+    // Pre-existing pins that belong to another key / another worker and a
+    // legacy submit must never be touched by releasing our claim's pins.
+    f.link
+        .pinned
+        .lock()
+        .expect("seed other worker pin")
+        .insert("run_other_worker".into(), "worker-instance-2".into());
+    f.link
+        .pin_original(ALIAS, "run_legacy")
+        .expect("seed legacy pin");
+
+    // Seed one committed claim so we can trigger Replay and KeyConflict inside
+    // the claims transaction.
+    let seeded = f.seed("tsk_seed", |_| {}).await;
+    created(&f.claim(f.input(&seeded, "run_seed", "key-seed")).await);
+
+    let other = f.seed("tsk_other", |_| {}).await;
+
+    // 1. Replay: pin is released, key is free, unrelated pins stay intact.
+    let phase = f.claim(f.input(&other, "run_replay", "key-seed")).await;
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::Replay(Some(run)))) if run == "run_seed"),
+        "expected Replay: {phase:?}"
+    );
+    assert!(
+        !f.link
+            .pinned
+            .lock()
+            .expect("pinned after replay")
+            .contains_key("run_replay"),
+        "Replay must release its selected pin"
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_replay"),
+        (false, false, false)
+    );
+
+    // 2. KeyConflict: pin is released.
+    let mut conflict = f.input(&other, "run_conflict", "key-seed");
+    conflict.hash = crate::container::held_launch::request_hash(b"different body");
+    let phase = f.claim(conflict).await;
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::KeyConflict))),
+        "expected KeyConflict: {phase:?}"
+    );
+    assert!(
+        !f.link
+            .pinned
+            .lock()
+            .expect("pinned after key conflict")
+            .contains_key("run_conflict"),
+        "KeyConflict must release its selected pin"
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_conflict"),
+        (false, false, false)
+    );
+
+    // 3. Refused: pin is released.
+    let done = f.seed("tsk_done", |t| t.status = TaskStatus::Done).await;
+    let phase = f.claim(f.input(&done, "run_refused", "key-refused")).await;
+    assert_eq!(refused(&phase), &Refusal::TaskUnavailable);
+    assert!(
+        !f.link
+            .pinned
+            .lock()
+            .expect("pinned after refusal")
+            .contains_key("run_refused"),
+        "Refused must release its selected pin"
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_refused"),
+        (false, false, false)
+    );
+
+    // 4. Exhausted (both ungated and gated): pin is released and the gated
+    // exhaustion seat is still handed back.
+    let spent = f
+        .seed("tsk_spent", |t| {
+            t.status = TaskStatus::Retrying;
+            t.attempts = 3;
+            t.max_attempts = 3;
+        })
+        .await;
+    let (controls, _) = e709_controls();
+    let launch = Arc::new(
+        Launch::open(controls.clone(), Origin::Owner, joined_controls::Row::Off).expect("launch"),
+    );
+    let gate = Arc::new(runtime::Gate {
+        launch: launch.clone(),
+        acceptance: f.link.clone(),
+        exhausted: Mutex::default(),
+    });
+    let input = f.input(&spent, "run_exhausted", "key-exhausted");
+    let phase = f
+        .runs
+        .claim_gated(
+            f.submit("run_exhausted"),
+            INSTANCE.into(),
+            Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
+            Some(gate.clone()),
+        )
+        .expect("exhausted phase")
+        .wait()
+        .await
+        .expect("exhausted result");
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::Exhausted(_)))),
+        "expected Exhausted: {phase:?}"
+    );
+    assert!(
+        !f.link
+            .pinned
+            .lock()
+            .expect("pinned after exhausted")
+            .contains_key("run_exhausted"),
+        "Exhausted must release its selected pin"
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_exhausted"),
+        (false, false, false)
+    );
+    let seat = gate
+        .exhausted
+        .lock()
+        .expect("exhausted seat")
+        .take()
+        .expect("exhausted seat handed back");
+    seat.end(false);
+    let _ = launch.release();
+
+    // Every one of the four released only its own (alias, key, worker).
+    assert_eq!(
+        *f.link.released.lock().expect("released log"),
+        vec![
+            (ALIAS.into(), "run_replay".into(), INSTANCE.into()),
+            (ALIAS.into(), "run_conflict".into(), INSTANCE.into()),
+            (ALIAS.into(), "run_refused".into(), INSTANCE.into()),
+            (ALIAS.into(), "run_exhausted".into(), INSTANCE.into()),
+        ]
+    );
+    // Protected pins (another worker's pin and the legacy pin) remain intact.
+    {
+        let pinned = f.link.pinned.lock().expect("protected pins");
+        assert_eq!(
+            pinned.get("run_other_worker").map(String::as_str),
+            Some("worker-instance-2")
+        );
+        assert_eq!(pinned.get("run_legacy").map(String::as_str), Some(INSTANCE));
+        assert_eq!(pinned.len(), 2);
+    }
+
+    // Even when a transport does not yet implement release_selected_pin (fails
+    // closed with Err), all four definite non-creation outcomes still surface
+    // unchanged without turning into transport errors.
+    f.link.fail_release_pin.store(true, Release);
+    assert!(matches!(
+        f.claim(f.input(&other, "run_replay_err", "key-seed"))
+            .await
+            .as_ref(),
+        Ok(Phase::Claimed(Claimed::Replay(Some(run)))) if run == "run_seed"
+    ));
+    let mut conflict_err = f.input(&other, "run_conflict_err", "key-seed");
+    conflict_err.hash = crate::container::held_launch::request_hash(b"different body");
+    assert!(matches!(
+        f.claim(conflict_err).await.as_ref(),
+        Ok(Phase::Claimed(Claimed::KeyConflict))
+    ));
+    assert_eq!(
+        refused(
+            &f.claim(f.input(&done, "run_refused_err", "key-refused-err"))
+                .await
+        ),
+        &Refusal::TaskUnavailable
+    );
+    assert!(matches!(
+        f.claim(f.input(&spent, "run_exhausted_err", "key-exhausted-err"))
+            .await
+            .as_ref(),
+        Ok(Phase::Claimed(Claimed::Exhausted(_)))
+    ));
+    f.link.fail_release_pin.store(false, Release);
+}
+
+#[tokio::test]
+async fn unknown_commit_and_successful_creation_preserve_the_pin() {
+    use std::sync::atomic::Ordering::Release;
+
+    let f = fixture().await;
+    let task = f.seed("tsk_u", |_| {}).await;
+
+    // 1. RolledBackUnknown: transaction outcome is unknown to the runtime, so
+    // both `claiming` and the pin stay preserved; release_selected_pin is not called.
+    f.faults
+        .arm(CommitFault::RolledBackUnknown)
+        .expect("arm rolled-back unknown");
+    let phase = f.claim(f.input(&task, "run_rb_unknown", "key-rb")).await;
+    assert!(
+        matches!(phase.as_ref(), Err(runtime::Error::Store(_))),
+        "expected store error: {phase:?}"
+    );
+    assert!(
+        f.link
+            .released
+            .lock()
+            .expect("released after rb unknown")
+            .is_empty(),
+        "unknown commit must never call release_selected_pin"
+    );
+    assert_eq!(
+        f.link
+            .pinned
+            .lock()
+            .expect("pinned after rb unknown")
+            .get("run_rb_unknown")
+            .map(String::as_str),
+        Some(INSTANCE),
+        "pin must stay preserved after unknown commit"
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_rb_unknown"),
+        (false, false, true)
+    );
+
+    // 2. CommittedUnknown: pin and claiming stay preserved; no Submit, no release.
+    let task = f.task("tsk_u").await;
+    f.faults
+        .arm(CommitFault::CommittedUnknown)
+        .expect("arm committed unknown");
+    let phase = f.claim(f.input(&task, "run_cm_unknown", "key-cm")).await;
+    assert!(
+        matches!(phase.as_ref(), Err(runtime::Error::Store(_))),
+        "expected store error: {phase:?}"
+    );
+    assert!(
+        f.link
+            .released
+            .lock()
+            .expect("released after cm unknown")
+            .is_empty(),
+        "committed unknown must never call release_selected_pin"
+    );
+    assert_eq!(
+        f.link
+            .pinned
+            .lock()
+            .expect("pinned after cm unknown")
+            .get("run_cm_unknown")
+            .map(String::as_str),
+        Some(INSTANCE)
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_cm_unknown"),
+        (false, false, true)
+    );
+    assert_eq!(f.link.count("submit"), 0);
+
+    // 3. Successful creation: pin is consumed by submit_original, never released.
+    let f2 = fixture().await;
+    let task2 = f2.seed("tsk_ok", |_| {}).await;
+    created(&f2.claim(f2.input(&task2, "run_created", "key-ok")).await);
+    assert!(
+        f2.link
+            .released
+            .lock()
+            .expect("released after created")
+            .is_empty(),
+        "successful creation must never call release_selected_pin"
+    );
+    assert_eq!(f2.link.count("submit"), 1);
+
+    // 4. Successful creation whose Submit fails (Unsent): never releases pin.
+    let f3 = fixture().await;
+    let task3 = f3.seed("tsk_unsent", |_| {}).await;
+    f3.link.fail_submit.store(true, Release);
+    let phase = f3.claim(f3.input(&task3, "run_unsent", "key-unsent")).await;
+    assert!(
+        matches!(phase.as_ref(), Err(runtime::Error::Unsent { .. })),
+        "expected Unsent: {phase:?}"
+    );
+    assert!(
+        f3.link
+            .released
+            .lock()
+            .expect("released after unsent")
+            .is_empty(),
+        "committed creation with Unsent must never call release_selected_pin"
+    );
+}
+
+#[tokio::test]
+async fn pin_release_leaves_retry_and_existing_dispatch_unchanged() {
+    let f = fixture().await;
+    // Seed a retrying task whose retry deadline is in the future (now_ms = 1_000).
+    let retrying = f
+        .seed("tsk_retry", |t| {
+            t.status = TaskStatus::Retrying;
+            t.attempts = 1;
+            t.max_attempts = 3;
+        })
+        .await;
+    f.storage
+        .transaction(caller(), Lane::Entities, |u| {
+            u.put_retry(&orch_core::store::retries::Retry {
+                task: "tsk_retry".into(),
+                attempt: 1,
+                due_at: 5_000,
+                error: "prior failure".into(),
+            })
+        })
+        .await
+        .expect("seed future retry");
+
+    // Attempt 1 (too early): Refused(RetryNotDue), pin released, retry row kept.
+    let phase = f.claim(f.input(&retrying, "run_retry", "key-early")).await;
+    assert!(
+        matches!(refused(&phase), Refusal::RetryNotDue { .. }),
+        "expected RetryNotDue: {phase:?}"
+    );
+    assert!(
+        f.link
+            .pinned
+            .lock()
+            .expect("pinned after not due")
+            .is_empty(),
+        "refused retry must release its pin"
+    );
+    assert_eq!(f.durable().await.retries.len(), 1);
+    assert_eq!(f.link.count("submit"), 0);
+
+    // Attempt 2 (once due, reusing the same execution key): pin is free so the
+    // retry claims, consumes the retry row, and dispatches once.
+    let mut due_input = f.input(&retrying, "run_retry", "key-due");
+    due_input.selection.now_ms = 5_000;
+    let phase = f.claim(due_input).await;
+    let made = created(&phase);
+    assert_eq!(made.lease.task, "tsk_retry");
+    assert_eq!(made.lease.run, "run_retry");
+    assert!(f.durable().await.retries.is_empty());
+    assert_eq!(f.link.count("submit"), 1);
+    assert!(
+        f.link
+            .pinned
+            .lock()
+            .expect("pinned after submit")
+            .is_empty()
+    );
+
+    // Once the lease finishes, existing dispatch of a fresh task proceeds
+    // identically.
+    let lease = made.lease.clone();
+    f.storage
+        .transaction(caller(), Lane::Entities, move |u| {
+            u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+            Ok(())
+        })
+        .await
+        .expect("release finished lease");
+    let fresh = f.seed("tsk_fresh", |_| {}).await;
+    let phase = f.claim(f.input(&fresh, "run_fresh", "key-fresh")).await;
+    let made2 = created(&phase);
+    assert_eq!(made2.lease.task, "tsk_fresh");
+    assert_eq!(f.link.count("submit"), 2);
 }
