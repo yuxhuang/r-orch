@@ -558,12 +558,14 @@ async fn lease_views<P: TickSource + ?Sized>(
 /// - rows that repeat a task or do not rise strictly in (deadline, task);
 /// - a `next` that is not the cursor after the last row of its page, whether
 ///   it skips ahead, falls back or ties on the wrong task;
+/// - a continuing page with fewer rows than the effective limit;
 /// - a page that was promised by the one before it and has no rows, whether
 ///   it names a further page or ends the walk.
 ///
-/// An empty first page that ends the walk and a final page of exactly the
-/// limit are valid, and rows tied on a deadline continue by task. A store that
-/// drops a row and keeps all of this consistent is not detected.
+/// A nonempty final page may have any length up to the limit. An empty first
+/// page that ends the walk is also valid, and rows tied on a deadline continue
+/// by task. A store that drops a row and keeps all of this consistent is not
+/// detected.
 ///
 /// The deadline read opens no diagnostic, so one that cannot be read does not
 /// hold back the tick; it fails the readers that ask for it.
