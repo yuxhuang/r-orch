@@ -161,28 +161,7 @@ impl Project {
         std::fs::write(&bash, "#!/bin/sh\nexec /bin/sh -c \"$2\"\n").expect("fake shell");
         std::fs::set_permissions(bash, std::fs::Permissions::from_mode(0o700))
             .expect("executable fake shell");
-        let directory =
-            Arc::new(DataDir::acquire(&path.join("data"), &holder()).expect("data lock"));
-        let runtime = NativeRuntime::build(
-            path.to_path_buf(),
-            directory.clone(),
-            caller(),
-            held_image::shared(),
-            EnvSnapshot {
-                base: vec![
-                    ("PATH".into(), path.as_os_str().into()),
-                    ("HOME".into(), path.as_os_str().into()),
-                ],
-                forced: Vec::new(),
-            },
-            EngineSeams {
-                global_config_path: Some(path.join("global.yml")),
-                claude_prompt_directory: Some(path.join("claude-prompts")),
-                ..EngineSeams::default()
-            },
-        )
-        .await
-        .expect("invented runtime");
+        let (runtime, directory) = Self::open(path).await;
         let task = orch_domain::Task {
             workspace_mode: Some(mode),
             assignee: Some(make_agent().id),
@@ -207,6 +186,42 @@ impl Project {
             runtime,
             controls: Arc::new(Controls::new(Instant::now)),
             data: directory,
+        }
+    }
+
+    async fn open(path: &Path) -> (NativeRuntime, Arc<DataDir>) {
+        let directory =
+            Arc::new(DataDir::acquire(&path.join("data"), &holder()).expect("data lock"));
+        let runtime = NativeRuntime::build(
+            path.to_path_buf(),
+            directory.clone(),
+            caller(),
+            held_image::shared(),
+            EnvSnapshot {
+                base: vec![
+                    ("PATH".into(), path.as_os_str().into()),
+                    ("HOME".into(), path.as_os_str().into()),
+                ],
+                forced: Vec::new(),
+            },
+            EngineSeams {
+                global_config_path: Some(path.join("global.yml")),
+                claude_prompt_directory: Some(path.join("claude-prompts")),
+                ..EngineSeams::default()
+            },
+        )
+        .await
+        .expect("invented runtime");
+        (runtime, directory)
+    }
+
+    async fn reopen(root: tempfile::TempDir) -> Self {
+        let (runtime, data) = Self::open(root.path()).await;
+        Self {
+            root,
+            runtime,
+            controls: Arc::new(Controls::new(Instant::now)),
+            data,
         }
     }
 
@@ -272,6 +287,18 @@ impl Project {
         (self.root, failed)
     }
 
+    fn start_keys(&self) -> i64 {
+        let connection = open_connection(&self.data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("open the synthetic database");
+        connection
+            .query_row(
+                "SELECT count(*) FROM request_keys WHERE op = 'run.start'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count durable reservations")
+    }
+
     fn saved_row(&self) -> (String, i64) {
         let connection = open_connection(&self.data, ConnectionRole::Reader, Synchronous::Normal)
             .expect("open the invented saved row for inspection");
@@ -320,7 +347,15 @@ async fn snapshot_rows(view: &dyn ReadSnapshot) -> StoreResult<Rows> {
             finished_since: None,
         },
     ] {
-        records.extend(view.list(&filter, &PageRequest::default()).await?.items);
+        let mut request = PageRequest::default();
+        loop {
+            let page = view.list(&filter, &request).await?;
+            records.extend(page.items);
+            let Some(after) = page.next_cursor else {
+                break;
+            };
+            request.cursor = Some(after);
+        }
     }
     Ok(Rows {
         records,
@@ -436,6 +471,457 @@ async fn installed_owner_ticks_answer_before_finish_and_explicit_observes() {
     })
     .await;
     assert_eq!(project.stop().await.1, 0);
+}
+
+async fn release_and_wait_for_status(project: &Project, expected: TaskStatus) -> Rows {
+    let handle = project.handle();
+    std::fs::write(project.root.path().join("release"), []).expect("release the synthetic child");
+    within(async {
+        loop {
+            let current = rows(&handle).await;
+            if current.records.iter().any(|row| {
+                matches!(
+                    &row.entity, Entity::Task(task) if task.id == TASK && task.status == expected
+                )
+            }) {
+                break current;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn installed_batch_ticks_start_a_run_and_reach_terminal_with_dispatch_off() {
+    let project = Project::new().await;
+    within(project.runtime.write(
+        caller(),
+        Box::new(|unit| {
+            unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                key: "preapproval".into(),
+                value: "true".into(),
+            }))?;
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("preapproval receipt")
+    .result
+    .expect("enable synthetic automatic approval so the task can reach Done");
+    project.serve(false, Probe::new(Space::Healthy)).await;
+    let handle = project.handle();
+    let saved = project.saved_row();
+    assert_eq!(saved.0, "off");
+    assert!(runs_of(&rows(&handle).await, TASK).is_empty());
+
+    let batch = project.ticket(LaunchKind::Batch).await;
+    assert!(handle.dispatch_sample().batch_active);
+    let first = within(handle.launch_round(&batch, Round::Tick))
+        .await
+        .expect("batch tick");
+    assert_eq!(first.ended_by, None);
+    let [launch] = first.launched.as_slice() else {
+        panic!("the batch must release one fresh run: {first:?}");
+    };
+    assert_eq!(launch.task, TASK);
+    assert!(!launch.observed);
+    assert_eq!(project.start_keys(), 1);
+    let active = rows(&handle).await;
+    assert_eq!(active.leases, 1);
+    let [run] = runs_of(&active, TASK)[..] else {
+        panic!("the batch must reserve exactly one run");
+    };
+    assert_eq!(run.id, launch.run);
+    assert_eq!(run.status, RunStatus::Running);
+
+    let during = within(handle.launch_round(&batch, Round::Tick))
+        .await
+        .expect("the active batch can tick while its child runs");
+    assert_eq!(during.ended_by, None);
+    assert!(during.launched.is_empty());
+
+    let terminal = release_and_wait_for_status(&project, TaskStatus::Done).await;
+    let final_tick = within(handle.launch_round(&batch, Round::Tick))
+        .await
+        .expect("the terminal batch has nothing more to launch");
+    assert_eq!(final_tick.ended_by, None);
+    assert!(final_tick.launched.is_empty());
+    assert_eq!(rows(&handle).await, terminal);
+    assert!(handle.dispatch_sample().batch_active);
+    assert_eq!(project.saved_row(), saved);
+    assert_eq!(terminal.leases, 0);
+    assert_eq!(terminal.intents, 0);
+    let [run] = runs_of(&terminal, TASK)[..] else {
+        panic!("the terminal batch must retain exactly one run");
+    };
+    assert_eq!(run.id, launch.run);
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(batch.sample().runs.as_slice(), [run.id.as_str()]);
+    drop(batch);
+    assert!(!handle.dispatch_sample().batch_active);
+    let (root, failed) = project.stop().await;
+    assert_eq!(failed, 0);
+    assert_eq!(rows_after_stop(root.path()).await, terminal);
+}
+
+#[tokio::test]
+async fn an_owner_tick_refuses_a_recreated_task_from_a_later_page() {
+    recreated_selection_is_stale(EntityKind::Task, TASK).await;
+}
+
+#[tokio::test]
+async fn an_owner_tick_refuses_a_recreated_agent_from_a_later_page() {
+    recreated_selection_is_stale(EntityKind::Agent, "agt_test1").await;
+}
+
+async fn recreated_selection_is_stale(kind: EntityKind, id: &'static str) {
+    let project = Project::new().await;
+    // Move the only runnable pair behind the first 256 task and agent rows.
+    within(project.runtime.write(
+        caller(),
+        Box::new(|unit| {
+            let task = unit.get(EntityKind::Task, TASK)?.expect("initial task");
+            let agent = unit
+                .get(EntityKind::Agent, "agt_test1")?
+                .expect("initial agent");
+            unit.delete(EntityKind::Task, TASK, task.revision)?;
+            unit.delete(EntityKind::Agent, "agt_test1", agent.revision)?;
+            for index in 0..256 {
+                unit.create(Entity::Task(Box::new(orch_domain::Task {
+                    id: format!("tsk_padding_{index:03}"),
+                    status: TaskStatus::Done,
+                    ..make_task()
+                })))?;
+                unit.create(Entity::Agent(Box::new(orch_domain::Agent {
+                    id: format!("agt_padding_{index:03}"),
+                    name: format!("padding-{index:03}"),
+                    ..make_agent()
+                })))?;
+            }
+            unit.create(agent.entity)?;
+            unit.create(task.entity)?;
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("seed receipt")
+    .result
+    .expect("seed the later pages");
+    let disk = Probe::new(Space::Held);
+    project.serve(false, disk.clone()).await;
+    let handle = project.handle();
+    let ticket = project.ticket(LaunchKind::Owner).await;
+    assert!(
+        project
+            .runtime
+            .last_tick(&caller())
+            .expect("read sample")
+            .is_none()
+    );
+    let round = handle.launch_round(&ticket, Round::Tick);
+    within(disk.entered.notified()).await;
+    let first_sample = project
+        .runtime
+        .last_tick(&caller())
+        .expect("read sample")
+        .expect("planned tick");
+    assert_eq!(first_sample.open_tasks.get(TaskStatus::Todo), 1);
+
+    within(project.runtime.write(
+        caller(),
+        Box::new(move |unit| {
+            let row = unit.get(kind, id)?.expect("selected row");
+            unit.delete(kind, id, row.revision)?;
+            let recreated = unit.create(row.entity.clone())?;
+            assert_eq!(recreated.entity, row.entity);
+            assert_eq!(recreated.revision, row.revision);
+            assert_ne!(recreated.position, row.position);
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("replacement receipt")
+    .result
+    .expect("recreate exactly one selected row");
+    let before = rows(&handle).await;
+    let keys = project.start_keys();
+    disk.clear.cancel();
+    let refused = within(round).await.expect("stale selection");
+    assert!(refused.launched.is_empty());
+    assert!(!refused.sample.effect_possible);
+    assert!(refused.sample.runs.is_empty());
+    assert_eq!(rows(&handle).await, before);
+    assert_eq!(project.start_keys(), keys);
+    assert_eq!(retry(&handle, TASK).await, None);
+    assert_eq!(
+        project.runtime.last_tick(&caller()).expect("read sample"),
+        Some(first_sample)
+    );
+    assert!(!project.root.path().join("ready").exists());
+
+    let next = project.ticket(LaunchKind::Owner).await;
+    let accepted = within(handle.launch_round(&next, Round::Tick))
+        .await
+        .expect("fresh plan sees the new incarnation");
+    let [launch] = accepted.launched.as_slice() else {
+        panic!("the fresh plan must release one child: {accepted:?}");
+    };
+    assert_eq!(launch.task, TASK);
+    assert!(!launch.observed);
+    let active = rows(&handle).await;
+    let [run] = runs_of(&active, TASK)[..] else {
+        panic!("one reservation");
+    };
+    assert_eq!(run.id, launch.run);
+    assert_eq!(run.agent_id, "agt_test1");
+    assert_eq!(active.leases, 1);
+    assert_eq!(project.start_keys(), keys + 1);
+
+    std::fs::write(project.root.path().join("release"), []).expect("release the synthetic child");
+    let (root, failed) = project.stop().await;
+    assert_eq!(failed, 0);
+    let persisted = rows_after_stop(root.path()).await;
+    assert_eq!(runs_of(&persisted, TASK).len(), 1);
+    assert_eq!(persisted.leases, 0);
+    assert_eq!(persisted.intents, 0);
+}
+
+#[tokio::test]
+async fn a_shifted_retry_preserves_its_row_until_a_fresh_tick_can_claim() {
+    let project = Project::new().await;
+    let due = Retry {
+        task: TASK.into(),
+        attempt: 2,
+        due_at: 0,
+        error: "prior synthetic failure".into(),
+    };
+    let due_at_plan = due.clone();
+    within(project.runtime.write(
+        caller(),
+        Box::new(move |unit| {
+            let record = unit.get(EntityKind::Task, TASK)?.expect("retry task");
+            let Entity::Task(mut task) = record.entity else {
+                panic!("expected the retry task");
+            };
+            task.status = TaskStatus::Retrying;
+            task.attempts = 1;
+            unit.update(Entity::Task(task), record.revision)?;
+            unit.put_retry(&due_at_plan)?;
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("seed retry receipt")
+    .result
+    .expect("seed the due retry");
+    let disk = Probe::new(Space::Held);
+    project.serve(false, disk.clone()).await;
+    let handle = project.handle();
+    let owner = project.ticket(LaunchKind::Owner).await;
+    let round = handle.launch_round(&owner, Round::Tick);
+    within(disk.entered.notified()).await;
+
+    let shifted = Retry {
+        due_at: i64::MAX,
+        ..due.clone()
+    };
+    let put_shifted = shifted.clone();
+    within(
+        project
+            .runtime
+            .write(caller(), Box::new(move |unit| unit.put_retry(&put_shifted))),
+    )
+    .await
+    .expect("shifted retry receipt")
+    .result
+    .expect("move only the retry deadline");
+    let before = rows(&handle).await;
+    disk.clear.cancel();
+    let answer = within(round)
+        .await
+        .expect("the writer answers the earlier plan");
+    assert!(answer.launched.is_empty());
+    assert!(!answer.sample.effect_possible);
+    assert_eq!(rows(&handle).await, before);
+    assert_eq!(retry(&handle, TASK).await, Some(shifted));
+    assert_eq!(project.start_keys(), 0);
+
+    within(
+        project
+            .runtime
+            .write(caller(), Box::new(move |unit| unit.put_retry(&due))),
+    )
+    .await
+    .expect("restored retry receipt")
+    .result
+    .expect("the retry is due again");
+    let owner = project.ticket(LaunchKind::Owner).await;
+    let later = within(handle.launch_round(&owner, Round::Tick))
+        .await
+        .expect("a fresh tick claims the due retry");
+    let [launch] = later.launched.as_slice() else {
+        panic!("one due retry should launch: {later:?}");
+    };
+    assert!(!launch.observed);
+    let active = rows(&handle).await;
+    let [run] = runs_of(&active, TASK)[..] else {
+        panic!("one run on attempt two");
+    };
+    assert_eq!(run.id, launch.run);
+    assert_eq!(run.attempt, 2);
+    assert_eq!(active.leases, 1);
+    assert_eq!(retry(&handle, TASK).await, None);
+    assert_eq!(project.start_keys(), 1);
+
+    std::fs::write(project.root.path().join("release"), []).expect("release the synthetic child");
+    assert_eq!(project.stop().await.1, 0);
+}
+
+#[tokio::test]
+async fn a_competing_tick_keeps_the_single_seat_and_the_reopened_tick_rotates() {
+    let project = Project::new().await;
+    project.seed_second().await;
+    within(project.runtime.write(
+        caller(),
+        Box::new(|unit| {
+            for (id, priority) in [(TASK, 2), (SECOND_TASK, 3)] {
+                let record = unit.get(EntityKind::Task, id)?.expect("seeded task");
+                let Entity::Task(mut task) = record.entity else {
+                    panic!("expected a task");
+                };
+                task.assignee = None;
+                task.priority = priority;
+                unit.update(Entity::Task(task), record.revision)?;
+            }
+            unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                key: "run_cap".into(),
+                value: "1".into(),
+            }))?;
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("fixture receipt")
+    .result
+    .expect("two eligible unassigned tasks for one seat");
+    let disk = Probe::new(Space::Held);
+    project.serve(false, disk.clone()).await;
+    let handle = project.handle();
+    let first = project.ticket(LaunchKind::Owner).await;
+    let competing = project.ticket(LaunchKind::Owner).await;
+    let newest = handle.launch_round(&first, Round::Tick);
+    within(disk.entered.notified()).await;
+    // Give the competing tick a different first choice so it reaches the
+    // capacity check instead of waiting on the first task's registration.
+    within(project.runtime.write(
+        caller(),
+        Box::new(|unit| {
+            let record = unit
+                .get(EntityKind::Task, SECOND_TASK)?
+                .expect("second task");
+            let Entity::Task(mut task) = record.entity else {
+                panic!("expected a task");
+            };
+            task.priority = 1;
+            unit.update(Entity::Task(task), record.revision)?;
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("priority update receipt")
+    .result
+    .expect("put the competing proposal ahead of the held task");
+    let before = rows(&handle).await;
+    let loser = within(handle.launch_round(&competing, Round::Tick))
+        .await
+        .expect("the competing tick has no free seat");
+    assert!(loser.launched.is_empty());
+    assert!(!loser.sample.effect_possible);
+    assert_eq!(rows(&handle).await, before);
+    assert_eq!(project.start_keys(), 0);
+    disk.clear.cancel();
+
+    let winner = within(newest).await.expect("the original tick can claim");
+    let [launch] = winner.launched.as_slice() else {
+        panic!("one winner owns the seat: {winner:?}");
+    };
+    assert_eq!(launch.task, TASK);
+    let active = rows(&handle).await;
+    assert_eq!(active.leases, 1);
+    assert_eq!(runs_of(&active, TASK)[0].agent_id, "agt_test1");
+    assert!(runs_of(&active, SECOND_TASK).is_empty());
+    assert_eq!(project.start_keys(), 1);
+    let terminal = release_and_wait_for_status(&project, TaskStatus::Review).await;
+    assert_eq!(terminal.leases, 0);
+    assert_eq!(runs_of(&terminal, TASK)[0].status, RunStatus::Succeeded);
+
+    let (root, failed) = project.stop().await;
+    assert_eq!(failed, 0);
+    std::fs::remove_file(root.path().join("release")).expect("hold the next child");
+    let reopened = Project::reopen(root).await;
+    reopened.serve(false, Probe::new(Space::Healthy)).await;
+    let handle = reopened.handle();
+    assert!(matches!(
+        within(handle.launch_round(&first, Round::Tick)).await,
+        Err(LaunchError::Runtime(
+            orch_engine::NativeReadError::NotPermitted
+        ))
+    ));
+    let foreign = Caller {
+        project: "synthetic-foreign".into(),
+        ..caller()
+    };
+    assert!(matches!(
+        within(handle.open_launch(foreign, LaunchKind::Owner)).await,
+        Err(LaunchError::Runtime(
+            orch_engine::NativeReadError::NotPermitted
+        ))
+    ));
+    assert_eq!(rows(&handle).await, terminal);
+    assert_eq!(reopened.start_keys(), 1);
+    let next = reopened.ticket(LaunchKind::Owner).await;
+    let accepted = within(handle.launch_round(&next, Round::Tick))
+        .await
+        .expect("tick on the new owner");
+    let [launch] = accepted.launched.as_slice() else {
+        panic!("the free seat now belongs to the other task: {accepted:?}");
+    };
+    assert_eq!(launch.task, SECOND_TASK);
+    assert!(!launch.observed);
+    let active = rows(&handle).await;
+    assert_eq!(runs_of(&active, SECOND_TASK)[0].agent_id, SECOND_AGENT);
+    assert_eq!(active.leases, 1);
+    assert_eq!(reopened.start_keys(), 2);
+    std::fs::write(reopened.root.path().join("release"), []).expect("release the next child");
+    assert_eq!(reopened.stop().await.1, 0);
+}
+
+#[tokio::test]
+async fn ownership_loss_while_a_tick_waits_refuses_the_claim_before_stop() {
+    let project = Project::new().await;
+    let disk = Probe::new(Space::Held);
+    project.serve(false, disk.clone()).await;
+    let handle = project.handle();
+    let owner = project.ticket(LaunchKind::Owner).await;
+    let before = rows(&handle).await;
+    let round = handle.launch_round(&owner, Round::Tick);
+    within(disk.entered.notified()).await;
+    project.controls.fences().publish_loss();
+    assert!(project.controls.fences().t0().is_none());
+    disk.clear.cancel();
+    let refused = within(round)
+        .await
+        .expect("refusal after the authority changed");
+    assert_eq!(refused.ended_by, Some("ownership_lost"));
+    assert!(refused.launched.is_empty());
+    assert!(!refused.sample.effect_possible);
+    assert_eq!(rows(&handle).await, before);
+    assert_eq!(project.start_keys(), 0);
+    let (root, failed) = project.stop().await;
+    assert_eq!(failed, 0);
+    assert_eq!(rows_after_stop(root.path()).await, before);
+    assert!(!root.path().join("ready").exists());
 }
 
 #[tokio::test]
@@ -605,7 +1091,10 @@ async fn losing_the_round_reply_after_a_claim_preserves_unknown_and_custody() {
         orch_engine::joined_controls::Certainty::Unknown
     );
     assert_eq!(sample.runs.len(), 1);
-    assert_eq!(rows(&handle).await.leases, 1);
+    let before = rows(&handle).await;
+    assert_eq!(before.leases, 1);
+    assert_eq!(project.start_keys(), 1);
+    assert!(runs_of(&before, SECOND_TASK).is_empty());
     disk.clear.cancel();
     // Stop is still absent. A fresh owner round needs the claim gate that the
     // lost second start holds, so it can only run after that start ended. It
@@ -629,6 +1118,8 @@ async fn losing_the_round_reply_after_a_claim_preserves_unknown_and_custody() {
     .await;
     let active = rows(&handle).await;
     assert_eq!(active.leases, 2);
+    assert_eq!(project.start_keys(), 2);
+    assert_eq!(runs_of(&active, TASK)[..], runs_of(&before, TASK)[..]);
     assert!(active.records.iter().any(|row| matches!(
         &row.entity,
         Entity::Run(run) if run.id == sample.runs[0] && run.status == RunStatus::Running
@@ -705,9 +1196,36 @@ async fn a_lost_start_receipt_after_a_claim_returns_unknown_without_retry() {
         &row.entity,
         Entity::Run(run) if run.task_id == SECOND_TASK
     )));
+    assert_eq!(project.start_keys(), 1);
+    within(project.runtime.write(
+        caller(),
+        Box::new(|unit| {
+            assert_eq!(unit.delete_expired_request_keys(i64::MAX, 10)?, 1);
+            Ok(())
+        }),
+    ))
+    .await
+    .expect("expiry receipt")
+    .result
+    .expect("expire the committed request key");
+    assert_eq!(project.start_keys(), 0);
+    assert_eq!(rows(&handle).await, active);
+    let next = project.ticket(LaunchKind::Owner).await;
+    assert!(matches!(
+        within(handle.launch_round(&next, Round::Tick)).await,
+        Err(LaunchError::Lost)
+    ));
+    assert!(!next.sample().effect_possible);
+    assert_eq!(rows(&handle).await, active);
+    assert_eq!(project.start_keys(), 0);
+
     std::fs::write(project.root.path().join("release"), []).expect("let the first child settle");
     let (root, _) = project.stop().await;
-    assert_eq!(rows_after_stop(root.path()).await.leases, 0);
+    let settled = rows_after_stop(root.path()).await;
+    assert_eq!(settled.leases, 0);
+    assert_eq!(settled.intents, 0);
+    assert_eq!(runs_of(&settled, TASK).len(), 1);
+    assert!(runs_of(&settled, SECOND_TASK).is_empty());
 }
 
 #[tokio::test]
