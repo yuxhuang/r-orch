@@ -148,7 +148,11 @@ impl Requests for Launching {
 
 #[tokio::test]
 async fn a_task_launch_is_confirmed_before_its_one_final_reply() {
-    for lose in [false, true] {
+    let frames: [&[u8]; 2] = [
+        b"{\"id\":1,\"req\":{\"op\":\"dispatch.run_task\",\"args\":{\"task_id\":\"tsk_live\"}}}\n",
+        b"{\"id\":1,\"req\":{\"op\":\"dispatch.run_all\",\"args\":{}}}\n",
+    ];
+    for (frame, lose) in frames.into_iter().flat_map(|f| [(f, false), (f, true)]) {
         let (client, stream) = tokio::io::duplex(64 * 1024);
         let (read, write) = tokio::io::split(stream);
         let (from_daemon, mut to_daemon) = tokio::io::split(client);
@@ -166,9 +170,7 @@ async fn a_task_launch_is_confirmed_before_its_one_final_reply() {
         );
         let asking = async {
             to_daemon
-                .write_all(
-                    b"{\"id\":1,\"req\":{\"op\":\"dispatch.run_task\",\"args\":{\"task_id\":\"tsk_live\"}}}\n",
-                )
+                .write_all(frame)
                 .await
                 .expect("the frame fits the pipe");
             let mut lines = BufReader::new(from_daemon).lines();

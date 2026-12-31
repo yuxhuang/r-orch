@@ -291,7 +291,9 @@ impl Channel {
                 Frame::Catalogue(frame)
                     if matches!(
                         frame.req,
-                        Request::LogsFollow(_) | Request::DispatchRunTask(_)
+                        Request::LogsFollow(_)
+                            | Request::DispatchRunTask(_)
+                            | Request::DispatchRunAll(_)
                     ) =>
                 {
                     let (parts_tx, parts_rx) = mpsc::channel(16);

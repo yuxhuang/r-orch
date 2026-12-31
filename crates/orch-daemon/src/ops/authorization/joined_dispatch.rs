@@ -368,6 +368,7 @@ async fn run_all<T: Ticket>(
     let mut settled = initial.into_fingerprint();
     let mut targets = BTreeMap::new();
     let mut idle_revisits: usize = 0;
+    let mut confirmed = false;
 
     loop {
         if ctx.is_cancelled() {
@@ -439,6 +440,22 @@ async fn run_all<T: Ticket>(
             RunAllPass::Cancelled => {
                 return Err(interrupted(&ticket.sample()));
             }
+        }
+        if !confirmed && !targets.is_empty() {
+            let followed: Vec<(String, String)> = targets
+                .iter()
+                .map(|(task, run)| (task.clone(), run.clone()))
+                .collect();
+            let Some((_, runs)) = observe(
+                ctx,
+                &ticket,
+                (ops.read_targets)(caller.clone(), followed.clone()),
+            )
+            .await?
+            else {
+                return Err(interrupted(&ticket.sample()));
+            };
+            confirmed = confirm_launch(ctx, &followed, &runs).await;
         }
         if !sleep_or_cancel(ctx, POLL_INTERVAL).await {
             return Err(interrupted(&ticket.sample()));
@@ -4023,6 +4040,196 @@ mod tests {
         assert_eq!(error.execution, Execution::Unknown);
         assert_eq!(port.round_calls(), ["tasks:explicit=true:tsk_live"]);
         assert_eq!(fixture.snapshot_rows().await, before, "the run continues");
+        fixture.close().await;
+    }
+
+    /// A `run_all` over one pending task whose round starts `run_live`.
+    async fn script_run_all(fixture: &Fixture, status: RunStatus) -> ScriptedPort {
+        fixture
+            .seed_task(Task {
+                id: "tsk_live".into(),
+                ..make_task()
+            })
+            .await;
+        fixture
+            .seed_agent(Agent {
+                id: "agt_live".into(),
+                ..make_agent()
+            })
+            .await;
+        let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+        port.push_open_ok();
+        let storage = Arc::clone(&fixture.storage);
+        let caller = fixture.caller();
+        port.push_round(Box::new(move |shared, _| {
+            Box::pin(async move {
+                storage
+                    .transaction(caller, Lane::Entities, move |unit| {
+                        let run = make_run("run_live", "tsk_live", "agt_live", status);
+                        unit.create(Entity::Run(Box::new(run)))?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("start invented run");
+                let started = sample(true, &["run_live"]);
+                *shared.lock().expect("sample") = started.clone();
+                Ok(RoundResult {
+                    launched: vec![Launched {
+                        task: "tsk_live".into(),
+                        run: "run_live".into(),
+                        observed: false,
+                    }],
+                    ended_by: None,
+                    sample: started,
+                })
+            })
+        }));
+        port
+    }
+
+    fn run_all_request() -> Request {
+        Request::DispatchRunAll(DispatchRunAllArgs {})
+    }
+
+    #[tokio::test]
+    async fn run_all_confirms_a_running_launch_once_before_the_result() {
+        let fixture = Fixture::new();
+        let port = script_run_all(&fixture, RunStatus::Running).await;
+        let (ctx, mut parts) = streaming_session();
+        let caller = fixture.caller();
+        let request = run_all_request();
+        let mut call = std::pin::pin!(run_scripted(&ctx, &caller, &request, &port));
+
+        let part = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                part = parts.recv() => part.expect("open part channel"),
+                _ = &mut call => panic!("the result must wait for the unfinished run"),
+            }
+        })
+        .await
+        .expect("a launch confirmation while the run is unfinished");
+        assert_launch_part(&part);
+
+        // Several more observation passes must not confirm again.
+        tokio::select! {
+            () = tokio::time::sleep(POLL_INTERVAL * 4) => {}
+            _ = &mut call => panic!("the run is still unfinished"),
+        }
+        set_run_status(&fixture, RunStatus::Succeeded).await;
+        let raw = call.await.expect("terminal result");
+        let outcome: RunOutcome = serde_json::from_str(raw.get()).expect("decode RunOutcome");
+        assert_eq!(outcome.exit_code, 0);
+        assert!(parts.try_recv().is_err(), "one confirmation per request");
+        assert_eq!(port.round_calls(), ["tasks:explicit=false:tsk_live"]);
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn run_all_confirms_only_after_the_run_is_running() {
+        let fixture = Fixture::new();
+        let port = script_run_all(&fixture, RunStatus::Preparing).await;
+        let (ctx, mut parts) = streaming_session();
+        let caller = fixture.caller();
+        let request = run_all_request();
+        let mut call = std::pin::pin!(run_scripted(&ctx, &caller, &request, &port));
+
+        tokio::select! {
+            () = tokio::time::sleep(POLL_INTERVAL * 4) => {}
+            _ = &mut call => panic!("the run is still unfinished"),
+        }
+        assert!(parts.try_recv().is_err(), "a preparing run is not a launch");
+
+        set_run_status(&fixture, RunStatus::Running).await;
+        let part = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                part = parts.recv() => part.expect("open part channel"),
+                _ = &mut call => panic!("the result must wait for the unfinished run"),
+            }
+        })
+        .await
+        .expect("a confirmation once the run is running");
+        assert_launch_part(&part);
+        set_run_status(&fixture, RunStatus::Failed).await;
+        call.await.expect("terminal result");
+        fixture.close().await;
+    }
+
+    #[tokio::test]
+    async fn run_all_never_confirms_a_launch_that_did_not_happen() {
+        // Nothing pending, a round that started nothing, a run already over
+        // when first seen, and a request already cancelled.
+        for case in ["nothing_pending", "not_launched", "finished", "cancelled"] {
+            let fixture = Fixture::new();
+            let port = match case {
+                "finished" => script_run_all(&fixture, RunStatus::Succeeded).await,
+                _ => {
+                    let status = if case == "nothing_pending" {
+                        TaskStatus::Done
+                    } else {
+                        TaskStatus::Todo
+                    };
+                    fixture
+                        .seed_task(Task {
+                            id: "tsk_live".into(),
+                            status,
+                            ..make_task()
+                        })
+                        .await;
+                    let port = ScriptedPort::new(Arc::clone(&fixture.storage));
+                    port.push_open_ok();
+                    port
+                }
+            };
+            let (ctx, mut parts) = streaming_session();
+            if case == "cancelled" {
+                ctx.cancel_observation();
+            }
+            let reply = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_scripted(&ctx, &fixture.caller(), &run_all_request(), &port),
+            )
+            .await
+            .expect("an answer");
+            assert_eq!(reply.is_err(), case == "cancelled", "{case}");
+            assert!(parts.try_recv().is_err(), "{case} must not confirm");
+            fixture.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn run_all_disconnect_at_confirmation_stops_watching_without_relaunching() {
+        let fixture = Fixture::new();
+        let port = script_run_all(&fixture, RunStatus::Running).await;
+        let (ctx, parts) = streaming_session();
+        drop(parts);
+
+        let error = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_scripted(&ctx, &fixture.caller(), &run_all_request(), &port),
+        )
+        .await
+        .expect("a lost observer ends the observation")
+        .expect_err("no result for a lost observer");
+
+        assert_eq!(error.message.as_str(), INTERRUPTED);
+        assert_eq!(error.execution, Execution::Unknown);
+        assert_eq!(port.round_calls(), ["tasks:explicit=false:tsk_live"]);
+        let snapshot = fixture
+            .storage
+            .read(fixture.caller())
+            .await
+            .expect("read the invented project");
+        let row = snapshot
+            .get(EntityKind::Run, "run_live")
+            .await
+            .expect("read the run")
+            .expect("the run remains");
+        assert!(
+            matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Running),
+            "the run continues"
+        );
         fixture.close().await;
     }
 
