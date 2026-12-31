@@ -93,6 +93,20 @@ impl ClaimCustody for RetainedClaim {
     }
 }
 
+impl super::finish::collector::TailExclusion for orch_infra::sqlite::CustodyTail {
+    fn enter_tail(&self, high: u64, confirmed_through: u64) -> bool {
+        orch_infra::sqlite::CustodyTail::enter_tail(self, high, confirmed_through)
+    }
+
+    fn admit_number(&self, next: u64) -> bool {
+        orch_infra::sqlite::CustodyTail::admit_number(self, next)
+    }
+
+    fn confirm_through(&self, end: u64) {
+        orch_infra::sqlite::CustodyTail::confirm_through(self, end);
+    }
+}
+
 /// Each run takes its claim from the storage's one owner, under one budget.
 /// Nothing here closes that owner: the ordered stop does.
 pub(super) fn retainer(storage: SqliteStorage) -> coordinator::Retainer {
@@ -104,18 +118,24 @@ pub(super) fn retainer(storage: SqliteStorage) -> coordinator::Retainer {
                     "the retained writer is unavailable".to_owned(),
                 ))
             })?;
+            let claim = owner.claim(caller, lease, high)?;
+            let tail = Arc::new(claim.tail());
             let claimed = RetainedClaim {
-                claim: owner.claim(caller, lease, high)?,
+                claim,
                 project: caller.project.clone(),
                 lease: lease.clone(),
             };
-            Ok(Collector::retaining(
+            Ok(Collector::retaining_with_tail(
                 CustodyInventory::new(caller, lease, &budget, high, Box::new(claimed)),
                 high,
+                tail,
             ))
         },
     )
 }
+
+#[cfg(test)]
+pub(crate) use super::coordinator::tests::held_durable_eof;
 
 pub(crate) struct Lifecycle {
     inner: Arc<coordinator::Runtime>,
@@ -974,9 +994,24 @@ impl Lifecycle {
     }
 
     /// Compose the storage's one retained writer into the runs that start from
-    /// here on (T16). Inactive: nothing in production calls it.
-    pub(in crate::orchestrator) fn retain_in(&self, storage: SqliteStorage) {
+    /// here on (T16). Inactive until the joined runtime is admitted.
+    pub(crate) fn retain_in(&self, storage: SqliteStorage) {
         self.inner.retain_through(retainer(storage));
+    }
+
+    /// Run IDs of retained runs whose collectors are still open at the stop
+    /// cutoff or had output refused after cutoff (E846 b).
+    pub(crate) fn open_collected_runs(&self) -> Vec<String> {
+        let mut runs: Vec<String> = self
+            .inner
+            .retained_runs()
+            .into_iter()
+            .filter(|(_, collector)| collector.output_may_be_lost_at_cutoff())
+            .map(|(lease, _)| lease.run)
+            .collect();
+        runs.sort();
+        runs.dedup();
+        runs
     }
     pub(crate) fn ask_controls(&self, controls: Arc<crate::joined_controls::Controls>) {
         self.inner.ask_controls(controls);
@@ -2256,5 +2291,662 @@ pub(super) mod recovery_fixture {
     ) -> Authority {
         let storage = Arc::new(FileStorage::native(data).unwrap());
         Authority::begin_file(storage, caller, None).await.unwrap()
+    }
+}
+
+#[cfg(test)]
+mod s3_tail_prune_tests {
+    use super::*;
+    use crate::container::finish_spool::port::{FinishPolicy, FinishRecord};
+    use async_trait::async_trait;
+    use orch_core::store::{
+        CommitEvidence, Lane, ReadSnapshot, Storage, StorageExt, StoreError, WriteWork,
+        finish::RunOutcome, leases::Lease,
+    };
+    use orch_domain::{RunEvent, RunEventType, RunStatus};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{
+        ConnectionRole, SqliteStorage, StorageOptions, Synchronous, open_connection,
+    };
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+    use tokio::sync::oneshot;
+
+    const WATCHDOG: Duration = Duration::from_secs(15);
+    const CUTOFF: i64 = 1_767_225_600_000; // 2026-01-01 UTC
+    const MAX_SEQUENCE: u64 = i64::MAX as u64;
+
+    fn holder() -> Holder {
+        Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        }
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: orch_core::store::Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    fn event(text: &str) -> RunEvent {
+        RunEvent {
+            timestamp: "2026-01-01T00:00:00.000Z".into(),
+            event_type: RunEventType::AgentOutput,
+            data: serde_json::json!({ "text": text }),
+        }
+    }
+
+    /// Real `SqliteStorage` wrapper that pauses delivery of one `write_daemon_owned`
+    /// reply AFTER the real SQLite writer has committed the transaction, modelling
+    /// a committed tail write whose answer has not yet reached the collector.
+    struct GatedWriteStorage {
+        inner: Arc<SqliteStorage>,
+        gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    }
+
+    impl GatedWriteStorage {
+        fn new(
+            inner: Arc<SqliteStorage>,
+        ) -> (Arc<Self>, oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (committed_tx, committed_rx) = oneshot::channel();
+            let (deliver_tx, deliver_rx) = oneshot::channel();
+            let wrapper = Arc::new(Self {
+                inner,
+                gate: Mutex::new(Some((committed_tx, deliver_rx))),
+            });
+            (wrapper, committed_rx, deliver_tx)
+        }
+    }
+
+    #[async_trait]
+    impl Storage for GatedWriteStorage {
+        async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+            self.inner.read(caller).await
+        }
+
+        async fn write(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+        ) -> orch_core::store::Result<()> {
+            self.inner.write(caller, lane, work).await
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            let result = self
+                .inner
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await;
+            let gate = self.gate.lock().expect("lock write gate").take();
+            if let Some((committed_tx, deliver_rx)) = gate {
+                let _ = committed_tx.send(());
+                let _ = deliver_rx.await;
+            }
+            result
+        }
+    }
+
+    async fn setup_fixture() -> (tempfile::TempDir, Arc<DataDir>, Arc<SqliteStorage>, Lease) {
+        let root = tempfile::tempdir().expect("create invented tempdir");
+        let data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &holder())
+                .expect("acquire invented data directory"),
+        );
+        let storage = Arc::new(
+            SqliteStorage::open(data.clone(), StorageOptions::default())
+                .expect("open invented sqlite storage"),
+        );
+        let c = caller();
+        let run: orch_domain::Run = serde_json::from_value(serde_json::json!({
+            "id":"run_tail", "task_id":"tsk_tail", "agent_id":"agt_tail", "attempt":1,
+            "status":"succeeded", "started_at":"2025-01-01T00:00:00Z",
+            "finished_at":"2025-01-02T00:00:00Z",
+            "workspace_path":"/synthetic", "prompt":"synthetic"
+        }))
+        .expect("build synthetic run");
+        let lease = storage
+            .transaction(c.clone(), Lane::Entities, move |unit| {
+                let orch_core::store::leases::ClaimedRunOutcome::Granted { lease, .. } =
+                    unit.allocate_claimed_run(run, 0)?
+                else {
+                    panic!("fresh claim must be granted");
+                };
+                Ok(lease)
+            })
+            .await
+            .expect("grant synthetic lease");
+        // Mark the run terminal with an old finished_at while keeping its lease
+        // row standing so real prune and tail append both operate on this run.
+        {
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("open setup connection");
+            conn.execute(
+                "UPDATE runs SET status='succeeded', finished_at=1735776000000 \
+                 WHERE project_id='p' AND id='run_tail'",
+                [],
+            )
+            .expect("mark run prune-eligible");
+        }
+        (root, data, storage, lease)
+    }
+
+    fn read_coverage(data: &DataDir, run: &str) -> (Vec<i64>, Vec<(i64, i64)>) {
+        let conn = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("open inspection reader");
+        let mut events_stmt = conn
+            .prepare("SELECT seq FROM run_events WHERE project_id='p' AND run_id=?1 ORDER BY seq")
+            .expect("prepare event query");
+        let events = events_stmt
+            .query_map([run], |row| row.get::<_, i64>(0))
+            .expect("query events")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect events");
+        let mut gaps_stmt = conn
+            .prepare(
+                "SELECT after_seq, dropped FROM run_event_gaps \
+                 WHERE project_id='p' AND run_id=?1 ORDER BY after_seq",
+            )
+            .expect("prepare gap query");
+        let gaps = gaps_stmt
+            .query_map([run], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })
+            .expect("query gaps")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("collect gaps");
+        (events, gaps)
+    }
+
+    async fn seed_prefix_1_to_3_with_1_pruned_2_retained_3_gapped(
+        data: &DataDir,
+        storage: &Arc<SqliteStorage>,
+        lease: &Lease,
+    ) -> Collector {
+        let retain = retainer((**storage).clone());
+        let mut collector = retain(&caller(), lease, 0).expect("claim retained collector");
+        // Number and settle rows 1 and 2 through the real retained claim.
+        assert_eq!(collector.keep(event("one")).expect("keep 1"), Some(1));
+        assert_eq!(collector.keep(event("two")).expect("keep 2"), Some(2));
+        // Cut and settle so rows 1-2 settle and counted line 3 becomes a confirmed gap.
+        let cut = collector.cut();
+        assert_eq!(
+            collector.keep(event("three-counted")).expect("count 3"),
+            None
+        );
+        collector
+            .settle(storage.clone(), &caller(), lease)
+            .await
+            .expect("settle 1-2 and gap 3");
+        // Abandon the release to enter the post-release tail path (Held.numbers).
+        cut.give_up();
+        assert_eq!(read_coverage(data, &lease.run), (vec![1, 2], vec![(2, 1)]));
+
+        // Prune row 1 so 1 is pruned, 2 is retained, and 3 is already gapped.
+        {
+            let conn = open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("open prune-prefix connection");
+            conn.execute(
+                "DELETE FROM run_events WHERE project_id='p' AND run_id='run_tail' AND seq=1",
+                [],
+            )
+            .expect("remove row 1");
+        }
+        assert_eq!(read_coverage(data, &lease.run), (vec![2], vec![(2, 1)]));
+        collector
+    }
+
+    async fn run_collector_tail_prune_case(
+        missing_five: bool,
+        confirm_late: bool,
+        via_finish: bool,
+    ) {
+        let (root, data, storage, lease) = setup_fixture().await;
+        let mut collector =
+            seed_prefix_1_to_3_with_1_pruned_2_retained_3_gapped(&data, &storage, &lease).await;
+
+        // Allocate tail number 4 through Collector::keep (Held.numbers under TailExclusion).
+        assert_eq!(collector.keep(event("four")).expect("keep tail 4"), Some(4));
+
+        // Commit row 4 through real Collector::settle or Collector::drain (finish),
+        // pausing the reply after the real SQLite COMMIT so 4 is committed and unanswered.
+        let (gated_storage, committed_rx, deliver_tx) = GatedWriteStorage::new(storage.clone());
+        let settle_task = if via_finish {
+            // Move the collector completely out of caller ownership into finish drain,
+            // proving no registry snapshot is relied on.
+            let mut record = FinishRecord {
+                project: caller().project,
+                task: lease.task.clone(),
+                run: lease.run.clone(),
+                agent: lease.agent.clone(),
+                lineage: lease.lineage.clone(),
+                epoch: lease.epoch,
+                outcome: RunOutcome {
+                    status: RunStatus::Succeeded,
+                    finished_at: "2025-01-02T00:00:00Z".into(),
+                    error: None,
+                    error_kind: None,
+                    tokens: None,
+                },
+                result: None,
+                usage: Default::default(),
+                last_event_number: None,
+                event_gaps: Vec::new(),
+                policy: FinishPolicy {
+                    decision: None,
+                    attempt: 1,
+                    max_attempts: 1,
+                    task_autonomous: false,
+                    remote_controlled: false,
+                    approval_policy: None,
+                    completion_override: None,
+                    local_accounting: true,
+                    runtime_ms: 0,
+                    remove_workspace: false,
+                    now_ms: CUTOFF,
+                    retry: None,
+                },
+            };
+            let finish_collector = collector.share();
+            let finish_caller = caller();
+            tokio::spawn(async move {
+                let drained = finish_collector
+                    .drain(gated_storage.as_ref(), finish_caller, &mut record)
+                    .await;
+                assert!(drained, "finish drain completes");
+            })
+        } else {
+            let settle_collector = collector.share();
+            let settle_caller = caller();
+            let settle_lease = lease.clone();
+            tokio::spawn(async move {
+                settle_collector
+                    .settle(gated_storage, &settle_caller, &settle_lease)
+                    .await
+                    .expect("tail settle commits row 4");
+            })
+        };
+
+        tokio::time::timeout(WATCHDOG, committed_rx)
+            .await
+            .expect("tail row 4 commits before watchdog")
+            .expect("tail row 4 committed in sqlite");
+        assert_eq!(read_coverage(&data, &lease.run), (vec![2, 4], vec![(2, 1)]));
+
+        if missing_five {
+            // Allocate genuinely missing adjacent 5 on the tail after 4 committed.
+            assert_eq!(
+                collector.keep(event("five-missing")).expect("keep tail 5"),
+                Some(5)
+            );
+        }
+
+        // Real prune pass BEFORE Stop capture: must exclude deletion while 4 is unanswered.
+        let pre_stop_prune = storage
+            .begin_event_prune(caller())
+            .expect("begin pre-stop real prune");
+        let (pre_runs, pre_events, _) = pre_stop_prune
+            .run_at(CUTOFF, Some(90), None, None, false)
+            .await
+            .expect("execute pre-stop real prune");
+        assert_eq!(
+            (pre_runs, pre_events),
+            (0, 0),
+            "real prune must not delete committed unanswered tail row 4"
+        );
+        assert_eq!(read_coverage(&data, &lease.run), (vec![2, 4], vec![(2, 1)]));
+
+        // Hold the writer so we can gate Stop capture, optional late confirmation,
+        // and an admitted prune transaction executing before Stop's final read.
+        let (held_tx, held_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let writer_hold = tokio::spawn({
+            let storage = storage.clone();
+            let c = caller();
+            async move {
+                storage
+                    .transaction(c, Lane::Maintenance, move |_| {
+                        held_tx.send(()).expect("report writer held");
+                        release_rx
+                            .recv_timeout(WATCHDOG)
+                            .expect("release writer hold");
+                        Ok(())
+                    })
+                    .await
+                    .expect("writer hold finishes");
+            }
+        });
+        tokio::time::timeout(WATCHDOG, held_rx)
+            .await
+            .expect("writer entered hold before watchdog")
+            .expect("writer held");
+
+        // Start a real prune pass while the writer is held.
+        let racing_pass = storage
+            .begin_event_prune(caller())
+            .expect("begin racing prune pass");
+        let (submitted, release_receipt) = racing_pass.hold_next_receipt();
+        let racing_prune = tokio::spawn(racing_pass.run_at(CUTOFF, Some(90), None, None, false));
+        tokio::time::timeout(WATCHDOG, submitted)
+            .await
+            .expect("prune admission before watchdog")
+            .expect("prune batch enqueued behind the held writer");
+
+        let report = {
+            let owner = storage.custody_owner().expect("open custody owner");
+            let now = Instant::now();
+            let mut stopping =
+                std::pin::pin!(
+                    owner.stop(data.clone(), &[], now + WATCHDOG, now + WATCHDOG, None,)
+                );
+            assert!(futures::poll!(stopping.as_mut()).is_pending());
+
+            // After cutoff, Collector::keep refuses new tail numbers with Ok(None).
+            assert_eq!(
+                collector
+                    .keep(event("after-cutoff"))
+                    .expect("post-cutoff keep returns Ok"),
+                None
+            );
+
+            if confirm_late {
+                // Deliver the commit answer for 4 AFTER capture and BEFORE prune executes.
+                deliver_tx
+                    .send(())
+                    .expect("deliver late confirmation for row 4");
+                tokio::time::timeout(WATCHDOG, settle_task)
+                    .await
+                    .expect("late confirmation settles before watchdog")
+                    .expect("join settle task");
+            } else {
+                // Keep row 4 unanswered through Stop.
+                let _keep_pending = deliver_tx;
+                settle_task.abort();
+            }
+
+            release_tx.send(()).expect("release held writer");
+            writer_hold.await.expect("join writer hold");
+            release_receipt.send(()).expect("release prune receipt");
+            let (runs, events, _) = tokio::time::timeout(WATCHDOG, racing_prune)
+                .await
+                .expect("racing prune finishes before watchdog")
+                .expect("join racing prune task")
+                .expect("admitted prune transaction completes");
+            assert_eq!((runs, events), (0, 0), "captured tail survives pruning");
+
+            tokio::time::timeout(WATCHDOG, stopping)
+                .await
+                .expect("ordered stop completes before watchdog")
+        };
+        assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+        let recorded: Vec<(&str, &str, u64, u64)> = report
+            .recorded
+            .iter()
+            .map(|r| (r.project.as_str(), r.run.as_str(), r.first, r.last))
+            .collect();
+        if missing_five {
+            assert_eq!(recorded, [("p", "run_tail", 5, 5)]);
+        } else {
+            assert!(
+                recorded.is_empty(),
+                "committed unanswered 4 must produce no false gap: {recorded:?}"
+            );
+        }
+
+        drop(collector);
+        drop(storage);
+        drop(data);
+
+        // Reopen with the product startup recovery call and verify idempotence.
+        let reopened_data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &holder())
+                .expect("reacquire stopped data directory"),
+        );
+        let (written, removed) = SqliteStorage::recover_startup_event_gaps(reopened_data.clone())
+            .await
+            .expect("recover startup event gaps");
+        assert_eq!((written, removed), (usize::from(missing_five), 0));
+        let expected_gaps = if missing_five {
+            vec![(2, 1), (4, 1)]
+        } else {
+            vec![(2, 1)]
+        };
+        assert_eq!(
+            read_coverage(&reopened_data, &lease.run),
+            (vec![2, 4], expected_gaps.clone())
+        );
+
+        // Repeat startup recovery: idempotent (0 newly written).
+        let (written_again, removed_again) =
+            SqliteStorage::recover_startup_event_gaps(reopened_data.clone())
+                .await
+                .expect("repeat startup event gap recovery");
+        assert_eq!((written_again, removed_again), (0, 0));
+        assert_eq!(
+            read_coverage(&reopened_data, &lease.run),
+            (vec![2, 4], expected_gaps.clone())
+        );
+
+        // Fresh reopen allows normal pruning of rows 2 and 4.
+        let reopened = SqliteStorage::open(reopened_data.clone(), StorageOptions::default())
+            .expect("reopen storage after recovery");
+        let after_pass = reopened
+            .begin_event_prune(caller())
+            .expect("begin post-recovery prune");
+        let (after_runs, after_events, _) = after_pass
+            .run_at(CUTOFF, Some(90), None, None, false)
+            .await
+            .expect("prune rows 2 and 4 after recovery");
+        assert_eq!((after_runs, after_events), (1, 2));
+        assert_eq!(
+            read_coverage(&reopened_data, &lease.run),
+            (vec![], expected_gaps)
+        );
+        reopened.close().await.expect("close reopened storage");
+    }
+
+    #[tokio::test]
+    async fn collector_tail_committed_unanswered_4_has_no_false_gap_still_unanswered() {
+        run_collector_tail_prune_case(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn collector_tail_committed_unanswered_4_has_no_false_gap_with_late_confirmation() {
+        run_collector_tail_prune_case(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn collector_tail_missing_adjacent_5_records_only_5_still_unanswered() {
+        run_collector_tail_prune_case(true, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn collector_tail_missing_adjacent_5_records_only_5_with_late_confirmation() {
+        run_collector_tail_prune_case(true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn collector_tail_handed_to_finish_protects_4_and_gaps_only_5_without_registry_snapshot()
+    {
+        run_collector_tail_prune_case(true, false, true).await;
+    }
+
+    #[tokio::test]
+    async fn collector_tail_fences_abandoned_release_entry_and_advancement_on_both_cutoff_sides() {
+        let (root, data, storage, lease) = setup_fixture().await;
+        let retain = retainer((*storage).clone());
+        let mut before_cut = retain(&caller(), &lease, 0).expect("claim first run");
+        assert_eq!(before_cut.keep(event("one")).expect("keep 1"), Some(1));
+        let cut_before = before_cut.cut();
+        before_cut
+            .settle(storage.clone(), &caller(), &lease)
+            .await
+            .expect("settle 1");
+        // Enter abandoned-release tail BEFORE cutoff and allocate 2.
+        cut_before.give_up();
+        assert_eq!(
+            before_cut.keep(event("two-before-cutoff")).expect("keep 2"),
+            Some(2)
+        );
+
+        // Second run: cut before cutoff, but give_up() happens AFTER cutoff.
+        let mut run2: orch_domain::Run = serde_json::from_value(serde_json::json!({
+            "id":"run_tail_2", "task_id":"tsk_tail_2", "agent_id":"agt_tail_2", "attempt":1,
+            "status":"running", "started_at":"2026-01-01T00:00:00Z",
+            "workspace_path":"/synthetic", "prompt":"synthetic"
+        }))
+        .expect("build second synthetic run");
+        run2.finished_at = None;
+        let lease2 = storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let orch_core::store::leases::ClaimedRunOutcome::Granted { lease, .. } =
+                    unit.allocate_claimed_run(run2, 0)?
+                else {
+                    panic!("second claim must be granted");
+                };
+                Ok(lease)
+            })
+            .await
+            .expect("grant second lease");
+        let mut after_cut = retain(&caller(), &lease2, 0).expect("claim second run");
+        let cut_after = after_cut.cut();
+        assert!(
+            after_cut.output_may_be_lost_at_cutoff(),
+            "a collector with no refused line can still be open"
+        );
+
+        let owner = storage.custody_owner().expect("open custody owner");
+        let now = Instant::now();
+        let report = owner
+            .stop(data.clone(), &[], now + WATCHDOG, now + WATCHDOG, None)
+            .await;
+        assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+        let recorded: Vec<(&str, &str, u64, u64)> = report
+            .recorded
+            .iter()
+            .map(|r| (r.project.as_str(), r.run.as_str(), r.first, r.last))
+            .collect();
+        assert_eq!(recorded, [("p", "run_tail", 2, 2)]);
+
+        // Post-cutoff advancement on the already-abandoned tail gets Ok(None).
+        assert_eq!(
+            before_cut
+                .keep(event("after-cutoff"))
+                .expect("post-cutoff keep"),
+            None
+        );
+        before_cut.end_collection();
+        assert!(
+            before_cut.output_may_be_lost_at_cutoff(),
+            "a refused line still counts after collection ends"
+        );
+
+        // Post-cutoff entry into abandoned-release tail is fenced and gets Ok(None).
+        cut_after.give_up();
+        assert_eq!(
+            after_cut
+                .keep(event("after-cutoff-entry"))
+                .expect("post-cutoff entry keep"),
+            None
+        );
+
+        drop(before_cut);
+        drop(after_cut);
+        drop(storage);
+        drop(data);
+
+        let reopened_data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &holder())
+                .expect("reacquire stopped data dir"),
+        );
+        let (written, _) = SqliteStorage::recover_startup_event_gaps(reopened_data.clone())
+            .await
+            .expect("recover gap for pre-cutoff tail number 2");
+        assert_eq!(written, 1);
+        assert_eq!(
+            read_coverage(&reopened_data, &lease.run),
+            (vec![1], vec![(1, 1)])
+        );
+        assert_eq!(read_coverage(&reopened_data, &lease2.run), (vec![], vec![]));
+    }
+
+    #[tokio::test]
+    async fn collector_tail_resumed_floor_max_sequence_and_no_reads_for_fully_confirmed_interval() {
+        // Case 1: resumed high at MAX_SEQUENCE - 1 allocates MAX_SEQUENCE, then
+        // reports true CounterExhausted (never silently returns Ok(None)).
+        {
+            let (_root, data, storage, lease) = setup_fixture().await;
+            let retain = retainer((*storage).clone());
+            let mut collector =
+                retain(&caller(), &lease, MAX_SEQUENCE - 1).expect("claim near ceiling");
+            let cut = collector.cut();
+            cut.give_up();
+            assert_eq!(
+                collector
+                    .keep(event("ceiling"))
+                    .expect("allocate MAX_SEQUENCE"),
+                Some(MAX_SEQUENCE)
+            );
+            assert!(matches!(
+                collector.keep(event("past-ceiling")),
+                Err(StoreError::CounterExhausted)
+            ));
+            let owner = storage.custody_owner().expect("open custody owner");
+            let now = Instant::now();
+            let report = owner
+                .stop(data.clone(), &[], now + WATCHDOG, now + WATCHDOG, None)
+                .await;
+            assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+            assert_eq!(report.recorded.len(), 1);
+            assert_eq!(
+                (report.recorded[0].first, report.recorded[0].last),
+                (MAX_SEQUENCE, MAX_SEQUENCE)
+            );
+        }
+
+        // Case 2: fully confirmed tail interval triggers no database read at Stop.
+        {
+            let (_root, data, storage, lease) = setup_fixture().await;
+            let retain = retainer((*storage).clone());
+            let mut collector = retain(&caller(), &lease, 3).expect("claim resumed run at 3");
+            let cut = collector.cut();
+            cut.give_up();
+            assert_eq!(collector.keep(event("four")).expect("keep 4"), Some(4));
+            collector
+                .settle(storage.clone(), &caller(), &lease)
+                .await
+                .expect("confirm tail row 4");
+
+            // Damage run_event_gaps for this run: Stop must not read it since tail is confirmed.
+            {
+                let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("open damage connection");
+                conn.execute(
+                    "INSERT INTO run_event_gaps VALUES ('p','run_tail',0,-1)",
+                    [],
+                )
+                .expect("plant corrupt gap row");
+            }
+            let owner = storage.custody_owner().expect("open custody owner");
+            let now = Instant::now();
+            let report = owner
+                .stop(data.clone(), &[], now + WATCHDOG, now + WATCHDOG, None)
+                .await;
+            assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+            assert!(report.recorded.is_empty());
+        }
     }
 }

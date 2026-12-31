@@ -582,6 +582,9 @@ struct Owner {
     reads: mpsc::SyncSender<OpenRead>,
     stop: mpsc::SyncSender<()>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// The one owned close started by ordered stop, retained across dropped or
+    /// expired waits and repeated stops so its settled outcome is never lost.
+    ordered_close: OnceLock<tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>>,
     /// See `SqliteStorage::stop_record_turn`.
     publication: Arc<tokio::sync::Mutex<()>>,
     /// The one export at a time and its stop (see `export::Exports`).
@@ -1030,6 +1033,7 @@ impl SqliteStorage {
                     reads,
                     stop,
                     thread: Mutex::new(Some(thread)),
+                    ordered_close: OnceLock::new(),
                     publication: Arc::default(),
                     exports: Default::default(),
                     retirement: Default::default(),
@@ -1146,6 +1150,12 @@ impl SqliteStorage {
         self.owner.writer.set_drain_deadline(drain);
     }
 
+    /// Passively observe whether the storage writer has ended by `bound`.
+    /// Closes nothing, seals nothing, and sets no drain deadline.
+    pub async fn writer_ended_by(&self, bound: Instant) -> bool {
+        self.owner.writer.ended_by(bound).await.is_some()
+    }
+
     /// The writer's part of the ordered stop (R139). Admission is closed before
     /// the first wait and no blocking slot is waited for, so a busy executor
     /// delays neither past `bound`. `None`: the writer may still commit.
@@ -1168,14 +1178,56 @@ impl SqliteStorage {
         let turn = self.owner.publication.clone().lock_owned();
         tokio::time::timeout_at(bound.into(), turn).await.ok()
     }
+    /// Start or join the one owned storage close used by ordered stop. Dropping
+    /// or timing out a wait never cancels or loses the close. If the owned task
+    /// exits without recording an outcome (for example on panic or abort),
+    /// every waiter observes `CloseState::Failed("SQLite close task did not finish")`.
+    pub(in crate::sqlite) fn owned_close(&self) -> OwnedClose {
+        let rx = self
+            .owner
+            .ordered_close
+            .get_or_init(|| {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                let storage = Self {
+                    owner: self.owner.clone(),
+                    life: None,
+                };
+                // Enter stop synchronously so close admission/reader interruption
+                // takes effect before an already-reached bound can return Pending.
+                #[cfg(any(test, feature = "test-support"))]
+                let hook = storage.enter_close();
+                #[cfg(not(any(test, feature = "test-support")))]
+                storage.enter_close();
+                tokio::spawn(async move {
+                    let result = storage
+                        .finish_close(
+                            #[cfg(any(test, feature = "test-support"))]
+                            hook,
+                        )
+                        .await
+                        .map_err(|error| error.to_string());
+                    let _ = tx.send(Some(result));
+                });
+                rx
+            })
+            .clone();
+        OwnedClose { rx }
+    }
+
     /// `close`, bounded. `false`: a worker or an export was still running at
     /// `bound`, or a worker failed; it keeps its own hold on the directory
-    /// until it ends.
+    /// until it ends. When an ordered stop has already started the owned close,
+    /// joins that same close so a settled failure is never masked as success.
     pub(in crate::sqlite) async fn close_by(&self, bound: Instant) -> bool {
-        let closed = matches!(
-            tokio::time::timeout_at(bound.into(), self.close()).await,
-            Ok(Ok(()))
-        );
+        let closed = if let Some(rx) = self.owner.ordered_close.get() {
+            let mut handle = OwnedClose { rx: rx.clone() };
+            handle.wait_by(bound).await == CloseState::Done
+        } else {
+            matches!(
+                tokio::time::timeout_at(bound.into(), self.close()).await,
+                Ok(Ok(()))
+            )
+        };
         if !closed && let Some((operation, step)) = self.owner.exports.pending() {
             tracing::warn!(
                 operation,
@@ -1204,17 +1256,48 @@ impl SqliteStorage {
     /// WAL until it has settled.
     pub async fn close(&self) -> store::Result<()> {
         #[cfg(any(test, feature = "test-support"))]
-        let hook = self.owner.close_hook.as_ref().filter(|hook| {
-            if hook.entered.load(Ordering::Acquire) {
-                return false;
-            }
-            let first = !hook.entered.swap(true, Ordering::AcqRel);
-            if first {
-                (hook.observe)(super::test_support::StorageCloseEvent::Entered);
-            }
-            first
-        });
+        let hook = self.enter_close();
+        #[cfg(not(any(test, feature = "test-support")))]
+        self.enter_close();
+        self.finish_close(
+            #[cfg(any(test, feature = "test-support"))]
+            hook,
+        )
+        .await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn enter_close(&self) -> Option<Arc<super::test_support::StorageCloseHook>> {
+        let hook = self
+            .owner
+            .close_hook
+            .as_ref()
+            .filter(|hook| {
+                if hook.entered.load(Ordering::Acquire) {
+                    return false;
+                }
+                let first = !hook.entered.swap(true, Ordering::AcqRel);
+                if first {
+                    (hook.observe)(super::test_support::StorageCloseEvent::Entered);
+                }
+                first
+            })
+            .cloned();
         self.owner.stop();
+        hook
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn enter_close(&self) {
+        self.owner.stop();
+    }
+
+    async fn finish_close(
+        &self,
+        #[cfg(any(test, feature = "test-support"))] hook: Option<
+            Arc<super::test_support::StorageCloseHook>,
+        >,
+    ) -> store::Result<()> {
         // Before the job that takes the worker handle: a cancelled wait leaves
         // the handle for the next close.
         self.owner.exports.settled().await;
@@ -1261,6 +1344,98 @@ impl SqliteStorage {
             (hook.observe)(super::test_support::StorageCloseEvent::Returned(&result));
         }
         result
+    }
+}
+
+/// Reported whenever the owned close task disappears without sending a settled
+/// outcome (e.g., task panic or cancellation).
+const LOST_CLOSE_TASK: &str = "SQLite close task did not finish";
+
+/// Settlement state of the single owned storage close started by ordered stop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseState {
+    /// Every worker and export settled cleanly.
+    Done,
+    /// The owned close is still in progress at the bound; callers may keep
+    /// waiting on the same close handle.
+    Pending,
+    /// The close itself returned an error, or the owned close task was lost
+    /// without delivering an outcome (`"SQLite close task did not finish"`).
+    /// Once failed, repeated stops and waits never turn it into `Done`.
+    Failed(String),
+}
+
+impl CloseState {
+    fn from_outcome(outcome: std::result::Result<(), String>) -> Self {
+        match outcome {
+            Ok(()) => Self::Done,
+            Err(error) => Self::Failed(error),
+        }
+    }
+
+    fn lost() -> Self {
+        Self::Failed(LOST_CLOSE_TASK.to_owned())
+    }
+}
+
+/// Waiter handle on the single owned storage close started by ordered stop.
+#[derive(Clone)]
+pub(in crate::sqlite) struct OwnedClose {
+    rx: tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>,
+}
+
+impl std::fmt::Debug for OwnedClose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedClose").finish_non_exhaustive()
+    }
+}
+
+impl OwnedClose {
+    #[cfg(test)]
+    pub(in crate::sqlite) fn from_receiver_for_test(
+        rx: tokio::sync::watch::Receiver<Option<std::result::Result<(), String>>>,
+    ) -> Self {
+        Self { rx }
+    }
+
+    /// Observe the owned close up to `bound`. Always returns `Done` or
+    /// `Failed` if the close has already settled (even at or past `bound`),
+    /// `Failed` if the owned task was lost, and `Pending` only while the owned
+    /// task is still running.
+    pub(in crate::sqlite) async fn wait_by(&mut self, bound: Instant) -> CloseState {
+        if let Some(outcome) = self.rx.borrow().clone() {
+            return CloseState::from_outcome(outcome);
+        }
+        match tokio::time::timeout_at(bound.into(), self.rx.wait_for(Option::is_some)).await {
+            Ok(Ok(guard)) => {
+                return CloseState::from_outcome(
+                    guard
+                        .clone()
+                        .expect("wait_for guarantees an outcome is present"),
+                );
+            }
+            Ok(Err(_)) => return CloseState::lost(),
+            Err(_) => {}
+        }
+        match self.rx.borrow().clone() {
+            Some(outcome) => CloseState::from_outcome(outcome),
+            None if self.rx.has_changed().is_err() => CloseState::lost(),
+            None => CloseState::Pending,
+        }
+    }
+
+    /// Wait until the owned close finishes, returning `Ok(())` or the settled
+    /// error (including [`LOST_CLOSE_TASK`] if the owned task was lost).
+    pub(in crate::sqlite) async fn wait(&mut self) -> std::result::Result<(), String> {
+        if let Some(outcome) = self.rx.borrow().clone() {
+            return outcome;
+        }
+        match self.rx.wait_for(Option::is_some).await {
+            Ok(guard) => guard
+                .clone()
+                .expect("wait_for guarantees an outcome is present"),
+            Err(_) => Err(LOST_CLOSE_TASK.to_owned()),
+        }
     }
 }
 /// Test observation of `close`: which attempt took the sole worker handle, and

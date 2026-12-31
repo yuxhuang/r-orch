@@ -43,10 +43,11 @@ use orch_infra::{
         held::LinuxHeldProcessManager,
     },
     sqlite::{
-        ActiveClaim, AttachmentRead, BackupRefusal, BackupRefused, DatabaseRecords,
+        ActiveClaim, AttachmentRead, BackupRefusal, BackupRefused, CloseState, DatabaseRecords,
         DeletionExclusion, EventPruneAdmission, EventPrunePass, ExportRefusal, ExportRefused,
         ExportReport, Failure, FailureSource, FatalCause, QueryError, QuerySink, Role,
-        SqliteStorage, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions, WriteAttempt,
+        SqliteStorage, StopReport, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions,
+        WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
@@ -252,6 +253,9 @@ pub(crate) struct Inactive {
     export_failure: Arc<Mutex<Option<ExportToolFailure>>>,
     /// The served project's `.orchestry/`.
     state_root: PathBuf,
+    /// Whether this runtime installed retained SQLite event custody and must
+    /// end storage through the ordered custody stop (W-1).
+    event_custody: bool,
 }
 
 /// Only handout holds the gate. The answer and the job use their own custody.
@@ -876,6 +880,9 @@ const STOP_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(12)
 /// before [`STOP_BOUND`] (19 s), regardless of pending reads or writer commits
 /// (E777 F1-R).
 const STOP_REPORT_BY: std::time::Duration = std::time::Duration::from_secs(15);
+/// Ordered event custody ends inside this bound so unrecorded runs are named
+/// before [`STOP_BOUND`] (19 s) fires (wiring.md W-3).
+const STOP_CUSTODY_BOUND: std::time::Duration = std::time::Duration::from_secs(18);
 /// A stop gives its outcome no later than this after its admission, inside the
 /// 20 s that R139 allows the whole stop of a process.
 const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(19);
@@ -1353,6 +1360,11 @@ struct StopProgress {
     survivors: std::sync::OnceLock<Arc<EarlierSurvivors>>,
     /// Deduplicates the parked/missing-inventory notice (E777 W3).
     inventory_unavailable_reported: AtomicBool,
+    /// Unrecorded or still-open runs reported before `STOP_BOUND` so an
+    /// incomplete answer at the bound still names them (E846 b, W-6).
+    unrecorded_runs: std::sync::Mutex<BTreeSet<String>>,
+    /// First cause associated with `unrecorded_runs`.
+    unrecorded_cause: std::sync::Mutex<Option<String>>,
     /// Told how each part ends, for a caller that asked.
     report: Option<StopReporter>,
 }
@@ -1360,6 +1372,56 @@ struct StopProgress {
 impl StopProgress {
     fn reached(&self, step: &'static str) {
         *self.step.lock().expect("native stop step") = step;
+    }
+
+    fn note_unrecorded(&self, runs: impl IntoIterator<Item = String>, cause: Option<&str>) {
+        let mut recorded = self
+            .unrecorded_runs
+            .lock()
+            .expect("native stop unrecorded runs");
+        recorded.extend(runs);
+        if let Some(cause) = cause {
+            let mut slot = self
+                .unrecorded_cause
+                .lock()
+                .expect("native stop unrecorded cause");
+            if slot.is_none() {
+                *slot = Some(cause.to_owned());
+            }
+        }
+    }
+
+    fn format_unrecorded(&self) -> Option<String> {
+        let runs = self
+            .unrecorded_runs
+            .lock()
+            .expect("native stop unrecorded runs");
+        if runs.is_empty() {
+            return None;
+        }
+        let total = runs.len();
+        let listed = runs
+            .iter()
+            .take(20)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cause = self
+            .unrecorded_cause
+            .lock()
+            .expect("native stop unrecorded cause");
+        match cause.as_deref() {
+            Some(cause) if total > 20 => Some(format!(
+                "unrecorded run output ({total} runs, first 20: {listed}): {cause}"
+            )),
+            Some(cause) => Some(format!(
+                "unrecorded run output ({total} runs: {listed}): {cause}"
+            )),
+            None if total > 20 => Some(format!(
+                "unrecorded run output ({total} runs, first 20: {listed})"
+            )),
+            None => Some(format!("unrecorded run output ({total} runs: {listed})")),
+        }
     }
 
     /// Report once that startup supplied no earlier-survivor inventory
@@ -1402,11 +1464,14 @@ impl StopProgress {
         if let Some((operation, operation_step)) = copy {
             waiting = format!("{waiting} ({operation}: {operation_step})");
         }
+        let mut storage = format!("stop incomplete at its bound, still waiting for {waiting}");
+        if let Some(unrecorded) = self.format_unrecorded() {
+            storage.push_str("; ");
+            storage.push_str(&unrecorded);
+        }
         NativeStopError {
             settled: self.settled.get().cloned(),
-            storage: Some(format!(
-                "stop incomplete at its bound, still waiting for {waiting}"
-            )),
+            storage: Some(storage),
             directory_free: false,
         }
     }
@@ -1627,11 +1692,13 @@ impl NativeRuntime {
     }
 
     /// The served form of a composed runtime: its dispatch, local and remote,
-    /// asks the saved dispatch state (R44).
-    fn served(inner: Inactive) -> Result<Self> {
+    /// asks the saved dispatch state (R44) and retains one SQLite event custody
+    /// owner (W-1).
+    fn served(mut inner: Inactive) -> Result<Self> {
         let switch =
             saved_dispatch::bind(&inner.storage, inner.caller.clone()).map_err(store_error)?;
         inner.lifecycle.ask_switch(Arc::new(switch));
+        inner.install_event_custody()?;
         Ok(Self {
             inner: Arc::new(inner),
             retained_drain: Default::default(),
@@ -1643,7 +1710,7 @@ impl NativeRuntime {
     /// the start's own save has ended, or at the cut of a stop.
     #[allow(dead_code, reason = "inactive until the joined composer is admitted")]
     async fn served_with_switch(
-        inner: Inactive,
+        mut inner: Inactive,
         controls: Arc<crate::joined_controls::Controls>,
         policy: crate::scheduler::stored::AdmissionPolicy,
         initial: Setting,
@@ -1675,6 +1742,9 @@ impl NativeRuntime {
             }
         };
         assert!(inner.switch.set(writer).is_ok(), "a runtime is served once");
+        inner
+            .install_event_custody()
+            .map_err(|error| ServeFailure::Failed(StoreError::Backend(error)))?;
         Ok(Self {
             inner: Arc::new(inner),
             retained_drain: Default::default(),
@@ -2854,6 +2924,7 @@ impl NativeRuntime {
             give_back,
         };
         let drain_by = admitted + STOP_DRAIN;
+        let custody_bound = admitted + STOP_CUSTODY_BOUND;
         let retained_drain = retained_drain.into_inner();
         let (workspace_close, workspace_ready) = oneshot::channel();
         let new_drain = retained_drain.is_none();
@@ -2871,7 +2942,7 @@ impl NativeRuntime {
             )
         });
         let to = progress.report.clone();
-        let (settled, prune) = {
+        let (settled, prune, custody_report) = {
             let owners = async {
                 progress.reached("request admission");
                 #[cfg(test)]
@@ -2937,9 +3008,78 @@ impl NativeRuntime {
             };
             tokio::pin!(owners);
             match tokio::time::timeout_at(drain_by, &mut owners).await {
-                Ok(done) => done,
+                Ok((settled, prune)) => (settled, prune, None),
                 // R139: at the drain deadline the writer gives up what it retries
                 // and runs nothing still queued, while these waits go on.
+                Err(_) if inner.event_custody => {
+                    record_open_collectors(&inner.lifecycle, &progress);
+                    let (writer_done_tx, writer_done_rx) = oneshot::channel();
+                    let (reads_done_tx, reads_done_rx) = oneshot::channel();
+                    let (owners_done_tx, owners_done_rx) = oneshot::channel();
+                    // E863: passively observe WriterEnded without closing
+                    // admission a second time, so V-4's survivor snapshot starts
+                    // as soon as the writer ends independently of publication.
+                    let observe_writer = async {
+                        let ended = inner
+                            .storage
+                            .writer_ended_by((admitted + STOP_BOUND).into_std())
+                            .await;
+                        let _ = writer_done_tx.send(ended);
+                        #[cfg(test)]
+                        inner.report_request_stop(stop_tests::RequestStopStep::WriterEnded(ended));
+                    };
+                    // E773/E777/E848: run survivor reporting on WriterEnded and
+                    // keep reads open until BOTH survivor reporting AND
+                    // (owners done OR +12 s) finish, bounded by STOP_REPORT_BY.
+                    let report_and_gate = async {
+                        inner
+                            .earlier_survivors
+                            .report_at_cutoff(
+                                inner.storage.as_ref(),
+                                &inner.caller,
+                                writer_done_rx,
+                                admitted + STOP_WRITER_WAIT,
+                                admitted + STOP_REPORT_BY,
+                            )
+                            .await;
+                        let _ =
+                            tokio::time::timeout_at(admitted + STOP_WRITER_WAIT, owners_done_rx)
+                                .await;
+                        let _ = reads_done_tx.send(());
+                    };
+                    let drain_owners = async {
+                        let done = (&mut owners).await;
+                        progress.reached("storage close");
+                        let _ = owners_done_tx.send(());
+                        done
+                    };
+                    let stop_custody = async {
+                        let report = match (directory.data.clone(), inner.storage.custody_owner()) {
+                            (Some(data), Ok(owner)) => Some(
+                                owner
+                                    .stop(
+                                        data,
+                                        &[],
+                                        drain_by.into_std(),
+                                        custody_bound.into_std(),
+                                        Some((
+                                            (admitted + STOP_REPORT_BY).into_std(),
+                                            reads_done_rx,
+                                        )),
+                                    )
+                                    .await,
+                            ),
+                            _ => None,
+                        };
+                        if let Some(report) = &report {
+                            log_and_record_custody_report(report, &progress);
+                        }
+                        report
+                    };
+                    let ((), (), (settled, prune), report) =
+                        tokio::join!(observe_writer, report_and_gate, drain_owners, stop_custody);
+                    (settled, prune, report)
+                }
                 Err(_) => {
                     let (writer_done_tx, writer_done_rx) = oneshot::channel();
                     let end = async {
@@ -2964,12 +3104,49 @@ impl NativeRuntime {
                         admitted + STOP_WRITER_WAIT,
                         admitted + STOP_REPORT_BY,
                     );
-                    tokio::join!(end, report, &mut owners).2
+                    let (settled, prune) = tokio::join!(end, report, &mut owners).2;
+                    (settled, prune, None)
                 }
             }
         };
         progress.reached("storage close");
-        let close = inner.storage.close().await;
+        let close = if inner.event_custody {
+            let report = match custody_report {
+                Some(report) => Some(report),
+                None => {
+                    record_open_collectors(&inner.lifecycle, &progress);
+                    match (directory.data.clone(), inner.storage.custody_owner()) {
+                        (Some(data), Ok(owner)) => {
+                            let report = owner
+                                .stop(
+                                    data,
+                                    &[],
+                                    drain_by.into_std(),
+                                    custody_bound.into_std(),
+                                    None,
+                                )
+                                .await;
+                            log_and_record_custody_report(&report, &progress);
+                            Some(report)
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            match report {
+                Some(mut report) => match report.close {
+                    CloseState::Done => Ok(()),
+                    CloseState::Failed(error) => Err(StoreError::Backend(Error::other(error))),
+                    CloseState::Pending => report
+                        .wait_for_close()
+                        .await
+                        .map_err(|error| StoreError::Backend(Error::other(error))),
+                },
+                None => inner.storage.close().await,
+            }
+        } else {
+            inner.storage.close().await
+        };
         let closed_at = std::time::Instant::now();
         if let Some(to) = &to {
             stop_report::storage(to, close.is_ok(), closed_at);
@@ -2977,9 +3154,10 @@ impl NativeRuntime {
         progress.reached("staging");
         let staging = inner.staging.stop();
         let storage = prune
-            .and(close)
             .err()
             .map(|error| error.to_string())
+            .or_else(|| progress.format_unrecorded())
+            .or_else(|| close.err().map(|error| error.to_string()))
             .or_else(|| staging.err().map(|error| error.to_string()));
         progress.reached("status reads");
         let mut reads = std::mem::take(&mut *inner.reads.lock().expect("native status reads"));
@@ -3504,7 +3682,56 @@ async fn build_gated(
         backup_failure: Default::default(),
         export_failure: Default::default(),
         state_root,
+        event_custody: false,
     })
+}
+
+impl Inactive {
+    fn install_event_custody(&mut self) -> Result<()> {
+        self.storage
+            .custody_owner()
+            .map_err(|error| Error::other(format!("event custody owner: {error}")))?;
+        self.lifecycle.retain_in((*self.storage).clone());
+        self.event_custody = true;
+        Ok(())
+    }
+}
+
+fn record_open_collectors(lifecycle: &Lifecycle, progress: &StopProgress) {
+    let open = lifecycle.open_collected_runs();
+    if !open.is_empty() {
+        for run in &open {
+            tracing::warn!(
+                run = %run,
+                "collector still open at ordered stop cutoff; output after cutoff may be missing"
+            );
+        }
+        progress.note_unrecorded(open, Some("collector still open at the drain deadline"));
+    }
+}
+
+fn log_and_record_custody_report(report: &StopReport, progress: &StopProgress) {
+    for range in &report.recorded {
+        tracing::info!(
+            project = %range.project,
+            run = %range.run,
+            first = range.first,
+            last = range.last,
+            "recorded missing run event range at ordered stop"
+        );
+    }
+    if !report.unrecorded.is_empty() {
+        let cause = report.cause.as_deref();
+        for (project, run) in &report.unrecorded {
+            tracing::warn!(
+                project = %project,
+                run = %run,
+                cause,
+                "run output was neither confirmed nor recorded at ordered stop"
+            );
+        }
+        progress.note_unrecorded(report.unrecorded.iter().map(|(_, run)| run.clone()), cause);
+    }
 }
 
 /// Test-only owner of the native file lifecycle and its held data directory.
@@ -15209,5 +15436,402 @@ pub(crate) mod native_facade {
                     .is_err()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod s3_ordered_stop_tests {
+    use super::stop_report::tests::Told;
+    use super::*;
+    use crate::joined_controls::LineEnd;
+    use orch_core::store::{Lane, StorageExt, leases::ClaimedRunOutcome};
+    use orch_domain::RunStatus;
+    use orch_infra::sqlite::test_support::{StorageCloseEvent, hook_next_storage_close};
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_stop_does_not_name_durable_eof_while_finish_waits_at_cutoff() {
+        use crate::orchestrator::lifecycle_v2::assembly::typed::{Finish, Settled};
+
+        assert_eq!(
+            stop_with_durable_eof(None).await,
+            Settled::Finished(Finish::Committed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_stop_does_not_name_durable_eof_after_completion_capture_fails() {
+        use crate::orchestrator::lifecycle_v2::assembly::typed::{
+            Core, Failure, Finish, Settled, Store,
+        };
+
+        let capture_error = "synthetic completion capture refusal";
+        assert_eq!(
+            stop_with_durable_eof(Some(capture_error)).await,
+            Settled::Failed(Failure::Completion {
+                primary: Box::new(Failure::Store(Store::Backend(Core::DomainOther(
+                    capture_error.into(),
+                )))),
+                finish: Finish::Committed,
+                cleanup: None,
+            })
+        );
+    }
+
+    async fn stop_with_durable_eof(
+        capture_error: Option<&'static str>,
+    ) -> crate::orchestrator::lifecycle_v2::assembly::typed::Settled {
+        use crate::orchestrator::lifecycle_v2::assembly::held_durable_eof;
+
+        let (_root, owner, job, resume) = held_durable_eof(capture_error, |owner| {
+            owner.install_event_custody().expect("install custody");
+        })
+        .await;
+        let storage = owner.storage.clone();
+        let runtime = NativeRuntime {
+            inner: Arc::new(owner),
+            retained_drain: Default::default(),
+        };
+        let admitted = Instant::now();
+        let mut stop = runtime.stop_admitted(admitted);
+        assert!(
+            storage
+                .writer_ended_by((admitted + STOP_CUSTODY_BOUND).into_std())
+                .await
+        );
+        drop(storage);
+        resume
+            .send(())
+            .expect("release finish after the stop cutoff");
+        stop.wait()
+            .await
+            .as_ref()
+            .expect("durable EOF leaves the ordered stop complete");
+        job.wait().await.expect("joined worker").typed()
+    }
+
+    fn caller() -> Caller {
+        Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        }
+    }
+
+    fn init_project(root: &Path) -> PathBuf {
+        std::fs::create_dir_all(root.join(".orchestry")).expect("create invented .orchestry");
+        let image = root.join("held-image");
+        crate::container::held_image::place(&image);
+        image
+    }
+
+    async fn open_served(root: &Path) -> NativeRuntime {
+        let image = init_project(root);
+        let data = Arc::new(
+            DataDir::acquire(&root.join("data"), &tests::holder())
+                .expect("acquire invented data directory"),
+        );
+        NativeRuntime::build(
+            root.to_path_buf(),
+            data,
+            caller(),
+            image,
+            tests::environment(root),
+            tests::seams(root),
+        )
+        .await
+        .expect("build served native runtime")
+    }
+
+    /// V-9: a storage worker panic during ordered stop reports all four storage
+    /// parts as Failed and returns the worker panic error, never masking it as
+    /// Done through a second `storage.close()`.
+    #[tokio::test]
+    async fn v9_storage_worker_panic_in_close_reports_failed_parts_and_error() {
+        let storage_parts = [
+            StopPart::Reads,
+            StopPart::Checkpoint,
+            StopPart::WriterLanes,
+            StopPart::StorageClose,
+        ];
+        let root = tests::fixture_root();
+        let data_path = root.path().join("data");
+        ConfinedDir::create(&data_path).expect("create private data directory for hook");
+        let fault_fired = Arc::new(AtomicBool::new(false));
+        let fired = fault_fired.clone();
+        hook_next_storage_close(&data_path, true, move |event| {
+            if matches!(event, StorageCloseEvent::WorkerFault) {
+                fired.store(true, Ordering::SeqCst);
+            }
+        })
+        .expect("install close worker panic hook");
+
+        let runtime = open_served(root.path()).await;
+        assert!(
+            runtime.inner.event_custody,
+            "served runtime installs custody"
+        );
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = runtime.stop_admitted_reporting(Instant::now(), give_back, told.reporter());
+        let failure = stop
+            .wait()
+            .await
+            .clone()
+            .expect_err("panicked storage close must fail the stop");
+
+        assert!(fault_fired.load(Ordering::SeqCst), "worker fault fired");
+        assert!(failure.settled.is_some(), "{failure:?}");
+        assert!(failure.directory_free, "{failure:?}");
+        assert!(
+            failure
+                .storage
+                .as_deref()
+                .is_some_and(|msg| msg.contains("SQLite worker panicked")),
+            "expected worker panic message, got {failure:?}"
+        );
+        let parts = told.parts();
+        for part in storage_parts {
+            assert_eq!(
+                parts.get(&part),
+                Some(&LineEnd::Failed),
+                "storage part {part:?} must be Failed, not Done: {parts:?}"
+            );
+        }
+        drop(returned.await.expect("stop returned data directory"));
+        drop(
+            DataDir::acquire(&data_path, &tests::holder())
+                .expect("data directory is released after failed close"),
+        );
+    }
+
+    /// V-4: on the late branch with a stuck drain and an unreported earlier
+    /// survivor, the survivor snapshot starts passively on WriterEnded while
+    /// reads stay open via E848's gate until both survivor reporting and the
+    /// owners-done / +12 s gate finish.
+    #[tokio::test]
+    async fn v4_stuck_drain_survivor_snapshot_reads_after_writer_end_before_close() {
+        let root = tests::fixture_root();
+        let data_path = root.path().join("data");
+        ConfinedDir::create(&data_path).expect("create private data directory for hook");
+        let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();
+        hook_next_storage_close(&data_path, false, move |event| {
+            if matches!(event, StorageCloseEvent::Entered) {
+                let _ = close_tx.send(Instant::now());
+            }
+        })
+        .expect("observe storage close entry");
+
+        let runtime = open_served(root.path()).await;
+        // Claim an unstored event so custody actually publishes a stop record on the late branch.
+        let mut run = orch_core::test_support::make_run();
+        run.id = "run_v4_custody".into();
+        run.task_id = "tsk_v4_custody".into();
+        run.agent_id = "agt_v4_custody".into();
+        run.status = RunStatus::Running;
+        run.finished_at = None;
+        let lease = runtime
+            .inner
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+                else {
+                    panic!("claim granted");
+                };
+                Ok(lease)
+            })
+            .await
+            .expect("grant custody claim");
+        let mut claim = runtime
+            .inner
+            .storage
+            .custody_owner()
+            .expect("custody owner")
+            .claim(&caller(), &lease, 0)
+            .expect("take custody claim");
+        assert_eq!(claim.number(), Some(1));
+
+        let survivors = runtime.inner.earlier_survivors.clone();
+        // Register an unreported earlier survivor that is already settled in storage
+        // (no lease row for it), and hold refresh_snapshot past STOP_WRITER_WAIT (+12 s)
+        // so only a live, unclosed read pool lets it reconcile cleanly.
+        survivors.replace_inventory([EarlierCase {
+            run: "run_v4_settled_survivor".into(),
+            task: "tsk_v4_settled_survivor".into(),
+            pid: EarlierPid::Missing,
+        }]);
+        let (release_refresh_tx, release_refresh_rx) = oneshot::channel();
+        survivors
+            .hooks
+            .lock()
+            .expect("lock earlier survivor hooks")
+            .refresh_pause = Some(release_refresh_rx);
+
+        // Hold an admitted request upgrade past drain_by so we enter the late branch
+        // and keep owners pending past STOP_WRITER_WAIT (+12 s).
+        let weak = runtime.request_owner();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let parked = tokio::task::spawn_blocking(move || {
+            weak.admit(|_| {
+                entered_tx.send(()).expect("report parked request");
+                let _ = release_rx.recv_timeout(Duration::from_secs(20));
+            })
+        });
+        entered_rx.await.expect("request upgrade is parked");
+
+        // Admitted 9 s ago: drain_by is +1 s, STOP_WRITER_WAIT (+12 s) is +3 s,
+        // STOP_REPORT_BY (+15 s) is +6 s, STOP_BOUND (+19 s) is +10 s.
+        let admitted = Instant::now() - Duration::from_secs(9);
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
+
+        // Wait past STOP_WRITER_WAIT (+12 s) while refresh_snapshot is still paused:
+        // E848 must keep reads open until survivor reporting finishes too.
+        tokio::time::sleep_until(admitted + STOP_WRITER_WAIT + Duration::from_millis(200)).await;
+        assert!(
+            close_rx.try_recv().is_err(),
+            "storage closed while survivor snapshot was still running inside +15 s"
+        );
+        let released_refresh_at = Instant::now();
+        release_refresh_tx
+            .send(())
+            .expect("release paused survivor refresh_snapshot");
+
+        // Now survivor reporting completes and E848 releases reads to close.
+        let close_entered = tokio::time::timeout(Duration::from_secs(4), close_rx.recv())
+            .await
+            .expect("storage close enters once survivor reporting finishes")
+            .expect("observe close entry");
+        assert!(
+            close_entered >= released_refresh_at,
+            "storage closed before survivor snapshot finished"
+        );
+        assert!(
+            !stop.driver.is_finished(),
+            "stop is still waiting on the parked owner"
+        );
+        {
+            let state = survivors
+                .state
+                .lock()
+                .expect("inspect earlier survivor reconciliation");
+            assert!(
+                state.cases.is_empty() && state.reported.is_empty(),
+                "post-writer snapshot must reconcile the settled survivor cleanly without fallback: cases={:?}, reported={:?}",
+                state.cases.keys().collect::<Vec<_>>(),
+                state.reported
+            );
+        }
+
+        // Release the parked owner so stop finishes cleanly inside STOP_BOUND.
+        release_tx.send(()).expect("release parked request");
+        parked
+            .await
+            .expect("join parked task")
+            .expect("parked admit returns");
+        drop(claim);
+        let outcome = stop.wait().await.clone();
+        outcome.expect("stop finishes cleanly once parked owner exits");
+        drop(returned.await.expect("stop returns directory"));
+
+        // Verify the stop record was published and recovers gap 1 for run_v4_custody.
+        let reopened_data = Arc::new(
+            DataDir::acquire(&data_path, &tests::holder()).expect("reacquire data directory"),
+        );
+        let (written, _) = SqliteStorage::recover_startup_event_gaps(reopened_data.clone())
+            .await
+            .expect("recover stop record");
+        assert_eq!(written, 1);
+    }
+
+    /// Multiple affected runs with a writer stuck past STOP_CUSTODY_BOUND (+18 s)
+    /// are all named in NativeStopError.storage before STOP_BOUND (+19 s).
+    #[tokio::test]
+    async fn stuck_writer_names_multiple_affected_runs_before_outer_bound() {
+        let root = tempfile::tempdir().expect("create invented tempdir");
+        let runtime = open_served(root.path()).await;
+        let owner = runtime
+            .inner
+            .storage
+            .custody_owner()
+            .expect("custody owner");
+        let mut claims = Vec::new();
+        for suffix in ["alpha", "beta"] {
+            let mut run = orch_core::test_support::make_run();
+            run.id = format!("run_stuck_{suffix}");
+            run.task_id = format!("tsk_stuck_{suffix}");
+            run.agent_id = format!("agt_stuck_{suffix}");
+            run.status = RunStatus::Running;
+            run.finished_at = None;
+            let lease = runtime
+                .inner
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let ClaimedRunOutcome::Granted { lease, .. } =
+                        unit.allocate_claimed_run(run, 0)?
+                    else {
+                        panic!("claim granted");
+                    };
+                    Ok(lease)
+                })
+                .await
+                .expect("grant stuck-writer claim");
+            let mut claim = owner
+                .claim(&caller(), &lease, 0)
+                .expect("take custody claim");
+            assert_eq!(claim.number(), Some(1));
+            claims.push(claim);
+        }
+
+        // Hold the writer past STOP_CUSTODY_BOUND (+18 s) and STOP_BOUND (+19 s).
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        {
+            let held = runtime.write(
+                caller(),
+                Box::new(move |_| {
+                    entered_tx.send(()).expect("report writer entered");
+                    let _ = release_rx.recv_timeout(Duration::from_secs(20));
+                    Ok(())
+                }),
+            );
+            tokio::pin!(held);
+            assert!(futures::poll!(held.as_mut()).is_pending());
+        }
+        entered_rx.await.expect("writer entered hold");
+
+        let admitted = Instant::now() - Duration::from_secs(16);
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
+        let failure = stop
+            .wait()
+            .await
+            .clone()
+            .expect_err("stuck writer leaves stop incomplete");
+        assert!(!failure.directory_free);
+        assert!(
+            !root.path().join("data/spool/events-at-stop").exists(),
+            "no stop record published while writer may still commit"
+        );
+        let text = failure
+            .storage
+            .as_deref()
+            .expect("incomplete stop includes storage text");
+        assert!(
+            text.contains("run_stuck_alpha") && text.contains("run_stuck_beta"),
+            "both affected runs must be named: {text}"
+        );
+
+        release_tx.send(()).expect("release held writer");
+        drop(claims);
+        drop(returned.await.expect("settled stop returns directory"));
+        drop(
+            DataDir::acquire(&root.path().join("data"), &tests::holder())
+                .expect("directory free after writer released"),
+        );
     }
 }

@@ -175,6 +175,7 @@ mod publication_retry;
 mod read_overload;
 mod refusal_receipts;
 mod regressions;
+pub(crate) use regressions::held_durable_eof;
 mod renewal_overload;
 mod supervision_grace;
 mod withdrawn;

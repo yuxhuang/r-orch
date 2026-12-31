@@ -1213,3 +1213,454 @@ async fn a_failed_publication_is_reported_and_a_second_stop_records_it() {
         assert_eq!(fx.coverage(), (vec![], vec![(0, 2), (3, 2)]), "{step:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passive_writer_ended_wakes_before_held_publication_and_stop_reply() {
+    let fx = Fixture::new();
+    let (storage, producer) = open(&fx, StorageOptions::default());
+    let mut claims = [fx.custody()];
+    given(&mut claims[0], 2);
+
+    let (pub_entered_tx, pub_entered_rx) = mpsc::channel();
+    let (pub_release_tx, pub_release_rx) = mpsc::channel::<()>();
+    let hold = Mutex::new(Some((pub_entered_tx, pub_release_rx)));
+    let before: BeforeStep = Arc::new(move |step| {
+        if step == Step::SyncFile
+            && let Some((entered, release)) = hold.lock().expect("lock publication gate").take()
+        {
+            entered.send(()).expect("report publication entered");
+            release
+                .recv_timeout(WATCHDOG)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    });
+
+    let mut passive = std::pin::pin!(storage.writer_ended_by(Instant::now() + WATCHDOG));
+    assert!(futures::poll!(passive.as_mut()).is_pending());
+
+    let mut stopping = std::pin::pin!(halt_with(
+        &fx,
+        &storage,
+        &producer,
+        &mut claims,
+        AMPLE,
+        before,
+        None,
+    ));
+
+    // Drive `stopping` concurrently with `passive`: `passive` must observe
+    // WriterEnded while `stopping` is still held inside publication at SyncFile.
+    let writer_ended = tokio::time::timeout(WATCHDOG, async {
+        tokio::select! {
+            ended = &mut passive => ended,
+            _ = &mut stopping => panic!("stop returned before passive WriterEnded woke"),
+        }
+    })
+    .await
+    .expect("passive writer_ended_by wakes before publication ends");
+    assert!(writer_ended, "writer ended before publication");
+    // Advance `stopping` to the SyncFile publication gate and verify it stays pending.
+    let mut reached_gate = false;
+    for _ in 0..200 {
+        assert!(
+            futures::poll!(stopping.as_mut()).is_pending(),
+            "stop must remain pending while publication is held at SyncFile"
+        );
+        if pub_entered_rx.try_recv().is_ok() {
+            reached_gate = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(reached_gate, "publication reached SyncFile gate");
+    assert!(
+        futures::poll!(stopping.as_mut()).is_pending(),
+        "stop is still held on publication while WriterEnded was already observed"
+    );
+
+    pub_release_tx
+        .send(())
+        .expect("release held publication step");
+    let report = stopping.await;
+    assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+    assert_eq!(ranges(&report.recorded), [("p", "run", 1, 2)]);
+}
+
+#[tokio::test]
+async fn ordered_stop_reports_worker_panic_as_failed_and_repeated_stop_stays_failed() {
+    use crate::sqlite::storage::CloseState;
+    use crate::sqlite::test_support::hook_next_storage_close;
+
+    let fx = Fixture::new();
+    let path = fx._root.path().join("data");
+    hook_next_storage_close(&path, true, |_| {}).expect("install close worker fault hook");
+    let storage =
+        SqliteStorage::open(fx.data.clone(), StorageOptions::default()).expect("open storage");
+    let owner = storage.custody_owner().expect("open custody owner");
+
+    let now = Instant::now();
+    let mut first = owner
+        .stop(fx.data.clone(), &[], now + AMPLE, now + AMPLE, None)
+        .await;
+    assert!(!first.closed);
+    assert!(
+        matches!(&first.close, CloseState::Failed(msg) if msg.contains("SQLite worker panicked")),
+        "expected Failed(worker panicked), got {:?}",
+        first.close
+    );
+    let wait_err = first
+        .wait_for_close()
+        .await
+        .expect_err("waiting again on failed close keeps the error");
+    assert!(wait_err.contains("SQLite worker panicked"), "{wait_err}");
+
+    // A repeated stop, even with an already-elapsed bound, stays Failed and never turns into Done.
+    let repeated = owner
+        .stop(
+            fx.data.clone(),
+            &[],
+            Instant::now(),
+            Instant::now() - Duration::from_millis(5),
+            None,
+        )
+        .await;
+    assert!(!repeated.closed);
+    assert_eq!(repeated.close, first.close);
+}
+
+#[tokio::test]
+async fn ordered_stop_pending_at_bound_becomes_done_on_same_report_across_dropped_wait() {
+    use crate::data_dir::{DataDir, DataDirError, Holder, LockKind};
+    use crate::sqlite::DeletionExclusion;
+    use crate::sqlite::storage::CloseState;
+    use crate::sqlite::test_support::hook_next_export;
+
+    let fx = Fixture::new();
+    let path = fx._root.path().join("data");
+    let storage =
+        SqliteStorage::open(fx.data.clone(), StorageOptions::default()).expect("open storage");
+    let owner = storage.custody_owner().expect("open custody owner");
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let mut hold = Some((entered_tx, release_rx));
+    hook_next_export(&path, move |point| {
+        if point.at == "setting up the keeper"
+            && let Some((entered, release)) = hold.take()
+        {
+            entered.send(()).expect("report backup reached keeper");
+            release
+                .recv_timeout(WATCHDOG)
+                .map_err(std::io::Error::other)?;
+            return Err(std::io::Error::other("synthetic end of held backup"));
+        }
+        Ok(())
+    })
+    .expect("install backup hold hook");
+
+    let backup_storage = storage.clone();
+    let backup_caller = fx.claim.caller.clone();
+    let backup = std::thread::spawn(move || {
+        backup_storage.backup(
+            backup_caller,
+            &DeletionExclusion::default(),
+            "Ab_-0Ab_-0Ab_-0Ab_-0z",
+        )
+    });
+    entered_rx
+        .recv_timeout(WATCHDOG)
+        .expect("backup reached keeper");
+
+    let now = Instant::now();
+    let mut report = owner
+        .stop(fx.data.clone(), &[], now + SHORT, now + SHORT, None)
+        .await;
+    assert_eq!(report.close, CloseState::Pending);
+    assert!(!report.closed);
+
+    // Drop a bounded wait while still pending; the owned close keeps running.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), report.wait_for_close())
+            .await
+            .is_err(),
+        "close remains pending while backup is held"
+    );
+    assert_eq!(report.close, CloseState::Pending);
+
+    // Directory stays held while backup is running.
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic/orch".into(),
+    };
+    let Fixture { _root, data, .. } = fx;
+    drop(data);
+    assert!(matches!(
+        DataDir::acquire(&path, &holder),
+        Err(DataDirError::Held(_))
+    ));
+
+    // Release backup: the same report settles to Done.
+    release_tx.send(()).expect("release held backup");
+    backup
+        .join()
+        .expect("join backup thread")
+        .expect_err("hook terminates backup");
+    tokio::time::timeout(WATCHDOG, report.wait_for_close())
+        .await
+        .expect("same close finishes before watchdog")
+        .expect("same close settles to Done");
+    assert_eq!(report.close, CloseState::Done);
+    assert!(report.closed);
+    drop(storage);
+    drop(DataDir::acquire(&path, &holder).expect("directory free after close settles"));
+    drop(_root);
+}
+
+async fn gated_tail_prune_scenario(missing_five: bool, confirm_late: bool) {
+    use crate::sqlite::EventPruneAdmission;
+    use orch_core::store::Entity;
+    use orch_core::store::events::EventGap;
+    use std::task::Poll;
+
+    const CUTOFF: i64 = 1_767_225_600_000; // 2026-01-01 UTC
+    let fx = Fixture::new();
+    let storage =
+        SqliteStorage::open(fx.data.clone(), StorageOptions::default()).expect("open storage");
+    let caller = &fx.claim.caller;
+    let run = serde_json::from_value(serde_json::json!({
+        "id":"run", "task_id":"task", "agent_id":"task", "attempt":1,
+        "status":"succeeded", "started_at":"2025-01-01T00:00:00Z",
+        "finished_at":"2025-01-02T00:00:00Z",
+        "workspace_path":"/synthetic", "prompt":"synthetic"
+    }))
+    .expect("construct terminal run");
+    storage
+        .transaction(
+            caller.clone(),
+            orch_core::store::Lane::Entities,
+            move |unit| {
+                unit.create(Entity::Run(Box::new(run)))?;
+                Ok(())
+            },
+        )
+        .await
+        .expect("seed prune-eligible run");
+
+    let writer = composed::writer_of(&storage, &fx).await;
+    let owner = storage.custody_owner().expect("open custody owner");
+    let mut claim = owner
+        .claim(caller, &fx.claim.lease, 0)
+        .expect("claim invented run");
+    let tail = claim.tail();
+
+    // 1-3 confirmed: 1 and 2 stored, 3 gapped.
+    let mut first_two = Vec::new();
+    for _ in 0..2 {
+        let seq = claim.number().expect("number initial rows");
+        first_two.push(numbered(seq, output()));
+    }
+    claim.rows(first_two).expect("submit rows 1 and 2");
+    tokio::time::timeout(WATCHDOG, claim.settled())
+        .await
+        .expect("settle rows 1 and 2 before watchdog")
+        .expect("confirm rows 1 and 2");
+    assert_eq!(claim.number(), Some(3));
+    claim
+        .lost(EventGap {
+            after_seq: 2,
+            dropped: 1,
+        })
+        .expect("submit gap 3");
+    tokio::time::timeout(WATCHDOG, claim.settled())
+        .await
+        .expect("settle gap 3 before watchdog")
+        .expect("confirm gap 3");
+
+    // 1 pruned, leaving 2 retained and 3 already gapped.
+    writer
+        .submit(Lane::Entities, None, |tx| {
+            tx.execute(
+                "DELETE FROM run_events WHERE project_id='p' AND run_id='run' AND seq=1",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("queue delete of row 1")
+        .wait()
+        .expect("commit delete of row 1");
+    assert_eq!(fx.coverage(), (vec![2], vec![(2, 1)]));
+
+    // Enter abandoned-release tail at confirmed 3, admit 4 (and optionally 5).
+    assert!(tail.enter_tail(3, 3));
+    assert!(tail.admit_number(4));
+    if missing_five {
+        assert!(tail.admit_number(5));
+    }
+    // Commit row 4 in SQLite while its answer remains unanswered to the tail.
+    writer
+        .submit(Lane::Events, None, |tx| seed_events(tx, &[4]))
+        .expect("queue commit of tail row 4")
+        .wait()
+        .expect("commit tail row 4 without answering tail");
+    assert_eq!(fx.coverage(), (vec![2, 4], vec![(2, 1)]));
+
+    // Preview skips the protected tail.
+    let preview = storage
+        .begin_event_prune(caller.clone())
+        .expect("begin prune preview");
+    let (runs, events, _) = preview
+        .run_at(CUTOFF, Some(90), None, None, true)
+        .await
+        .expect("run prune preview");
+    assert_eq!((runs, events), (0, 0));
+
+    // Gate a real prune transaction on the writer before Stop capture.
+    let (writer_entered_tx, writer_entered_rx) = mpsc::channel();
+    let (writer_release_tx, writer_release_rx) = mpsc::channel::<()>();
+    let held_writer = writer
+        .submit(Lane::Maintenance, None, move |_| {
+            writer_entered_tx.send(()).expect("report writer held");
+            writer_release_rx
+                .recv_timeout(WATCHDOG)
+                .expect("release held writer");
+            Ok(())
+        })
+        .expect("submit writer hold");
+    writer_entered_rx
+        .recv_timeout(WATCHDOG)
+        .expect("writer reached hold");
+
+    let pass = storage
+        .begin_event_prune(caller.clone())
+        .expect("begin real prune pass");
+    let (submitted, release_receipt) = pass.hold_next_receipt();
+    let prune = tokio::spawn(pass.run_at(CUTOFF, Some(90), None, None, false));
+    tokio::time::timeout(WATCHDOG, submitted)
+        .await
+        .expect("prune admitted before watchdog")
+        .expect("prune reached writer queue");
+
+    storage.seal_event_prune(&caller.project);
+    let now = Instant::now();
+    let mut stopping =
+        std::pin::pin!(owner.stop(fx.data.clone(), &[], now + AMPLE, now + AMPLE, None,));
+    assert!(matches!(
+        std::future::poll_fn(|cx| Poll::Ready(stopping.as_mut().poll(cx))).await,
+        Poll::Pending
+    ));
+
+    // Both tail entry and advancement are fenced after cutoff.
+    assert!(!tail.enter_tail(5, 3), "cutoff must refuse late tail entry");
+    assert!(
+        !tail.admit_number(6),
+        "cutoff must refuse late tail number allocation"
+    );
+
+    if confirm_late {
+        // Confirmation for 4 arrives AFTER capture and BEFORE the gated prune runs.
+        tail.confirm_through(4);
+    }
+
+    // Release writer so the admitted prune transaction executes BEFORE Stop's final read.
+    writer_release_tx.send(()).expect("release held writer");
+    held_writer.wait().expect("writer hold finishes");
+    release_receipt.send(()).expect("release prune receipt");
+    let interrupted = tokio::time::timeout(WATCHDOG, prune)
+        .await
+        .expect("prune finishes before watchdog")
+        .expect("join prune task")
+        .expect_err("sealed prune admits no further batches");
+    assert!(EventPruneAdmission::is_interruption(&interrupted));
+
+    let report = stopping.await;
+    assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+    if missing_five {
+        assert_eq!(ranges(&report.recorded), [("p", "run", 5, 5)]);
+    } else {
+        assert!(
+            report.recorded.is_empty(),
+            "committed unanswered 4 must not produce a false gap: {:?}",
+            report.recorded
+        );
+    }
+    assert_eq!(fx.coverage(), (vec![2, 4], vec![(2, 1)]));
+
+    // Reopen and verify exact gap recovery + idempotence.
+    let recovered = recover_stop_record(&fx.data).expect("recover stop record");
+    assert_eq!(
+        (recovered.written, recovered.retired),
+        (usize::from(missing_five), missing_five)
+    );
+    let expected_gaps = if missing_five {
+        vec![(2, 1), (4, 1)]
+    } else {
+        vec![(2, 1)]
+    };
+    assert_eq!(fx.coverage(), (vec![2, 4], expected_gaps.clone()));
+    let repeated = recover_stop_record(&fx.data).expect("idempotent second recovery");
+    assert_eq!(repeated.written, 0);
+    assert_eq!(fx.coverage(), (vec![2, 4], expected_gaps.clone()));
+
+    // On a fresh reopen with a clean custody registry, prune deletes rows 2 and 4.
+    let reopened =
+        SqliteStorage::open(fx.data.clone(), StorageOptions::default()).expect("reopen storage");
+    let pass = reopened
+        .begin_event_prune(caller.clone())
+        .expect("begin post-reopen prune");
+    let (pruned_runs, pruned_events, _) = pass
+        .run_at(CUTOFF, Some(90), None, None, false)
+        .await
+        .expect("prune rows 2 and 4 after reopen");
+    assert_eq!((pruned_runs, pruned_events), (1, 2));
+    assert_eq!(fx.coverage(), (vec![], expected_gaps));
+    reopened.close().await.expect("close reopened storage");
+}
+
+#[tokio::test]
+async fn tail_prune_excludes_deletion_for_committed_unanswered_4_still_unanswered() {
+    gated_tail_prune_scenario(false, false).await;
+}
+
+#[tokio::test]
+async fn tail_prune_excludes_deletion_for_committed_unanswered_4_with_late_confirmation() {
+    gated_tail_prune_scenario(false, true).await;
+}
+
+#[tokio::test]
+async fn tail_prune_records_only_genuinely_missing_5_still_unanswered() {
+    gated_tail_prune_scenario(true, false).await;
+}
+
+#[tokio::test]
+async fn tail_prune_records_only_genuinely_missing_5_with_late_confirmation() {
+    gated_tail_prune_scenario(true, true).await;
+}
+
+#[tokio::test]
+async fn tail_skips_database_read_when_fully_confirmed() {
+    let fx = Fixture::new();
+    let storage =
+        SqliteStorage::open(fx.data.clone(), StorageOptions::default()).expect("open storage");
+    let owner = storage.custody_owner().expect("open custody owner");
+    let claim = owner
+        .claim(&fx.claim.caller, &fx.claim.lease, 0)
+        .expect("claim run");
+    let tail = claim.tail();
+    assert!(tail.enter_tail(0, 0));
+    assert!(tail.admit_number(1));
+    assert!(tail.admit_number(2));
+    tail.confirm_through(2);
+    // Damage the run's gap table: Stop must not read it because the tail is fully confirmed.
+    damage(&fx, "run");
+
+    let now = Instant::now();
+    let report = owner
+        .stop(fx.data.clone(), &[], now + AMPLE, now + AMPLE, None)
+        .await;
+    assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+    assert!(report.recorded.is_empty());
+}

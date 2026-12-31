@@ -12015,6 +12015,104 @@ async fn exit_during_admitted_live_renewal(replace: bool) {
         .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
 }
 
+pub(crate) async fn held_durable_eof(
+    capture_error: Option<&'static str>,
+    prepare: impl FnOnce(&mut crate::container::assembly::Inactive),
+) -> (
+    tempfile::TempDir,
+    crate::container::assembly::Inactive,
+    crate::orchestrator::lifecycle_v2::assembly::Job,
+    std::sync::mpsc::Sender<()>,
+) {
+    use tokio::time::timeout;
+
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let (mut owner, _) = fixture.build(None).await;
+    prepare(&mut owner);
+    let storage = &owner.storage;
+    let lifecycle = &owner.lifecycle;
+    seed_bound_children(storage.as_ref()).await;
+    if let Some(message) = capture_error {
+        fixture
+            .probe
+            .controls
+            .lock()
+            .expect("install capture fault")
+            .insert(
+                ORIGINAL_TASK.into(),
+                Box::new(move |control| {
+                    *control
+                        .seams
+                        .criterion_capture_error
+                        .lock()
+                        .expect("inject capture refusal") =
+                        Some(StoreError::Backend(orch_core::Error::other(message)));
+                }),
+            );
+    }
+    let finish = at_bound_runtime(lifecycle, &fixture.probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(send.send(runtime.finish.clone()).is_ok());
+        })
+    })
+    .await;
+    let (committed, held) = oneshot::channel();
+    let (resume, release) = std::sync::mpsc::channel();
+    let committed = std::sync::Mutex::new(Some(committed));
+    *finish.finish_observer.lock().expect("observe finish") = Some(Box::new(move |event| {
+        if let FinishEvent::SettlementConsumed(record) = event
+            && let Some(committed) = committed.lock().expect("finish probe").take()
+        {
+            committed
+                .send((
+                    record.run,
+                    record.last_event_number.expect("EOF has numbered output"),
+                ))
+                .expect("report committed finish");
+            release.recv_timeout(HANG_GUARD).expect("resume finish");
+        }
+    }));
+
+    let job = lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("start synthetic child");
+    marker(fixture.root.path(), "original.ready", b"ready").await;
+    std::fs::write(fixture.root.path().join("original.exit"), []).expect("let child reach EOF");
+    let (run, high) = timeout(HANG_GUARD, held)
+        .await
+        .expect("finish reaches its committed step")
+        .expect("finish remains held before acknowledgement");
+    let view = storage.read(caller()).await.expect("read durable output");
+    let rows = view.read_events(&run, 0, 100).await.expect("stored rows");
+    assert_eq!(
+        rows.iter().map(|row| row.seq).collect::<Vec<_>>(),
+        (1..=high).collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter()
+            .any(|row| row.event.data.to_string().contains("finished"))
+    );
+    assert!(
+        view.read_event_gaps(&run)
+            .await
+            .expect("stored gaps")
+            .is_empty()
+    );
+    drop(view);
+    assert!(
+        lifecycle
+            .runtime()
+            .retained_runs()
+            .iter()
+            .any(|(lease, _)| lease.run == run)
+    );
+    let BoundFixture { root, data, .. } = fixture;
+    drop(data);
+    (root, owner, job, resume)
+}
+
 pub(super) struct BoundFixture {
     pub(super) root: tempfile::TempDir,
     data: Arc<orch_infra::data_dir::DataDir>,
