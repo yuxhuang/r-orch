@@ -113,8 +113,10 @@ fn assert_rows(stored: &Stored, first: u64, last: u64) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
-    /// SQLite with the retained writer.
+    /// SQLite with the retained writer refusing early handovers until the cut.
     Retained,
+    /// SQLite with the retained writer accepting early handovers.
+    RetainedWithHandover,
     /// SQLite over the storage port.
     Port,
     Files,
@@ -205,7 +207,7 @@ async fn left_after(
             let authority = recovery_fixture::file(&data, caller()).await;
             (Backing::Files(data), Arc::new(authority))
         }
-        Backend::Retained | Backend::Port => {
+        Backend::Retained | Backend::RetainedWithHandover | Backend::Port => {
             let (data, sqlite) = if faulting {
                 let data = recovery_fixture::data(&root.path().join("data"));
                 let (sqlite, control) = recovery_fixture::sqlite(&data);
@@ -273,8 +275,16 @@ async fn left_after(
         Backing::Sqlite(..) => Runtime::new_bound_r41(deps, ports.spool, authority.clone()).await,
     }
     .expect("a bound runtime");
-    if let (Backend::Retained, Backing::Sqlite(_, sqlite)) = (backend, &backing) {
-        runtime.retain_through(assembly::retainer((**sqlite).clone()));
+    if let Backing::Sqlite(_, sqlite) = &backing {
+        match backend {
+            Backend::Retained => {
+                runtime.retain_through(recovery_fixture::retain_until_sealed((**sqlite).clone()));
+            }
+            Backend::RetainedWithHandover => {
+                runtime.retain_through(assembly::retainer((**sqlite).clone()));
+            }
+            Backend::Port | Backend::Files => {}
+        }
     }
     let runtime = Arc::new(runtime);
     let faults = manager.reap_faults();
@@ -338,6 +348,18 @@ async fn left_after(
             .expect_err("R37 stops before its release");
         }
     }
+    if backend == Backend::RetainedWithHandover {
+        let (lease, collector) = control.retained().expect("a retained run");
+        within("the open collector confirms the lines before exit", async {
+            while collector.last_sequence() < lines || collector.unsettled() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let stored = read_run(storage.as_ref(), &lease.run).await;
+        assert_eq!(stored.leases, 1);
+        assert_lines(&stored, 1, lines);
+    }
     if unresolved == Unresolved::Agent {
         // The agent's is the only child there is to reap.
         faults.inject_inconclusive_wait();
@@ -393,20 +415,26 @@ async fn left_after(
             nominated
         }
     };
-    // Only an R37 has stored anything: what was there when it cut, or all that
-    // the child printed where a retry ran after its last line.
-    assert_eq!(
-        view.read_events(&lease.run, 0, 512)
-            .await
-            .expect("read events")
-            .len() as u64,
-        match join {
-            Join::AfterRollback => lines + late,
-            _ if late > 0 => lines,
-            _ => 0,
-        },
-        "lines that no R37 took must be in memory only"
-    );
+    let stored_lines = view
+        .read_events(&lease.run, 0, 512)
+        .await
+        .expect("read events")
+        .len() as u64;
+    if backend == Backend::RetainedWithHandover {
+        assert_eq!(stored_lines, lines, "the open handover is still stored");
+    } else {
+        // Only R37 has stored anything: what was there at the cut, or all
+        // lines if the retry ran after the last one.
+        assert_eq!(
+            stored_lines,
+            match join {
+                Join::AfterRollback => lines + late,
+                _ if late > 0 => lines,
+                _ => 0,
+            },
+            "lines that no R37 took must be in memory only"
+        );
+    }
     let Some(Entity::Run(run)) = view
         .get(EntityKind::Run, &lease.run)
         .await
@@ -418,7 +446,7 @@ async fn left_after(
     drop(view);
     assert_eq!(
         runtime.left.lock().expect("left runs").len(),
-        usize::from(join == Join::Alone)
+        usize::from(join == Join::Alone && backend != Backend::RetainedWithHandover)
     );
     match &latch {
         Some(latch) => latch.release(),
@@ -853,7 +881,15 @@ impl Dropped {
 }
 
 async fn through_expiry(unresolved: Unresolved) {
-    for backend in [Backend::Retained, Backend::Port] {
+    let backends: &[Backend] = match unresolved {
+        Unresolved::Agent => &[
+            Backend::Retained,
+            Backend::Port,
+            Backend::RetainedWithHandover,
+        ],
+        Unresolved::Criterion => &[Backend::Retained, Backend::Port],
+    };
+    for &backend in backends {
         let left = left_by_worker(backend, unresolved, 1).await;
         left.expire().await;
         let stored = left.reopened().await;
@@ -1413,7 +1449,7 @@ async fn claimed(backend: Backend) -> Claimed {
             let files = file_store(&data).await;
             (Backing::Files(data), files)
         }
-        Backend::Retained | Backend::Port => {
+        Backend::Retained | Backend::RetainedWithHandover | Backend::Port => {
             let (data, sqlite) = open(root.path(), Arc::new(FixedClock::at(100)));
             (Backing::Sqlite(data, sqlite.clone()), sqlite)
         }

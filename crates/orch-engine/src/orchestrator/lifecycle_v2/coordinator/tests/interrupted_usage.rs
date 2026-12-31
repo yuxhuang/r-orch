@@ -1691,7 +1691,7 @@ async fn reopen_stored(kind: &str, f: Fixture, held: SteadyAuthority) -> Stored 
     let stored = Stored {
         leases: view.read_leases().await.unwrap(),
         status: run.status,
-        events: view.read_events(RUN, 0, 512).await.unwrap(),
+        events: view.read_events(RUN, 0, 513).await.unwrap(),
         gaps: view.read_event_gaps(RUN).await.unwrap(),
     };
     drop(view);
@@ -1792,28 +1792,355 @@ async fn a_cancel_never_releases_a_retained_run_without_its_events() {
     }
 }
 
+/// A quiet stream reaches the oldest-event deadline with two lines. A
+/// second arrival must not move that deadline, and empty intake must rearm
+/// from the next line. The retained writer runs before any cut or final drain.
+#[tokio::test]
+async fn retained_handover_uses_the_oldest_lines_deadline() {
+    let fixture = Fixture::new("sqlite").await;
+    let held = steady_authority(&fixture, "sqlite").await;
+    let lease = claimed(held.storage.as_ref()).await;
+    let mut collector = collector_for(&fixture, &lease);
+
+    tokio::time::pause();
+    let step = collector.share();
+    assert!(futures::poll!(std::pin::pin!(step.drive_handover())).is_pending());
+    {
+        assert_eq!(
+            collector.keep(marker()).expect("number the first line"),
+            Some(1)
+        );
+        let mut timer = pin!(step.drive_handover());
+        assert!(futures::poll!(timer.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_millis(100)).await;
+        assert_eq!(
+            collector.keep(marker()).expect("number the second line"),
+            Some(2)
+        );
+        tokio::time::advance(Duration::from_millis(149)).await;
+        assert!(futures::poll!(timer.as_mut()).is_pending());
+        assert_eq!(collector.inventory(), 2);
+    }
+    // Poll at the exact threshold independently of the timer wheel rounding
+    // its wake up to the next millisecond.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(futures::poll!(pin!(step.drive_handover())).is_ready());
+    assert_eq!(
+        collector.inventory(),
+        1,
+        "only the outstanding charge remains"
+    );
+
+    tokio::time::resume();
+    step.drive_handover().await;
+    assert_eq!(collector.inventory(), 0);
+    assert_eq!(
+        held_leases(held.storage.as_ref()).await,
+        1,
+        "handover left the lease standing"
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures::poll!(std::pin::pin!(step.drive_handover())).is_pending());
+    assert_eq!(
+        collector
+            .keep(marker())
+            .expect("number after the idle span"),
+        Some(3)
+    );
+    assert!(futures::poll!(std::pin::pin!(step.drive_handover())).is_pending());
+    let rearmed = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_millis(249)).await;
+    assert!(futures::poll!(pin!(step.drive_handover())).is_pending());
+    // Nothing else arrives. The armed timer itself wakes the driver.
+    step.drive_handover().await;
+    assert!((Duration::from_millis(250)..=Duration::from_millis(251)).contains(&rearmed.elapsed()));
+
+    tokio::time::resume();
+    step.drive_handover().await;
+    assert_eq!(collector.inventory(), 0);
+    drop((step, collector));
+    let stored = reopen_stored("sqlite", fixture, held).await;
+    assert_eq!(stored.leases, [lease]);
+    assert!(stored.events.iter().map(|entry| entry.seq).eq(1..=3));
+    assert!(stored.gaps.is_empty());
+}
+
+/// EOF leaves completion waiting on the reaped run's real serial gate.
+#[tokio::test]
+async fn retained_handover_submits_while_post_eof_completion_waits() {
+    let fixture = Fixture::new("sqlite").await;
+    let held = steady_authority(&fixture, "sqlite").await;
+    let lease = claimed(held.storage.as_ref()).await;
+    let mut collector = collector_for(&fixture, &lease);
+    let handovers = collector.share();
+    let serial = Arc::new(tokio::sync::Mutex::new(()));
+    let blocker = serial.lock().await;
+    let (at_eof, eof) = oneshot::channel();
+
+    {
+        tokio::time::pause();
+        let mut completing = pin!(handovers.while_collecting(async {
+            let mut stream = futures::stream::iter([marker()]);
+            while let Some(event) = stream.next().await {
+                collector.keep(event).expect("retain the adapter line");
+            }
+            at_eof.send(()).expect("observe adapter EOF");
+            let mut grace = SupervisionGrace::new(tokio::time::Instant::now());
+            let mut left = GATE_WAIT;
+            grace.wait_for_gate(&serial, &mut left).await
+        }));
+
+        assert!(futures::poll!(completing.as_mut()).is_pending());
+        eof.await.expect("the adapter has finished");
+        tokio::time::advance(Duration::from_millis(249)).await;
+        assert!(futures::poll!(completing.as_mut()).is_pending());
+        assert_eq!(handovers.handover_in_flight(), Some(false));
+        assert_eq!(handovers.inventory(), 1);
+        // The clock's timer wheel may wake on the following millisecond.
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(futures::poll!(completing.as_mut()).is_pending());
+        assert!(
+            handovers.handover_in_flight() == Some(true) || handovers.inventory() == 0,
+            "the fragment was submitted while completion still waited"
+        );
+
+        tokio::time::resume();
+        drop(blocker);
+        drop(completing.await.expect("completion can now enter"));
+    }
+
+    // Completion may have observed the writer's receipt on its last poll.
+    if handovers.handover_in_flight() == Some(true) {
+        tokio::time::timeout(CLEANUP_WAIT, handovers.drive_handover())
+            .await
+            .expect("the writer confirms the sparse fragment");
+    }
+    assert_eq!(collector.inventory(), 0);
+    drop((handovers, collector));
+    let stored = reopen_stored("sqlite", fixture, held).await;
+    assert_eq!(stored.leases, [lease]);
+    assert_eq!(
+        stored.events,
+        [SequencedEvent {
+            seq: 1,
+            event: marker()
+        }]
+    );
+    assert!(stored.gaps.is_empty());
+}
+
+/// Observe each synchronous submission and confirm it on the driver's next poll.
+struct ObservedHandover {
+    high: u64,
+    submitted: tokio::sync::mpsc::UnboundedSender<Handover>,
+}
+
+#[async_trait::async_trait]
+impl ClaimCustody for ObservedHandover {
+    fn number(&mut self) -> Option<u64> {
+        self.high += 1;
+        Some(self.high)
+    }
+
+    fn submit(&mut self, fragment: Handover) -> std::result::Result<(), Box<Refused>> {
+        assert!(self.submitted.send(fragment).is_ok(), "observe submission");
+        Ok(())
+    }
+
+    fn seal(&mut self) -> orch_core::store::Result<()> {
+        Ok(())
+    }
+
+    async fn settled(&mut self) -> orch_core::store::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_handover_driver_wakes_and_rearms_without_another_line() {
+    let lease = Lease {
+        task: TASK.into(),
+        agent: AGENT.into(),
+        run: RUN.into(),
+        lineage: "synthetic".into(),
+        epoch: 1,
+        expires_at: 0,
+    };
+    let (submitted, mut fragments) = tokio::sync::mpsc::unbounded_channel();
+    let inventory = CustodyInventory::new(
+        &caller(),
+        &lease,
+        &CustodyBudget::default(),
+        0,
+        Box::new(ObservedHandover { high: 0, submitted }),
+    );
+    let mut collector = Collector::retaining(inventory, 0);
+    let shared = collector.share();
+    let mut driver = pin!(shared.run_handovers());
+
+    {
+        let mut observe = pin!(async {
+            for seq in 1..=2 {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                assert_eq!(collector.inventory(), 0);
+                assert!(fragments.try_recv().is_err(), "empty intake is disarmed");
+
+                let started = tokio::time::Instant::now();
+                assert_eq!(
+                    collector.keep(marker()).expect("number the sparse line"),
+                    Some(seq)
+                );
+                tokio::time::advance(Duration::from_millis(249)).await;
+                assert!(
+                    fragments.try_recv().is_err(),
+                    "the deadline has not arrived"
+                );
+                let submitted =
+                    tokio::time::timeout_at(started + Duration::from_millis(252), fragments.recv())
+                        .await
+                        .expect("the existing idle driver must wake for this line")
+                        .expect("the claim still owns the sender");
+                assert!(
+                    (Duration::from_millis(250)..=Duration::from_millis(251))
+                        .contains(&started.elapsed())
+                );
+                let Handover::Rows(rows) = submitted else {
+                    panic!("the sparse line must reach custody as a row");
+                };
+                assert_eq!(
+                    rows,
+                    [SequencedEvent {
+                        seq,
+                        event: marker()
+                    }]
+                );
+                assert_eq!(collector.inventory(), 0, "driver observed the receipt");
+            }
+        });
+        tokio::select! {
+            biased;
+            never = &mut driver => match never {},
+            () = &mut observe => {},
+        }
+    }
+}
+
+#[tokio::test]
+async fn retained_handover_offers_the_256th_line_and_orders_r37_before_stop() {
+    use super::super::super::cancel;
+
+    let fixture = Fixture::new("sqlite").await;
+    let held = steady_authority(&fixture, "sqlite").await;
+    let lease = claimed(held.storage.as_ref()).await;
+    let mut collector = collector_for(&fixture, &lease);
+
+    let (entered, writer_entered) = oneshot::channel();
+    let (release_writer, wait_for_release) = std::sync::mpsc::channel::<()>();
+    let storage = held.storage.clone();
+    let writer = tokio::spawn(async move {
+        storage
+            .transaction(caller(), Lane::Entities, move |_| {
+                entered
+                    .send(())
+                    .expect("announce the synthetic writer hold");
+                wait_for_release
+                    .recv_timeout(CLEANUP_WAIT)
+                    .map_err(|error| {
+                        StoreError::Backend(orch_core::Error::other(error.to_string()))
+                    })
+            })
+            .await
+    });
+    writer_entered.await.expect("the writer is stalled");
+
+    tokio::time::pause();
+    for seq in 1..256 {
+        assert_eq!(
+            collector.keep(marker()).expect("number within the batch"),
+            Some(seq)
+        );
+    }
+    assert!(futures::poll!(std::pin::pin!(collector.drive_handover())).is_pending());
+    assert_eq!(collector.inventory(), 255);
+    assert_eq!(
+        collector
+            .keep(marker())
+            .expect("number at the count boundary"),
+        Some(256)
+    );
+    assert_eq!(collector.inventory(), 1);
+    let shared = collector.share();
+    {
+        let mut receipt = pin!(shared.drive_handover());
+        assert!(futures::poll!(receipt.as_mut()).is_pending());
+        assert_eq!(
+            collector
+                .keep(marker())
+                .expect("number while the receipt is out"),
+            Some(257)
+        );
+        assert_eq!(collector.inventory(), 2);
+    }
+    drop(shared);
+
+    tokio::time::resume();
+    release_writer.send(()).expect("unblock the real writer");
+    writer
+        .await
+        .expect("join the writer hold")
+        .expect("writer hold completed");
+    let transaction = cancel::Transaction::new(
+        held.authority.clone(),
+        caller(),
+        Arc::new(FixedClock::new()),
+    );
+    let answer = transaction
+        .apply_retained(direct_request(), Some((lease, collector.share())))
+        .await
+        .expect("R37 settles the outstanding fragment and its tail before release");
+    assert_eq!(answer, cancel::Outcome::Cancelled);
+    assert_eq!(collector.keep(marker()).expect("line after release"), None);
+    drop((collector, transaction));
+
+    // Ordered Stop drains the custody owner before closing the writer.
+    let stored = reopen_stored("sqlite", fixture, held).await;
+    assert!(stored.leases.is_empty());
+    assert_eq!(stored.status, RunStatus::Cancelled);
+    assert!(stored.events.iter().map(|entry| entry.seq).eq(1..=257));
+    assert!(stored.gaps.is_empty());
+}
+
 /// Lines that the bounded collector had to drop are named exactly, before the
-/// release.
+/// release. For SQLite the already handed-over fragment will keep its numbers
+/// while the filling batch overflows.
 #[tokio::test]
 async fn a_cancel_names_the_lines_that_overflowed_in_one_exact_gap() {
     for kind in BACKENDS {
+        let handed_over = if kind == "sqlite" { 256 } else { 0 };
         let (_, stored) = cancel_directly(kind, Release::Committed, |collector| {
-            for _ in 0..300 {
+            tokio::time::pause();
+            for _ in 0..handed_over + 300 {
                 one_line(collector);
             }
+            tokio::time::resume();
         })
         .await;
         assert!(stored.leases.is_empty(), "{kind}");
         assert_eq!(
             stored.gaps,
             [EventGap {
-                after_seq: 0,
+                after_seq: handed_over,
                 dropped: 44
             }],
             "{kind}"
         );
         assert!(
-            stored.events.iter().map(|entry| entry.seq).eq(45..=300),
+            stored
+                .events
+                .iter()
+                .map(|entry| entry.seq)
+                .eq((1..=handed_over).chain(handed_over + 45..=handed_over + 300)),
             "{kind}"
         );
     }

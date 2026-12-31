@@ -1150,6 +1150,12 @@ impl ClaimCustody for Owner {
         if self.hold {
             std::future::pending::<()>().await;
         }
+        self.complete()
+    }
+}
+
+impl Owner {
+    fn complete(&mut self) -> Result<(), StoreError> {
         if std::mem::take(&mut self.fail_settle) {
             return Err(StoreError::StaleEpoch);
         }
@@ -1157,6 +1163,111 @@ impl ClaimCustody for Owner {
         self.outstanding = false;
         Ok(())
     }
+}
+
+#[async_trait::async_trait]
+impl ClaimCustody for Arc<std::sync::Mutex<Owner>> {
+    fn number(&mut self) -> Option<u64> {
+        self.lock().expect("scripted owner").number()
+    }
+
+    fn submit(&mut self, fragment: Handover) -> Result<(), Box<Refused>> {
+        self.lock().expect("scripted owner").submit(fragment)
+    }
+
+    fn seal(&mut self) -> Result<(), StoreError> {
+        self.lock().expect("scripted owner").seal()
+    }
+
+    async fn settled(&mut self) -> Result<(), StoreError> {
+        let hold = self.lock().expect("scripted owner").hold;
+        if hold {
+            std::future::pending::<()>().await;
+        }
+        self.lock().expect("scripted owner").complete()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_handover_retries_without_losing_the_charge_or_blocking_intake() {
+    let owner = Arc::new(std::sync::Mutex::new(Owner {
+        hold: true,
+        refuse: true,
+        ..Owner::default()
+    }));
+    let budget = super::CustodyBudget::default();
+    let lease = claim("proj", "run").lease().clone();
+    let mut inventory =
+        super::CustodyInventory::new(&caller("proj"), &lease, &budget, 0, Box::new(owner.clone()));
+    for seq in 1..=256 {
+        assert_eq!(
+            inventory
+                .keep(event("first batch".into()))
+                .expect("number input"),
+            seq
+        );
+    }
+    assert!(inventory.outstanding.has_refusal());
+    let first_charge = budget.0.used();
+    assert!(first_charge > 0);
+    assert_eq!(
+        inventory
+            .keep(event("next batch".into()))
+            .expect("intake during refusal"),
+        257
+    );
+    assert!(owner.lock().expect("scripted owner").taken.is_empty());
+    owner.lock().expect("scripted owner").refuse = false;
+    tokio::time::advance(std::time::Duration::from_millis(25)).await;
+    inventory.submit_due();
+    let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(
+        inventory.poll_receipt(cx).is_pending(),
+        "drop the first receipt wait"
+    );
+    for seq in 258..=512 {
+        assert_eq!(
+            inventory
+                .keep(event("next batch".into()))
+                .expect("intake during wait"),
+            seq
+        );
+    }
+    assert_eq!(
+        owner.lock().expect("scripted owner").taken,
+        [Taken::Rows((1..=256).collect())]
+    );
+
+    {
+        let mut owner = owner.lock().expect("scripted owner");
+        owner.hold = false;
+        owner.fail_settle = true;
+    }
+    let both_charges = budget.0.used();
+    assert!(both_charges > first_charge);
+    assert_eq!(inventory.poll_receipt(cx), std::task::Poll::Ready(None));
+    assert_eq!(budget.0.used(), both_charges);
+    tokio::time::advance(std::time::Duration::from_millis(25)).await;
+    assert_eq!(
+        inventory.poll_receipt(cx),
+        std::task::Poll::Ready(Some(256))
+    );
+    inventory.submit_due();
+    assert_eq!(
+        inventory.poll_receipt(cx),
+        std::task::Poll::Ready(Some(512))
+    );
+    let owner = owner.lock().expect("scripted owner");
+    assert_eq!(
+        owner.taken,
+        [
+            Taken::Rows((1..=256).collect()),
+            Taken::Rows((257..=512).collect())
+        ]
+    );
+    assert_eq!(owner.settles, 2);
+    assert!(!owner.sealed);
+    assert_eq!(budget.0.used(), 0);
 }
 
 /// A collector resumed at `after`, under an aggregate that [`unfit`] exceeds,
