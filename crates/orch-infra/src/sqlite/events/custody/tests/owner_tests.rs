@@ -90,6 +90,443 @@ fn refused_once(claim: &CustodyClaim) -> bool {
 }
 
 #[tokio::test]
+async fn claims_and_numbers_racing_the_cutoff_are_captured_or_refused() {
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default())
+        .expect("open the synthetic storage");
+    let owner = storage.custody_owner().expect("get the owner");
+    let mut original = claim_of(owner, &fx, 0);
+    let other = other_lease(&fx);
+    let ready = std::sync::Barrier::new(3);
+    let (given, number, registration) = std::thread::scope(|scope| {
+        let number = scope.spawn(|| {
+            ready.wait();
+            original.number()
+        });
+        let registration = scope.spawn(|| {
+            ready.wait();
+            owner
+                .claim(&fx.claim.caller, &other, 0)
+                .map(|mut claim| claim.number())
+        });
+        ready.wait();
+        (
+            owner.cutoff(&[], &mut Default::default()),
+            number.join().expect("join the numbering thread"),
+            registration.join().expect("join the registration thread"),
+        )
+    });
+    let captured = |run: &str| {
+        given.iter().find(|claim| claim.run == run).map(|claim| {
+            assert_eq!(claim.project, fx.claim.caller.project);
+            assert_eq!(claim.span.first, 1);
+            claim.span.last
+        })
+    };
+    assert_eq!(captured(&fx.claim.lease.run), number);
+    assert_eq!(captured(&other.run), registration.ok().flatten());
+    assert!(original.number().is_none());
+    let mut never_registered = fx.claim.caller.clone();
+    never_registered.project = "q".into();
+    assert!(
+        owner.claim(&never_registered, &fx.claim.lease, 0).is_err(),
+        "a claim cannot enter after the cutoff"
+    );
+    let beyond = number.unwrap_or(0) + 1;
+    let refused = original
+        .rows(vec![numbered(beyond, output())])
+        .expect_err("rows beyond the cutoff are refused");
+    assert_eq!(refused.rows[0].seq, beyond);
+    assert!(
+        original
+            .lost(EventGap {
+                after_seq: beyond - 1,
+                dropped: 1
+            })
+            .is_err(),
+        "loss beyond the cutoff is refused"
+    );
+    let report = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+}
+
+/// Commit the prefix through the real producer before removing synthetic rows.
+async fn stop_after_pruning(removed: u64, missing_suffix: bool) {
+    use super::super::stop::recover_stop_record;
+    use super::stopping::{ranges, record_bytes};
+
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default())
+        .expect("open synthetic storage");
+    let (owner, writer) = owned(&fx, &storage, EventProducerOptions::default()).await;
+    let mut claim = claim_of(&owner, &fx, 0);
+    let rows = next_rows(&mut claim, 3);
+    claim.rows(rows).expect("submit the contiguous prefix");
+    settled(&mut claim)
+        .await
+        .expect("receive the commit answer");
+    assert_eq!(fx.coverage(), (vec![1, 2, 3], vec![]));
+    writer
+        .submit(Lane::Entities, None, move |tx| {
+            tx.execute(
+                "DELETE FROM run_events WHERE project_id='p' AND run_id='run' AND seq<=?1",
+                [i64::try_from(removed).expect("the synthetic sequence fits SQLite")],
+            )?;
+            Ok(())
+        })
+        .expect("queue synthetic pruning")
+        .wait()
+        .expect("commit synthetic pruning");
+    if missing_suffix {
+        assert_eq!(claim.number(), Some(4));
+        assert_eq!(claim.number(), Some(5));
+    }
+    drop(claim);
+
+    let report = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+    let expected: &[(&str, &str, u64, u64)] = if missing_suffix {
+        &[("p", "run", 4, 5)]
+    } else {
+        &[]
+    };
+    assert_eq!(ranges(&report.recorded), expected);
+    assert_eq!(record_bytes(&fx).is_some(), missing_suffix);
+    let recovered = recover_stop_record(&fx.data).expect("recover the stopped fixture");
+    assert_eq!(recovered.written, usize::from(missing_suffix));
+    assert_eq!(
+        fx.coverage(),
+        (
+            ((removed as i64 + 1)..=3).collect(),
+            if missing_suffix { vec![(3, 2)] } else { vec![] },
+        )
+    );
+    assert_eq!(
+        recover_stop_record(&fx.data)
+            .expect("repeat recovery")
+            .written,
+        0
+    );
+}
+
+#[tokio::test]
+async fn stop_excludes_a_fully_pruned_confirmed_prefix() {
+    stop_after_pruning(3, false).await;
+}
+
+#[tokio::test]
+async fn stop_excludes_a_partially_pruned_confirmed_prefix() {
+    stop_after_pruning(1, false).await;
+}
+
+#[tokio::test]
+async fn stop_keeps_a_missing_suffix_of_a_partially_pruned_run() {
+    stop_after_pruning(1, true).await;
+}
+
+async fn admitted_prune_during_stop(confirm_late: bool) {
+    use super::super::stop::recover_stop_record;
+    use super::stopping::ranges;
+    use crate::data_dir::stop_record::StopRange;
+    use crate::sqlite::EventPruneAdmission;
+    use orch_core::store::Entity;
+    use std::task::Poll;
+
+    const CUTOFF: i64 = 1_767_225_600_000; // 2026-01-01 UTC
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default())
+        .expect("open the synthetic storage");
+    let caller = &fx.claim.caller;
+    let run = serde_json::from_value(serde_json::json!({
+        "id":"run", "task_id":"task", "agent_id":"task", "attempt":1,
+        "status":"succeeded", "started_at":"2025-01-01T00:00:00Z",
+        "finished_at":"2025-01-02T00:00:00Z",
+        "workspace_path":"/synthetic", "prompt":"synthetic"
+    }))
+    .expect("an old terminal run");
+    storage
+        .transaction(
+            caller.clone(),
+            orch_core::store::Lane::Entities,
+            move |unit| {
+                unit.create(Entity::Run(Box::new(run)))?;
+                Ok(())
+            },
+        )
+        .await
+        .expect("seed a run eligible for retention");
+    let writer = writer_of(&storage, &fx).await;
+    let owner = storage.custody_owner().expect("get the registered owner");
+    let mut claim = claim_of(owner, &fx, 0);
+    let first = next_rows(&mut claim, 2);
+    claim.rows(first).expect("submit rows 1 and 2");
+    settled(&mut claim).await.expect("confirm rows 1 and 2");
+    assert_eq!(claim.number(), Some(3));
+    claim
+        .lost(EventGap {
+            after_seq: 2,
+            dropped: 1,
+        })
+        .expect("lose 3");
+    settled(&mut claim).await.expect("confirm gap 3");
+    {
+        let preview = storage
+            .begin_event_prune(caller.clone())
+            .expect("preview confirmed rows");
+        let (runs, events, _) = preview
+            .run_at(CUTOFF, Some(90), None, None, true)
+            .await
+            .expect("two confirmed rows are eligible");
+        assert_eq!((runs, events), (1, 2));
+    }
+    writer
+        .submit(Lane::Entities, None, |tx| {
+            tx.execute(
+                "DELETE FROM run_events WHERE project_id='p' AND run_id='run' AND seq=1",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("queue partial prefix removal")
+        .wait()
+        .expect("commit partial prefix removal");
+    assert_eq!(fx.coverage(), (vec![2], vec![(2, 1)]));
+
+    let fourth = next_rows(&mut claim, 1);
+    claim
+        .state
+        .lock()
+        .expect("lock the inventory")
+        .collect(
+            &Envelope::for_producer(&EventProducerOptions::default()),
+            fourth,
+        )
+        .expect("hand over just row 4");
+    owner.submit_fragment_for_test(&claim);
+    let tails = if confirm_late {
+        // With 5 in the tail, applying the answer for 4 fully covers the live
+        // inventory. The capture must still pin row 4 for its own final read.
+        vec![StopRange {
+            project: "p".into(),
+            run: "run".into(),
+            first: 5,
+            last: 5,
+        }]
+    } else {
+        assert_eq!(claim.number(), Some(5));
+        Vec::new()
+    };
+    until(|| fx.coverage().0 == [2, 4]).await;
+    assert_eq!(
+        claim
+            .state
+            .lock()
+            .expect("lock the inventory")
+            .covered_through,
+        3
+    );
+    let preview = storage
+        .begin_event_prune(caller.clone())
+        .expect("preview open custody");
+    let (runs, events, _) = preview
+        .run_at(CUTOFF, Some(90), None, None, true)
+        .await
+        .expect("preview skips the open claim");
+    assert_eq!((runs, events), (0, 0));
+
+    let (release_writer, held_writer) = hold(&writer);
+    let pass = storage
+        .begin_event_prune(caller.clone())
+        .expect("begin a real pass");
+    let (submitted, release_receipt) = pass.hold_next_receipt();
+    let prune = tokio::spawn(pass.run_at(CUTOFF, Some(90), None, None, false));
+    tokio::time::timeout(WATCHDOG, submitted)
+        .await
+        .expect("prune reaches the writer before the watchdog")
+        .expect("the eligible batch was admitted");
+
+    storage.seal_event_prune(&caller.project);
+    let mut stopping = std::pin::pin!(owner.stop(fx.data.clone(), &tails, soon(), soon()));
+    assert!(matches!(
+        poll_fn(|cx| Poll::Ready(stopping.as_mut().poll(cx))).await,
+        Poll::Pending
+    ));
+    assert_eq!(
+        claim.number(),
+        None,
+        "Stop captured before the admitted prune can run"
+    );
+    if confirm_late {
+        tokio::time::timeout(
+            WATCHDOG,
+            poll_fn(|cx| {
+                claim
+                    .state
+                    .lock()
+                    .expect("lock the inventory")
+                    .poll_receipt(cx)
+            }),
+        )
+        .await
+        .expect("apply the real commit answer after capture");
+        assert_eq!(
+            claim
+                .state
+                .lock()
+                .expect("lock the inventory")
+                .covered_through,
+            4
+        );
+    }
+    release_writer
+        .send(())
+        .expect("let the admitted prune execute");
+    held_writer.wait().expect("the blocking transaction ends");
+    release_receipt
+        .send(())
+        .expect("collect the admitted prune receipt");
+    let interrupted = tokio::time::timeout(WATCHDOG, prune)
+        .await
+        .expect("the admitted batch settles before the watchdog")
+        .expect("join the prune pass")
+        .expect_err("the sealed pass admits no further work");
+    assert!(EventPruneAdmission::is_interruption(&interrupted));
+    let report = stopping.await;
+    assert!(report.closed && report.unrecorded.is_empty(), "{report:?}");
+    assert_eq!(ranges(&report.recorded), [("p", "run", 5, 5)]);
+    assert_eq!(fx.coverage(), (vec![2, 4], vec![(2, 1)]));
+
+    let recovered = recover_stop_record(&fx.data).expect("recover after Stop");
+    assert_eq!((recovered.written, recovered.retired), (1, true));
+    assert_eq!(fx.coverage(), (vec![2, 4], vec![(2, 1), (4, 1)]));
+    let again = recover_stop_record(&fx.data).expect("recover after a second reopen");
+    assert_eq!(again.written, 0);
+    assert_eq!(fx.coverage(), (vec![2, 4], vec![(2, 1), (4, 1)]));
+
+    let reopened = SqliteStorage::open(fx.data.clone(), StorageOptions::default())
+        .expect("reopen with a fresh custody registry");
+    let pass = reopened
+        .begin_event_prune(caller.clone())
+        .expect("begin the next pass");
+    let (runs, events, _) = pass
+        .run_at(CUTOFF, Some(90), None, None, false)
+        .await
+        .expect("prune the two rows after Stop");
+    assert_eq!((runs, events), (1, 2));
+    assert_eq!(fx.coverage(), (vec![], vec![(2, 1), (4, 1)]));
+    reopened.close().await.expect("close reopened storage");
+}
+
+#[tokio::test]
+async fn stop_protects_an_unanswered_commit_from_admitted_prune() {
+    admitted_prune_during_stop(false).await;
+}
+
+#[tokio::test]
+async fn stop_protects_a_captured_span_when_confirmation_arrives_late() {
+    admitted_prune_during_stop(true).await;
+}
+
+#[tokio::test]
+async fn stop_merges_overlapping_tails_and_names_unknown_or_invalid_runs() {
+    use super::super::stop::recover_stop_record;
+    use super::stopping::ranges;
+    use crate::data_dir::stop_record::StopRange;
+
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default())
+        .expect("open synthetic storage");
+    let (owner, _) = owned(&fx, &storage, EventProducerOptions::default()).await;
+    let mut claim = claim_of(&owner, &fx, 0);
+    let rows = next_rows(&mut claim, 2);
+    claim.rows(rows).expect("submit the confirmed prefix");
+    settled(&mut claim)
+        .await
+        .expect("receive the commit answer");
+    assert_eq!(claim.number(), Some(3));
+    assert_eq!(claim.number(), Some(4));
+    drop(claim);
+
+    let range = |run: &str, first, last| StopRange {
+        project: "p".into(),
+        run: run.into(),
+        first,
+        last,
+    };
+    // The other seeded run has no admitted inventory in this owner.
+    let tails = [
+        range("run", 4, 6),
+        range("run", 2, 5),
+        range("run", 5, 6),
+        range("run", 8, 8),
+        range("other-run", 1, 2),
+        range("run", MAX_STORED, u64::MAX),
+    ];
+    for _ in 0..2 {
+        let report = owner.stop(fx.data.clone(), &tails, soon(), soon()).await;
+        assert!(report.closed, "{report:?}");
+        assert_eq!(
+            report.unrecorded,
+            [("p".into(), "other-run".into()), ("p".into(), "run".into())].into()
+        );
+        assert_eq!(
+            ranges(&report.recorded),
+            [("p", "run", 3, 6), ("p", "run", 8, 8)]
+        );
+    }
+    let recovered = recover_stop_record(&fx.data).expect("recover the merged ranges");
+    assert_eq!(recovered.written, 2);
+    assert_eq!(fx.coverage(), (vec![1, 2], vec![(2, 4), (7, 1)]));
+    assert_eq!(
+        recover_stop_record(&fx.data)
+            .expect("repeat recovery")
+            .written,
+        0
+    );
+    assert_eq!(fx.coverage(), (vec![1, 2], vec![(2, 4), (7, 1)]));
+}
+
+#[tokio::test]
+async fn repeated_stop_accounts_for_a_dropped_claim_after_the_writer_ends() {
+    use super::super::stop::recover_stop_record;
+    use super::stopping::{SHORT, ranges};
+
+    let fx = Fixture::new();
+    let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default())
+        .expect("open the synthetic storage");
+    let (owner, writer) = owned(&fx, &storage, EventProducerOptions::default()).await;
+    let mut claim = claim_of(&owner, &fx, 0);
+    assert_eq!(claim.number(), Some(1));
+    drop(claim);
+    let (release, receipt) = hold(&writer);
+
+    let now = std::time::Instant::now();
+    let first = owner.stop(fx.data.clone(), &[], now, now + SHORT).await;
+    assert!(!first.closed);
+    assert!(first.recorded.is_empty());
+    assert_eq!(
+        first.unrecorded,
+        [(fx.claim.caller.project.clone(), fx.claim.lease.run.clone())].into()
+    );
+
+    release.send(()).expect("release the held writer");
+    tokio::task::spawn_blocking(|| receipt.wait())
+        .await
+        .expect("join the writer receipt")
+        .expect("the held writer finishes");
+    let second = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    assert!(second.closed && second.unrecorded.is_empty(), "{second:?}");
+    assert_eq!(ranges(&second.recorded), [("p", "run", 1, 1)]);
+    let third = owner.stop(fx.data.clone(), &[], soon(), soon()).await;
+    assert!(third.closed && third.unrecorded.is_empty(), "{third:?}");
+    let recovered = recover_stop_record(&fx.data).expect("recover the publication");
+    assert_eq!((recovered.written, recovered.retired), (1, true));
+    let again = recover_stop_record(&fx.data).expect("repeat recovery");
+    assert_eq!(again.written, 0);
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 1)]));
+}
+
+#[tokio::test]
 async fn a_storage_hands_out_one_owner() {
     let fx = Fixture::new();
     let storage = SqliteStorage::open(fx.data.clone(), StorageOptions::default()).unwrap();
