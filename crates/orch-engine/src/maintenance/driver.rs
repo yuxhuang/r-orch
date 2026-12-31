@@ -64,6 +64,10 @@ pub enum Ran {
     /// The job committed this due time together with its own effects, as lease
     /// expiry does, so the driver uses it and saves nothing.
     Saved { next_due_at: i64 },
+    /// The pass settled one step of a round that has more. Ask again without
+    /// the pause between attempts, behind the other jobs that are due, keeping
+    /// the durable deadline.
+    Continue,
     /// Ask again at this time in memory, keeping the durable deadline.
     Retry { next_due_at: i64 },
     /// Nothing implements this job. Nothing ran, and its due time stays.
@@ -250,7 +254,14 @@ impl Driver {
                     if let Some(due) = result.due {
                         self.due.insert(result.job, due);
                     }
-                    cooldowns.insert(result.job, (Instant::now() + TICK, clock.now_ms().saturating_add(TICK_MS)));
+                    // The next step of a round is eligible at once, ordered
+                    // behind what is due now.
+                    let (pause, pause_ms) = if result.continues {
+                        (Duration::ZERO, 1)
+                    } else {
+                        (TICK, TICK_MS)
+                    };
+                    cooldowns.insert(result.job, (Instant::now() + pause, clock.now_ms().saturating_add(pause_ms)));
                 }
                 result = poll_slot(&mut wal.checkpoint) => {
                     wal.checkpoint = None;
@@ -362,6 +373,7 @@ struct PassResult {
     job: Job,
     due: Option<Deadline>,
     unwired: bool,
+    continues: bool,
 }
 
 async fn run_pass(
@@ -374,6 +386,7 @@ async fn run_pass(
         job,
         due: None,
         unwired: false,
+        continues: false,
     };
     if stop.is_cancelled() {
         return result;
@@ -383,6 +396,7 @@ async fn run_pass(
             tracing::warn!(?job, "maintenance job is not wired");
             result.unwired = true;
         }
+        Ok(Ran::Continue) => result.continues = true,
         Ok(Ran::Retry { next_due_at }) => {
             result.due = Some(Deadline {
                 effective: next_due_at,
@@ -512,7 +526,7 @@ async fn accept(
                 None
             }
         },
-        Ran::NotWired | Ran::Retry { .. } => None,
+        Ran::NotWired | Ran::Retry { .. } | Ran::Continue => None,
     }
 }
 
@@ -520,8 +534,8 @@ async fn accept(
 mod tests {
     use super::*;
 
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use orch_core::store::StoreError;
     use tokio::time::{Instant, sleep};
@@ -567,6 +581,13 @@ mod tests {
         Unwired,
         /// Cancel the token, then complete.
         StopAndComplete(CancellationToken),
+        /// A round of this many steps, then complete and ask for the next an
+        /// hour later.
+        Round(Arc<AtomicI64>),
+    }
+
+    fn round(steps: i64) -> Act {
+        Act::Round(Arc::new(AtomicI64::new(steps)))
     }
 
     #[derive(Clone)]
@@ -662,6 +683,15 @@ mod tests {
                 }),
                 Act::Fail => Err("synthetic failure".into()),
                 Act::Unwired => Ok(Ran::NotWired),
+                Act::Round(left) => {
+                    if left.fetch_sub(1, Ordering::SeqCst) > 1 {
+                        Ok(Ran::Continue)
+                    } else {
+                        Ok(Ran::Completed {
+                            next_due_at: now + HOUR,
+                        })
+                    }
+                }
                 Act::StopAndComplete(stop) => {
                     stop.cancel();
                     Ok(Ran::Completed {
@@ -743,6 +773,61 @@ mod tests {
                 stop.cancel();
             });
         stopped
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_continues_without_a_pause_and_saves_once_at_its_end() {
+        let clock = Utc::new();
+        let job = Job::ExpireContext;
+        let fake = Fake::new(&clock, [(job, after(10, round(3)))]);
+        let stopped = drive_for(&fake, [(job, 0)], 500).await;
+        assert_eq!(fake.runs(), [(0, job), (10, job), (20, job)]);
+        assert_eq!(fake.saves(), [(job, 30 + HOUR)]);
+        assert_eq!(stopped.due[&job], 30 + HOUR);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn between_two_steps_of_a_round_due_jobs_and_lease_expiry_go_first() {
+        let clock = Utc::new();
+        let fake = Fake::new(
+            &clock,
+            [
+                (Job::ExpireContext, after(10, round(3))),
+                (Job::PruneEvents, does(Act::Every(HOUR))),
+                (Job::LeaseExpiry, does(Act::CommitsEvery(HOUR))),
+            ],
+        );
+        drive_for(
+            &fake,
+            [
+                (Job::ExpireContext, 0),
+                (Job::PruneEvents, 5),
+                (Job::LeaseExpiry, 15),
+            ],
+            500,
+        )
+        .await;
+        assert_eq!(
+            fake.runs(),
+            [
+                (0, Job::ExpireContext),
+                (10, Job::PruneEvents),
+                (10, Job::ExpireContext),
+                (15, Job::LeaseExpiry),
+                (20, Job::ExpireContext),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_between_two_steps_ends_the_round_and_saves_nothing() {
+        let clock = Utc::new();
+        let job = Job::ExpireContext;
+        let fake = Fake::new(&clock, [(job, after(10, round(50)))]);
+        let stopped = drive_for(&fake, [(job, 0)], 25).await;
+        assert_eq!(fake.runs(), [(0, job), (10, job), (20, job)]);
+        assert_eq!(fake.saves(), []);
+        assert_eq!(stopped.due[&job], 0);
     }
 
     #[tokio::test(start_paused = true)]
