@@ -1263,8 +1263,17 @@ const DRAFT_ENTRY_USES: [(&str, usize); 2] = [
 /// The one call, spelled in full, so that no import renames the way in.
 const DRAFT_ENTRY_CALL: &str = "crate::composition::run_draft(";
 
-/// Ways to the joined owner that only the draft composer writes.
-const DRAFT_SITES: &[(&str, &str)] = &[("joined_request_handle", "orch-daemon/src/composition.rs")];
+/// The hosted proof of the joined front (t16-20.md G6): it builds the owner and
+/// takes its handle itself, as no product code may.
+const FRONT_PROOF: &str = "orch-daemon/src/composition/front_proof.rs";
+
+/// Ways to the joined owner that only the draft composer and its diagnostic
+/// proof write. No row of `SITES` changes.
+const DRAFT_SITES: &[(&str, &str)] = &[
+    ("joined_request_handle", "orch-daemon/src/composition.rs"),
+    ("joined_request_handle", FRONT_PROOF),
+    ("NativeRuntime", FRONT_PROOF),
+];
 
 /// The sources that write `DRAFT_ENTRY`, with how often each does.
 fn draft_entry_uses(sources: &BTreeMap<String, String>) -> BTreeMap<&str, usize> {

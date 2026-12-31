@@ -3923,6 +3923,8 @@ async fn publish_ready(
 
 mod exit_guard;
 #[cfg(test)]
+mod front_proof;
+#[cfg(test)]
 mod shutdown_proof;
 
 #[cfg(test)]

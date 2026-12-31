@@ -2031,6 +2031,74 @@ fn stress_shared() -> Arc<Shared> {
     })
 }
 
+/// The first panic line of the failed-operations check, shaped for the hosted
+/// #1664 sanitizer (draft only): it keeps a line of plain source words, so a
+/// red there names each failed client, its operation and the daemon's
+/// answer. Letters only: no path, id, key or flag survives. The raw text
+/// stays on the second line of the panic message.
+fn failed_operations(failures: &[String]) -> String {
+    const LIMIT: usize = 180;
+    let letters = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() || c == ' ' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut line = format!("client operations failed ({})", failures.len());
+    for failure in failures {
+        let (head, rest) = failure.split_once(": ").unwrap_or((failure, ""));
+        // The CLI reports `orch ["task", "patch", id, flags]: stderr`: the
+        // first two literal words are the operation. An answer is the `✕`
+        // line of a CLI, the `message` or `text` of an MCP reply, or the
+        // `message` of a Debug body; a failure without one is named alone.
+        let mut operation = String::new();
+        let mut answer = String::new();
+        if let Some(list) = rest.strip_prefix("orch [") {
+            operation = list
+                .split_once(']')
+                .map_or("", |(words, _)| words)
+                .split("\", \"")
+                .map(|word| word.trim_matches('"'))
+                .take_while(|word| !word.starts_with('-'))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        for marker in ["✕ ", "\"message\":\"", "\"text\":\"", "message: \""] {
+            if let Some(tail) = rest
+                .lines()
+                .find_map(|l| l.split_once(marker).map(|(_, t)| t))
+            {
+                answer = letters(tail.split('"').next().unwrap_or(tail));
+                break;
+            }
+        }
+        let mut entry = format!("; {}", letters(head));
+        if !operation.is_empty() {
+            entry.push(' ');
+            entry.push_str(&operation);
+        }
+        if !answer.is_empty() {
+            entry.push_str(": ");
+            entry.push_str(&answer);
+        }
+        if line.len() + entry.len() > LIMIT {
+            line.push_str("; and more");
+            break;
+        }
+        line.push_str(&entry);
+    }
+    line
+}
+
 fn run_stress(fleet: Fleet) {
     let sandbox = Arc::new(Sandbox::new());
     sandbox.init_project();
@@ -2198,7 +2266,8 @@ fn run_stress(fleet: Fleet) {
     assert!(panicked.is_empty(), "client threads panicked: {panicked:?}");
     assert!(
         failures.is_empty(),
-        "client operations failed: {}",
+        "{}\nclient operations failed: {}",
+        failed_operations(&failures),
         failures.join(" | ").replace('\n', " ")
     );
     assert!(

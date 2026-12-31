@@ -34,3 +34,11 @@ filter = '''
 (package(=orch-cli) & binary(=import_stopped_report) & test(=every_assumed_stopped_local_run_is_reported_above_the_preview_limit))
 '''
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "2s" }
+
+# Trial 26: every remote_peers case gets 240 s, only in the draft's
+# remote-peers part (the other parts never select this binary). Trial 25 cut
+# 33 of the 42 off at 60 s, before the joined listener, link, removal and
+# restart paths could show whether they settle or hang.
+[[profile.s1-diagnostic.overrides]]
+filter = 'package(=orch-cli) & binary(=remote_peers)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "2s" }

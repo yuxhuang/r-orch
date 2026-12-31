@@ -668,15 +668,42 @@ fn assert_no_daemon_text(who: &str, stderr: &str, root: &std::path::Path) {
 fn daemon_killed_mid_run_next_cli_read_write_and_mcp_call_report_no_daemon_and_nothing_restarts() {
     let sandbox = Sandbox::new();
     sandbox.init_project();
-    let (_agent, task) = sandbox.seed_sleeper();
+    let marker = sandbox.short_dir().join("agent-started");
+    let quoted_marker = marker
+        .to_str()
+        .expect("shell fixture path is UTF-8")
+        .replace('\'', "'\\''");
+    let command = format!("printf '%s\\n' \"$$\" > '{quoted_marker}' && exec /bin/sleep 120");
+    let (_agent, task) = sandbox.seed_agent_task("sleeper", &command, "long job");
     let mut daemon = start_ready(&sandbox, &["--dispatch", "on"], "first");
     let agent_pid = wait_for(READY, "the dispatched agent", || {
         sandbox.native_running_pid(&task)
     });
     let _reap = KillOnDrop(agent_pid);
+    // A Running row can name the still-held bootstrap. The payload writes
+    // the marker and execs the sleeper in the same PID.
+    let sleep = canonical(std::path::Path::new("/bin/sleep"));
+    let started_pid = wait_for(READY, "the released payload's start marker", || {
+        runs(agent_pid, &sleep).then(|| {
+            fs::read_to_string(&marker)
+                .expect("released payload wrote its marker")
+                .trim()
+                .parse::<u32>()
+                .expect("payload marker contains its PID")
+        })
+    });
+    assert_eq!(
+        started_pid, agent_pid,
+        "payload PID matches the Running row"
+    );
+    assert!(is_alive(agent_pid), "released payload before owner SIGKILL");
     let dead_owner = daemon.pid;
 
     daemon.crash();
+    assert!(
+        runs(agent_pid, &sleep),
+        "released payload died on owner SIGKILL before any client ran"
+    );
 
     // From here on the process table and the tree must not move except by
     // an explicit owner act: take the baseline after the kill.
@@ -742,6 +769,15 @@ fn daemon_killed_mid_run_next_cli_read_write_and_mcp_call_report_no_daemon_and_n
     assert_eq!(sandbox.endpoint_json().unwrap()["pid"], dead_owner);
     assert!(!is_alive(dead_owner));
     assert!(is_alive(agent_pid), "a client touched the orphaned agent");
+    assert!(
+        runs(agent_pid, &sleep),
+        "the released payload disappeared during the CLI and MCP calls"
+    );
+    assert_eq!(
+        fs::read_to_string(&marker).expect("payload marker after clients"),
+        format!("{agent_pid}\n"),
+        "the payload marker changed during the CLI and MCP calls"
+    );
 }
 
 #[test]

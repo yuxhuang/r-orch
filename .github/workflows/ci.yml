@@ -364,7 +364,7 @@ jobs:
           fi
 
           scratch=$(mktemp -d "$RUNNER_TEMP/s1-diagnostic.XXXXXX")
-          receipt="$RUNNER_TEMP/trial25"
+          receipt="$RUNNER_TEMP/trial26"
           mkdir -m 0700 "$receipt"
           printf 'head=%s\nmerge=%s\n' "$DRAFT_HEAD" "$(git rev-parse HEAD)" > "$receipt/commit.txt"
           mkdir "$scratch/shims"
@@ -533,12 +533,12 @@ jobs:
           exit 1
         env:
           DRAFT_HEAD: ${{ github.event.pull_request.head.sha }}
-      - name: Retain Trial 25 diagnostic receipts
+      - name: Retain Trial 26 diagnostic receipts
         if: always() && env.DRAFT_1664_DIAGNOSTIC == 'true' && env.DRAFT_1664_IS_DRAFT == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: trial25-diagnostic-receipts-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /__w/_temp/trial25
+          name: trial26-diagnostic-receipts-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /__w/_temp/trial26
           if-no-files-found: error
           include-hidden-files: false
           retention-days: 30
