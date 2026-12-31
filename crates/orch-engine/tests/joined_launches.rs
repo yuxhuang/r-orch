@@ -860,3 +860,81 @@ async fn a_failed_preparation_backs_off_and_the_loop_gives_out_the_next_task() {
     )));
     assert!(!root.path().join("ready").exists());
 }
+
+struct WaitingForRegistration(Arc<Notify>);
+
+impl tracing::Subscriber for WaitingForRegistration {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.name() == "launch_waiting_for_registered_start"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if self.enabled(event.metadata()) {
+            self.0.notify_one();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_owner_tick_that_sees_a_retiring_registration_replans_and_launches_once() {
+    let project = Project::new().await;
+    let disk = Probe::new(Space::Held);
+    project.serve(false, disk.clone()).await;
+    let handle = project.handle();
+    let first = project.ticket(LaunchKind::Owner).await;
+    let follow_up = project.ticket(LaunchKind::Owner).await;
+    let abandoned = handle.launch_round(&first, Round::Tick);
+    within(disk.entered.notified()).await;
+    drop(abandoned);
+    assert!(!first.sample().effect_possible);
+
+    let observed = Arc::new(Notify::new());
+    let answer = {
+        // The current-thread round signals only after it receives the old
+        // worker's registration. The old worker cannot retire while its disk
+        // sample is held.
+        let _capture = tracing::subscriber::set_default(WaitingForRegistration(observed.clone()));
+        let round = handle.launch_round(&follow_up, Round::Tick);
+        within(async {
+            tokio::pin!(round);
+            tokio::select! {
+                () = observed.notified() => {}
+                answer = &mut round => panic!("tick ended before observing retirement: {answer:?}"),
+            }
+            assert_eq!(rows(&handle).await.leases, 0);
+            assert!(!disk.clear.is_cancelled());
+            disk.clear.cancel();
+            round.await.expect("tick after retirement")
+        })
+        .await
+    };
+    assert_eq!(answer.launched.len(), 1, "the same tick must replan");
+    let launch = &answer.launched[0];
+    assert_eq!(launch.task, TASK);
+    assert!(!launch.observed);
+    assert!(first.sample().runs.is_empty());
+    assert_eq!(project.saved_row().0, "off");
+
+    let active = rows(&handle).await;
+    let runs = runs_of(&active, TASK);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].id, launch.run);
+    assert_eq!(runs[0].status, RunStatus::Running);
+    assert_eq!(active.leases, 1);
+    std::fs::write(project.root.path().join("release"), []).expect("let the one fake child settle");
+    let (root, failed) = project.stop().await;
+    assert_eq!(failed, 0);
+    let settled = rows_after_stop(root.path()).await;
+    assert_eq!(runs_of(&settled, TASK).len(), 1);
+    assert_eq!(settled.leases, 0);
+    assert_eq!(settled.intents, 0);
+}

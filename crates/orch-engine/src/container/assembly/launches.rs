@@ -11,14 +11,14 @@ use orch_core::scheduler::{Assignment, HoldReason, Request as PlanRequest};
 use orch_core::storage::ConfigStore;
 use orch_core::store::{Entity, EntityKind, Filter, PageRequest, Storage};
 use orch_domain::{Agent, AgentStatus, RunStatus};
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{Caller, Inactive, NativeReadError, SqliteStorage, StoreError, saved_dispatch, write};
 use crate::attention::inputs::DiskProbe;
 use crate::joined_controls::{BatchRefusal, Controls, Launch, LaunchSample, Origin, Row};
 use crate::orchestrator::lifecycle_v2::assembly::{
-    Began, Lifecycle, Request, admission::DiskAdmission,
+    Began, Lifecycle, Request, StartDisposition, StartRefusal, admission::DiskAdmission,
 };
 use crate::scheduler::{
     LegacyScheduler,
@@ -27,6 +27,25 @@ use crate::scheduler::{
 };
 
 const PAGE_LIMIT: usize = 256;
+const RETIREMENT_BOUND: Duration = Duration::from_secs(10);
+const WORKER_TABLE_RECHECK: Duration = Duration::from_millis(10);
+
+/// The overlap and its replan share one cutoff per round. Regular starts keep
+/// their existing receipt wait once they have registered.
+async fn within_replan<T>(deadline: Option<Instant>, step: impl Future<Output = T>) -> Option<T> {
+    if let Some(deadline) = deadline {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => None,
+            result = step => Some(result),
+        }
+    } else {
+        Some(step.await)
+    }
+}
 
 /// Why an inactive launch could not answer with a round sample.
 #[derive(Debug, thiserror::Error)]
@@ -227,6 +246,22 @@ fn refusal(controls: &Controls, origin: Origin, row: Row) -> Option<&'static str
             _ => None,
         }
     })
+}
+
+async fn interruptible_round(
+    controls: &Controls,
+    origin: Origin,
+    cancelled: &CancellationToken,
+    pass: impl Future<Output = Result<Option<&'static str>, LaunchError>>,
+) -> Result<Option<&'static str>, LaunchError> {
+    tokio::select! {
+        biased;
+        () = controls.fences().stopped() => Ok(Some(
+            refusal(controls, origin, Row::Off).unwrap_or("shutting_down")
+        )),
+        () = cancelled.cancelled() => Ok(Some("interrupted")),
+        result = pass => result,
+    }
 }
 
 impl Inactive {
@@ -461,14 +496,8 @@ impl Routes {
             let row = self.read_row().await?;
             self.plan_round(launch, row, round, &mut launched).await
         };
-        let ended_by = tokio::select! {
-            biased;
-            () = self.controls.fences().stopped() => Some(
-                refusal(&self.controls, launch.origin(), Row::Off).unwrap_or("shutting_down")
-            ),
-            () = cancelled.cancelled() => Some("interrupted"),
-            result = pass => result?,
-        };
+        let ended_by =
+            interruptible_round(&self.controls, launch.origin(), cancelled, pass).await?;
         Ok(RoundResult {
             launched,
             ended_by,
@@ -483,6 +512,8 @@ impl Routes {
         round: Round,
         launched: &mut Vec<Launched>,
     ) -> Result<Option<&'static str>, LaunchError> {
+        let retirement_deadline = Instant::now() + RETIREMENT_BOUND;
+        let mut replanning = None;
         let mut requests = Requests::from(round);
         let mut skips = Skips::default();
         let mut recorder = TickRecorder::new(SystemMonotonic::new());
@@ -499,18 +530,20 @@ impl Routes {
                     ..
                 }
             );
-            if explicit
-                && let PlanRequest::Launch { task_id, .. } = &request
-                && let Some(run) = self.running(task_id).await?
-            {
-                launch.observe(run.clone());
-                launched.push(Launched {
-                    task: task_id.clone(),
-                    run,
-                    observed: true,
-                });
-                skips.tasks.insert(task_id.clone());
-                continue;
+            if explicit && let PlanRequest::Launch { task_id, .. } = &request {
+                let Some(running) = within_replan(replanning, self.running(task_id)).await else {
+                    return Ok(None);
+                };
+                if let Some(run) = running? {
+                    launch.observe(run.clone());
+                    launched.push(Launched {
+                        task: task_id.clone(),
+                        run,
+                        observed: true,
+                    });
+                    skips.tasks.insert(task_id.clone());
+                    continue;
+                }
             }
             let pass = Pass {
                 origin: launch.origin(),
@@ -529,17 +562,22 @@ impl Routes {
                     std::future::pending::<()>().await;
                 }
             }
-            let plan = measured
-                .plan(
+            let Some(plan) = within_replan(
+                replanning,
+                measured.plan(
                     &self.port.provider,
                     LegacyScheduler,
                     PAGE_LIMIT,
                     request.clone(),
                     &pass,
                     self.clock.now_ms(),
-                )
-                .await
-                .map_err(plan_error)?;
+                ),
+            )
+            .await
+            else {
+                return Ok(None);
+            };
+            let plan = plan.map_err(plan_error)?;
             if !recorded && let Some(sample) = measured.sample() {
                 *self.last_tick.lock().expect("last scheduler tick") = Some(sample.clone());
                 recorded = true;
@@ -553,7 +591,13 @@ impl Routes {
                     if held.reason == HoldReason::FinalFailureUnrecorded
                         && !skips.tasks.contains(&held.task_id)
                     {
-                        pair = self.exhausted(held.task_id, &skips.agents).await?;
+                        let Some(exhausted) =
+                            within_replan(replanning, self.exhausted(held.task_id, &skips.agents))
+                                .await
+                        else {
+                            return Ok(None);
+                        };
+                        pair = exhausted?;
                         if pair.is_some() {
                             break;
                         }
@@ -578,12 +622,59 @@ impl Routes {
                 key: launch_key(self.ids.as_ref()),
                 explicit,
             };
-            let (receipt, _job) = match self.lifecycle.start_controlled(start, launch.clone()).await
-            {
-                Ok(started) => started,
-                Err(error) if error.is_stopped() => return Ok(Some("shutting_down")),
-                Err(_) => return Err(LaunchError::Lost),
+            let Some(started) = within_replan(
+                replanning,
+                self.lifecycle.start_controlled(start, launch.clone()),
+            )
+            .await
+            else {
+                return Ok(None);
             };
+            let (receipt, _job) = match started {
+                Ok(started) => started,
+                Err(error) => match error.start_refusal() {
+                    StartRefusal::Stopped => {
+                        return Ok(Some(
+                            refusal(&self.controls, launch.origin(), row)
+                                .unwrap_or("shutting_down"),
+                        ));
+                    }
+                    StartRefusal::Full => return Ok(None),
+                    StartRefusal::WorkerTableBusy => {
+                        // The drain may hold the mutex while awaiting a worker.
+                        // Yield before replanning within the same round cutoff.
+                        replanning = Some(retirement_deadline);
+                        if within_replan(replanning, tokio::time::sleep(WORKER_TABLE_RECHECK))
+                            .await
+                            .is_none()
+                        {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    StartRefusal::Registered(registration) => {
+                        let Some(registration) = registration else {
+                            skips.tasks.insert(task);
+                            continue;
+                        };
+                        tracing::trace!(name: "launch_waiting_for_registered_start", "round waiting for a competing start decision");
+                        match within_replan(Some(retirement_deadline), registration.settled()).await
+                        {
+                            Some(Some(StartDisposition::Occupied)) => {
+                                skips.tasks.insert(task);
+                            }
+                            Some(Some(StartDisposition::Retired)) => {
+                                replanning = Some(retirement_deadline);
+                            }
+                            Some(None) => return Err(LaunchError::Lost),
+                            None => return Ok(None),
+                        }
+                        continue;
+                    }
+                    StartRefusal::Lost => return Err(LaunchError::Lost),
+                },
+            };
+            replanning = None;
             match receipt.wait().await.map_err(|_| LaunchError::Lost)? {
                 Began::Released { run } => {
                     launched.push(Launched {
@@ -783,6 +874,51 @@ mod tests {
     use crate::container::EngineSeams;
     use crate::joined_controls::{Certainty, Effect};
     use orch_core::store::{Principal, request_keys::RequestScope};
+
+    #[tokio::test(start_paused = true)]
+    async fn a_round_stops_waiting_at_its_retirement_deadline() {
+        let deadline = Instant::now() + RETIREMENT_BOUND;
+        let result = within_replan(Some(deadline), std::future::pending::<()>()).await;
+        assert_eq!(result, None);
+        assert!(Instant::now() >= deadline);
+        // Retirement at the boundary cannot open a new start.
+        assert_eq!(within_replan(Some(deadline), async { true }).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_round_answers_stop_loss_and_cancellation() {
+        for (stop, lost, expected) in [
+            (true, false, "shutting_down"),
+            (true, true, "ownership_lost"),
+            (false, false, "interrupted"),
+        ] {
+            let controls = Controls::new(std::time::Instant::now);
+            let cancelled = CancellationToken::new();
+            let retirement = async {
+                let deadline = Instant::now() + RETIREMENT_BOUND;
+                within_replan(Some(deadline), std::future::pending::<()>()).await;
+                Ok(None)
+            };
+            let mut round = std::pin::pin!(interruptible_round(
+                &controls,
+                Origin::Owner,
+                &cancelled,
+                retirement,
+            ));
+            assert!(futures::poll!(round.as_mut()).is_pending());
+            if lost {
+                controls.fences().publish_loss();
+            }
+            if stop {
+                controls.fences().publish_stop(std::time::Instant::now());
+            } else {
+                cancelled.cancel();
+            }
+            assert!(matches!(futures::poll!(round),
+                std::task::Poll::Ready(Ok(Some(reason))) if reason == expected
+            ));
+        }
+    }
 
     /// The `reason` of every warning, in order.
     #[derive(Clone, Default)]
