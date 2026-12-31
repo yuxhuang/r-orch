@@ -7,10 +7,10 @@ use std::time::Duration;
 
 use orch_core::clock::Clock;
 use orch_core::ids::IdGenerator;
-use orch_core::scheduler::{Assignment, HoldReason, Request as PlanRequest};
+use orch_core::scheduler::{Assignment, Request as PlanRequest};
 use orch_core::storage::ConfigStore;
-use orch_core::store::{Entity, EntityKind, Filter, PageRequest, Storage};
-use orch_domain::{Agent, AgentStatus, RunStatus};
+use orch_core::store::{Entity, EntityKind, Storage};
+use orch_domain::RunStatus;
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -23,7 +23,7 @@ use crate::orchestrator::lifecycle_v2::assembly::{
 use crate::scheduler::{
     LegacyScheduler,
     metrics::{SystemMonotonic, TickRecorder, TickSample},
-    stored::{Pass, Planned, StoredInputError},
+    stored::{AdmittedPlan, Pass, PlanInput, StoredInputError},
 };
 
 const PAGE_LIMIT: usize = 256;
@@ -564,13 +564,16 @@ impl Routes {
             }
             let Some(plan) = within_replan(
                 replanning,
-                measured.plan(
+                measured.plan_admitted(
                     &self.port.provider,
                     LegacyScheduler,
-                    PAGE_LIMIT,
-                    request.clone(),
-                    &pass,
-                    self.clock.now_ms(),
+                    PlanInput {
+                        caller: &self.caller,
+                        request,
+                        pass: &pass,
+                        page_limit: PAGE_LIMIT,
+                        now_ms: self.clock.now_ms(),
+                    },
                 ),
             )
             .await
@@ -582,36 +585,18 @@ impl Routes {
                 *self.last_tick.lock().expect("last scheduler tick") = Some(sample.clone());
                 recorded = true;
             }
-            let Planned::Decided(decision) = plan else {
-                return Ok(Some("not_admitted"));
-            };
-            let mut pair = decision.assignments.into_iter().next();
-            if pair.is_none() {
-                for held in decision.held {
-                    if held.reason == HoldReason::FinalFailureUnrecorded
-                        && !skips.tasks.contains(&held.task_id)
-                    {
-                        let Some(exhausted) =
-                            within_replan(replanning, self.exhausted(held.task_id, &skips.agents))
-                                .await
-                        else {
-                            return Ok(None);
-                        };
-                        pair = exhausted?;
-                        if pair.is_some() {
-                            break;
-                        }
-                    }
+            let evidence = match plan {
+                AdmittedPlan::NotAdmitted => return Ok(Some("not_admitted")),
+                AdmittedPlan::NoPair => {
+                    requests.advance();
+                    continue;
                 }
-            }
-            let Some(Assignment {
+                AdmittedPlan::Proposed(evidence) => evidence,
+            };
+            let Assignment {
                 task_id: task,
                 agent_id: agent,
-            }) = pair
-            else {
-                requests.advance();
-                continue;
-            };
+            } = evidence.pair.clone();
             if agent.contains('@') {
                 skips.agents.insert(agent);
                 continue;
@@ -622,9 +607,13 @@ impl Routes {
                 key: launch_key(self.ids.as_ref()),
                 explicit,
             };
+            let provider = self.port.provider.clone();
             let Some(started) = within_replan(
                 replanning,
-                self.lifecycle.start_controlled(start, launch.clone()),
+                self.lifecycle
+                    .start_planned(start, launch.clone(), evidence, move |evidence| {
+                        provider.plan_context_is_current(evidence)
+                    }),
             )
             .await
             else {
@@ -741,57 +730,6 @@ impl Routes {
             Entity::Run(run) if run.status == RunStatus::Running => Some(run.id),
             _ => None,
         }))
-    }
-
-    async fn exhausted(
-        &self,
-        task: String,
-        skipped: &BTreeSet<String>,
-    ) -> Result<Option<Assignment>, NativeReadError> {
-        let snapshot = self.storage.read(self.caller.clone()).await?;
-        let Some(row) = snapshot.get(EntityKind::Task, &task).await? else {
-            return Ok(None);
-        };
-        let Entity::Task(row) = row.entity else {
-            return Ok(None);
-        };
-        let idle = |agent: &Agent| {
-            agent.status == AgentStatus::Idle
-                && agent.current_task.is_none()
-                && agent.remote.is_none()
-                && !skipped.contains(&agent.id)
-        };
-        let pair = |agent: String| Assignment {
-            task_id: task.clone(),
-            agent_id: agent,
-        };
-        if let Some(agent) = row.assignee {
-            return Ok(snapshot
-                .get(EntityKind::Agent, &agent)
-                .await?
-                .and_then(|row| match row.entity {
-                    Entity::Agent(row) if idle(&row) => Some(pair(agent)),
-                    _ => None,
-                }));
-        }
-        let mut page = PageRequest {
-            limit: PAGE_LIMIT,
-            ..PageRequest::default()
-        };
-        loop {
-            let found = snapshot.list(&Filter::Agents, &page).await?;
-            for row in found.items {
-                if let Entity::Agent(agent) = row.entity
-                    && idle(&agent)
-                {
-                    return Ok(Some(pair(agent.id)));
-                }
-            }
-            let Some(cursor) = found.next_cursor else {
-                return Ok(None);
-            };
-            page.cursor = Some(cursor);
-        }
     }
 }
 

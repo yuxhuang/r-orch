@@ -15,8 +15,8 @@ use std::{
 use super::super::retry_deletion;
 
 type Result<T> = orch_core::store::Result<T>;
-#[derive(Default)]
-struct Staged {
+#[derive(Default, Debug)]
+pub(super) struct Staged {
     before: Vec<Record>,
     after: Vec<Record>,
 }
@@ -34,12 +34,19 @@ impl CommitEvidence for Evidence {
             let stage = self.staged.lock().unwrap_or_else(|e| e.into_inner());
             (stage.before.clone(), stage.after.clone())
         };
+        Staged { before, after }.committed(view).await
+    }
+}
+
+impl Staged {
+    pub(super) async fn committed(&self, view: &dyn ReadSnapshot) -> Result<bool> {
+        let Self { before, after } = self;
         if after.is_empty() {
             return Ok(false);
         }
         let mut applied = true;
         let mut unchanged = true;
-        for (old, new) in before.iter().zip(&after) {
+        for (old, new) in before.iter().zip(after) {
             let actual = view.get(EntityKind::Task, new.entity.id()).await?;
             applied &= actual.as_ref() == Some(new);
             unchanged &= actual.as_ref() == Some(old);
@@ -257,86 +264,7 @@ pub(super) async fn exhausted(
             caller,
             Lane::Entities,
             Box::new(move |unit| {
-                let id = expected.entity.id().to_owned();
-                let root = super::super::claim_v2::selected(
-                    unit,
-                    EntityKind::Task,
-                    &id,
-                    expected.revision,
-                )?;
-                if root != expected {
-                    return Err(StoreError::StaleEpoch);
-                }
-                let Entity::Task(task) = &root.entity else {
-                    return Err(StoreError::Unrepresentable);
-                };
-                if task.status != TaskStatus::Retrying
-                    || task.attempts < task.max_attempts
-                    || task.awaits_approval()
-                {
-                    return Err(StoreError::InvalidFinish(
-                        "task is not eligible for exhaustion".into(),
-                    ));
-                }
-                if let Some(goal) = &task.goal_id
-                    && matches!(unit.get(EntityKind::Goal, goal)?,
-                        Some(Record { entity: Entity::Goal(goal), .. })
-                            if goal.status == orch_domain::GoalStatus::Paused)
-                {
-                    return Err(StoreError::InvalidFinish(
-                        "goal paused before exhaustion".into(),
-                    ));
-                }
-                let rows = tasks(unit)?;
-                let changed = cascade(&root, &rows);
-                // This prelaunch reservation carries no run/lease authority.
-                // Refuse the entire unit if an identified process needs T13
-                // settlement; never infer a release fence from its assignee.
-                for row in &changed {
-                    if unit.get_lease(row.entity.id())?.is_some() {
-                        return Err(StoreError::StaleEpoch);
-                    }
-                }
-                let mut stage = Staged::default();
-                let mut events = Vec::new();
-                // In traversal order. A report carries the group's size, so
-                // none is written before every member has been failed.
-                let mut reports = Vec::new();
-                for row in changed {
-                    let fallen = fail(unit, row, now_ms)?;
-                    stage.before.push(row.clone());
-                    stage.after.push(fallen.row);
-                    if let Some(lost) = fallen.lost {
-                        reports.push((fallen.id.clone(), lost));
-                    }
-                    announce(&mut events, fallen.id, fallen.from, &id, &reason);
-                }
-                let count =
-                    u32::try_from(reports.len()).map_err(|_| StoreError::CounterExhausted)?;
-                for (position, (task, lost)) in (1..=count).zip(reports) {
-                    let route = if task == id {
-                        RetryDeletionRoute::ExhaustionRoot
-                    } else {
-                        RetryDeletionRoute::ExhaustionCascade
-                    };
-                    let operation = RetryOperation::Exhaustion {
-                        root: id.clone(),
-                        root_revision: expected.revision.get(),
-                        position,
-                        count,
-                    };
-                    retry_deletion::record(
-                        unit,
-                        &task,
-                        lost,
-                        route,
-                        DeadlineGate::NotApplicable,
-                        operation,
-                        now_ms,
-                    )?;
-                }
-                // The original final-attempt path leaves the goal and
-                // unrelated siblings unchanged.
+                let (stage, events) = record_exhaustion(unit, &expected, &reason, now_ms)?;
                 *proof.staged.lock().unwrap_or_else(|e| e.into_inner()) = stage;
                 let _ = send.send(events);
                 Ok(())
@@ -347,4 +275,88 @@ pub(super) async fn exhausted(
     receive.await.map_err(|_| {
         StoreError::Backend(orch_core::Error::other("exhaustion writer response lost"))
     })
+}
+
+/// Stage a prelaunch exhaustion in the caller's already-admitted writer unit.
+pub(super) fn record_exhaustion(
+    unit: &mut dyn UnitOfWork,
+    expected: &Record,
+    reason: &str,
+    now_ms: i64,
+) -> Result<(Staged, Vec<OrchestratorEvent>)> {
+    let id = expected.entity.id().to_owned();
+    let root = super::super::claim_v2::selected(unit, EntityKind::Task, &id, expected.revision)?;
+    if &root != expected {
+        return Err(StoreError::StaleEpoch);
+    }
+    let Entity::Task(task) = &root.entity else {
+        return Err(StoreError::Unrepresentable);
+    };
+    if task.status != TaskStatus::Retrying
+        || task.attempts < task.max_attempts
+        || task.awaits_approval()
+    {
+        return Err(StoreError::InvalidFinish(
+            "task is not eligible for exhaustion".into(),
+        ));
+    }
+    if let Some(goal) = &task.goal_id
+        && matches!(unit.get(EntityKind::Goal, goal)?,
+            Some(Record { entity: Entity::Goal(goal), .. })
+                if goal.status == orch_domain::GoalStatus::Paused)
+    {
+        return Err(StoreError::InvalidFinish(
+            "goal paused before exhaustion".into(),
+        ));
+    }
+    let rows = tasks(unit)?;
+    let changed = cascade(&root, &rows);
+    // This prelaunch reservation carries no run/lease authority.
+    // Refuse the entire unit if an identified process needs T13
+    // settlement; never infer a release fence from its assignee.
+    for row in &changed {
+        if unit.get_lease(row.entity.id())?.is_some() {
+            return Err(StoreError::StaleEpoch);
+        }
+    }
+    let mut stage = Staged::default();
+    let mut events = Vec::new();
+    // In traversal order. A report carries the group's size, so
+    // none is written before every member has been failed.
+    let mut reports = Vec::new();
+    for row in changed {
+        let fallen = fail(unit, row, now_ms)?;
+        stage.before.push(row.clone());
+        stage.after.push(fallen.row);
+        if let Some(lost) = fallen.lost {
+            reports.push((fallen.id.clone(), lost));
+        }
+        announce(&mut events, fallen.id, fallen.from, &id, reason);
+    }
+    let count = u32::try_from(reports.len()).map_err(|_| StoreError::CounterExhausted)?;
+    for (position, (task, lost)) in (1..=count).zip(reports) {
+        let route = if task == id {
+            RetryDeletionRoute::ExhaustionRoot
+        } else {
+            RetryDeletionRoute::ExhaustionCascade
+        };
+        let operation = RetryOperation::Exhaustion {
+            root: id.clone(),
+            root_revision: expected.revision.get(),
+            position,
+            count,
+        };
+        retry_deletion::record(
+            unit,
+            &task,
+            lost,
+            route,
+            DeadlineGate::NotApplicable,
+            operation,
+            now_ms,
+        )?;
+    }
+    // The original final-attempt path leaves the goal and
+    // unrelated siblings unchanged.
+    Ok((stage, events))
 }

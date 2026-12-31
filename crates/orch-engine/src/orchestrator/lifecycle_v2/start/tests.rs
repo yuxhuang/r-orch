@@ -66,6 +66,250 @@ async fn seed(storage: &dyn Storage, status: TaskStatus, attempts: u32, retry: b
         .unwrap();
 }
 
+async fn plan_for_writer(fixture: &Fixture, writer_ms: i64, replaced_context: bool) -> Arc<Gate> {
+    use crate::joined_controls::{Controls, Row};
+    use crate::scheduler::{
+        LegacyScheduler,
+        stored::{AdmissionPolicy, AdmittedPlan, Pass, PlanInput, Provider},
+    };
+    use orch_core::{scheduler::Request, test_support::clock::FixedClock};
+
+    let owner = caller();
+    let storage = fixture
+        .sqlite
+        .clone()
+        .expect("the writer fixture is SQLite");
+    let provider = Provider::bind(Arc::new(storage), owner.clone(), AdmissionPolicy::new())
+        .expect("the fixture caller is the project owner");
+    let skip = std::collections::BTreeSet::new();
+    let AdmittedPlan::Proposed(evidence) = provider
+        .plan_admitted(
+            LegacyScheduler,
+            PlanInput {
+                caller: &owner,
+                request: Request::Launch {
+                    task_id: "task".into(),
+                    override_retry_wait: false,
+                },
+                pass: &Pass {
+                    origin: Origin::Owner,
+                    controller: None,
+                    below_disk_floor: false,
+                    skip_tasks: &skip,
+                    skip_agents: &skip,
+                },
+                page_limit: 1,
+                now_ms: 10_000,
+            },
+        )
+        .await
+        .expect("the planner can read the fixture")
+    else {
+        panic!("expected an admitted pair");
+    };
+    if replaced_context {
+        provider
+            .refresh(&owner, AdmissionPolicy::new())
+            .await
+            .expect("replace the admitted context without changing its policy");
+    }
+    let controls = Arc::new(Controls::new(std::time::Instant::now));
+    controls.step(|book, seen| book.activate(seen));
+    let launch =
+        Arc::new(Launch::open(controls, Origin::Owner, Row::Off).expect("owner launch log"));
+    let gate = Gate::new(
+        launch,
+        Origin::Owner,
+        Some(PlanFence::new(evidence, move |evidence| {
+            provider.plan_context_is_current(evidence)
+        })),
+        Arc::new(FixedClock::at(writer_ms)),
+        None,
+    );
+    gate.bind_preapproval(false);
+    Arc::new(gate)
+}
+
+#[tokio::test]
+async fn tx1_refuses_each_recreated_row_with_the_same_revision() {
+    for (kind, id) in [(EntityKind::Task, "task"), (EntityKind::Agent, "agent")] {
+        let fixture = Fixture::new("sqlite").await;
+        let storage = fixture.storage.as_ref();
+        seed(storage, TaskStatus::Todo, 0, false).await;
+        let gate = plan_for_writer(&fixture, 10_000, false).await;
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let old = unit.get(kind, id)?.expect("the planned record");
+                unit.delete(kind, id, old.revision)?;
+                let replacement = unit.create(old.entity)?;
+                assert_eq!(replacement.revision, old.revision);
+                assert_ne!(replacement.position, old.position);
+                Ok(())
+            })
+            .await
+            .expect("the fixture replaces the selected row");
+
+        let before = state(storage).await;
+        let answer = settled_prepare(storage, caller(), request(), Some(gate))
+            .await
+            .expect("writer answers the admitted request");
+        assert!(matches!(
+            answer,
+            Reserved::Refused(Refusal::TaskUnavailable)
+        ));
+        assert_eq!(state(storage).await, before);
+        let request = request();
+        let replay = replay_start(
+            storage,
+            caller(),
+            request.key,
+            request.request_sha256,
+            10_000,
+        )
+        .await
+        .expect("the key lookup succeeds");
+        assert_eq!(replay, None);
+    }
+}
+
+#[tokio::test]
+async fn tx1_refuses_a_replaced_admission_with_equal_policy() {
+    let fixture = Fixture::new("sqlite").await;
+    let storage = fixture.storage.as_ref();
+    seed(storage, TaskStatus::Todo, 0, false).await;
+    let gate = plan_for_writer(&fixture, 10_000, true).await;
+    let before = state(storage).await;
+    let answer = settled_prepare(storage, caller(), request(), Some(gate))
+        .await
+        .expect("writer answers the stale proposal");
+    assert!(matches!(
+        answer,
+        Reserved::Refused(Refusal::TaskUnavailable)
+    ));
+    assert_eq!(state(storage).await, before);
+}
+
+#[tokio::test]
+async fn tx1_checks_the_retry_deadline_at_writer_time_and_replays_before_evidence() {
+    let fixture = Fixture::new("sqlite").await;
+    let storage = fixture.storage.as_ref();
+    seed(storage, TaskStatus::Retrying, 1, true).await;
+    let gate = plan_for_writer(&fixture, 9_999, false).await;
+    let before = state(storage).await;
+    let answer = settled_prepare(storage, caller(), request(), Some(gate))
+        .await
+        .expect("writer answers before the deadline");
+    assert!(matches!(
+        answer,
+        Reserved::Refused(Refusal::RetryNotDue { due_at: 10_000 })
+    ));
+    assert_eq!(state(storage).await, before);
+
+    let gate = plan_for_writer(&fixture, 10_000, false).await;
+    let committed = settled_prepare(storage, caller(), request(), Some(gate.clone()))
+        .await
+        .expect("writer answers at the deadline");
+    assert!(matches!(committed, Reserved::Prepared(_)));
+    let after = state(storage).await;
+    assert_eq!(after.1.len(), 1);
+    assert_eq!(after.2.len(), 1);
+    assert!(after.3.is_none());
+
+    let replay = settled_prepare(storage, caller(), request(), Some(gate.clone()))
+        .await
+        .expect("the already-used evidence has a receipt");
+    assert!(matches!(replay, Reserved::Replay(Some(run)) if run == "run"));
+    let mut changed = request();
+    changed.request_sha256 = "b".repeat(64);
+    let mismatch = settled_prepare(storage, caller(), changed, Some(gate))
+        .await
+        .expect("a changed body returns a key conflict");
+    assert!(matches!(mismatch, Reserved::KeyConflict));
+    assert_eq!(state(storage).await, after);
+}
+
+#[tokio::test]
+async fn tx1_records_admitted_exhaustion_without_allocating_a_run() {
+    let fixture = Fixture::new("sqlite").await;
+    let storage = fixture.storage.as_ref();
+    seed(storage, TaskStatus::Retrying, 3, true).await;
+    let gate = plan_for_writer(&fixture, 9_999, false).await;
+    let answer = settled_prepare(storage, caller(), request(), Some(gate))
+        .await
+        .expect("writer answers the exhaustion proposal");
+    assert!(
+        matches!(answer, Reserved::ExhaustionCommitted { events, .. }
+        if matches!(events.as_slice(), [orch_domain::OrchestratorEvent::TaskStatusChanged {
+            to: TaskStatus::Failed, ..
+        }]))
+    );
+    let (records, leases, intents, retry, events) = state(storage).await;
+    assert!(records.iter().any(|row| matches!(&row.entity,
+        Entity::Task(task) if task.status == TaskStatus::Failed && task.attempts == 3)));
+    assert!(leases.is_empty() && intents.is_empty() && retry.is_none() && events.is_empty());
+    let request = request();
+    assert_eq!(
+        replay_start(
+            storage,
+            caller(),
+            request.key,
+            request.request_sha256,
+            10_000
+        )
+        .await
+        .expect("the key lookup succeeds"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn tx1_orders_lost_answers_before_releasing_or_retaining_the_plan() {
+    for mode in [1, 2, 3, 5] {
+        let fixture = Fixture::new("sqlite").await;
+        let inner = fixture.storage.as_ref();
+        seed(inner, TaskStatus::Todo, 0, false).await;
+        let gate = plan_for_writer(&fixture, 10_000, false).await;
+        let before = state(inner).await;
+        let fault = FaultStorage {
+            inner: fixture.storage.clone(),
+            mode,
+            writes: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        };
+        let answer = settled_prepare(&fault, caller(), request(), Some(gate.clone())).await;
+        assert_eq!(
+            fault.writes.load(Ordering::SeqCst),
+            1,
+            "only the original claim"
+        );
+        let after = state(inner).await;
+        match (mode, answer) {
+            (1, Ok(Reserved::Prepared(staged))) => {
+                assert_eq!(after.1.as_slice(), std::slice::from_ref(&staged.2));
+                assert_eq!(after.2.as_slice(), std::slice::from_ref(&staged.3));
+            }
+            (2 | 3 | 5, Err(error @ StartError::PrepareUnknown { .. })) => {
+                assert!(error.has_unsettled_plan());
+                let StartError::PrepareUnknown { attempt, .. } = error else {
+                    unreachable!("matched an unsettled attempt")
+                };
+                assert!(Arc::ptr_eq(
+                    attempt.gate.as_ref().expect("the original gate"),
+                    &gate
+                ));
+                let staged = attempt.staged.lock().expect("preserved staged result");
+                assert!(matches!(staged.as_ref(), Some(Reserved::Prepared(_))));
+                if mode == 2 {
+                    assert_eq!(after, before, "the rollback has no durable effect");
+                } else {
+                    assert_ne!(after, before, "an unconfirmed effect cannot be refunded");
+                }
+            }
+            (mode, _) => panic!("unexpected settlement for fixture mode {mode}"),
+        }
+    }
+}
+
 /// Store the project's limit row.
 async fn set_run_cap(storage: &dyn Storage, value: &str) {
     let value = value.to_owned();
@@ -2809,6 +3053,7 @@ async fn owned_preparing_recovery_orders_readback_and_does_not_replay_the_claim(
                     Err(StartError::PrepareUnknown {
                         primary,
                         settlement: None,
+                        ..
                     }),
                 ) => {
                     assert_eq!(primary.to_string(), "exact rolled back commit");
@@ -2820,6 +3065,7 @@ async fn owned_preparing_recovery_orders_readback_and_does_not_replay_the_claim(
                     Err(StartError::PrepareUnknown {
                         primary,
                         settlement: Some(settlement),
+                        ..
                     }),
                 ) => {
                     assert_eq!(primary.to_string(), "exact lost commit receipt");

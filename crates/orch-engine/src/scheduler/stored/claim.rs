@@ -195,18 +195,11 @@ pub(crate) struct PlanInput<'a> {
 pub(crate) enum AdmittedPlan {
     NotAdmitted,
     NoPair,
-    Proposed(
-        #[cfg_attr(not(test), expect(dead_code, reason = "C2 accepts this proposal"))]
-        Box<PlanEvidence>,
-    ),
+    Proposed(Box<PlanEvidence>),
 }
 
 /// The proposal from one snapshot. Only the joined writer can reserve it.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the joined writer consumes the evidence in C2")
-)]
 pub(crate) struct PlanEvidence {
     pub(crate) pair: Assignment,
     pub(crate) task: RowMark,
