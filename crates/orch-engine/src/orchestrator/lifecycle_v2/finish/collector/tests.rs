@@ -269,7 +269,12 @@ async fn a_late_line_after_custody_stops_leaves_the_child_to_reap_normally() {
             .expect("read early output")
             .expect("child emits before waiting");
         assert_eq!(early, "early");
-        assert_eq!(collector.keep(output(&early))?, Some(1));
+        // A scheduling stall between this line's timestamp and the due check
+        // would hand it over, which the fixture does not drive.
+        tokio::time::pause();
+        let first = collector.keep(output(&early));
+        tokio::time::resume();
+        assert_eq!(first?, Some(1));
         assert_eq!(child.exit.state(), ExitState::Pending);
 
         stopped.store(true, Ordering::Relaxed);
