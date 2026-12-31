@@ -1,11 +1,15 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use orch_core::store::{
     Caller, Lane, Principal, Storage, StorageExt, StoreError,
     events::{
         AppendResult, EventGap, EventTail, PruneResult, SequencedEvent, read_event_tail_with_gaps,
     },
-    leases::{ClaimOutcome, NewLease},
+    leases::{ClaimOutcome, Lease, NewLease},
 };
 use orch_domain::{RunEvent, RunEventType};
 use orch_engine::run_events::RunEventSequence;
@@ -15,7 +19,7 @@ use orch_infra::{
         DataDir, Holder, LockKind,
         stop_record::{self, StopRange},
     },
-    sqlite::{SqliteStorage, StorageOptions},
+    sqlite::{CustodyClaim, SqliteStorage, StorageOptions},
     storage::v2::FileStorage,
 };
 
@@ -718,4 +722,423 @@ async fn numbers_resume_above_the_highs_of_a_stop_record_after_reopen() {
     }
     drop(snapshot);
     storage.close().await.unwrap();
+}
+
+/// A store that R61 is proved on.
+#[derive(Debug, Clone, Copy)]
+enum Store {
+    File,
+    Sqlite,
+}
+
+const BOTH: [Store; 2] = [Store::File, Store::Sqlite];
+
+enum Opened {
+    File(FileStorage),
+    Sqlite(SqliteStorage),
+}
+
+impl Store {
+    /// A new storage instance over whatever `root` already holds.
+    fn open(self, root: &Path) -> Opened {
+        match self {
+            Store::File => Opened::File(FileStorage::new(root)),
+            Store::Sqlite => Opened::Sqlite(sqlite(root)),
+        }
+    }
+}
+
+impl Opened {
+    fn port(&self) -> &dyn Storage {
+        match self {
+            Opened::File(storage) => storage,
+            Opened::Sqlite(storage) => storage,
+        }
+    }
+
+    async fn close(self) {
+        if let Opened::Sqlite(storage) = self {
+            storage.close().await.expect("close the SQLite storage");
+        }
+    }
+}
+
+async fn claim_run(storage: &dyn Storage, run: &'static str) -> Lease {
+    storage
+        .transaction(owner(), Lane::Claims, move |unit| {
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(
+                &NewLease {
+                    task: run.into(),
+                    agent: run.into(),
+                    run: run.into(),
+                },
+                0,
+            )?
+            else {
+                panic!("fresh fixture claim is blocked");
+            };
+            Ok(lease)
+        })
+        .await
+        .expect("claim the fixture run")
+}
+
+/// Commit `events`, then the gaps given as `(after_seq, dropped)`, under `lease`.
+async fn commit(
+    storage: &dyn Storage,
+    lease: &Lease,
+    events: Vec<SequencedEvent>,
+    gaps: Vec<(u64, u64)>,
+) {
+    let lease = lease.clone();
+    storage
+        .transaction(owner(), Lane::Events, move |unit| {
+            let result = unit.append_events(&lease.run, &lease.lineage, lease.epoch, &events)?;
+            assert_eq!(result.stored, events.len());
+            for (after_seq, dropped) in gaps {
+                unit.record_event_gap(&lease.run, after_seq, dropped)?;
+            }
+            Ok(())
+        })
+        .await
+        .expect("commit the fixture events");
+}
+
+async fn stored(storage: &dyn Storage, run: &str) -> EventTail {
+    let snapshot = storage.read(owner()).await.expect("open a read snapshot");
+    read_event_tail_with_gaps(snapshot.as_ref(), run, 1_000)
+        .await
+        .expect("read the stored run")
+}
+
+#[tokio::test]
+async fn events_are_numbered_from_one() {
+    for store in BOTH {
+        let root = tempfile::tempdir().expect("create the fixture project");
+        let opened = store.open(root.path());
+        let lease = claim_run(opened.port(), "run").await;
+        let mut sequence = RunEventSequence::resume(0, 0, 0);
+        let batch = ["first", "second", "third"]
+            .map(|text| sequence.handover(event(text)).expect("a number is free"));
+        commit(opened.port(), &lease, batch.to_vec(), Vec::new()).await;
+
+        // This transaction commits, and the gap of another run makes sure that
+        // there is something to commit. Only the refusal itself can keep the
+        // valid row beside number 0 out.
+        let refused = opened
+            .port()
+            .transaction(owner(), Lane::Events, move |unit| {
+                let refused = unit.append_events(
+                    "run",
+                    &lease.lineage,
+                    lease.epoch,
+                    &[row(4, "valid"), row(0, "zero")],
+                );
+                unit.record_event_gap("marker", 0, 1)?;
+                Ok(refused)
+            })
+            .await
+            .expect("commit after the refusal");
+        assert!(
+            matches!(refused, Err(StoreError::InvalidEvents(_))),
+            "{store:?}: {refused:?}"
+        );
+        opened.close().await;
+
+        let reopened = store.open(root.path());
+        assert_eq!(
+            stored(reopened.port(), "run").await.events,
+            [row(1, "first"), row(2, "second"), row(3, "third")],
+            "{store:?}"
+        );
+        assert_eq!(
+            stored(reopened.port(), "marker").await.gaps,
+            [EventGap {
+                after_seq: 0,
+                dropped: 1
+            }],
+            "{store:?}: the transaction with the refused batch committed"
+        );
+        reopened.close().await;
+    }
+}
+
+#[tokio::test]
+async fn tail_read_returns_the_last_n() {
+    for store in BOTH {
+        let root = tempfile::tempdir().expect("create the fixture project");
+        let opened = store.open(root.path());
+        let lease = claim_run(opened.port(), "run").await;
+        let other = claim_run(opened.port(), "another").await;
+        // Stored out of number order, with 4 and 5 lost.
+        let appended = [6, 1, 7, 3, 2].map(|seq| row(seq, "target"));
+        commit(opened.port(), &lease, appended.to_vec(), vec![(3, 2)]).await;
+        let elsewhere = vec![row(4, "other run"), row(8, "other run")];
+        commit(opened.port(), &other, elsewhere, Vec::new()).await;
+        opened.close().await;
+
+        let reopened = store.open(root.path());
+        let snapshot = reopened
+            .port()
+            .read(owner())
+            .await
+            .expect("open a read snapshot");
+        let all = [1, 2, 3, 6, 7].map(|seq| row(seq, "target"));
+        for (count, first) in [(0, 5), (1, 4), (3, 2), (5, 0), (6, 0)] {
+            assert_eq!(
+                snapshot
+                    .read_events_tail("run", count)
+                    .await
+                    .expect("read the tail"),
+                all[first..],
+                "{store:?}: the last {count}"
+            );
+        }
+        let oversized = snapshot.read_events_tail("run", 1_001).await;
+        assert!(
+            matches!(oversized, Err(StoreError::InvalidEvents(_))),
+            "{store:?}: {oversized:?}"
+        );
+        drop(snapshot);
+        reopened.close().await;
+    }
+}
+
+/// Bounds a wait that would otherwise hang a failing test.
+const WATCHDOG: Duration = Duration::from_secs(30);
+
+/// Give each text the claim's next number.
+fn numbered_by(claim: &mut CustodyClaim, texts: &[&str]) -> Vec<SequencedEvent> {
+    texts
+        .iter()
+        .map(|text| row(claim.number().expect("a number is free"), text))
+        .collect()
+}
+
+async fn settle(claim: &mut CustodyClaim) {
+    tokio::time::timeout(WATCHDOG, claim.settled())
+        .await
+        .expect("settlement stopped making progress")
+        .expect("every handed over number gets a row or a gap");
+}
+
+#[tokio::test]
+async fn a_dropped_batch_leaves_a_gap() {
+    let root = tempfile::tempdir().expect("create the fixture project");
+    let storage = sqlite(root.path());
+    let lease = claim_run(&storage, "run").await;
+    let custody = storage.custody_owner().expect("get the custody owner");
+    let mut claim = custody
+        .claim(&owner(), &lease, 0)
+        .expect("take custody of the run");
+    let kept = numbered_by(&mut claim, &["first", "second"]);
+    claim.rows(kept).expect("hand over the first batch");
+    settle(&mut claim).await;
+    assert!(
+        custody.close(Instant::now() + WATCHDOG).await,
+        "the producer drains"
+    );
+
+    // The producer is gone, so this batch can never become rows.
+    let dropped = numbered_by(&mut claim, &["third", "fourth", "fifth"]);
+    claim.rows(dropped).expect("hand over the batch to drop");
+    settle(&mut claim).await;
+    settle(&mut claim).await;
+    drop(claim);
+    storage.close().await.expect("close the SQLite storage");
+    drop(storage);
+
+    let storage = sqlite(root.path());
+    assert_eq!(
+        stored(&storage, "run").await,
+        EventTail {
+            events: vec![row(1, "first"), row(2, "second")],
+            gaps: vec![EventGap {
+                after_seq: 2,
+                dropped: 3
+            }],
+        }
+    );
+    let snapshot = storage.read(owner()).await.expect("open a read snapshot");
+    let mut sequence = RunEventSequence::restart(snapshot.as_ref(), "run", 0)
+        .await
+        .expect("resume the run");
+    let next = sequence.handover(event("next")).expect("a number is free");
+    assert_eq!(next.seq, 6);
+    drop(snapshot);
+    storage.close().await.expect("close the SQLite storage");
+}
+
+#[tokio::test]
+async fn an_event_has_its_number_at_handover() {
+    for store in BOTH {
+        // No storage is open yet, so none can have given these numbers.
+        let mut sequence = RunEventSequence::resume(0, 0, 0);
+        let batch = ["first", "second"]
+            .map(|text| sequence.handover(event(text)).expect("a number is free"));
+        assert_eq!(batch.clone().map(|handed| handed.seq), [1, 2]);
+
+        let root = tempfile::tempdir().expect("create the fixture project");
+        let opened = store.open(root.path());
+        let lease = claim_run(opened.port(), "run").await;
+        let pending = batch.clone();
+        let held = lease.clone();
+        let rolled_back: Result<(), StoreError> = opened
+            .port()
+            .transaction(owner(), Lane::Events, move |unit| {
+                let result = unit.append_events("run", &held.lineage, held.epoch, &pending)?;
+                assert_eq!(result.stored, 2);
+                Err(StoreError::InvalidEvents("fixture rollback".into()))
+            })
+            .await;
+        assert!(
+            matches!(
+                &rolled_back,
+                Err(StoreError::InvalidEvents(reason)) if reason == "fixture rollback"
+            ),
+            "{store:?}: {rolled_back:?}"
+        );
+        assert!(
+            stored(opened.port(), "run").await.events.is_empty(),
+            "{store:?}: the rollback left a row"
+        );
+
+        let third = sequence.handover(event("third")).expect("a number is free");
+        let lost = (batch[0].seq - 1, batch.len() as u64);
+        commit(opened.port(), &lease, vec![third], vec![lost]).await;
+        opened.close().await;
+
+        let reopened = store.open(root.path());
+        assert_eq!(
+            stored(reopened.port(), "run").await,
+            EventTail {
+                events: vec![row(3, "third")],
+                gaps: vec![EventGap {
+                    after_seq: 0,
+                    dropped: 2
+                }],
+            },
+            "{store:?}"
+        );
+        reopened.close().await;
+    }
+}
+
+/// What one run had committed and recorded when its daemon ended.
+struct Ended {
+    highest: &'static str,
+    rows: [u64; 2],
+    /// `(after_seq, dropped)`.
+    gap: (u64, u64),
+    /// The first and last number of the run's range in the stop record.
+    recorded: (u64, u64),
+    next: u64,
+}
+
+fn stop_range(project: &str, run: &str, (first, last): (u64, u64)) -> StopRange {
+    StopRange {
+        project: project.into(),
+        run: run.into(),
+        first,
+        last,
+    }
+}
+
+#[tokio::test]
+async fn numbering_continues_above_the_committed_and_the_recorded_numbers_after_a_start() {
+    let committed_row = Ended {
+        highest: "committed row",
+        rows: [1, 9],
+        gap: (1, 3),
+        recorded: (5, 6),
+        next: 10,
+    };
+    let gap_end = Ended {
+        highest: "gap end",
+        rows: [1, 2],
+        gap: (4, 7),
+        recorded: (3, 4),
+        next: 12,
+    };
+    let stop_record_high = Ended {
+        highest: "stop record",
+        rows: [1, 2],
+        gap: (2, 2),
+        recorded: (7, 12),
+        next: 13,
+    };
+    // The file store has no stop record here, so it takes the first two only.
+    for (store, ended) in [
+        (Store::File, &committed_row),
+        (Store::File, &gap_end),
+        (Store::Sqlite, &committed_row),
+        (Store::Sqlite, &gap_end),
+        (Store::Sqlite, &stop_record_high),
+    ] {
+        let case = format!("{store:?}, {} highest", ended.highest);
+        let root = tempfile::tempdir().expect("create the fixture project");
+        let opened = store.open(root.path());
+        let lease = claim_run(opened.port(), "run").await;
+        let other = claim_run(opened.port(), "another").await;
+        let rows = ended.rows.map(|seq| row(seq, "committed"));
+        commit(opened.port(), &lease, rows.to_vec(), vec![ended.gap]).await;
+        // Higher numbers of another run.
+        commit(
+            opened.port(),
+            &other,
+            vec![row(60, "other run")],
+            vec![(60, 5)],
+        )
+        .await;
+        opened.close().await;
+
+        let recorded_high = match store {
+            Store::File => 0,
+            Store::Sqlite => {
+                let data = data_dir(root.path());
+                stop_record::publish(
+                    data.root(),
+                    &lease.lineage,
+                    vec![
+                        stop_range("p", "run", ended.recorded),
+                        // Higher ranges of another run and of another project.
+                        stop_range("p", "another", (70, 80)),
+                        stop_range("elsewhere", "run", (90, 100)),
+                    ],
+                )
+                .expect("publish the stop record");
+                stop_record::load(data.root(), &lease.lineage)
+                    .expect("load the stop record")
+                    .record
+                    .expect("the published record")
+                    .recorded_high("p", "run")
+            }
+        };
+
+        let reopened = store.open(root.path());
+        let snapshot = reopened
+            .port()
+            .read(owner())
+            .await
+            .expect("open a read snapshot");
+        let mut sequence = RunEventSequence::restart(snapshot.as_ref(), "run", recorded_high)
+            .await
+            .expect("resume the run");
+        let resumed = sequence
+            .handover(event("resumed"))
+            .expect("a number is free");
+        assert_eq!(resumed.seq, ended.next, "{case}");
+
+        let refused = RunEventSequence::restart(snapshot.as_ref(), "run", MAX_SEQUENCE + 1).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(StoreError::InvalidEvents(reason))
+                    if reason == "recorded stop high is out of range"
+            ),
+            "{case}: {refused:?}"
+        );
+        drop(snapshot);
+        reopened.close().await;
+    }
 }
