@@ -1,7 +1,10 @@
-//! Hosted Linux proof of saved-off refusal at the local dispatch entry (R44, step 7.10).
+//! Hosted Linux proofs of the saved dispatch state at the local entries (R44, step 7.10).
 //!
-//! The storage-only controls write changes that the entry must not make and require the same work
-//! comparison to name them. Only the joined test builds the inactive runtime and calls dispatch.
+//! The storage-only controls write changes that a refusal must not make and require the same work
+//! comparison to name them. Only the joined tests build the inactive runtime and call dispatch.
+//! Those that reach a start run a bootstrap that records itself and exits, so no agent ever runs.
+//! Each runtime of the step 7.10 cases takes one request, and they read and write the database
+//! only while no runtime lives.
 //!
 //! The saved switch exists only on SQLite; the file reference has no port for it. Its controls
 //! cover the work rows alone. Each test makes its own invented project in a temporary folder.
@@ -15,13 +18,16 @@ use std::time::{Duration, Instant};
 
 use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
+use orch_core::store::request_keys::RequestScope;
 use orch_core::store::retries::Retry;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Record, Storage, StorageExt,
     StoreError, UnitOfWork,
 };
-use orch_domain::{Run, TaskStatus};
-use orch_engine::container::{EngineSeams, NativeDispatch, NativeRuntime};
+use orch_domain::{Run, RunStatus, TaskStatus};
+use orch_engine::container::{
+    EngineSeams, NativeCompletion, NativeDispatch, NativeRuntime, NativeStop,
+};
 use orch_engine::joined_controls::{Book, Controls};
 use orch_engine::maintenance::dispatch::DispatchReason;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
@@ -45,6 +51,8 @@ const STAMP: &str = "2026-01-01T00:00:00.000Z";
 const NOW: i64 = 1_767_225_600_000;
 /// More ids than any control issues: the last one read must stay unissued.
 const INTENT_IDS: u64 = 8;
+/// The bound on one whole joined proof, under the 60 s at which the draft profile stops a test.
+const CASE: Duration = Duration::from_secs(50);
 
 fn caller(principal: Principal) -> Caller {
     Caller {
@@ -764,4 +772,574 @@ async fn r44_local_storage_damaged_switch_fails_reads_and_saves() {
         BTreeSet::new()
     );
     store.close().await.expect("close the fixture writer");
+}
+
+/// The columns of a stored request receipt that a proof can name in advance.
+#[derive(Debug, PartialEq)]
+struct Stored {
+    identity: String,
+    project: String,
+    scope_run: String,
+    epoch: i64,
+    key: String,
+    operation: String,
+    state: String,
+    result: Option<String>,
+    truncated: bool,
+}
+
+/// One row of the request receipts, whole, so that a rewritten one compares unequal.
+#[derive(Debug, PartialEq)]
+struct Receipt {
+    stored: Stored,
+    request_hash: String,
+    created_at: i64,
+    expires_at: i64,
+}
+
+/// The receipt of one start: the owner's `key`, holding `run`.
+fn owner_start(key: &str, run: &str) -> Stored {
+    Stored {
+        identity: "fixture-owner".into(),
+        project: "r44-local-fixture".into(),
+        scope_run: String::new(),
+        epoch: 0,
+        key: key.into(),
+        operation: "run.start".into(),
+        state: "done".into(),
+        result: Some(run.into()),
+        truncated: false,
+    }
+}
+
+fn stored(receipts: &[Receipt]) -> Vec<&Stored> {
+    receipts.iter().map(|receipt| &receipt.stored).collect()
+}
+
+/// Every request receipt on file. The port shows none outside the writer's own transaction, and a
+/// lookup there needs the request hash, so the rows are read as they are.
+fn receipts(data: &DataDir) -> Vec<Receipt> {
+    let connection = open_connection(data, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open the fixture database to read");
+    let mut statement = connection
+        .prepare(
+            "SELECT identity_id, project_id, run_id, epoch, key, op, state, result, \
+             result_truncated, req_sha256, created_at, expires_at \
+             FROM request_keys ORDER BY identity_id, project_id, run_id, epoch, key",
+        )
+        .expect("prepare the receipt read");
+    statement
+        .query_map([], |row| {
+            Ok(Receipt {
+                stored: Stored {
+                    identity: row.get(0)?,
+                    project: row.get(1)?,
+                    scope_run: row.get(2)?,
+                    epoch: row.get(3)?,
+                    key: row.get(4)?,
+                    operation: row.get(5)?,
+                    state: row.get(6)?,
+                    result: row.get(7)?,
+                    truncated: row.get(8)?,
+                },
+                request_hash: row.get(9)?,
+                created_at: row.get(10)?,
+                expires_at: row.get(11)?,
+            })
+        })
+        .expect("read the receipts")
+        .map(|row| row.expect("read one receipt"))
+        .collect()
+}
+
+/// The joined proofs name the started run through the receipts on file. No receipt, another run,
+/// a receipt under another key and one more beside the start must each read differently.
+#[tokio::test]
+async fn r44_local_storage_receipts_show_a_missing_wrong_or_extra_run() {
+    const KEY: &str = "r44-local-control-key";
+    const OTHER_KEY: &str = "r44-local-control-refused";
+    let cases: [(&[(&str, &str)], bool); 5] = [
+        (&[], false),
+        (&[(KEY, OTHER_RUN)], false),
+        (&[(OTHER_KEY, NEW_RUN)], false),
+        (&[(KEY, NEW_RUN), (OTHER_KEY, NEW_RUN)], false),
+        (&[(KEY, NEW_RUN)], true),
+    ];
+    let expected = owner_start(KEY, NEW_RUN);
+
+    for (written, matches) in cases {
+        let project = Project::new();
+        let (store, data) = project.sqlite();
+        for &(key, run) in written {
+            let scope = RequestScope::of(&owner(), key).expect("a well-formed key");
+            store
+                .transaction(owner(), Lane::Claims, move |unit| {
+                    unit.store_request_key(&scope, "run.start", &"a".repeat(64), run, NOW)
+                })
+                .await
+                .expect("store an invented receipt");
+        }
+        store.close().await.expect("close the fixture writer");
+
+        let on_file = receipts(&data);
+        assert_eq!(
+            stored(&on_file) == [&expected],
+            matches,
+            "{written:?} read as {on_file:?}"
+        );
+    }
+}
+
+/// Between runtimes the joined proofs read and write through the fixture, taking the data
+/// directory's lock anew each time. The unreadable case relies on those reads working over a
+/// damaged switch row. No runtime is built here.
+#[tokio::test]
+async fn r44_local_storage_fixture_reads_a_damaged_switch_between_locks() {
+    let seeded = Seeded::new(true).await;
+    seeded.assert_untouched().await;
+    let (value, revision) = seeded.switch_row();
+
+    seeded.write_switch_value("bad");
+    seeded.assert_untouched().await;
+    assert_eq!(seeded.switch_row(), ("bad".into(), revision));
+
+    seeded.write_switch_value(&value);
+    assert_eq!(seeded.saved_switch().await, seeded.switch);
+    seeded.assert_comparison_sees_writes().await;
+}
+
+/// The proofs below ask a joined SQLite runtime for work, so they are for hosted CI only.
+fn require_hosted_local_proof() {
+    assert_eq!(
+        std::env::var("GITHUB_ACTIONS").as_deref(),
+        Ok("true"),
+        "joined local dispatch proof requires hosted CI"
+    );
+}
+
+async fn within_case<T>(proof: impl Future<Output = T>) -> T {
+    tokio::time::timeout(CASE, proof)
+        .await
+        .expect("finish the whole proof within its bound")
+}
+
+/// Put one request to a built runtime. No refusal to admit it is retried: each runtime takes one
+/// request only, so no earlier job can still hold the task.
+async fn request(runtime: &NativeRuntime, key: &str, by_owner: bool) -> NativeCompletion {
+    let request = NativeDispatch {
+        task: TASK.into(),
+        agent: AGENT.into(),
+        key: key.into(),
+        explicit: false,
+    };
+    let admitted = if by_owner {
+        runtime.dispatch_for_owner(&owner(), request).await
+    } else {
+        runtime.dispatch(request).await
+    };
+    admitted
+        .unwrap_or_else(|error| panic!("the local request was not admitted: {error:?}"))
+        .wait()
+        .await
+        .expect("receive a decided local dispatch result")
+}
+
+async fn stop_cleanly(mut stop: NativeStop) {
+    let stopped = stop.wait().await.as_ref().expect("close the runtime");
+    assert_eq!(stopped.failed, 0, "{stopped:?}");
+    assert_eq!(stopped.restart_remaining, 0, "{stopped:?}");
+    assert!(stopped.workspace_outstanding.is_empty(), "{stopped:?}");
+}
+
+/// The work and the receipts on file at one moment with no runtime alive.
+#[derive(Debug)]
+struct OnFile {
+    work: Work,
+    receipts: Vec<Receipt>,
+}
+
+/// One invented project with a saved switch and a waiting task, before any runtime is built.
+///
+/// A runtime holds the data directory's exclusive lock until its stop has ended. Every read and
+/// write of this fixture takes that lock, so none can run beside a live runtime.
+struct Seeded {
+    project: Project,
+    root: PathBuf,
+    image: PathBuf,
+    /// One line for each start of the bootstrap image.
+    witness: PathBuf,
+    switch: SavedDispatch,
+    before: Work,
+}
+
+impl Seeded {
+    async fn new(enabled: bool) -> Self {
+        let project = Project::new();
+        let root = project.temp.path().join("project");
+        tokio::fs::create_dir_all(root.join(".orchestry"))
+            .await
+            .expect("create the invented project");
+        let recorder = write_fixture_program(
+            &root,
+            "fixture-recorder",
+            b"#!/bin/sh\nset -eu\nprintf 'started\\n' >> \"$0.starts\"\nexit 97\n",
+        )
+        .await;
+        // The engine runs the image through a close-on-exec descriptor, which a shell cannot
+        // open again. The image therefore only names the recorder as its interpreter.
+        let interpreter = format!("#!{}\n", recorder.to_str().expect("UTF-8 recorder path"));
+        assert!(
+            interpreter.len() < 256,
+            "the kernel would cut the line short"
+        );
+        let image = write_fixture_program(&root, "fixture-image", interpreter.as_bytes()).await;
+        let agent_program = write_fixture_program(
+            &root,
+            "fake-agent",
+            b"#!/bin/sh\nset -eu\nprintf 'started\\n' >> \"$0.starts\"\n",
+        )
+        .await;
+        write_fixture_program(&root, "bash", b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").await;
+        let program_path = agent_program.to_str().expect("UTF-8 fake agent path");
+        let command = format!("exec '{}'", program_path.replace('\'', "'\\''"));
+
+        let (store, _data) = project.sqlite();
+        store
+            .transaction(owner(), Lane::Entities, move |unit| {
+                seed_waiting(unit, &command)
+            })
+            .await
+            .expect("seed one due retry and its idle local agent");
+        switch(&store).save(enabled).await.expect("save the switch");
+        let kept = saved(&store).await;
+        assert_eq!(kept.enabled, enabled);
+        let before = Work::read(&store).await;
+        assert!(matches!(before.next_claim, ClaimOutcome::Granted(_)));
+        assert!(before.runs.is_empty() && before.leases.is_empty() && before.intents.is_empty());
+        store.close().await.expect("close the seed writer");
+
+        Self {
+            witness: root.join("fixture-recorder.starts"),
+            project,
+            root,
+            image,
+            switch: kept,
+            before,
+        }
+    }
+
+    /// The built runtime, never served, so each request reads the saved row.
+    async fn build(&self) -> NativeRuntime {
+        NativeRuntime::build(
+            self.root.clone(),
+            self.project.lock(),
+            owner(),
+            self.image.clone(),
+            EnvSnapshot {
+                base: vec![
+                    ("HOME".into(), self.root.clone().into_os_string()),
+                    ("PATH".into(), self.root.clone().into_os_string()),
+                ],
+                forced: vec![],
+            },
+            EngineSeams {
+                global_config_path: Some(self.root.join("global.yml")),
+                claude_prompt_directory: Some(self.root.join("claude-prompts")),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("build over the seeded SQLite project")
+    }
+
+    /// One runtime for one request that must give out no work, so its stop has to be clean.
+    async fn ask_without_start(&self, key: &str, by_owner: bool) -> NativeCompletion {
+        let runtime = self.build().await;
+        let completion = request(&runtime, key, by_owner).await;
+        stop_cleanly(runtime.stop()).await;
+        completion
+    }
+
+    /// One runtime for one request that starts. Its stop is recorded and not required to be
+    /// clean: until the ordered Stop is repaired (step S3) it can report a lost run where no
+    /// output was lost. It must still give the data directory back, or the next read fails.
+    async fn ask_to_start(&self, key: &str, by_owner: bool) -> NativeCompletion {
+        let runtime = self.build().await;
+        let completion = request(&runtime, key, by_owner).await;
+        let mut stop = runtime.stop();
+        let result = stop.wait().await;
+        eprintln!("joined local proof stop result: {result:?}");
+        completion
+    }
+
+    async fn on_file(&self) -> OnFile {
+        let (store, data) = self.project.sqlite();
+        let work = Work::read(&store).await;
+        let receipts = receipts(&data);
+        store.close().await.expect("close the observing writer");
+        OnFile { work, receipts }
+    }
+
+    async fn saved_switch(&self) -> SavedDispatch {
+        let (store, _data) = self.project.sqlite();
+        let kept = saved(&store).await;
+        store.close().await.expect("close the observing writer");
+        kept
+    }
+
+    /// The raw switch row, which no switch read answers once it is damaged.
+    fn switch_row(&self) -> (String, i64) {
+        let data = self.project.lock();
+        let connection = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("open the fixture database to read");
+        connection
+            .query_row(
+                "SELECT value, revision FROM daemon_config WHERE key = 'dispatch'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the raw invented switch")
+    }
+
+    fn write_switch_value(&self, value: &str) {
+        let data = self.project.lock();
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open the fixture database");
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE daemon_config SET value = ?1 WHERE key = 'dispatch'",
+                    [value],
+                )
+                .expect("write the invented switch"),
+            1
+        );
+    }
+
+    async fn starts(&self) -> usize {
+        match tokio::fs::read_to_string(&self.witness).await {
+            Ok(lines) => {
+                assert!(
+                    lines.lines().all(|line| line == "started"),
+                    "invalid bootstrap witness: {lines:?}"
+                );
+                lines.lines().count()
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("read the bootstrap witness: {error}"),
+        }
+    }
+
+    async fn assert_agent_never_ran(&self) {
+        assert!(
+            !tokio::fs::try_exists(self.root.join("fake-agent.starts"))
+                .await
+                .expect("check the fake agent marker"),
+            "the fake agent ran"
+        );
+    }
+
+    /// Nothing but refusals so far: no work, no receipt and no start.
+    async fn assert_untouched(&self) {
+        let now = self.on_file().await;
+        assert_eq!(now.work.changed_from(&self.before), BTreeSet::new());
+        assert_eq!(now.receipts, [], "a refusal left a receipt");
+        assert_eq!(self.starts().await, 0, "the refusal started the bootstrap");
+        self.assert_agent_never_ran().await;
+    }
+
+    /// One start was made and settled: one run of the waiting task, failed by the bootstrap's
+    /// exit, its lease released, the key's receipt naming that run, and one recorded bootstrap
+    /// start. Returns the rows and the run's id.
+    async fn assert_one_start(&self, completion: &NativeCompletion, key: &str) -> (OnFile, String) {
+        assert!(
+            !completion.blocked() && !completion.replayed() && !completion.failed(),
+            "{completion:?}"
+        );
+        let after = self.on_file().await;
+        let [row] = after.work.runs.as_slice() else {
+            panic!("expected one run, got {:?}", after.work.runs);
+        };
+        let Entity::Run(run) = &row.entity else {
+            panic!("expected a run, got {row:?}");
+        };
+        assert_eq!((run.task_id.as_str(), run.agent_id.as_str()), (TASK, AGENT));
+        assert_eq!(run.status, RunStatus::Failed, "{run:?}");
+        assert!(after.work.leases.is_empty(), "{:?}", after.work.leases);
+        let run = run.id.clone();
+        assert_eq!(stored(&after.receipts), [&owner_start(key, &run)]);
+        assert_eq!(self.starts().await, 1);
+        self.assert_agent_never_ran().await;
+        (after, run)
+    }
+
+    /// Build and stop once with no request, so that whatever a restart itself settles is done
+    /// before the rows that a later request must leave alone are taken. It may not add, drop or
+    /// rewrite a run or a receipt, take a lease or start anything.
+    async fn restart_idle(&self, after: &OnFile) -> OnFile {
+        stop_cleanly(self.build().await.stop()).await;
+        let settled = self.on_file().await;
+        assert_eq!(settled.work.runs, after.work.runs);
+        assert!(settled.work.leases.is_empty(), "{:?}", settled.work.leases);
+        assert_eq!(settled.receipts, after.receipts);
+        assert_eq!(self.starts().await, 1);
+        settled
+    }
+
+    /// Since `settled` nothing was written: the same rows, the same receipts and the one start.
+    async fn assert_unchanged_since(&self, settled: &OnFile) {
+        let now = self.on_file().await;
+        assert_eq!(now.work.changed_from(&settled.work), BTreeSet::new());
+        assert_eq!(now.receipts, settled.receipts, "the receipts changed");
+        assert_eq!(self.starts().await, 1);
+        self.assert_agent_never_ran().await;
+    }
+
+    /// The comparison that the refusals rest on must see a run, a lease and an intent. These
+    /// writes spoil the fixture, so they come last.
+    async fn assert_comparison_sees_writes(&self) {
+        let (store, _data) = self.project.sqlite();
+        for forbidden in [Forbidden::Run, Forbidden::Claim, Forbidden::Intent] {
+            let before = Work::read(&store).await;
+            forbidden.write(&store).await;
+            assert_eq!(
+                Work::read(&store).await.changed_from(&before),
+                forbidden.expected(),
+                "{forbidden:?}"
+            );
+        }
+        store.close().await.expect("close the control writer");
+    }
+}
+
+#[tokio::test]
+async fn r44_local_owner_start_passes_while_saved_off_and_automatic_stays_refused() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::new(false).await;
+        let key = "r44-local-owner-override";
+
+        let refused = seeded.ask_without_start(key, false).await;
+        assert_eq!(refused.block_kind(), Some("switched_off"), "{refused:?}");
+        seeded.assert_untouched().await;
+
+        // The same key: the refusal left no receipt for the owner's request to replay.
+        let owned = seeded.ask_to_start(key, true).await;
+        let (after, _) = seeded.assert_one_start(&owned, key).await;
+        let settled = seeded.restart_idle(&after).await;
+
+        let still = seeded
+            .ask_without_start("r44-local-after-owner", false)
+            .await;
+        assert_eq!(still.block_kind(), Some("switched_off"), "{still:?}");
+        seeded.assert_unchanged_since(&settled).await;
+        assert_eq!(
+            seeded.saved_switch().await,
+            seeded.switch,
+            "the saved switch or its revision changed"
+        );
+
+        seeded.assert_comparison_sees_writes().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r44_local_unreadable_switch_refuses_owner_and_automatic() {
+    require_hosted_local_proof();
+    within_case(async {
+        // Saved on: an entry that overlooked the damage would have work to start.
+        let seeded = Seeded::new(true).await;
+        let (value, revision) = seeded.switch_row();
+        seeded.write_switch_value("bad");
+
+        // One key for both: neither refusal may leave a receipt for the next request to replay.
+        for by_owner in [false, true] {
+            let refused = seeded
+                .ask_without_start("r44-local-damaged-row", by_owner)
+                .await;
+            assert_eq!(
+                refused.block_kind(),
+                Some("switch_unreadable"),
+                "by owner {by_owner}: {refused:?}"
+            );
+            assert_eq!(
+                seeded.switch_row(),
+                ("bad".into(), revision),
+                "dispatch changed the damaged row, by owner {by_owner}"
+            );
+            seeded.assert_untouched().await;
+        }
+
+        seeded.write_switch_value(&value);
+        assert_eq!(seeded.saved_switch().await, seeded.switch);
+        seeded.assert_comparison_sees_writes().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r44_local_saved_on_starts_once_and_replays_after_off() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::new(true).await;
+        let key = "r44-local-claim-then-off";
+
+        let started = seeded.ask_to_start(key, false).await;
+        let (after, run) = seeded.assert_one_start(&started, key).await;
+
+        let (store, data) = seeded.project.sqlite();
+        switch(&store).save(false).await.expect("save off");
+        let off = saved(&store).await;
+        assert!(!off.enabled);
+        store.close().await.expect("close the switch writer");
+        drop((store, data));
+        let settled = seeded.restart_idle(&after).await;
+
+        // A later runtime has only the stored receipt to answer from. The public completion
+        // shows the run it replays through its derived Debug and in no other way.
+        let replayed = seeded.ask_without_start(key, false).await;
+        assert!(replayed.replayed(), "{replayed:?}");
+        assert_eq!(
+            format!("{replayed:?}"),
+            format!("Completion(Ok(Replay(Some({run:?}))))"),
+            "the replay did not return the first run"
+        );
+        let refused = seeded
+            .ask_without_start("r44-local-new-after-off", false)
+            .await;
+        assert_eq!(refused.block_kind(), Some("switched_off"), "{refused:?}");
+        seeded.assert_unchanged_since(&settled).await;
+        assert_eq!(seeded.saved_switch().await, off);
+
+        seeded.assert_comparison_sees_writes().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r44_local_shutdown_seal_refuses_a_fresh_start() {
+    require_hosted_local_proof();
+    within_case(async {
+        // Saved on, so that the seal refuses and not the switch.
+        let seeded = Seeded::new(true).await;
+
+        for by_owner in [false, true] {
+            let runtime = seeded.build().await;
+            let admitted = tokio::time::Instant::now();
+            runtime.seal(admitted);
+            let refused = request(&runtime, "r44-local-after-seal", by_owner).await;
+            assert_eq!(
+                refused.block_kind(),
+                Some("shutting_down"),
+                "by owner {by_owner}: {refused:?}"
+            );
+            stop_cleanly(runtime.stop_admitted(admitted)).await;
+            seeded.assert_untouched().await;
+        }
+
+        assert_eq!(seeded.saved_switch().await, seeded.switch);
+        seeded.assert_comparison_sees_writes().await;
+    })
+    .await;
 }

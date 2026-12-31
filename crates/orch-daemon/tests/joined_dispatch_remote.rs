@@ -1,8 +1,8 @@
 //! Reusable R44 remote storage fixture and sensitivity controls for
-//! `tsk_DH-Nqh1`, and two hosted-only saved-off refusals of the remote entry.
+//! `tsk_DH-Nqh1`, and hosted-only proofs of the remote entry.
 //!
-//! Nothing here starts a daemon, spawns an agent or helper process, opens a
-//! network socket, or opens any existing project or ambient home directory.
+//! The storage controls spawn no process. No fixture opens a network socket,
+//! an existing project, or an ambient home directory.
 //! Every test seeds an invented saved-off project in its own temporary root.
 //!
 //! The storage controls never enter local or remote dispatch. They check that
@@ -13,11 +13,11 @@
 //! untouched, and pin the distinct #1568 shutdown-seal and #1569 drain-alone
 //! refusal expectations for future hosted-only joined proofs.
 //!
-//! The two tests at the end, `r44_remote_saved_off_*` and
-//! `r44_remote_served_*`, are the scoped exception (E696): they call the remote
+//! The joined tests at the end are the scoped exception: they call the remote
 //! entry of the inactive runtime over invented work, a synthetic peer record and
-//! an in-process link that only records its calls. They are for hosted CI and
-//! are **not run locally**.
+//! an in-process link that only records its calls. A hosted sensitivity control
+//! attempts one synthetic bootstrap that exits before any handshake. These
+//! joined proofs are for hosted CI and are **not run locally**.
 //!
 //! # Binding amendment (verbatim from `tsk_1eH7rBy` and E561)
 //!
@@ -42,6 +42,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use orch_core::clock::iso_from_epoch_ms;
+use orch_core::process::{
+    EnvInheritance, HeldEntry, HeldSpawn, NoopSpawnAdmission, SpawnAdmission, StdioMode,
+};
 use orch_core::remote::{
     RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority, RemoteSubmit,
 };
@@ -60,7 +63,8 @@ use orch_core::store::{
 use orch_domain::{LinkState, Message, RemoteConfig, RemoteStatus, Run, RunStatus, TaskStatus};
 use orch_engine::attention::inputs::DiskProbe;
 use orch_engine::container::{
-    EngineSeams, NativeRemoteDispatch, NativeRemoteOutcome, NativeRuntime,
+    EngineSeams, NativeRemoteDispatch, NativeRemoteOutcome, NativeRuntime, NativeShutdown,
+    NativeStopError,
 };
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::joined_controls::{Controls, Refusal as ControlsRefusal};
@@ -68,7 +72,11 @@ use orch_engine::maintenance::dispatch::{self, DataOrigin, DispatchReason, Start
 use orch_engine::peer_facade::PeerFacade;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::process::EnvSnapshot;
-use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_infra::process::gate::SpawnWork;
+use orch_infra::process::held::{LaunchRecord, LaunchSettlement, LinuxHeldProcessManager};
+use orch_infra::sqlite::{
+    ConnectionRole, SqliteStorage, StorageOptions, Synchronous, open_connection,
+};
 use orch_infra::storage::paths::Paths;
 use orch_infra::storage::remote::{FileRemoteStore, RemoteAgentDirectory};
 use orch_infra::storage::v2::FileStorage;
@@ -1376,6 +1384,96 @@ async fn advertise_remote_agent(project: &Project) -> FileRemoteStore {
     publisher
 }
 
+/// Records entry into the fixture bootstrap before it can send a hello.
+struct BootstrapWitness {
+    image: PathBuf,
+    marker: PathBuf,
+}
+
+impl BootstrapWitness {
+    fn install(project: &Project) -> Self {
+        let recorder = project.project_root.join("bootstrap-recorder");
+        fs::write(
+            &recorder,
+            b"#!/bin/sh\nset -eu\nprintf 'started\\n' >> \"$0.starts\"\nexit 97\n",
+        )
+        .expect("write the synthetic bootstrap recorder");
+        fs::set_permissions(&recorder, fs::Permissions::from_mode(0o700))
+            .expect("make the synthetic bootstrap recorder executable");
+
+        // The image is opened via a close-on-exec descriptor. The interpreter
+        // must use its own named path and must never reopen the image.
+        let path = recorder.to_str().expect("UTF-8 fixture interpreter path");
+        assert!(!path.bytes().any(|byte| byte.is_ascii_whitespace()));
+        let shebang = format!("#!{path}\n");
+        assert!(
+            shebang.len() < 256,
+            "fixture interpreter exceeds the Linux shebang bound"
+        );
+        let image = project.project_root.join("recording-image");
+        fs::write(&image, shebang).expect("write the recording bootstrap image");
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o700))
+            .expect("make the recording bootstrap image executable");
+        Self {
+            image,
+            marker: recorder.with_extension("starts"),
+        }
+    }
+
+    fn assert_no_attempt(&self) {
+        assert!(
+            !self
+                .marker
+                .try_exists()
+                .expect("check the fixture bootstrap marker"),
+            "a local bootstrap was attempted"
+        );
+    }
+
+    async fn prove_sensitive(&self, project: &Project) {
+        self.assert_no_attempt();
+        let manager = LinuxHeldProcessManager::new(
+            &self.image,
+            Some(EnvSnapshot::default()),
+            Arc::new(SpawnWork::default()),
+            1,
+        )
+        .expect("open the exact recording image used by the stopped runtime");
+        let launch = LaunchRecord::new();
+        let result = within(manager.spawn_held_recorded(
+            NoopSpawnAdmission.reserve().await,
+            HeldSpawn {
+                command: "/bin/false",
+                args: &[],
+                entry: HeldEntry::SharedRoot(&project.project_root),
+                env: Default::default(),
+                stdin: StdioMode::Ignore,
+                inherit_env: EnvInheritance::Full,
+            },
+            &launch,
+        ))
+        .await;
+        if let Ok(child) = result {
+            within(child.abort())
+                .await
+                .expect("reap the unexpectedly held control child");
+            panic!("the recorder must exit before the bootstrap handshake");
+        }
+        let settlement = launch.settle_within(Duration::from_secs(5)).await;
+        let LaunchSettlement::Reaped(exit) = settlement else {
+            panic!("the failed bootstrap must be reaped: {settlement:?}");
+        };
+        assert_eq!(exit.code, Some(97), "the synthetic recorder must exit");
+        assert_eq!(
+            fs::read(&self.marker)
+                .expect("a failed bootstrap must leave its start marker")
+                .as_slice(),
+            STARTED,
+            "the zero-attempt check must reject exactly one pre-handshake start"
+        );
+    }
+}
+
 /// The inactive runtime over an invented saved-off SQLite project, with the
 /// peer advertised and the recording link installed.
 struct Composed {
@@ -1392,6 +1490,23 @@ struct Composed {
 impl Composed {
     async fn open() -> Self {
         let project = Project::fresh();
+        // The original saved-off scenarios never ask for a local launch.
+        let image = project.project_root.join("unused-image");
+        fs::write(&image, b"#!/bin/sh\nexit 97\n").expect("write inert bootstrap image");
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o700))
+            .expect("make inert bootstrap image executable");
+        Self::open_with_image(project, image).await
+    }
+
+    async fn open_recording() -> (Self, BootstrapWitness) {
+        let project = Project::fresh();
+        let witness = BootstrapWitness::install(&project);
+        let composed = Self::open_with_image(project, witness.image.clone()).await;
+        witness.assert_no_attempt();
+        (composed, witness)
+    }
+
+    async fn open_with_image(project: Project, image: PathBuf) -> Self {
         {
             let store = SqliteStorage::open(project.lock_data(), StorageOptions::default())
                 .expect("open SQLite R44 fixture");
@@ -1404,11 +1519,6 @@ impl Composed {
             store.close().await.expect("close seeded SQLite R44 store");
         }
 
-        // Never started: no local launch is asked for.
-        let image = project.project_root.join("unused-image");
-        fs::write(&image, b"#!/bin/sh\nexit 97\n").expect("write inert bootstrap image");
-        fs::set_permissions(&image, fs::Permissions::from_mode(0o700))
-            .expect("make inert bootstrap image executable");
         let data = project.lock_data();
         let runtime = within(NativeRuntime::build(
             project.project_root.clone(),
@@ -1582,4 +1692,345 @@ async fn r44_remote_served_runtime_before_activation_refuses_outbound_dispatch()
         .await;
 
     composed.assert_unchanged_after_stop(&before).await;
+}
+
+fn require_hosted_remote_proof() {
+    assert_eq!(
+        std::env::var("GITHUB_ACTIONS").as_deref(),
+        Ok("true"),
+        "joined remote dispatch proof requires hosted CI"
+    );
+}
+
+async fn ask_remote(composed: &Composed, key: &str) -> NativeRemoteOutcome {
+    within(composed.runtime.dispatch_remote(NativeRemoteDispatch {
+        task: TASK.into(),
+        agent: REMOTE_AGENT.into(),
+        key: key.into(),
+        explicit: false,
+    }))
+    .await
+    .expect("the remote entry returned an outcome")
+}
+
+async fn assert_no_remote_receipt(store: &SqliteStorage, key: &str) {
+    // A receipt for this key with any live hash other than this probe gives a
+    // conflict, so only New proves the key was left unused. Use the current
+    // clock so an erroneously created receipt is still inside its lifetime.
+    let now = orch_core::clock::Clock::now_ms(&orch_infra::clock::SystemClock);
+    assert_eq!(
+        receipt(store, owner_caller(), key, "0".repeat(64), now).await,
+        KeyCheck::New,
+        "a refused remote start stored a receipt"
+    );
+}
+
+fn submit_calls(calls: &[&'static str]) -> Vec<&'static str> {
+    calls
+        .iter()
+        .copied()
+        .filter(|call| matches!(*call, "submit_original" | "bridge.submit"))
+        .collect()
+}
+
+async fn claim_remote_once(composed: &Composed, key: &str) -> (String, RemoteSnapshot) {
+    let before = composed.snapshot().await;
+    assert_work_waiting(&before);
+    assert!(submit_calls(&composed.link.calls()).is_empty());
+    DispatchStore::Sqlite(&composed.observer)
+        .save_dispatch(true)
+        .await;
+
+    let outcome = ask_remote(composed, key).await;
+    let NativeRemoteOutcome::Held {
+        task,
+        run,
+        agent,
+        alias,
+        epoch,
+        ..
+    } = outcome
+    else {
+        panic!("expected a committed claim with a refused enqueue, got {outcome:?}");
+    };
+    assert_eq!(task, TASK);
+    assert_eq!(agent, REMOTE_AGENT);
+    assert_eq!(alias, REMOTE_ALIAS);
+    let after = composed.snapshot().await;
+    assert_eq!(after.dispatch.enabled, Some(true));
+    assert_eq!(after.runs.len(), before.runs.len() + 1);
+    assert!(after.runs.iter().any(|row| row.entity.id() == run));
+    let [lease] = after.leases.as_slice() else {
+        panic!("expected a single new lease, got {:?}", after.leases);
+    };
+    assert_eq!(
+        (&lease.task, &lease.run, &lease.agent, lease.epoch),
+        (&task, &run, &agent, epoch)
+    );
+    let mut reservations = after
+        .probed_reservations
+        .iter()
+        .filter_map(|(_, row)| row.as_ref());
+    let row = reservations
+        .next()
+        .expect("the held claim has a durable reservation");
+    assert!(reservations.next().is_none(), "more than one reservation");
+    assert_eq!(row.state, PeerReservationState::Uncertain);
+    assert_eq!(row.reservation.lease, *lease);
+    assert_eq!(row.reservation.alias, REMOTE_ALIAS);
+    after.assert_unrelated_untouched(&before);
+    assert_eq!(composed.project.starts(), 0);
+    assert_eq!(submit_calls(&composed.link.calls()), ["submit_original"]);
+    (run, after)
+}
+
+async fn stop_remote_proof(
+    composed: Composed,
+    admitted: tokio::time::Instant,
+) -> (
+    Project,
+    Arc<RecordingLink>,
+    Result<NativeShutdown, NativeStopError>,
+) {
+    let Composed {
+        runtime,
+        observer,
+        publisher: _publisher,
+        link,
+        data,
+        project,
+    } = composed;
+    within(observer.close())
+        .await
+        .expect("close the snapshot observer");
+    drop((observer, data));
+    let mut stop = runtime.stop_admitted(admitted);
+    let result = within(stop.wait()).await.clone();
+    (project, link, result)
+}
+
+fn assert_clean_refusal_stop(result: Result<NativeShutdown, NativeStopError>) {
+    let report = result.expect("the remote refusal must settle with a successful stop");
+    assert_eq!(report.failed, 0, "remote refusal stop reported a failure");
+    assert!(
+        report.workspace_outstanding.is_empty(),
+        "remote refusal stop left workspace duties: {:?}",
+        report.workspace_outstanding
+    );
+}
+
+async fn assert_refusal_through_reopen(
+    composed: Composed,
+    witness: &BootstrapWitness,
+    admitted: tokio::time::Instant,
+    key: &str,
+    before: &RemoteSnapshot,
+) -> Project {
+    let (project, link, result) = stop_remote_proof(composed, admitted).await;
+    assert_clean_refusal_stop(result);
+    witness.assert_no_attempt();
+    assert!(
+        link.calls().is_empty(),
+        "a refusal reached the link during stop"
+    );
+    let reopened = SqliteStorage::open(project.lock_data(), StorageOptions::default())
+        .expect("reopen the invented project after refusal");
+    let handle = DispatchStore::Sqlite(&reopened);
+    snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN])
+        .await
+        .assert_refused(before, &project);
+    assert_no_remote_receipt(&reopened, key).await;
+
+    // Write through the storage boundary to show that this exact snapshot
+    // comparison detects a change in work without dispatching another request.
+    mutate_delete_retry(&reopened).await;
+    assert_ne!(&snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN]).await, before);
+    reopened
+        .close()
+        .await
+        .expect("close the reopened refusal observer");
+    project
+}
+
+#[tokio::test]
+async fn r44_remote_unreadable_row_refuses_outbound_dispatch_with_nothing_given_out() {
+    require_hosted_remote_proof();
+    let (composed, witness) = Composed::open_recording().await;
+    let before = composed.snapshot().await;
+    assert_work_waiting(&before);
+
+    let connection = open_connection(&composed.data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the invented switch row for the damage fixture");
+    let read_row = || -> (String, i64) {
+        connection
+            .query_row(
+                "SELECT value, revision FROM daemon_config WHERE key = 'dispatch'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read the raw invented switch row")
+    };
+    let original = read_row();
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE daemon_config SET value = 'bad' WHERE key = 'dispatch'",
+                []
+            )
+            .expect("damage the invented switch row"),
+        1
+    );
+
+    let key = "r44-remote-damaged-row";
+    let outcome = ask_remote(&composed, key).await;
+    assert_eq!(
+        read_row(),
+        ("bad".into(), original.1),
+        "dispatch changed the damaged row"
+    );
+    assert_eq!(
+        connection
+            .execute(
+                "UPDATE daemon_config SET value = ?1 WHERE key = 'dispatch'",
+                [&original.0]
+            )
+            .expect("restore the exact switch value for snapshotting"),
+        1
+    );
+    drop(connection);
+    assert_eq!(
+        outcome,
+        NativeRemoteOutcome::Blocked(
+            RemoteRefusalExpectation::SwitchUnreadable
+                .blocked_reason()
+                .expect("unreadable blocks")
+        )
+    );
+    assert!(composed.link.calls().is_empty());
+    witness.assert_no_attempt();
+    composed
+        .snapshot()
+        .await
+        .assert_refused(&before, &composed.project);
+    assert_no_remote_receipt(&composed.observer, key).await;
+    let project = assert_refusal_through_reopen(
+        composed,
+        &witness,
+        tokio::time::Instant::now(),
+        key,
+        &before,
+    )
+    .await;
+    // Only after shutdown and the durable comparison. The control neither
+    // dispatches work nor runs the selected command.
+    witness.prove_sensitive(&project).await;
+}
+
+#[tokio::test]
+async fn r44_remote_saved_on_claims_once_and_replays_after_off() {
+    require_hosted_remote_proof();
+    let (composed, witness) = Composed::open_recording().await;
+    let key = "r44-remote-claim-then-off";
+    let (run, mut claimed) = claim_remote_once(&composed, key).await;
+    witness.assert_no_attempt();
+    let calls = composed.link.calls();
+
+    let store = DispatchStore::Sqlite(&composed.observer);
+    store.save_dispatch(false).await;
+    claimed.dispatch = store.read_dispatch().await;
+    assert_eq!(claimed.dispatch.enabled, Some(false));
+    assert_eq!(
+        ask_remote(&composed, key).await,
+        NativeRemoteOutcome::Replay(Some(run))
+    );
+    let fresh = "r44-remote-new-after-off";
+    assert_eq!(
+        ask_remote(&composed, fresh).await,
+        NativeRemoteOutcome::Blocked("switched_off")
+    );
+    assert_no_remote_receipt(&composed.observer, fresh).await;
+    assert_eq!(
+        composed.snapshot().await,
+        claimed,
+        "work changed after saving off"
+    );
+    assert_eq!(
+        composed.link.calls(),
+        calls,
+        "replay or refusal reached the link"
+    );
+
+    witness.assert_no_attempt();
+    let (project, link, result) = stop_remote_proof(composed, tokio::time::Instant::now()).await;
+    eprintln!("joined remote claim/refusal stop result: {result:?}");
+    assert_clean_refusal_stop(result);
+    assert_eq!(link.calls(), calls, "stop reached the link after refusal");
+    witness.assert_no_attempt();
+    assert_eq!(project.starts(), 0);
+}
+
+#[tokio::test]
+async fn r44_remote_shutdown_seal_refuses_outbound_dispatch_with_nothing_given_out() {
+    require_hosted_remote_proof();
+    let (composed, witness) = Composed::open_recording().await;
+    assert_work_waiting(&composed.snapshot().await);
+    DispatchStore::Sqlite(&composed.observer)
+        .save_dispatch(true)
+        .await;
+    let before = composed.snapshot().await;
+    assert_eq!(before.dispatch.enabled, Some(true));
+
+    let admitted = tokio::time::Instant::now();
+    composed.runtime.seal(admitted);
+    let key = "r44-remote-new-after-seal";
+    let outcome = ask_remote(&composed, key).await;
+    let NativeRemoteOutcome::Blocked(reason) = outcome else {
+        panic!("expected the seal to refuse the fresh request, got {outcome:?}");
+    };
+    RemoteRefusalExpectation::ShutdownSealed.assert_outcome(
+        Some(reason),
+        false,
+        &before,
+        &composed.snapshot().await,
+        &composed.project,
+    );
+    assert!(composed.link.calls().is_empty());
+    witness.assert_no_attempt();
+    assert_no_remote_receipt(&composed.observer, key).await;
+    assert_refusal_through_reopen(composed, &witness, admitted, key, &before).await;
+}
+
+#[tokio::test]
+async fn r44_remote_shutdown_seal_still_replays_a_stored_receipt() {
+    require_hosted_remote_proof();
+    let (composed, witness) = Composed::open_recording().await;
+    let key = "r44-remote-replay-after-seal";
+    let (run, claimed) = claim_remote_once(&composed, key).await;
+    witness.assert_no_attempt();
+    let calls = composed.link.calls();
+
+    let admitted = tokio::time::Instant::now();
+    composed.runtime.seal(admitted);
+    assert_eq!(
+        ask_remote(&composed, key).await,
+        NativeRemoteOutcome::Replay(Some(run))
+    );
+    assert_eq!(
+        composed.snapshot().await,
+        claimed,
+        "replay changed the held claim"
+    );
+    assert_eq!(
+        composed.link.calls(),
+        calls,
+        "replay reached the link again"
+    );
+
+    witness.assert_no_attempt();
+    let (project, link, result) = stop_remote_proof(composed, admitted).await;
+    // This case only claimed and replayed. Its held reservation may remain.
+    eprintln!("joined remote claim/replay stop result: {result:?}");
+    assert_eq!(link.calls(), calls, "stop reached the link after replay");
+    witness.assert_no_attempt();
+    assert_eq!(project.starts(), 0);
 }
