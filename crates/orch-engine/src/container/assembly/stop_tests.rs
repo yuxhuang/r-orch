@@ -492,7 +492,7 @@ fn native_stop_reports_a_lost_driver_once() {
 }
 
 /// A stop admitted this long ago, so no case here waits out the whole bound:
-/// its drain deadline is 10 s after that moment and its bound 19 s after it.
+/// its drain deadline is 11 s after that moment and its bound 19 s after it.
 fn admitted_ago(seconds: u64) -> tokio::time::Instant {
     tokio::time::Instant::now() - Duration::from_secs(seconds)
 }
@@ -2721,7 +2721,7 @@ fn stop_covers_a_line_still_pending_at_the_drain_deadline_once_the_writer_ends()
         drop(storage);
 
         // Two seconds are left before the drain deadline.
-        let admitted = admitted_ago(8);
+        let admitted = admitted_ago(STOP_DRAIN.as_secs() - 2);
         let mut stop = runtime.stop_admitted(admitted);
         // The deadline has passed; the writer then ends well inside the bound.
         tokio::time::sleep_until(admitted + STOP_DRAIN + Duration::from_millis(500)).await;
@@ -2894,6 +2894,69 @@ mod hosted_dispatch {
             let stored = lines(storage, &run).await;
             assert!(stored.contains("first-line"), "{stored}");
             assert!(stored.contains("late-line"), "{stored}");
+            let numbers = covered(storage, &run).await;
+            let high = *numbers.last().expect("the run has numbered output");
+            assert_eq!(
+                numbers,
+                (1..=high).collect::<Vec<_>>(),
+                "every number has one row or gap"
+            );
+            storage.close().await.expect("close the reopened storage");
+        });
+    }
+
+    /// E868: an agent that ignores TERM is killed 10 s after admission and the
+    /// drain runs one second longer, so every line it printed up to its kill is
+    /// stored, its finish commits, and the stop is clean and answers between the
+    /// kill and the bound. Hosted CI only, like the cases around it.
+    #[test]
+    fn stop_stores_the_last_line_of_a_worker_that_ignores_term_and_is_killed_at_the_grace() {
+        within_bound(EXPORT_BOUND, || async {
+            let root = tempfile::tempdir().expect("create the invented project");
+            let runtime = open_with_worker(root.path(), caller()).await;
+            let job = start_worker(
+                &runtime,
+                root.path(),
+                "trap '' TERM; echo first-line; echo $$ > pid; : > ready; n=0; \
+                 while :; do n=$((n+1)); echo tick-$n; echo $n > last; /bin/sleep 0.05; done",
+            )
+            .await;
+            let run = only_run(&runtime.inner.storage).await;
+            let pid = worker_pid(root.path());
+
+            let admitted = tokio::time::Instant::now();
+            let outcome = runtime.stop_admitted(admitted).wait().await.clone();
+            let answered = tokio::time::Instant::now();
+            drop(job);
+            outcome
+                .expect("a worker killed at the grace and read to its end leaves the stop clean");
+            assert!(
+                answered >= admitted + orch_core::process::DEFAULT_KILL_GRACE,
+                "the worker ignored TERM, so the stop waited for the kill: +{:?}",
+                answered - admitted
+            );
+            assert!(
+                answered < admitted + STOP_BOUND,
+                "the stop answers inside its bound: +{:?}",
+                answered - admitted
+            );
+            assert!(!SystemProcessManager.is_alive(pid), "the worker was killed");
+
+            let storage = &recovered(root.path()).await;
+            let stored = lines(storage, &run).await;
+            assert!(stored.contains("first-line"), "{stored}");
+            let last: u64 = std::fs::read_to_string(root.path().join("last"))
+                .expect("the worker recorded its last tick")
+                .trim()
+                .parse()
+                .expect("a tick number");
+            assert!(last > 0);
+            for tick in 1..=last {
+                assert!(
+                    stored.contains(&format!("tick-{tick}\n")),
+                    "tick {tick} of {last} is stored: {stored}"
+                );
+            }
             let numbers = covered(storage, &run).await;
             let high = *numbers.last().expect("the run has numbered output");
             assert_eq!(
