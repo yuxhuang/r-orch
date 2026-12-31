@@ -860,6 +860,279 @@ async fn completion_crossing_cutoff(stage: CompletionStage) {
     replay_spooled_finishes(sql, spool, &[record]).await;
 }
 
+struct ConfirmationWriter {
+    inner: Arc<dyn Storage>,
+    next: std::sync::Mutex<Option<ConfirmationHold>>,
+}
+
+struct ConfirmationHold {
+    entered: oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+#[async_trait::async_trait]
+impl Storage for ConfirmationWriter {
+    async fn read(&self, caller: Caller) -> orch_core::store::Result<Box<dyn ReadSnapshot>> {
+        self.inner.read(caller).await
+    }
+
+    async fn write(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+    ) -> orch_core::store::Result<()> {
+        let hold = if lane == Lane::Entities {
+            self.next.lock().expect("confirmation fixture").take()
+        } else {
+            None
+        };
+        let work: WriteWork = if let Some(hold) = hold {
+            Box::new(move |unit| {
+                work(unit)?;
+                assert!(hold.entered.send(()).is_ok());
+                // Hold an entered SQLite transaction, even if its waiter leaves.
+                let _ = hold.release.recv();
+                Err(StoreError::Backend(orch_core::Error::other(
+                    "synthetic admitted confirmation error",
+                )))
+            })
+        } else {
+            work
+        };
+        self.inner.write(caller, lane, work).await
+    }
+
+    async fn write_daemon_owned(
+        &self,
+        caller: Caller,
+        lane: Lane,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.inner
+            .write_daemon_owned(caller, lane, work, evidence)
+            .await
+    }
+}
+
+#[tokio::test]
+async fn admitted_confirmation_error_after_stop_arms_replays_once() {
+    confirmation_failure_after_arming(false, "synthetic admitted confirmation error").await;
+}
+
+#[tokio::test]
+async fn pending_confirmation_waiter_expiry_after_stop_arms_replays_once() {
+    confirmation_failure_after_arming(true, "supervised lease renewal deadline elapsed").await;
+}
+
+async fn confirmation_failure_after_arming(expire_waiter: bool, expected_primary: &str) {
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use tokio::time::{Instant, advance, pause, resume, timeout};
+
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let root = fixture.root.path();
+    let (installed, writer) = oneshot::channel();
+    *fixture.probe.install.lock().expect("observe fixture ports") =
+        Some(Box::new(move |deps, spool| {
+            let writer = Arc::new(ConfirmationWriter {
+                inner: deps.storage.clone(),
+                next: std::sync::Mutex::new(None),
+            });
+            deps.storage = writer.clone();
+            assert!(installed.send((writer, spool.clone())).is_ok());
+            spool
+        }));
+    let (at_confirmation, confirming) = oneshot::channel();
+    let (begin_confirmation, begin) = oneshot::channel();
+    let (stream, stream_error) = oneshot::channel();
+    fixture
+        .probe
+        .controls
+        .lock()
+        .expect("observe confirmation")
+        .insert(
+            ORIGINAL_TASK.into(),
+            Box::new(move |control| {
+                *control
+                    .seams
+                    .ordinary_stream_failure
+                    .lock()
+                    .expect("hold stream") = Some(stream_error);
+                *control
+                    .seams
+                    .before_reaped_confirmation
+                    .lock()
+                    .expect("hold confirmation") = Some((at_confirmation, begin));
+            }),
+        );
+    let (owner, _) = fixture.build(None).await;
+    let (writer, spool) = writer.await.expect("fixture ports");
+    seed_bound_children(owner.storage.as_ref()).await;
+    let (finish, serial) = at_bound_runtime(&owner.lifecycle, &fixture.probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(
+                send.send((runtime.finish.clone(), runtime.serial.clone()))
+                    .is_ok()
+            );
+        })
+    })
+    .await;
+    let (published, mut records) = tokio::sync::mpsc::unbounded_channel();
+    *finish.finish_observer.lock().expect("observe publication") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            let _ = published.send((record, Instant::now()));
+        }
+    }));
+    let job = owner
+        .lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("start synthetic child");
+    marker(root, "original.ready", b"ready").await;
+    stream
+        .send(orch_core::adapter::AdapterError::new(
+            "synthetic stream failure",
+            None,
+        ))
+        .expect("reap the original worker");
+    timeout(HANG_GUARD, confirming)
+        .await
+        .expect("reach confirmation")
+        .expect("confirmation is held");
+
+    let (entered, admitted) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    *writer.next.lock().expect("install admitted fault") = Some(ConfirmationHold {
+        entered,
+        release: held,
+    });
+    begin_confirmation
+        .send(())
+        .expect("start the real transaction");
+    timeout(HANG_GUARD, admitted)
+        .await
+        .expect("writer is entered")
+        .expect("original lease proof read");
+
+    // Queue a competing gate holder before the failed confirmation drops it.
+    // Stop must publish before waiting for this gate or the writer.
+    let gate = serial.lock_owned();
+    tokio::pin!(gate);
+    assert!(futures::poll!(&mut gate).is_pending());
+    let cutoff = Instant::now() + 2 * SUPERVISION_GRACE;
+    owner.storage.set_write_drain_deadline(cutoff.into_std());
+    owner.lifecycle.arm_worker_shutdown(cutoff, || {});
+    assert!(!finish.writer_closed());
+    let release = if expire_waiter {
+        pause();
+        advance(SUPERVISION_GRACE).await;
+        resume();
+        Some(release)
+    } else {
+        release
+            .send(())
+            .expect("return admitted error after arming");
+        None
+    };
+    let gate = timeout(HANG_GUARD, gate)
+        .await
+        .expect("the failed waiter releases its gate");
+    let outcome = job.wait();
+    tokio::pin!(outcome);
+    let (record, published_at) = tokio::select! {
+        result = &mut outcome => panic!("worker returned before durable handoff: {result:?}"),
+        publication = timeout(HANG_GUARD, records.recv()) => publication
+            .expect("reaped finish publishes during Stop grace").expect("exact published record"),
+    };
+    assert!(published_at < cutoff, "the writer was still in its grace");
+    if let Some(release) = release {
+        release
+            .send(())
+            .expect("the original transaction was still pending at publication");
+    }
+    let exact = spool
+        .select_exact(record.clone())
+        .await
+        .expect("read synced finish file")
+        .expect("exact finish record at its derived file name");
+    assert_eq!(exact.record(), &StoredFinish::V2(Box::new(record.clone())));
+    drop(exact);
+    assert_eq!(record.task, ORIGINAL_TASK);
+    assert_eq!(record.outcome.status, RunStatus::Failed);
+    assert_eq!(
+        record.outcome.error.as_deref(),
+        Some("synthetic stream failure")
+    );
+
+    pause();
+    advance(cutoff.saturating_duration_since(Instant::now())).await;
+    resume();
+    drop(gate);
+    timeout(HANG_GUARD, owner.lifecycle.shutdown())
+        .await
+        .expect("join the stopped owner");
+    let outcome = outcome.await.expect("worker reports both causes");
+    assert!(
+        matches!(
+            outcome.0.as_ref(),
+            Err(Error::Completion { primary, finish: Disposition::RecoveryRequired, cleanup: None })
+                if matches!(primary.as_ref(), Error::Store(StoreError::Backend(cause))
+                    if cause.to_string() == expected_primary)
+        ),
+        "{outcome:?}"
+    );
+    assert!(
+        records.try_recv().is_err(),
+        "one finish published for the reaped worker"
+    );
+    let sql = owner.storage.as_ref().clone();
+    drop(finish);
+    drop(writer);
+    drop(owner);
+    // SQLite reader admission measures against the real monotonic clock.
+    // Restart with a new runtime to discard the stopping runtime's clock jump.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create the restart runtime")
+            .block_on(async {
+                let view = sql.read(caller()).await.expect("read before restart");
+                let lease = view
+                    .read_lease(ORIGINAL_TASK)
+                    .await
+                    .expect("read lease")
+                    .expect("finish has not applied");
+                assert_eq!(
+                    (
+                        &record.task,
+                        &record.run,
+                        &record.agent,
+                        &record.lineage,
+                        record.epoch
+                    ),
+                    (
+                        &lease.task,
+                        &lease.run,
+                        &lease.agent,
+                        &lease.lineage,
+                        lease.epoch
+                    )
+                );
+                assert_eq!(
+                    view.read_totals().await.expect("unsettled accounting").runs,
+                    0
+                );
+                drop(view);
+                replay_spooled_finishes(sql, spool, &[record]).await;
+            });
+    })
+    .await
+    .expect("restart verification completes");
+}
+
 #[tokio::test]
 async fn ordered_stop_uses_the_successful_second_sync() {
     last_sync_before_cutoff(false).await;
