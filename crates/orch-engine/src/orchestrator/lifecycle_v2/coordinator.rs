@@ -66,7 +66,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::{Mutex, oneshot},
+    sync::{Mutex, oneshot, watch},
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
@@ -232,6 +232,12 @@ pub(super) enum Error {
     Remote(String),
     #[error("lifecycle stopped or full")]
     Stopped,
+    #[error("lifecycle worker table is busy")]
+    WorkerTableBusy,
+    #[error("lifecycle start capacity unavailable")]
+    Full,
+    #[error("the task already has a registered start")]
+    Registered(Option<Registration>),
     #[error("lifecycle worker lost")]
     WorkerLost,
     #[error("process or workspace failure: {0}")]
@@ -318,6 +324,9 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
         | Error::Peer(_)
         | Error::Remote(_)
         | Error::Stopped
+        | Error::Full
+        | Error::WorkerTableBusy
+        | Error::Registered(_)
         | Error::WorkerLost
         | Error::Process(_) => false,
     };
@@ -434,7 +443,7 @@ pub(super) struct Report {
 type Completion = Arc<Result<Outcome>>;
 enum Joined {
     Run {
-        task: String,
+        task: Option<String>,
         result: Completion,
         failure: Option<WorkerFailure>,
     },
@@ -442,6 +451,7 @@ enum Joined {
 }
 struct Workers {
     tasks: JoinSet<Joined>,
+    disposals: usize,
     retained: Vec<Completion>,
     report: Report,
 }
@@ -463,6 +473,31 @@ impl DisposalJob {
         self.response.await.map_err(|_| Error::WorkerLost)?
     }
 }
+/// What a competing start may do about this exact registration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartDisposition {
+    Retired,
+    Occupied,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Registration(watch::Receiver<Option<StartDisposition>>);
+
+struct StartRegistration {
+    observer: Registration,
+    decision: std::sync::Weak<watch::Sender<Option<StartDisposition>>>,
+}
+
+impl Registration {
+    pub(crate) async fn settled(mut self) -> Option<StartDisposition> {
+        self.0
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|state| *state)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ControlPhase {
     Open,
@@ -492,6 +527,7 @@ pub(super) struct Control {
     finish_submitted: AtomicBool,
     /// The start controls of a gated dispatch; unset on every production path.
     gate: std::sync::OnceLock<Arc<start::Gate>>,
+    registration: Option<StartRegistration>,
     #[cfg(test)]
     seams: Seams,
 }
@@ -528,6 +564,7 @@ pub(super) struct Seams {
     original_proof: std::sync::Mutex<Option<oneshot::Sender<ProofWitness>>>,
     worker_outcome: std::sync::Mutex<Option<WorkerWitness>>,
     before_worker_outcome: StartBarrier,
+    after_start_retired: StartBarrier,
     pub(super) classified: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) ordered: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) start_before_hold: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -676,10 +713,29 @@ impl Control {
             retained: std::sync::Mutex::new(None),
             finish_submitted: AtomicBool::new(false),
             gate: std::sync::OnceLock::new(),
+            registration: None,
             #[cfg(test)]
             seams: Seams::default(),
         }
     }
+    fn track_start(&mut self) -> Arc<watch::Sender<Option<StartDisposition>>> {
+        let (send, recv) = watch::channel(None);
+        let decision = Arc::new(send);
+        self.registration = Some(StartRegistration {
+            observer: Registration(recv),
+            decision: Arc::downgrade(&decision),
+        });
+        decision
+    }
+
+    fn registered_start(&self) -> Error {
+        Error::Registered(
+            self.registration
+                .as_ref()
+                .map(|start| start.observer.clone()),
+        )
+    }
+
     pub(super) fn cancellation(&self) -> &CancellationToken {
         &self.token
     }
@@ -1357,6 +1413,7 @@ impl Runtime {
             left: Default::default(),
             workers: Mutex::new(Workers {
                 tasks: JoinSet::new(),
+                disposals: 0,
                 retained: Vec::new(),
                 report: Report::default(),
             }),
@@ -1607,13 +1664,30 @@ impl Runtime {
             .await?
             .matched
             .len();
+        let round_start = began.is_some();
+        let worker_table_busy = |_| {
+            if !round_start || self.closed.load(Ordering::Acquire) {
+                Error::Stopped
+            } else if self.admission_failed() {
+                Error::WorkerLost
+            } else {
+                Error::WorkerTableBusy
+            }
+        };
+        let full = || {
+            if round_start && !self.closed.load(Ordering::Acquire) {
+                Error::Full
+            } else {
+                Error::Stopped
+            }
+        };
         // The worker bound is the project's limit (T21-O1), the one the claiming
         // writer enforces, never a 1.0 setting. Only workers in flight can fill
         // it; with none, the writer answers a full or zero limit itself.
         let in_flight = !self
             .workers
             .try_lock()
-            .map_err(|_| Error::Stopped)?
+            .map_err(worker_table_busy)?
             .tasks
             .is_empty();
         let slots = if in_flight {
@@ -1625,22 +1699,40 @@ impl Runtime {
         } else {
             None
         };
-        let mut workers = self.workers.try_lock().map_err(|_| Error::Stopped)?;
+        let mut workers = self.workers.try_lock().map_err(worker_table_busy)?;
         while let Some(result) = workers.tasks.try_join_next() {
             self.joined(&mut workers, result);
         }
         let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
-        if self.closed.load(Ordering::Acquire)
-            || self.admission_failed()
-            || self.continuations.claims_held()
-            || cancels.contains_key(&request.task)
-            || slots.is_some_and(|slots| !workers.tasks.is_empty() && workers.tasks.len() >= slots)
-        {
+        if self.closed.load(Ordering::Acquire) {
             return Err(Error::Stopped);
         }
-        let control = Arc::new(Control::with_reap_counter(
-            self.continuations.reaps_pending.clone(),
-        ));
+        if self.admission_failed() {
+            return Err(if round_start {
+                Error::WorkerLost
+            } else {
+                Error::Stopped
+            });
+        }
+        if self.continuations.claims_held() {
+            return Err(full());
+        }
+        if let Some(old) = cancels.get(&request.task) {
+            return Err(if round_start {
+                old.registered_start()
+            } else {
+                Error::Stopped
+            });
+        }
+        // A start that retired without a claim has already returned its slot,
+        // even if its accounting result is still in the JoinSet.
+        let active = cancels.len() + workers.disposals;
+        if slots.is_some_and(|slots| active > 0 && active >= slots) {
+            return Err(full());
+        }
+        let mut control = Control::with_reap_counter(self.continuations.reaps_pending.clone());
+        let decision = round_start.then(|| control.track_start());
+        let control = Arc::new(control);
         #[cfg(test)]
         if let Some(probe) = &self.bound_test {
             probe.prepare_control(&request, &control);
@@ -1699,11 +1791,34 @@ impl Runtime {
             if !keep_hold {
                 control.release_reap_admission();
             }
+            let mut task = Some(id);
+            let undecided = decision
+                .as_ref()
+                .is_some_and(|decision| decision.borrow().is_none());
+            if let Some(decision) = &decision
+                && undecided
+                && result.is_ok()
+            {
+                match &result {
+                    Ok(Outcome::Exhausted(_) | Outcome::Replay(Some(_)) | Outcome::Finished(_)) => {
+                        decision.send_replace(Some(StartDisposition::Occupied));
+                    }
+                    _ => {
+                        retained::retire_start(
+                            &continuations.controls,
+                            task.take().expect("registered task").as_str(),
+                        );
+                        decision.send_replace(Some(StartDisposition::Retired));
+                        #[cfg(test)]
+                        Control::start_barrier(&control.seams.after_start_retired).await;
+                    }
+                }
+            }
             let result = Arc::new(result);
             report_unreleased(began, &result);
             let _ = send.send(result.clone());
             Joined::Run {
-                task: id,
+                task,
                 result,
                 failure,
             }
@@ -1727,6 +1842,7 @@ impl Runtime {
         let deps = self.deps.clone();
         let finish = self.finish.clone();
         let (send, response) = oneshot::channel();
+        workers.disposals += 1;
         workers.tasks.spawn(async move {
             let _gate = serial.lock().await;
             let result = continuations
@@ -1750,7 +1866,9 @@ impl Runtime {
                 result,
                 failure,
             }) => {
-                self.unregister(&task, result.is_err());
+                if let Some(task) = task {
+                    self.unregister(&task, result.is_err());
+                }
                 match result.as_ref() {
                     Ok(Outcome::Blocked(_)) => workers.report.blocked += 1,
                     Ok(_) => workers.report.completed += 1,
@@ -1763,7 +1881,7 @@ impl Runtime {
                     workers.retained.push(result);
                 }
             }
-            Ok(Joined::Disposal) => {}
+            Ok(Joined::Disposal) => workers.disposals -= 1,
             Err(_error) => {
                 #[cfg(test)]
                 if _error.is_cancelled() {
@@ -2632,6 +2750,15 @@ async fn execute(
             Ok(())
         },
         |mut prepared| {
+            if let Some(decision) = control
+                .registration
+                .as_ref()
+                .and_then(|start| start.decision.upgrade())
+            {
+                // The task's claim committed. A competing round can skip it
+                // even while we are still preparing the child.
+                decision.send_replace(Some(StartDisposition::Occupied));
+            }
             let authority = authority.clone();
             let deps = deps.clone();
             let token = token.clone();

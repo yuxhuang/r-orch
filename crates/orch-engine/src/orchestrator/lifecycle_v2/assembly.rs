@@ -348,6 +348,9 @@ pub(crate) mod typed {
         Peer,
         Remote,
         Stopped,
+        Full,
+        WorkerTableBusy,
+        Registered,
         WorkerLost,
         Process(Core),
     }
@@ -493,6 +496,9 @@ pub(crate) mod typed {
                 E::Peer(_) => Self::Peer,
                 E::Remote(_) => Self::Remote,
                 E::Stopped => Self::Stopped,
+                E::Full => Self::Full,
+                E::WorkerTableBusy => Self::WorkerTableBusy,
+                E::Registered(_) => Self::Registered,
                 E::WorkerLost => Self::WorkerLost,
                 E::Process(error) => Self::Process(Core::of(error)),
             }
@@ -627,17 +633,34 @@ mod report_tests {
 #[error(transparent)]
 pub struct Error(#[from] coordinator::Error);
 impl Error {
-    /// The coordinator refused to retain a new worker.
-    pub(crate) fn is_stopped(&self) -> bool {
-        matches!(self.0, coordinator::Error::Stopped)
-    }
-
     /// The typed failure of an admission, whole, for a test controller.
     #[cfg(test)]
     pub(crate) fn typed(&self) -> typed::Failure {
         typed::Failure::of(&self.0)
     }
 }
+pub(crate) use coordinator::StartDisposition;
+
+pub(crate) enum StartRefusal {
+    Stopped,
+    Full,
+    WorkerTableBusy,
+    Registered(Option<coordinator::Registration>),
+    Lost,
+}
+
+impl Error {
+    pub(crate) fn start_refusal(self) -> StartRefusal {
+        match self.0 {
+            coordinator::Error::Stopped => StartRefusal::Stopped,
+            coordinator::Error::Full => StartRefusal::Full,
+            coordinator::Error::WorkerTableBusy => StartRefusal::WorkerTableBusy,
+            coordinator::Error::Registered(registration) => StartRefusal::Registered(registration),
+            _ => StartRefusal::Lost,
+        }
+    }
+}
+
 impl From<Request> for coordinator::Dispatch {
     fn from(request: Request) -> Self {
         Self {
@@ -2021,6 +2044,88 @@ pub(super) mod recovery_fixture {
             )
             .unwrap(),
         )
+    }
+
+    /// One ready pair under the file lifecycle for a start-registration proof.
+    pub(in crate::orchestrator::lifecycle_v2) async fn registration_fixture() -> (
+        tempfile::TempDir,
+        crate::container::assembly::FileInactive,
+        Caller,
+        coordinator::Dispatch,
+    ) {
+        use crate::container::{
+            EngineSeams,
+            assembly::{ElapsedSeam, build_file_native},
+        };
+        use orch_core::{
+            store::{Principal, StorageExt},
+            test_support::{assert_hermetic, make_agent, make_task},
+        };
+        use orch_infra::process::EnvSnapshot;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .expect("invented project");
+        let path = root.path();
+        assert_hermetic(path);
+        std::fs::create_dir(path.join(".orchestry")).expect("project marker");
+        let bash = path.join("bash");
+        std::fs::write(&bash, b"#!/bin/sh\nexec /bin/sh -c \"$2\"\n").expect("fake shell");
+        std::fs::set_permissions(&bash, std::fs::Permissions::from_mode(0o700))
+            .expect("executable fake shell");
+        let image = path.join("held-image");
+        crate::container::held_image::place(&image);
+        let data = data(&path.join("data"));
+        let caller = Caller {
+            project: "retiring-start".into(),
+            principal: Principal::Owner {
+                identity: "owner".into(),
+            },
+        };
+        let owner = build_file_native(
+            path.to_path_buf(),
+            data,
+            caller.clone(),
+            image,
+            EnvSnapshot {
+                base: vec![("HOME".into(), path.into()), ("PATH".into(), path.into())],
+                forced: Vec::new(),
+            },
+            EngineSeams {
+                global_config_path: Some(path.join("global.yml")),
+                claude_prompt_directory: Some(path.join("claude-prompts")),
+                ..EngineSeams::default()
+            },
+            ElapsedSeam::default(),
+            None,
+        )
+        .await
+        .expect("invented file lifecycle");
+        let mut agent = make_agent();
+        agent.config.command = Some("printf finished".into());
+        let task = orch_domain::Task {
+            workspace_mode: Some(orch_domain::WorkspaceMode::Shared),
+            assignee: Some(agent.id.clone()),
+            ..make_task()
+        };
+        let request = coordinator::Dispatch {
+            task: task.id.clone(),
+            agent: agent.id.clone(),
+            key: "old-start-fixture-key".into(),
+            explicit: false,
+        };
+        owner
+            .storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                unit.create(Entity::Task(Box::new(task)))?;
+                Ok(())
+            })
+            .await
+            .expect("seed the ready pair");
+        (root, owner, caller, request)
     }
 
     pub(in crate::orchestrator::lifecycle_v2) fn sqlite(
