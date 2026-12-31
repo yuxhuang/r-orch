@@ -3939,6 +3939,11 @@ async fn execute(
         }
         .await;
         let effects = reaped_finish_handoff(&control, &finish, terminal.is_some(), effects)?;
+        if effects.is_err() {
+            // Capture can fail before the normal EOF mark. The handoff has
+            // ruled out an unreaped criterion, so no producer is still open.
+            collector.end_collection();
+        }
         let (status, interrupted_by_shutdown) =
             terminal.unwrap_or_else(|| terminal_status(withdrawn));
         if interrupted_by_shutdown {

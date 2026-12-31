@@ -2823,6 +2823,10 @@ mod s3_tail_prune_tests {
             .expect("grant second lease");
         let mut after_cut = retain(&caller(), &lease2, 0).expect("claim second run");
         let cut_after = after_cut.cut();
+        assert!(
+            after_cut.output_may_be_lost_at_cutoff(),
+            "a collector with no refused line can still be open"
+        );
 
         let owner = storage.custody_owner().expect("open custody owner");
         let now = Instant::now();

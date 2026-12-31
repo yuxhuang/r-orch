@@ -12016,6 +12016,7 @@ async fn exit_during_admitted_live_renewal(replace: bool) {
 }
 
 pub(crate) async fn held_durable_eof(
+    capture_error: Option<&'static str>,
     prepare: impl FnOnce(&mut crate::container::assembly::Inactive),
 ) -> (
     tempfile::TempDir,
@@ -12032,6 +12033,24 @@ pub(crate) async fn held_durable_eof(
     let storage = &owner.storage;
     let lifecycle = &owner.lifecycle;
     seed_bound_children(storage.as_ref()).await;
+    if let Some(message) = capture_error {
+        fixture
+            .probe
+            .controls
+            .lock()
+            .expect("install capture fault")
+            .insert(
+                ORIGINAL_TASK.into(),
+                Box::new(move |control| {
+                    *control
+                        .seams
+                        .criterion_capture_error
+                        .lock()
+                        .expect("inject capture refusal") =
+                        Some(StoreError::Backend(orch_core::Error::other(message)));
+                }),
+            );
+    }
     let finish = at_bound_runtime(lifecycle, &fixture.probe, |runtime, send| {
         Box::pin(async move {
             assert!(send.send(runtime.finish.clone()).is_ok());

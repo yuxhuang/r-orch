@@ -15453,9 +15453,39 @@ mod s3_ordered_stop_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ordered_stop_does_not_name_durable_eof_while_finish_waits_at_cutoff() {
+        use crate::orchestrator::lifecycle_v2::assembly::typed::{Finish, Settled};
+
+        assert_eq!(
+            stop_with_durable_eof(None).await,
+            Settled::Finished(Finish::Committed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ordered_stop_does_not_name_durable_eof_after_completion_capture_fails() {
+        use crate::orchestrator::lifecycle_v2::assembly::typed::{
+            Core, Failure, Finish, Settled, Store,
+        };
+
+        let capture_error = "synthetic completion capture refusal";
+        assert_eq!(
+            stop_with_durable_eof(Some(capture_error)).await,
+            Settled::Failed(Failure::Completion {
+                primary: Box::new(Failure::Store(Store::Backend(Core::DomainOther(
+                    capture_error.into(),
+                )))),
+                finish: Finish::Committed,
+                cleanup: None,
+            })
+        );
+    }
+
+    async fn stop_with_durable_eof(
+        capture_error: Option<&'static str>,
+    ) -> crate::orchestrator::lifecycle_v2::assembly::typed::Settled {
         use crate::orchestrator::lifecycle_v2::assembly::held_durable_eof;
 
-        let (_root, owner, job, resume) = held_durable_eof(|owner| {
+        let (_root, owner, job, resume) = held_durable_eof(capture_error, |owner| {
             owner.install_event_custody().expect("install custody");
         })
         .await;
@@ -15479,7 +15509,7 @@ mod s3_ordered_stop_tests {
             .await
             .as_ref()
             .expect("durable EOF leaves the ordered stop complete");
-        assert!(!job.wait().await.expect("joined worker").failed());
+        job.wait().await.expect("joined worker").typed()
     }
 
     fn caller() -> Caller {
