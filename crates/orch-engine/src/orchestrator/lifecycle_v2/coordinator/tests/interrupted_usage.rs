@@ -2166,7 +2166,7 @@ async fn ordered_stop_seals_the_original_collectors_pending_fragment() {
     }
     let stopped = {
         let deadline = std::time::Instant::now() + CLEANUP_WAIT;
-        let mut stopping = pin!(owner.stop(data.clone(), &[], deadline, deadline));
+        let mut stopping = pin!(owner.stop(data.clone(), &[], deadline, deadline, None));
         assert!(futures::poll!(stopping.as_mut()).is_pending());
         assert!(
             matches!(collector.keep(marker()), Ok(None)),

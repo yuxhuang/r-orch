@@ -126,11 +126,16 @@ pub(super) async fn stop(
     producer: &EventProducer,
     cutoff: impl FnOnce(&mut StopReport) -> Vec<Given>,
     data: Arc<DataDir>,
-    drain: Instant,
-    bound: Instant,
+    timing: StopTiming,
 ) -> StopReport {
     let unfaulted = Arc::new(|_| Ok(()));
-    stop_with(storage, producer, cutoff, data, drain, bound, unfaulted).await
+    stop_with(storage, producer, cutoff, data, timing, unfaulted).await
+}
+
+pub(super) struct StopTiming {
+    pub(super) drain: Instant,
+    pub(super) bound: Instant,
+    pub(super) reads_done: Option<(Instant, oneshot::Receiver<()>)>,
 }
 
 /// What runs before each step of the publication; a test fails or holds one there.
@@ -141,10 +146,14 @@ pub(super) async fn stop_with(
     producer: &EventProducer,
     cutoff: impl FnOnce(&mut StopReport) -> Vec<Given>,
     data: Arc<DataDir>,
-    drain: Instant,
-    bound: Instant,
+    timing: StopTiming,
     before: BeforeStep,
 ) -> StopReport {
+    let StopTiming {
+        drain,
+        bound,
+        reads_done,
+    } = timing;
     storage.seal_exports();
     let mut refused = StopReport::default();
     let given = union(cutoff(&mut refused));
@@ -153,9 +162,21 @@ pub(super) async fn stop_with(
         None => StopReport::lose_all(&given, &"the writer did not end by the stop bound"),
         Some(ended) => {
             let publication = publication(storage, data, given.clone(), ended, before, bound);
-            publication.await.unwrap_or_else(|| {
-                StopReport::lose_all(&given, &"the publication gave no answer by the stop bound")
-            })
+            match publication.await {
+                Some(report) => {
+                    if let Some((deadline, signal)) = reads_done {
+                        let deadline = deadline.min(bound).into();
+                        if matches!(tokio::time::timeout_at(deadline, signal).await, Ok(Err(_))) {
+                            tokio::time::sleep_until(deadline).await;
+                        }
+                    }
+                    report
+                }
+                None => StopReport::lose_all(
+                    &given,
+                    &"the publication gave no answer by the stop bound",
+                ),
+            }
         }
     };
     report.unrecorded.extend(refused.unrecorded);
@@ -180,11 +201,10 @@ async fn publication(
     std::thread::Builder::new()
         .name("orch-stop-record".into())
         .spawn(move || {
-            let _turn = turn;
             let report = publish(&reads, &data, &given, ended, &*before);
             // A caller that saw publication finish can reopen the directory
             // once the storage closes and it has dropped its own handles.
-            drop((reads, data));
+            drop((reads, data, turn));
             let _ = answer.send(report);
         })
         .ok()?;
