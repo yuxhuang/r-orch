@@ -61,6 +61,7 @@ use orch_infra::adapters::registry::build_registry_with_clock_spawn_domain_and_p
 use orch_infra::blob::BlobHash as finish_spool_blob_hash;
 use orch_infra::data_dir as finish_spool_infra;
 use orch_infra::process::gate::SpawnDomain;
+use orch_infra::sqlite::{SqliteStorage, SqliteTickSnapshot};
 use orch_infra::storage::{
     FileAgentStore, FileConfigStore, FileContextStore, FileGlobalConfigStore, FileGoalStore,
     FileMessageStore, FileRunStore, FileStateStore, FileTaskStore, FileTeamStore, Paths,
@@ -78,6 +79,7 @@ use crate::message_service::MessageService;
 use crate::orchestrator::{Orchestrator, OrchestratorDeps};
 use crate::review_runner::{CommandRunner, ProcessCommandRunner};
 use crate::run_service::RunService;
+use crate::scheduler::stored::{RetryDeadline, RetryDeadlinePage, TickSnapshot, TickStore};
 use crate::task_service::TaskService;
 use crate::team_service::TeamService;
 
@@ -638,6 +640,44 @@ const _: fn() = || {
     assert_send_sync::<Orchestrator>();
     assert_send_sync::<EngineSeams>();
 };
+
+/// SQLite's side of the scheduler's tick seam: its own deadline page on the
+/// snapshot that answers the tick's other reads.
+#[async_trait::async_trait]
+impl TickSnapshot for SqliteTickSnapshot {
+    fn rows(&self) -> &dyn orch_core::store::ReadSnapshot {
+        SqliteTickSnapshot::rows(self)
+    }
+
+    async fn retry_deadlines(
+        &self,
+        after: Option<&orch_core::store::retries::RetryCursor>,
+        limit: usize,
+    ) -> std::result::Result<RetryDeadlinePage, orch_core::store::StoreError> {
+        let page = SqliteTickSnapshot::retry_deadlines(self, after, limit).await?;
+        Ok(RetryDeadlinePage {
+            rows: page
+                .rows
+                .into_iter()
+                .map(|row| RetryDeadline {
+                    task: row.task,
+                    due_at: row.due_at,
+                })
+                .collect(),
+            next: page.next,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl TickStore for SqliteStorage {
+    async fn tick_snapshot(
+        &self,
+        caller: orch_core::store::Caller,
+    ) -> std::result::Result<Box<dyn TickSnapshot>, orch_core::store::StoreError> {
+        Ok(Box::new(self.read_tick(caller).await?))
+    }
+}
 
 #[cfg(test)]
 mod tests {

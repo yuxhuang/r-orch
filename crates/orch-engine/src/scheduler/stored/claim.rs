@@ -43,7 +43,8 @@ use orch_domain::{GoalStatus, Run, RunStatus, Task, TaskStatus, scopes_overlap};
 
 use super::admission::{Admission, Context, Pass};
 use super::{
-    PageSource, StoredInputError, TickSettings, TickSource, sched_agent, slots, snapshot_view, walk,
+    PageSource, StoredInputError, TickSettings, TickSource, TickStore, sched_agent, slots,
+    snapshot_view, walk,
 };
 use crate::orchestrator::retry_deletion;
 use crate::run_cap;
@@ -96,7 +97,7 @@ pub async fn select<H, T, S>(
 ) -> Result<Option<Selection<S>>, StoredInputError>
 where
     H: Deref<Target = T>,
-    T: Storage + ?Sized,
+    T: TickStore + ?Sized,
     S: Scheduler,
 {
     let Some(admitted) = admission.current() else {
@@ -108,7 +109,7 @@ where
     let read = |list| move |source| StoredInputError::Read { list, source };
     let snapshot = admission
         .store()
-        .read(admitted.caller.clone())
+        .tick_snapshot(admitted.caller.clone())
         .await
         .map_err(read("snapshot"))?;
     let settings = admitted.policy.tick.clone();
@@ -132,6 +133,7 @@ where
     };
     let goal_seen = match &chosen.task.goal_id {
         Some(id) => snapshot
+            .rows()
             .get(EntityKind::Goal, id)
             .await
             .map_err(read("goals"))?
@@ -191,7 +193,7 @@ pub(super) async fn plan<H, T, S>(
 ) -> Result<Planned, StoredInputError>
 where
     H: Deref<Target = T>,
-    T: Storage + ?Sized,
+    T: TickStore + ?Sized,
     S: Scheduler,
 {
     let Some(admitted) = admission.current() else {
@@ -202,7 +204,7 @@ where
     }
     let snapshot = admission
         .store()
-        .read(admitted.caller.clone())
+        .tick_snapshot(admitted.caller.clone())
         .await
         .map_err(|source| StoredInputError::Read {
             list: "snapshot",

@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use orch_core::store::fake::FakeStorage;
 use orch_core::store::retries::Retry;
-use orch_core::store::{Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, StorageExt};
+use orch_core::store::{
+    Caller, ConfigEntry, Entity, EntityKind, Lane, Principal, Storage, StorageExt,
+};
 use orch_core::test_support::{FixedClock, make_agent, make_task};
 use orch_domain::TaskStatus::{InProgress, Retrying, Review, Todo};
 
@@ -80,7 +82,7 @@ async fn a_pass_records_its_first_decided_plan_alone() {
         })
         .await
         .expect("seeded");
-    let provider = Provider::bind(storage, owner(), AdmissionPolicy::new()).expect("an owner");
+    let provider = Provider::bind(&store, owner(), AdmissionPolicy::new()).expect("an owner");
     let witness = Witness::default();
     let mut recorder = TickRecorder::new(witness.clone());
     let none = BTreeSet::new();
@@ -207,7 +209,7 @@ async fn stored_selection_records_once_across_writer_refusal() {
     let task_before = before.get(EntityKind::Task, "tsk_retry").await.unwrap();
     drop(before);
 
-    let provider = Provider::bind(storage, owner(), AdmissionPolicy::new()).unwrap();
+    let provider = Provider::bind(&store, owner(), AdmissionPolicy::new()).unwrap();
     let witness = Witness::default();
     let mut recorder = TickRecorder::new(witness.clone());
     let selection = recorder

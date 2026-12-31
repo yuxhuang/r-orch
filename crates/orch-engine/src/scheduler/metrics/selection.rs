@@ -2,10 +2,9 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use orch_core::scheduler::{Decision, Request, Scheduler, SchedulerView};
-use orch_core::store::Storage;
 
 use super::{MonotonicClock, TickRecorder};
-use crate::scheduler::stored::{Pass, Planned, Provider, Selection, StoredInputError};
+use crate::scheduler::stored::{Pass, Planned, Provider, Selection, StoredInputError, TickStore};
 
 /// Where one decision is measured until the recorder takes it.
 type Staged<C> = Arc<Mutex<Option<TickRecorder<C>>>>;
@@ -46,7 +45,7 @@ impl<C: MonotonicClock> TickRecorder<C> {
     ) -> Result<Option<Selection<RecordedScheduler<S, C>>>, StoredInputError>
     where
         H: Deref<Target = T>,
-        T: Storage + ?Sized,
+        T: TickStore + ?Sized,
         S: Scheduler,
     {
         let (scheduler, measurement) = self.staged(scheduler);
@@ -120,7 +119,7 @@ impl<C: MonotonicClock> RecordedPass<'_, C> {
     ) -> Result<Planned, StoredInputError>
     where
         H: Deref<Target = T>,
-        T: Storage + ?Sized,
+        T: TickStore + ?Sized,
         S: Scheduler,
     {
         if self.recorded {

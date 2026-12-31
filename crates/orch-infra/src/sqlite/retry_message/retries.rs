@@ -173,6 +173,85 @@ fn raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<Raw> {
     })
 }
 
+/// When one task's retry comes due: what a scheduler tick needs of a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryDeadline {
+    pub task: String,
+    /// UTC milliseconds, matching `Clock::now_ms()`; not before the epoch.
+    pub due_at: i64,
+}
+
+/// One page of the deadlines of a project's retries, earliest first, ties by
+/// task id as bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryDeadlinePage {
+    pub rows: Vec<RetryDeadline>,
+    /// The key of the last row, only when another row follows it.
+    pub next: Option<RetryCursor>,
+}
+
+pub(super) const FIRST_DEADLINES: &str =
+    "SELECT task_id,attempt,due_at FROM retry_queue INDEXED BY retries_due
+    WHERE project_id=?1 ORDER BY due_at,task_id LIMIT ?2";
+pub(super) const NEXT_DEADLINES: &str =
+    "SELECT task_id,attempt,due_at FROM retry_queue INDEXED BY retries_due
+    WHERE project_id=?1 AND due_at >= ?3 AND (due_at > ?3 OR task_id > ?4)
+    ORDER BY due_at,task_id LIMIT ?2";
+
+/// The deadlines from just after `after`. The diagnostic is not selected, so no
+/// value, chunk row or object is read, and it needs no blob store to do it. The
+/// rows returned are checked; the one row looked ahead at only says that
+/// another page exists.
+pub(in crate::sqlite) fn read_deadlines(
+    conn: &Connection,
+    project: &str,
+    after: Option<&RetryCursor>,
+    limit: usize,
+) -> Result<RetryDeadlinePage> {
+    check_limit(limit)?;
+    if let Some(cursor) = after {
+        cursor.validate()?;
+    }
+    // One more row than the page tells whether a row follows it.
+    let fetch = limit as i64 + 1;
+    let mut statement;
+    let mut found = match after {
+        None => {
+            statement = conn.prepare_cached(FIRST_DEADLINES)?;
+            statement.query(params![project, fetch])?
+        }
+        Some(cursor) => {
+            statement = conn.prepare_cached(NEXT_DEADLINES)?;
+            statement.query(params![project, fetch, cursor.due_at, cursor.task])?
+        }
+    };
+    let mut rows: Vec<RetryDeadline> = Vec::new();
+    let mut more = false;
+    while let Some(row) = found.next()? {
+        if rows.len() == limit {
+            more = true;
+            break;
+        }
+        let task: String = row.get(0)?;
+        if task.is_empty() {
+            return Err(corrupt("retry task"));
+        }
+        if u32::try_from(row.get::<_, i64>(1)?).map_or(true, |attempt| attempt == 0) {
+            return Err(corrupt("retry attempt"));
+        }
+        let due_at: i64 = row.get(2)?;
+        if due_at < 0 {
+            return Err(corrupt("retry deadline"));
+        }
+        rows.push(RetryDeadline { task, due_at });
+    }
+    let next = rows.last().filter(|_| more).map(|row| RetryCursor {
+        task: row.task.clone(),
+        due_at: row.due_at,
+    });
+    Ok(RetryDeadlinePage { rows, next })
+}
+
 // The due and page reads walk `retries_due` in deadline order, so a read costs
 // the rows it returns and the ties of one deadline, not the whole table: the
 // planner would otherwise pick the primary key and sort every row of the project.

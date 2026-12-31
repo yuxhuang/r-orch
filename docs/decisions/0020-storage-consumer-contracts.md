@@ -711,8 +711,9 @@ reference conformance reconciliation (#196) landed and #130 closed:
       receipt, and T12's first-use holds and T24's activation conditions stay.
 
 13. **Dispatch uses paged retry deadlines and records affected deletion atomically.** A tick needs the task
-    and its deadline. A claim needs a point read in the write unit. Require both port operations without
-    hydration defaults, preserve candidate order and rotation, and remove the native start diagnostic walk.
+    and its deadline. A claim needs a point read in the write unit. Require the storage's own read behind the
+    engine's seam for the tick and the port operation for the claim, both without hydration defaults,
+    preserve candidate order and rotation, and remove the native start diagnostic walk.
     Keep the whole-value and verified stream contracts for diagnostic uses. A project-wide scan can prevent
     unrelated work from starting. Proving external readability at claim time would move diagnostic reads
     into the serial writer. This decision permits neither that work nor an allocation exception. It permits

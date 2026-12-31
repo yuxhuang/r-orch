@@ -375,15 +375,49 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-#[async_trait]
-impl Storage for FileStorage {
-    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
+/// One file snapshot with the deadline read a scheduler tick needs, the file
+/// reference's side of [`crate::sqlite::SqliteTickSnapshot`]. Test support: the
+/// product ticks on SQLite alone.
+#[cfg(any(test, feature = "test-support"))]
+pub struct FileTickSnapshot(Session);
+
+#[cfg(any(test, feature = "test-support"))]
+impl FileTickSnapshot {
+    /// The snapshot itself, for every other read of the tick.
+    pub fn rows(&self) -> &dyn ReadSnapshot {
+        &self.0
+    }
+
+    /// One page of the retry deadlines of the loaded project, without
+    /// resolving a diagnostic.
+    pub async fn retry_deadlines(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<crate::sqlite::RetryDeadlinePage> {
+        let rows = self.0.project.retries.clone();
+        let after = after.cloned();
+        blocking(move || rows.deadlines(after.as_ref(), limit)).await
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl FileStorage {
+    /// [`Storage::read`], keeping the concrete snapshot.
+    pub async fn read_tick(&self, caller: Caller) -> Result<FileTickSnapshot> {
+        Ok(FileTickSnapshot(self.session(caller).await?))
+    }
+}
+
+impl FileStorage {
+    /// The private copy of one project that a read holds.
+    async fn session(&self, caller: Caller) -> Result<Session> {
         let dir = self.project_dir(&caller.project);
         let root = self.root.clone();
         let cursors = self.cursors.clone();
         let retry_blobs = self.retry_blobs.clone();
         let retry_admission = self.retry_admission.clone();
-        let session = blocking(move || {
+        blocking(move || {
             Ok(Session {
                 retry_admission,
                 retry_text: text::RetryText {
@@ -401,8 +435,14 @@ impl Storage for FileStorage {
                 issued: None,
             })
         })
-        .await?;
-        Ok(Box::new(session))
+        .await
+    }
+}
+
+#[async_trait]
+impl Storage for FileStorage {
+    async fn read(&self, caller: Caller) -> Result<Box<dyn ReadSnapshot>> {
+        Ok(Box::new(self.session(caller).await?))
     }
 
     async fn write_daemon_owned(

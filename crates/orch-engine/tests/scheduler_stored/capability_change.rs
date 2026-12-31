@@ -9,14 +9,14 @@ const LOCAL_STORED: &str = "synthetic-local-stored";
 const PEER_CAP: &str = "synthetic-peer-cap";
 const OTHER_CAP: &str = "synthetic-other-cap";
 
-async fn seed_due(storage: &dyn Storage, capability: &str, agent: Agent) {
+async fn seed_due(storage: &dyn TickStore, capability: &str, agent: Agent) {
     let mut task = retrying(TASK);
     task.labels = vec![format!("cap:{capability}")];
     seed(storage, vec![task], vec![agent]).await;
     put_retries(storage, vec![retry(TASK, DUE)]).await;
 }
 
-async fn replace_agent(storage: &dyn Storage, change: impl FnOnce(&mut Agent) + Send + 'static) {
+async fn replace_agent(storage: &dyn TickStore, change: impl FnOnce(&mut Agent) + Send + 'static) {
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             let row = unit.get(EntityKind::Agent, AGENT)?.expect("stored agent");
@@ -32,7 +32,7 @@ async fn replace_agent(storage: &dyn Storage, change: impl FnOnce(&mut Agent) + 
 }
 
 async fn measured_pick(
-    storage: &dyn Storage,
+    storage: &dyn TickStore,
     projected: &str,
     expected: &[(&str, &str)],
 ) -> Decision {
@@ -144,7 +144,7 @@ async fn fresh_claim_keeps_the_raw_agent(desk: &Desk<'_>, raw_cap: &str, peer: b
 }
 
 async fn losing_local_host_capability_refuses_the_pair_until_it_is_local_again(
-    storage: &dyn Storage,
+    storage: &dyn TickStore,
 ) {
     let host = host_capability();
     seed_due(
@@ -181,7 +181,7 @@ async fn losing_local_host_capability_refuses_the_pair_until_it_is_local_again(
 }
 
 async fn withdrawing_a_peer_capability_refuses_the_pair_until_it_is_advertised_again(
-    storage: &dyn Storage,
+    storage: &dyn TickStore,
 ) {
     seed_due(storage, PEER_CAP, capable(AGENT, AGENT, &[PEER_CAP])).await;
     let desk = admit(storage);

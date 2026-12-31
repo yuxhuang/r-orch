@@ -1,6 +1,7 @@
 //! The point read that classifies a diagnostic before its row is deleted.
 use orch_core::store::attention::DiagnosticClass;
 
+use super::super::retries::{FIRST_DEADLINES, NEXT_DEADLINES, RetryDeadlinePage, read_deadlines};
 use super::*;
 
 fn insert(rig: &Rig, task: &str, error: Option<&str>) {
@@ -113,4 +114,130 @@ fn presence_and_the_point_are_project_local_and_check_scheduling_values() {
         let reader = rig.reader("p");
         assert!(reader.retry_point(task).is_err(), "{task}");
     }
+}
+
+fn keys(page: &RetryDeadlinePage) -> Vec<(&str, i64)> {
+    page.rows
+        .iter()
+        .map(|row| (row.task.as_str(), row.due_at))
+        .collect()
+}
+
+fn cursor(task: &str, due_at: i64) -> RetryCursor {
+    RetryCursor {
+        task: task.into(),
+        due_at,
+    }
+}
+
+#[test]
+fn deadline_pages_walk_the_project_by_deadline_then_task_bytes() {
+    let mut rig = rig();
+    for (task, due) in [("b", 10), ("a", 10), ("B", 10), ("early", 0), ("z", 11)] {
+        rig.put("p", &retry(task, 1, due, "x"));
+    }
+    rig.put("q", &retry("other", 1, 0, "x"));
+    let page = |after: Option<&RetryCursor>, limit| read_deadlines(&rig.conn, "p", after, limit);
+
+    let all = [("early", 0), ("B", 10), ("a", 10), ("b", 10), ("z", 11)];
+    for limit in [5, 1_000] {
+        let whole = page(None, limit).expect("a synthetic read");
+        assert_eq!(keys(&whole), all, "{limit}");
+        assert_eq!(whole.next, None, "no row follows: {limit}");
+    }
+    let mut after = None;
+    for (index, expected) in all.iter().enumerate() {
+        let one = page(after.as_ref(), 1).expect("a synthetic read");
+        assert_eq!(keys(&one), [*expected]);
+        let last = index + 1 == all.len();
+        assert_eq!(one.next.is_none(), last, "a cursor only when a row follows");
+        after = one.next;
+    }
+    // Exclusive, also after a key that no row holds any more.
+    let rest = page(Some(&cursor("aa", 10)), 1_000).expect("a synthetic read");
+    assert_eq!(keys(&rest), [("b", 10), ("z", 11)]);
+    assert_eq!(
+        page(Some(&cursor("z", 11)), 2)
+            .expect("a synthetic read")
+            .rows,
+        []
+    );
+
+    for limit in [0, 1_001] {
+        assert!(page(None, limit).is_err(), "{limit}");
+    }
+    for bad in [cursor("", 1), cursor("a", -1)] {
+        assert!(page(Some(&bad), 1).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn a_deadline_page_reads_no_diagnostic() {
+    let mut rig = rig();
+    let text = "a".repeat(65_537);
+    rig.put("p", &retry("t", 1, 10, &text));
+    insert(&rig, "null", None);
+    insert(&rig, "torn", Some("plain text"));
+    std::fs::remove_file(rig.object_path(&BlobHash::of(text.as_bytes()).to_string()))
+        .expect("a synthetic read");
+    rig.conn
+        .execute("DELETE FROM retry_blob_refs", [])
+        .expect("a synthetic read");
+    // The diagnostic reader meets the damage that the deadline read passes by.
+    assert!(rig.reader("p").read_retries(None, 10).is_err());
+    let page = read_deadlines(&rig.conn, "p", None, 10).expect("a synthetic read");
+    assert_eq!(keys(&page), [("null", 10), ("t", 10), ("torn", 10)]);
+
+    // The statements the read runs, asked about their plan.
+    for sql in [FIRST_DEADLINES, NEXT_DEADLINES] {
+        let mut statement = rig
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("a synthetic read");
+        let values = vec![""; statement.parameter_count()];
+        let plan: Vec<String> = statement
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(3))
+            .expect("a synthetic read")
+            .collect::<rusqlite::Result<_>>()
+            .expect("a synthetic read");
+        assert!(
+            plan.iter().any(|step| step.contains("retries_due")),
+            "{plan:?}"
+        );
+    }
+}
+
+#[test]
+fn a_damaged_key_fails_the_page_that_returns_it_and_no_earlier_one() {
+    for (task, attempt, due) in [("zero", 0, 20), ("wide", 1_i64 << 32, 20), ("", 1, 20)] {
+        let mut rig = rig();
+        rig.put("p", &retry("sound", 1, 10, "x"));
+        rig.conn
+            .execute(
+                "INSERT INTO retry_queue (project_id,task_id,attempt,due_at,error) VALUES ('p',?1,?2,?3,'x')",
+                params![task, attempt, due],
+            )
+            .expect("a synthetic read");
+        // Only looked at to know that a page follows.
+        let first = read_deadlines(&rig.conn, "p", None, 1).expect("a synthetic read");
+        assert_eq!(keys(&first), [("sound", 10)], "{task:?}");
+        let after = first.next.expect("another row");
+        assert!(
+            read_deadlines(&rig.conn, "p", Some(&after), 1).is_err(),
+            "{task:?} {attempt}"
+        );
+        assert!(
+            read_deadlines(&rig.conn, "p", None, 2).is_err(),
+            "{task:?} {attempt}"
+        );
+    }
+    let rig = rig();
+    insert(&rig, "sound", Some("x"));
+    rig.conn
+        .execute(
+            "INSERT INTO retry_queue (project_id,task_id,attempt,due_at,error) VALUES ('p','past',1,-1,'x')",
+            [],
+        )
+        .expect("a synthetic read");
+    assert!(read_deadlines(&rig.conn, "p", None, 1).is_err());
 }

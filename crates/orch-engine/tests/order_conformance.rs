@@ -7,6 +7,9 @@
 //! (`daemon_tick_with_guard_inner` over the task list) and of
 //! `daemon_task_eligible`. Nothing is claimed by the planner or started.
 
+mod file_ticks;
+
+use file_ticks::FileTicks;
 use orch_core::scheduler::{
     Assignment, Decision, Held, HoldReason, Request, SchedAgent, SchedTask, Scheduler,
     SchedulerView,
@@ -15,16 +18,15 @@ use orch_core::store::leases::{ClaimOutcome, NewLease};
 use orch_core::store::retries::Retry;
 use orch_core::store::{
     Caller, ConfigEntry, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot,
-    Record, Sort, Storage, StorageExt,
+    Record, Sort, StorageExt,
 };
 use orch_core::test_support::{make_agent, make_run, make_task};
 use orch_domain::{Agent, Goal, GoalStatus, Run, RunStatus, Task, TaskStatus};
 use orch_engine::joined_controls::Origin;
 use orch_engine::scheduler::LegacyScheduler;
-use orch_engine::scheduler::stored::{AdmissionPolicy, Pass, Planned, Provider};
+use orch_engine::scheduler::stored::{AdmissionPolicy, Pass, Planned, Provider, TickStore};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
-use orch_infra::storage::v2::FileStorage;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -45,7 +47,7 @@ fn agent(id: &str) -> Agent {
     }
 }
 
-async fn seed(storage: &dyn Storage, tasks: Vec<Task>, agents: Vec<Agent>) {
+async fn seed(storage: &dyn TickStore, tasks: Vec<Task>, agents: Vec<Agent>) {
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             for task in tasks {
@@ -98,7 +100,7 @@ async fn records(
 }
 
 async fn assignments(
-    storage: &dyn Storage,
+    storage: &dyn TickStore,
     expected_tasks: &[&str],
     expected_agents: &[&str],
 ) -> Vec<Assignment> {
@@ -142,7 +144,7 @@ async fn assignments(
         .assignments
 }
 
-async fn verify_rotation(storage: &dyn Storage) {
+async fn verify_rotation(storage: &dyn TickStore) {
     seed(
         storage,
         vec![make_task()],
@@ -186,7 +188,7 @@ fn row(id: &str, day: &str) -> Task {
     }
 }
 
-async fn verify_dispatch_order(storage: &dyn Storage) {
+async fn verify_dispatch_order(storage: &dyn TickStore) {
     seed(
         storage,
         vec![
@@ -251,7 +253,7 @@ const NOW: i64 = 1_000_000;
 /// What the planner gives for `request` at `now_ms`. Tasks, agents, leases,
 /// retries, paused goals and the run limit all come from the store, two rows a
 /// page. The owner asks with the saved switch off, and nothing is written.
-async fn planned(storage: &dyn Storage, request: Request, now_ms: i64) -> Decision {
+async fn planned(storage: &dyn TickStore, request: Request, now_ms: i64) -> Decision {
     let mut policy = AdmissionPolicy::new();
     policy.dispatch = false;
     let provider = Provider::bind(storage, caller(), policy).expect("an owner");
@@ -288,7 +290,7 @@ fn held(task_id: &str, reason: HoldReason) -> Held {
     }
 }
 
-async fn put_goals(storage: &dyn Storage, goals: &'static [(&str, GoalStatus)]) {
+async fn put_goals(storage: &dyn TickStore, goals: &'static [(&str, GoalStatus)]) {
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             for &(id, status) in goals {
@@ -314,7 +316,7 @@ async fn put_goals(storage: &dyn Storage, goals: &'static [(&str, GoalStatus)]) 
 
 /// 1.0 passed over the tasks of a paused goal and left the order of the others
 /// alone. A goal that is gone holds nothing and still counts as goal-bound.
-async fn verify_paused_goals(storage: &dyn Storage) {
+async fn verify_paused_goals(storage: &dyn TickStore) {
     let bound = |id: &str, day: &str, goal: &str| Task {
         goal_id: Some(goal.into()),
         ..row(id, day)
@@ -397,7 +399,7 @@ fn retrying(id: &str, day: &str) -> Task {
     }
 }
 
-async fn put_retries(storage: &dyn Storage, rows: &'static [(&str, i64)]) {
+async fn put_retries(storage: &dyn TickStore, rows: &'static [(&str, i64)]) {
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             for &(task, due_at) in rows {
@@ -416,7 +418,7 @@ async fn put_retries(storage: &dyn Storage, rows: &'static [(&str, i64)]) {
 
 /// 1.0 held a `retrying` task until its deadline, took due retries that tie in
 /// stored order and not by deadline, and ignored a row left on a `todo` task.
-async fn verify_retries(storage: &dyn Storage) {
+async fn verify_retries(storage: &dyn TickStore) {
     seed(
         storage,
         vec![
@@ -506,7 +508,7 @@ const LEASED: [(&str, &str, Option<RunStatus>); 4] = [
     ("tsk_drain", "agt_drain", Some(RunStatus::Succeeded)),
 ];
 
-async fn set_run_cap(storage: &dyn Storage, value: &'static str) {
+async fn set_run_cap(storage: &dyn TickStore, value: &'static str) {
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             let entry = Entity::Config(ConfigEntry {
@@ -523,7 +525,7 @@ async fn set_run_cap(storage: &dyn Storage, value: &'static str) {
         .expect("the limit is stored");
 }
 
-async fn release(storage: &dyn Storage, tasks: &'static [&str]) {
+async fn release(storage: &dyn TickStore, tasks: &'static [&str]) {
     storage
         .transaction(caller(), Lane::Entities, move |unit| {
             for &task in tasks {
@@ -539,7 +541,7 @@ async fn release(storage: &dyn Storage, tasks: &'static [&str]) {
 /// 1.0 did not start a claimed or running task again. A preparation or a run
 /// also held its agent and a local slot, and its scope held overlapping work. A
 /// bare claim, or a run whose output was still collected, held no agent or slot.
-async fn verify_leases(storage: &dyn Storage) {
+async fn verify_leases(storage: &dyn TickStore) {
     seed(
         storage,
         vec![
@@ -651,7 +653,7 @@ async fn verify_leases(storage: &dyn Storage) {
 
 /// 1.0 listed `retrying` before `todo` and its tick sorted that list stably, so
 /// an exact tie of the two went to the retry wherever the store held it.
-async fn verify_retry_tie(storage: &dyn Storage, tasks: [Task; 2]) {
+async fn verify_retry_tie(storage: &dyn TickStore, tasks: [Task; 2]) {
     seed(storage, tasks.into(), vec![agent("agt_only")]).await;
     put_retries(storage, &[("tsk_retry", NOW)]).await;
     let decision = planned(storage, Request::Tick, NOW).await;
@@ -672,47 +674,47 @@ mod on_files {
     #[tokio::test]
     async fn tied_agents_rotate() {
         let root = tempfile::tempdir().unwrap();
-        verify_rotation(&FileStorage::new(root.path())).await;
+        verify_rotation(&FileTicks::new(root.path())).await;
     }
 
     #[tokio::test]
     async fn dispatch_order_matches_1_0() {
         let root = tempfile::tempdir().unwrap();
-        verify_dispatch_order(&FileStorage::new(root.path())).await;
+        verify_dispatch_order(&FileTicks::new(root.path())).await;
     }
 
     #[tokio::test]
     async fn paused_goals_keep_the_1_0_order() {
         let root = tempfile::tempdir().expect("a temp dir");
-        let storage = FileStorage::new(root.path());
+        let storage = FileTicks::new(root.path());
         verify_paused_goals(&storage).await;
     }
 
     #[tokio::test]
     async fn retries_keep_the_1_0_order() {
         let root = tempfile::tempdir().expect("a temp dir");
-        let storage = FileStorage::new(root.path());
+        let storage = FileTicks::new(root.path());
         verify_retries(&storage).await;
     }
 
     #[tokio::test]
     async fn leases_keep_the_1_0_order() {
         let root = tempfile::tempdir().expect("a temp dir");
-        let storage = FileStorage::new(root.path());
+        let storage = FileTicks::new(root.path());
         verify_leases(&storage).await;
     }
 
     #[tokio::test]
     async fn a_tied_retry_stored_first_goes_before_the_todo() {
         let root = tempfile::tempdir().expect("a temp dir");
-        let storage = FileStorage::new(root.path());
+        let storage = FileTicks::new(root.path());
         verify_retry_tie(&storage, retry_stored_first()).await;
     }
 
     #[tokio::test]
     async fn a_tied_retry_stored_last_goes_before_the_todo() {
         let root = tempfile::tempdir().expect("a temp dir");
-        let storage = FileStorage::new(root.path());
+        let storage = FileTicks::new(root.path());
         verify_retry_tie(&storage, todo_stored_first()).await;
     }
 }

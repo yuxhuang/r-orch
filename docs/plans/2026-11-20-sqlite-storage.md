@@ -1751,6 +1751,7 @@ adapter or both-store conformance credit. Keep each step compilable. The frozen 
 preserved. The only other declarations in this scope are the approved attention kind, bounded facts and
 acknowledgment reason. Keep schema 12 private and out of production `SHIPPED_STEPS` pending separate
 admission. An inactive replay supplies evidence for these steps. Qualify T12 start before the T14 consumer.
+The T14 deadline page is the storage's own read behind the engine's seam and needs no frozen declaration.
 
 - **Schema and portability.** On synthetic inputs verify migration 012 advances `user_version` and its
   ledger entry with unchanged tables, indexes and existing attention rows and no backfill. Verify a schema-11

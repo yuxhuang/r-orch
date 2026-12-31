@@ -16,7 +16,7 @@ mod text;
 
 #[cfg(test)]
 pub(super) use retries::COPY_READ_FAULT;
-pub(super) use retries::{BoundedRetryError, bounded_retry_page};
+pub(super) use retries::{BoundedRetryError, bounded_retry_page, read_deadlines};
 #[allow(
     unused_imports,
     reason = "internal retry mapping awaits the combined T10 Storage adapter"
@@ -24,6 +24,7 @@ pub(super) use retries::{BoundedRetryError, bounded_retry_page};
 pub(super) use retries::{
     NamedObject, Retries, RetryFinding, RetryReader, RetryVerifyStop, TaskName,
 };
+pub use retries::{RetryDeadline, RetryDeadlinePage};
 
 #[allow(
     unused_imports,

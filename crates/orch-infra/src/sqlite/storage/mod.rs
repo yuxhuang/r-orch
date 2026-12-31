@@ -31,6 +31,7 @@ mod page_tests;
 mod pending_blobs;
 pub use pending_blobs::{BlobReplayFence, PendingBlobPage};
 mod ports;
+pub use ports::SqliteTickSnapshot;
 #[cfg(test)]
 mod prior_latch_tests;
 mod project_source;

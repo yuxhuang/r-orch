@@ -11,6 +11,9 @@ use orch_core::store::attention::DiagnosticClass;
 use orch_core::store::retries::{Retry, RetryCursor, RetryPage, check_limit};
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(test, feature = "test-support"))]
+use crate::sqlite::{RetryDeadline, RetryDeadlinePage};
+
 type Result<T> = std::result::Result<T, StoreError>;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -125,6 +128,51 @@ impl Retries {
             .collect::<Result<_>>()?;
         let next = rows.last().filter(|_| more).map(RetryCursor::after);
         Ok(RetryPage { rows, next })
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Retries {
+    /// The keys of [`Self::page`] without their diagnostics: no text is
+    /// resolved, so no object is opened. Only the rows returned are checked.
+    pub(super) fn deadlines(
+        &self,
+        after: Option<&RetryCursor>,
+        limit: usize,
+    ) -> Result<RetryDeadlinePage> {
+        check_limit(limit)?;
+        if let Some(cursor) = after {
+            cursor.validate()?;
+        }
+        let mut rest: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|(t, r)| {
+                after.is_none_or(|c| (r.due_at, t.as_str()) > (c.due_at, c.task.as_str()))
+            })
+            .collect();
+        rest.sort_by(|(ta, a), (tb, b)| (a.due_at, ta).cmp(&(b.due_at, tb)));
+        let more = rest.len() > limit;
+        let rows: Vec<RetryDeadline> = rest
+            .into_iter()
+            .take(limit)
+            .map(|(task, row)| {
+                if task.is_empty() || row.attempt == 0 || row.due_at < 0 {
+                    return Err(StoreError::InvalidRetry(format!(
+                        "retry task {task}: invalid scheduling values"
+                    )));
+                }
+                Ok(RetryDeadline {
+                    task: task.clone(),
+                    due_at: row.due_at,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let next = rows.last().filter(|_| more).map(|row| RetryCursor {
+            task: row.task.clone(),
+            due_at: row.due_at,
+        });
+        Ok(RetryDeadlinePage { rows, next })
     }
 }
 
@@ -415,6 +463,32 @@ mod point_tests {
         for (attempt, due_at) in [(0, 10), (1, -1)] {
             let retries = rows(json!("x"), attempt, due_at);
             assert!(retries.point("t").is_err(), "{attempt} {due_at}");
+        }
+    }
+
+    #[test]
+    fn deadline_pages_resolve_no_diagnostic_and_check_the_rows_returned() {
+        let hash = "a".repeat(64);
+        let retries: Retries = serde_json::from_value(json!({
+            "rows": {
+                "b": {"attempt": 1, "due_at": 10, "error": {"sha256": hash}},
+                "a": {"attempt": 1, "due_at": 10, "error": {"sha256": "XYZ"}},
+                "B": {"attempt": 1, "due_at": 10, "error": "x"},
+                "zero": {"attempt": 0, "due_at": 20, "error": "x"},
+            }
+        }))
+        .expect("synthetic rows");
+        let first = retries.deadlines(None, 1).expect("synthetic rows");
+        assert_eq!(first.rows[0].task, "B");
+        let second = retries
+            .deadlines(first.next.as_ref(), 2)
+            .expect("synthetic rows");
+        let tasks: Vec<_> = second.rows.iter().map(|row| row.task.as_str()).collect();
+        assert_eq!(tasks, ["a", "b"]);
+        // The damaged row was only looked ahead at until here.
+        assert!(retries.deadlines(second.next.as_ref(), 2).is_err());
+        for limit in [0, 1_001] {
+            assert!(retries.deadlines(None, limit).is_err(), "{limit}");
         }
     }
 }

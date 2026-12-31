@@ -17,11 +17,11 @@ use std::sync::Arc;
 use orch_core::clock::Clock;
 use orch_core::scheduler::{Request, Scheduler};
 use orch_core::store::attention::DiskSubject;
-use orch_core::store::{Caller, Principal, Storage, StoreError};
+use orch_core::store::{Caller, Principal, StoreError};
 
 use super::{
-    Admission, AdmissionPolicy, ClaimAttempt, Pass, Planned, Selection, StoredInputError, claim,
-    select,
+    Admission, AdmissionPolicy, ClaimAttempt, Pass, Planned, Selection, StoredInputError,
+    TickStore, claim, select,
 };
 use crate::disk_floor::{FilesystemSpace, below_disk_floor};
 
@@ -46,7 +46,7 @@ pub struct Provider<H> {
 impl<H, T> Provider<H>
 where
     H: Deref<Target = T>,
-    T: Storage + ?Sized,
+    T: TickStore + ?Sized,
 {
     /// Bind the authenticated `owner` and its project to the opened store.
     /// `None` when the caller is not an owner.
@@ -201,7 +201,7 @@ where
 mod tests {
     use orch_core::store::fake::FakeStorage;
     use orch_core::store::leases::Lease;
-    use orch_core::store::{Entity, EntityKind, Lane, Record, StorageExt};
+    use orch_core::store::{Entity, EntityKind, Lane, Record, Storage, StorageExt};
     use orch_core::test_support::{FixedClock, make_agent, make_task};
 
     use super::*;
