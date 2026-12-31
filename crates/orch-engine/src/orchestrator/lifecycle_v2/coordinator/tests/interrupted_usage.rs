@@ -27,6 +27,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::pin::pin;
 use std::time::Duration;
+mod adapters;
 mod reported_model;
 mod routes;
 

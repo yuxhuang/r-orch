@@ -7,7 +7,7 @@ use crate::orchestrator::lifecycle_v2::{
 use orch_core::store::{intents::Intent, leases::Lease};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Duration,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
@@ -21,6 +21,7 @@ pub(super) struct PendingDisposal {
     effects: Effects,
     intent: Intent,
     ack_pending: bool,
+    removed: AtomicBool,
     wake: Notify,
     attempt_owner: Arc<AsyncMutex<()>>,
 }
@@ -32,6 +33,7 @@ impl PendingDisposal {
             effects,
             intent,
             ack_pending,
+            removed: AtomicBool::new(false),
             wake: Notify::new(),
             attempt_owner: Arc::new(AsyncMutex::new(())),
         }
@@ -70,8 +72,25 @@ impl PendingDisposal {
             .ok_or(StoreError::StaleEpoch)?;
         drop(view);
         if actual == self.intent {
-            let intent = Some(self.intent.clone());
-            cleanup(deps, &self.lease, &self.effects, intent, window, stopping).await?;
+            cleanup(
+                deps,
+                &self.lease,
+                &self.effects,
+                self.intent.clone(),
+                (window, stopping),
+                &self.removed,
+                || {
+                    let cutoff = finish.shutdown_cutoff();
+                    if stopping.is_cancelled()
+                        || cutoff.is_some_and(|end| tokio::time::Instant::now() >= end)
+                    {
+                        Err(Error::Stopped)
+                    } else {
+                        Ok(cutoff.is_some())
+                    }
+                },
+            )
+            .await?;
         } else if actual.done_at.is_none()
             || actual.created_at != self.intent.created_at
             || actual.payload != self.intent.payload
@@ -162,7 +181,7 @@ impl Disposals {
         pending: &PendingDisposal,
         window: &mut Window,
     ) -> Result<()> {
-        if self.stopping.is_cancelled() {
+        if self.stopping.is_cancelled() || finish.writer_closed() {
             return Err(Error::Stopped);
         }
         pending
@@ -218,7 +237,10 @@ impl Disposals {
                 Ok(()) => return Ok(()),
                 Err(error)
                     if attempt == ATTEMPTS
-                        || matches!(error, Error::Store(StoreError::StaleEpoch)) =>
+                        || matches!(
+                            error,
+                            Error::Stopped | Error::Store(StoreError::StaleEpoch)
+                        ) =>
                 {
                     return Err(error);
                 }

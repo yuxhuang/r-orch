@@ -989,3 +989,74 @@ async fn native_sync_response_preserves_terminal_identity_and_uncertainty_across
     let _ = (&mut session_task.0).await;
     storage.close().await.expect("close storage");
 }
+
+/// The claim path releases through the trait object, so the hub must forward,
+/// and a release must stay apart from the retirement of a closed reservation.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_hub_releases_only_the_matching_selected_pin() {
+    use orch_core::remote::RemoteExecutionAuthority;
+    let hub = pinned_hub();
+    let relink = |alias: &str, worker: &str| {
+        let mut authority = hub.authority.lock().expect("authority lock");
+        authority
+            .connect(alias, "controller", worker, true)
+            .expect("a link connects");
+        authority.ready(alias);
+    };
+    let tracked = |alias: &str, key: &str| {
+        hub.authority
+            .lock()
+            .expect("authority lock")
+            .tracks_reservation(alias, key)
+    };
+    let release = |alias: &str, key: &str, worker: &str| {
+        let authority: &dyn RemoteExecutionAuthority = &hub;
+        authority
+            .release_selected_pin(alias, key, worker)
+            .expect("the hub forwards the release")
+    };
+    relink("w2", "worker-a");
+    hub.pin_selected("w2", "run1", "worker-a").expect("pin");
+    hub.pin_selected("w1", "sibling", "worker-a").expect("pin");
+    hub.pin_original("w1", "legacy").expect("legacy pin");
+    let _held = hub
+        .rehydrate_uncertain("w1", "held")
+        .expect("held native run");
+
+    assert!(!release("w1", "run1", "worker-b"), "another worker");
+    assert!(!release("w1", "legacy", "worker-a"), "not a selected pin");
+    assert!(!release("w1", "held", "worker-a"), "a held execution");
+    assert!(release("w1", "run1", "worker-a"));
+    assert!(!release("w1", "run1", "worker-a"), "already released");
+    assert!(!tracked("w1", "run1"));
+    for (alias, key) in [("w1", "sibling"), ("w1", "legacy"), ("w2", "run1")] {
+        assert!(tracked(alias, key), "{alias} {key}");
+    }
+    assert_eq!(hub.active("w1"), ["held"], "a release retires nothing");
+
+    // The same instance on a new connection: still this claim's pin.
+    relink("w1", "worker-a");
+    assert!(release("w1", "sibling", "worker-a"));
+
+    // A replacement takes the link. The earlier worker's pin goes, the
+    // replacement's own stays.
+    hub.pin_selected("w1", "replaced", "worker-a").expect("pin");
+    relink("w1", "worker-b");
+    hub.pin_selected("w1", "new", "worker-b").expect("pin");
+    assert!(release("w1", "replaced", "worker-a"));
+    assert!(!release("w1", "new", "worker-a"));
+    hub.pin_selected("w1", "replaced", "worker-b")
+        .expect("the released key pins again");
+    assert!(!release("w1", "replaced", "worker-a"));
+    assert!(tracked("w1", "new") && tracked("w1", "replaced"));
+
+    // A submitted original is not a pin any more.
+    hub.authority
+        .lock()
+        .expect("authority lock")
+        .original_submit("w2", "run1")
+        .expect("submit");
+    assert!(!release("w2", "run1", "worker-a"));
+    assert!(tracked("w2", "run1"));
+}

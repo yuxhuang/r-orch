@@ -1045,7 +1045,7 @@ async fn assert_refused(fixture: &Fixture, names: &[&str], rule: &str, message: 
 
 /// The same import, read back by the admitted native owner after a cold reopen.
 #[cfg(target_os = "linux")]
-mod admitted_discovery {
+mod import {
     use super::*;
     use orch_core::remote::RemoteRecovery;
     use orch_core::store::{
@@ -1139,7 +1139,7 @@ mod admitted_discovery {
     }
 
     #[tokio::test]
-    async fn cold_discovery_offers_only_the_leased_peer_beside_a_missing_agent_closed_run() {
+    async fn a_closed_remote_run_is_not_reattached() {
         let fixture = Fixture::new();
         let mut document = task(TASK);
         document["proof"] = json!({"branch": BRANCH, "files_changed": []});
@@ -1198,6 +1198,13 @@ mod admitted_discovery {
         .unwrap();
         let owner = runtime.owner();
         let startup = PeerFacade::prepare(owner.as_ref()).await.unwrap();
+        assert!(
+            owner
+                .lookup_reservation(&startup.instance_id, "peer", RUN)
+                .await
+                .expect("late imported outcome has usable absence evidence")
+                .is_none()
+        );
         let shutdown = runtime.shutdown().await;
         drop((owner, runtime));
 

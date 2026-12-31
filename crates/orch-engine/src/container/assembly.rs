@@ -219,6 +219,7 @@ pub(crate) struct Inactive {
     work: Arc<SpawnWork>,
     held: Arc<LinuxHeldProcessManager>,
     workspace: Arc<GitWorkspaceManager>,
+    workspace_work: Arc<SpawnWork>,
     directory: Weak<DataDir>,
     staging: orch_infra::data_dir::staging::Staging,
     reads: Mutex<JoinSet<()>>,
@@ -564,17 +565,21 @@ impl Inactive {
 
     async fn stop_workspace(&self) -> Vec<String> {
         self.seal();
-        // Settle workspace tools while lifecycle jobs can still finish.
+        self.workspace_work.seal();
         self.workspace.shutdown_custody().await
     }
 
     #[cfg(test)]
     async fn shutdown(&self) -> Report {
         assert!(self.stop_workspace().await.is_empty());
-        self.drain_shutdown(None).await
+        self.drain_shutdown(None, None).await
     }
 
-    async fn drain_shutdown(&self, to: Option<&StopReporter>) -> Report {
+    async fn drain_shutdown(
+        &self,
+        to: Option<&StopReporter>,
+        workspace_close: Option<oneshot::Sender<()>>,
+    ) -> Report {
         // Inbound admission stops here whether or not a transport still serves
         // it. The owner drains the transport cleanups it retained; the worker's
         // own shutdown callback must not.
@@ -589,7 +594,24 @@ impl Inactive {
         // this snapshot is safe to lose if the shutdown caller disappears.
         let messages = self.facade.shutdown().await;
         let peer = self.peer.shutdown().await;
-        let mut report = self.lifecycle.shutdown().await;
+        let lifecycle = self.lifecycle.shutdown();
+        #[cfg(test)]
+        let lifecycle = async {
+            let mut lifecycle = std::pin::pin!(lifecycle);
+            let mut entered = false;
+            std::future::poll_fn(|cx| {
+                let result = lifecycle.as_mut().poll(cx);
+                if !std::mem::replace(&mut entered, true) {
+                    self.report_request_stop(stop_tests::RequestStopStep::JoiningLifecycle);
+                }
+                result
+            })
+            .await
+        };
+        let mut report = lifecycle.await;
+        // The armed Stop can close checked custody early once its last
+        // lifecycle continuation has returned.
+        drop(workspace_close);
         report.include_peer(peer);
         report.include_messages(messages);
         report.include_cleanup(cleanup);
@@ -707,14 +729,19 @@ impl Inactive {
         stop_report::maintenance(to, pruned.is_ok());
     }
 
-    fn spawn_drain(self: &Arc<Self>, to: Option<StopReporter>) -> JoinHandle<Report> {
+    fn spawn_drain(
+        self: &Arc<Self>,
+        to: Option<StopReporter>,
+        workspace_close: Option<oneshot::Sender<()>>,
+    ) -> JoinHandle<Report> {
         let owner = self.clone();
         tokio::spawn(
             async move {
-                let report = owner.drain_shutdown(to.as_ref()).await;
-                owner.workspace.wait_for_custody().await;
-                if let Some(to) = &to {
-                    stop_report::disposals(to, &report);
+                let retained_workspace = workspace_close.is_some();
+                let report = owner.drain_shutdown(to.as_ref(), workspace_close).await;
+                if !retained_workspace {
+                    owner.workspace.wait_for_custody().await;
+                    owner.workspace_work.wait_idle().await;
                 }
                 report
             }
@@ -2534,7 +2561,7 @@ impl NativeRuntime {
             self.inner.stop_workspace().await
         };
         let report = if !outstanding.is_empty() {
-            drain.get_or_insert_with(|| self.inner.spawn_drain(None));
+            drain.get_or_insert_with(|| self.inner.spawn_drain(None, None));
             Report::workspace_pending(outstanding)
         } else if let Some(task) = drain.as_mut() {
             // Await by reference so cancellation leaves the join with the owner.
@@ -2542,7 +2569,9 @@ impl NativeRuntime {
             *drain = None;
             result.expect("retained native shutdown task panicked")
         } else {
-            self.inner.drain_shutdown(None).await
+            let report = self.inner.drain_shutdown(None, None).await;
+            self.inner.workspace_work.wait_idle().await;
+            report
         };
         let mut shutdown = NativeShutdown::from(report);
         if shutdown.workspace_outstanding.is_empty() {
@@ -2825,6 +2854,22 @@ impl NativeRuntime {
             give_back,
         };
         let drain_by = admitted + STOP_DRAIN;
+        let retained_drain = retained_drain.into_inner();
+        let (workspace_close, workspace_ready) = oneshot::channel();
+        let new_drain = retained_drain.is_none();
+        // This deadline runs even while earlier requests or transitions join.
+        let workspace = new_drain.then(|| {
+            let owner = inner.clone();
+            tokio::spawn(
+                async move {
+                    let _ = tokio::time::timeout_at(drain_by, workspace_ready).await;
+                    owner.stop_workspace().await;
+                    owner.workspace.wait_for_custody().await;
+                    owner.workspace_work.wait_idle().await;
+                }
+                .with_current_subscriber(),
+            )
+        });
         let to = progress.report.clone();
         let (settled, prune) = {
             let owners = async {
@@ -2836,23 +2881,33 @@ impl NativeRuntime {
                 #[cfg(test)]
                 inner.report_request_stop(stop_tests::RequestStopStep::DrainingTransitions);
                 inner.transitions.drain().await;
-                progress.reached("workspace custody");
                 // A drain retained from an earlier call tells nobody.
-                let (drain, untold) = match retained_drain.into_inner() {
-                    Some(drain) => (drain, to.as_ref()),
-                    None => {
-                        inner.stop_workspace().await;
-                        (inner.spawn_drain(to.clone()), None)
-                    }
-                };
+                let drain = retained_drain
+                    .unwrap_or_else(|| inner.spawn_drain(to.clone(), Some(workspace_close)));
                 progress.reached("the lifecycle and message drain");
-                let drained = async {
-                    let (report, ()) = tokio::join!(drain, inner.outbound.drain());
+                let lifecycle = async {
+                    let workspace = async {
+                        if let Some(task) = workspace {
+                            task.await.ok()?;
+                        } else {
+                            inner.workspace_work.wait_idle().await;
+                        }
+                        Some(())
+                    };
+                    let (report, workspace) = tokio::join!(drain, workspace);
+                    workspace?;
                     let report = report.ok()?;
-                    if let Some(to) = untold {
-                        stop_report::lifecycle(to, &report);
+                    if let Some(to) = &to {
+                        if !new_drain {
+                            stop_report::lifecycle(to, &report);
+                        }
                         stop_report::disposals(to, &report);
                     }
+                    Some(report)
+                };
+                let drained = async {
+                    let (report, ()) = tokio::join!(lifecycle, inner.outbound.drain());
+                    let report = report?;
                     let clean = stop_report::clean(&report);
                     let settled = inner.count_controls(NativeShutdown::from(report));
                     if let Some(to) = &to {
@@ -3205,6 +3260,12 @@ async fn build_gated(
     let work = Arc::new(SpawnWork::default());
     let process: Arc<dyn ProcessManager> =
         Arc::new(SnapshotEnvProcessManager::new(environment.clone()).with_spawn_work(work.clone()));
+    // An admitted finish can still need checked Git tools after the launch
+    // tracker seals. The stop owns and joins this tracker separately.
+    let workspace_work = Arc::new(SpawnWork::default());
+    let workspace_process = Arc::new(
+        SnapshotEnvProcessManager::new(environment.clone()).with_spawn_work(workspace_work.clone()),
+    );
     let held = Arc::new(LinuxHeldProcessManager::new(
         &image,
         Some(environment),
@@ -3230,7 +3291,7 @@ async fn build_gated(
     };
     let factory = Arc::new(factory);
     let workspace = Arc::new(
-        GitWorkspaceManager::new_checked(project_root, paths.root(), process)
+        GitWorkspaceManager::new_checked(project_root, paths.root(), workspace_process)
             .with_spawn_domain(domain.clone()),
     );
     let scratch = super::RetryDiagnosticScratch::new(data.clone())
@@ -3415,6 +3476,7 @@ async fn build_gated(
         work,
         held,
         workspace,
+        workspace_work,
         directory: Arc::downgrade(&data),
         staging,
         reads: Default::default(),
@@ -13746,15 +13808,51 @@ pub(crate) mod native_facade {
                 .read_peer_reservation(alias, key)
                 .await
                 .map_err(store_error)?;
-            if let Some(row) = &record {
-                if row.reservation.controller_id != controller_id {
+            use orch_core::store::leases::restart::{
+                ExecutionIdentity, PeerDiscovery, PeerReservationState,
+            };
+            let run = match &record {
+                Some(row) if row.reservation.controller_id != controller_id => {
                     return Err(Error::other("Peer reservation controller differs"));
                 }
-                if row.state == orch_core::store::leases::restart::PeerReservationState::Closed {
-                    self.peer.evict(&row.reservation);
-                }
+                Some(row) if row.state != PeerReservationState::Closed => return Ok(record),
+                Some(row) => row.reservation.lease.run.as_str(),
+                None => key,
+            };
+            if view
+                .read_leases()
+                .await
+                .map_err(store_error)?
+                .iter()
+                .any(|lease| lease.run == run)
+            {
+                return Err(Error::other("Peer outcome still has a stored lease"));
+            }
+            if record.is_none()
+                && view
+                    .read_peer_discovery()
+                    .await
+                    .map_err(store_error)?
+                    .iter()
+                    .any(|entry| {
+                        matches!(entry, PeerDiscovery::Bound(binding) if
+                    matches!(&binding.evidence,
+                        ExecutionIdentity::PeerV2 { alias: bound_alias, execution_key, .. }
+                        | ExecutionIdentity::Peer { alias: bound_alias, execution_key, .. }
+                            if bound_alias == alias && execution_key == key))
+                    })
+            {
+                return Err(Error::other("Peer outcome still has a live binding"));
             }
             Ok(record)
+        }
+        fn retire_closed_reservation(
+            &self,
+            record: &orch_core::store::leases::restart::PeerReservationRecord,
+        ) {
+            if record.state == orch_core::store::leases::restart::PeerReservationState::Closed {
+                self.peer.evict(&record.reservation);
+            }
         }
         async fn remotes(&self) -> Result<Vec<RemoteConfig>> {
             let captured = self.aliases.numbers();

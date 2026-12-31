@@ -431,10 +431,13 @@ impl PeerRuns {
     /// enqueues the request, once, and success is that enqueue on the pinned
     /// link, not delivery. A phase that is not admitted, a stop, a refused
     /// preflight and a refused pin precede the commit and hold no lease and no
-    /// admitted key, so the same key may be claimed again. A failed or unknown
-    /// commit sends nothing more. A refused enqueue after the commit is
-    /// [`Error::Unsent`]. In every one of these the durable reservation stays
-    /// held for recovery and is never submitted again. The key must not have
+    /// admitted key, so the same key may be claimed again. A definite
+    /// non-creation outcome (`Replay`, `Exhausted`, `Refused`, `KeyConflict`)
+    /// releases only this claim's selected pin and admitted key before
+    /// returning. A failed or unknown commit preserves both and sends nothing
+    /// more. A refused enqueue after the commit is [`Error::Unsent`]. In every
+    /// one of these the durable reservation stays held for recovery and is
+    /// never submitted again. The key must not have
     /// been admitted by an earlier claim or [`Self::submit`]; an earlier
     /// attempt is refused here, and a claim still in flight for the key is
     /// refused by the phase.
@@ -552,6 +555,21 @@ impl PeerRuns {
                 };
                 let Claimed::Created(created) = claimed else {
                     // Nothing committed under this key; it can never be sent.
+                    // Release only this claim's selected pin before settling
+                    // start controls or freeing `claiming`.
+                    if matches!(
+                        claimed,
+                        Claimed::Replay(_)
+                            | Claimed::Exhausted(_)
+                            | Claimed::Refused(_)
+                            | Claimed::KeyConflict
+                    ) && let Err(error) = transport.authority.release_selected_pin(
+                        &request.alias,
+                        &request.exec_key,
+                        &worker,
+                    ) {
+                        tracing::debug!(%error, "Peer selected pin release unavailable");
+                    }
                     if let Some((start, gate)) = start {
                         start.settle(Effect::NotCommitted);
                         if matches!(claimed, Claimed::Exhausted(_)) {
