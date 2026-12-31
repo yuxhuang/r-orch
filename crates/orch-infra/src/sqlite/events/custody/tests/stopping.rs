@@ -496,8 +496,9 @@ async fn a_start_repeated_after_a_kill_writes_each_gap_once() {
             &RecoveryProbe {
                 before_commit: Some(&|| interrupt("before commit")),
                 before_retire: Some(&|step| {
-                    assert_eq!(step, RetireStep::Unlink);
-                    interrupt("before unlink");
+                    if step == RetireStep::Unlink {
+                        interrupt("before unlink");
+                    }
                     Ok(())
                 }),
                 ..RecoveryProbe::default()
@@ -619,7 +620,7 @@ fn retirement_failures_preserve_exactly_once_gap_recovery() {
                     assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
                     assert_eq!(
                         record_bytes(&fx).as_deref(),
-                        (step == RetireStep::Unlink).then_some(stopped.as_slice())
+                        (step != RetireStep::SyncDir).then_some(stopped.as_slice())
                     );
                     if step == failure {
                         return Err(std::io::Error::other("synthetic retirement failure"));
@@ -634,6 +635,7 @@ fn retirement_failures_preserve_exactly_once_gap_recovery() {
         assert_eq!((recovery.written, recovery.retired), (1, false));
         let error = recovery.retire_error.expect("report the failed operation");
         match failure {
+            RetireStep::Read => unreachable!("this test fails unlink or sync"),
             RetireStep::Unlink => {
                 assert!(matches!(error, RetireError::Unlink(_)));
                 assert!(error.to_string().contains("could not unlink"));
@@ -670,6 +672,105 @@ fn retirement_failures_preserve_exactly_once_gap_recovery() {
         assert_eq!(record_bytes(&fx), None);
         assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
     }
+}
+
+#[test]
+fn a_retirement_reread_failure_after_full_commit_defers_retirement() {
+    reread_failure_preserves_durable_coverage(false);
+}
+
+#[test]
+fn a_retirement_reread_failure_after_complete_checkpoint_defers_retirement() {
+    reread_failure_preserves_durable_coverage(true);
+}
+
+fn reread_failure_preserves_durable_coverage(checkpoint: bool) {
+    use crate::data_dir::confined::ConfinedError;
+    use crate::data_dir::stop_record::StopRecordError;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new();
+    let stopped = publish_recovery_range(&fx);
+    let path = record_path(&fx);
+    let database_copy = |name| {
+        let copy = fx._root.path().join(name);
+        std::fs::copy(fx.data.database_path(), &copy).expect("copy the database without its WAL");
+        Connection::open(copy)
+            .expect("open the database copy")
+            .query_row("SELECT count(*) FROM run_event_gaps", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .expect("count gaps in the database copy")
+    };
+    let mut normal = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("keep the WAL open during recovery");
+    if checkpoint {
+        let weaker = recover(&fx.data, &mut normal).expect("write a gap without retiring");
+        assert_eq!((weaker.written, weaker.retired), (1, false));
+        assert_eq!(database_copy("before-checkpoint.db"), 0);
+    }
+
+    let mut full = open_connection(&fx.data, ConnectionRole::Writer, Synchronous::Full)
+        .expect("open the FULL recovery writer");
+    let recovery = recover_with(
+        &fx.data,
+        &mut full,
+        &RecoveryProbe {
+            before_retire: Some(&|step| {
+                assert_eq!(step, RetireStep::Read);
+                assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+                assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+                if checkpoint {
+                    assert_eq!(database_copy("after-checkpoint.db"), 1);
+                }
+                // Make the real confined reread fail without replacing the record.
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+            }),
+            ..RecoveryProbe::default()
+        },
+    );
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+        .expect("restore read access to the original record");
+    let recovery = recovery.expect("durable coverage lets startup continue");
+    assert_eq!(
+        (recovery.written, recovery.retired),
+        (usize::from(!checkpoint), false)
+    );
+    let error = recovery.retire_error.expect("report deferred verification");
+    assert!(
+        error
+            .to_string()
+            .contains("could not verify spool/events-at-stop for retirement")
+    );
+    assert!(matches!(
+        error,
+        RetireError::Check(StopRecordError::Read(ConfinedError::Io(error)))
+            if error.kind() == ErrorKind::PermissionDenied
+    ));
+    assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+    drop(full);
+    drop(normal);
+
+    let Fixture {
+        _root: root,
+        data,
+        claim,
+    } = fx;
+    drop(data);
+    let fx = Fixture {
+        data: Arc::new(acquire_stopped(root.path())),
+        _root: root,
+        claim,
+    };
+    assert_eq!(record_bytes(&fx).as_ref(), Some(&stopped));
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
+    let retried = start(&fx);
+    assert_eq!((retried.written, retried.retired), (0, true));
+    assert!(retried.retire_error.is_none());
+    assert_eq!(record_bytes(&fx), None);
+    assert_eq!(start(&fx).written, 0);
+    assert_eq!(fx.coverage(), (vec![], vec![(0, 4)]));
 }
 
 fn publish_recovery_range(fx: &Fixture) -> Vec<u8> {

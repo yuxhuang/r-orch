@@ -143,6 +143,9 @@ pub(crate) fn retire(
         .open_dir("spool")
         .map_err(StopRecordError::Read)
         .map_err(RetireError::Check)?;
+    #[cfg(test)]
+    before(RetireStep::Read)
+        .map_err(|error| RetireError::Check(StopRecordError::Read(error.into())))?;
     match read(&spool, &consumed.lineage).map_err(RetireError::Check)? {
         Stored::Record(current) if current == *consumed => {
             let unlink = || spool.remove_file(NAME);
@@ -181,6 +184,7 @@ pub(crate) enum RetireError {
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetireStep {
+    Read,
     Unlink,
     SyncDir,
 }

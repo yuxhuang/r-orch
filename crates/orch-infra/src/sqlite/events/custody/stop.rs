@@ -429,7 +429,12 @@ pub(super) fn recover_with(
             probe.before_retire.unwrap_or(&|_| Ok(())),
         ) {
             Ok(retired) => recovery.retired = retired,
-            Err(stop_record::RetireError::Check(error)) => return Err(error.into()),
+            Err(stop_record::RetireError::Check(error))
+                if !matches!(error, StopRecordError::Read(_)) =>
+            {
+                return Err(error.into());
+            }
+            // The coverage is durable. Leave verification I/O and retirement failures to retry.
             Err(error) => recovery.retire_error = Some(error),
         }
     }
