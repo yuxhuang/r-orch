@@ -863,6 +863,8 @@ async fn completion_crossing_cutoff(stage: CompletionStage) {
 struct ConfirmationWriter {
     inner: Arc<dyn Storage>,
     next: std::sync::Mutex<Option<ConfirmationHold>>,
+    /// The mail acknowledgement is a daemon-owned write, the confirmation is not.
+    daemon_owned: bool,
 }
 
 struct ConfirmationHold {
@@ -882,23 +884,10 @@ impl Storage for ConfirmationWriter {
         lane: Lane,
         work: WriteWork,
     ) -> orch_core::store::Result<()> {
-        let hold = if lane == Lane::Entities {
-            self.next.lock().expect("confirmation fixture").take()
-        } else {
-            None
-        };
-        let work: WriteWork = if let Some(hold) = hold {
-            Box::new(move |unit| {
-                work(unit)?;
-                assert!(hold.entered.send(()).is_ok());
-                // Hold an entered SQLite transaction, even if its waiter leaves.
-                let _ = hold.release.recv();
-                Err(StoreError::Backend(orch_core::Error::other(
-                    "synthetic admitted confirmation error",
-                )))
-            })
-        } else {
+        let work = if self.daemon_owned {
             work
+        } else {
+            self.faulted(lane, work)
         };
         self.inner.write(caller, lane, work).await
     }
@@ -910,9 +899,36 @@ impl Storage for ConfirmationWriter {
         work: WriteWork,
         evidence: Arc<dyn CommitEvidence>,
     ) -> orch_core::store::Result<()> {
+        let work = if self.daemon_owned {
+            self.faulted(lane, work)
+        } else {
+            work
+        };
         self.inner
             .write_daemon_owned(caller, lane, work, evidence)
             .await
+    }
+}
+
+impl ConfirmationWriter {
+    fn faulted(&self, lane: Lane, work: WriteWork) -> WriteWork {
+        let hold = if lane == Lane::Entities {
+            self.next.lock().expect("confirmation fixture").take()
+        } else {
+            None
+        };
+        let Some(hold) = hold else {
+            return work;
+        };
+        Box::new(move |unit| {
+            work(unit)?;
+            assert!(hold.entered.send(()).is_ok());
+            // Hold an entered SQLite transaction, even if its waiter leaves.
+            let _ = hold.release.recv();
+            Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic admitted confirmation error",
+            )))
+        })
     }
 }
 
@@ -939,6 +955,7 @@ async fn confirmation_failure_after_arming(expire_waiter: bool, expected_primary
             let writer = Arc::new(ConfirmationWriter {
                 inner: deps.storage.clone(),
                 next: std::sync::Mutex::new(None),
+                daemon_owned: false,
             });
             deps.storage = writer.clone();
             assert!(installed.send((writer, spool.clone())).is_ok());
@@ -1131,6 +1148,458 @@ async fn confirmation_failure_after_arming(expire_waiter: bool, expected_primary
     })
     .await
     .expect("restart verification completes");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MailFault {
+    Refused,
+    Expired,
+}
+
+/// What happened to the original child before its mail acknowledgement failed.
+#[derive(Clone, Copy, PartialEq)]
+enum MailChild {
+    Exited(i32),
+    Cancelled(i32),
+    Live,
+}
+
+#[tokio::test]
+async fn refused_mail_acknowledgement_after_stop_arms_keeps_a_nonzero_exit() {
+    mail_failure_after_arming(MailFault::Refused, MailChild::Exited(1)).await;
+}
+
+#[tokio::test]
+async fn expired_mail_acknowledgement_after_stop_arms_keeps_a_nonzero_exit() {
+    mail_failure_after_arming(MailFault::Expired, MailChild::Exited(1)).await;
+}
+
+#[tokio::test]
+async fn refused_mail_acknowledgement_after_stop_arms_keeps_a_proven_success() {
+    mail_failure_after_arming(MailFault::Refused, MailChild::Exited(0)).await;
+}
+
+#[tokio::test]
+async fn expired_mail_acknowledgement_after_stop_arms_keeps_a_proven_success() {
+    mail_failure_after_arming(MailFault::Expired, MailChild::Exited(0)).await;
+}
+
+#[tokio::test]
+async fn refused_mail_acknowledgement_after_stop_arms_keeps_an_explicit_cancel() {
+    mail_failure_after_arming(MailFault::Refused, MailChild::Cancelled(1)).await;
+}
+
+#[tokio::test]
+async fn refused_mail_acknowledgement_after_stop_arms_never_passes_a_live_child() {
+    mail_failure_after_arming(MailFault::Refused, MailChild::Live).await;
+}
+
+async fn mail_failure_after_arming(fault: MailFault, child: MailChild) {
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use tokio::time::{Instant, advance, pause, resume, timeout};
+
+    let run = start_with_pending_mail(child).await;
+    let MailRun {
+        fixture,
+        owner,
+        writer,
+        spool,
+        control,
+        finish,
+        serial,
+        job,
+        release_acknowledgement,
+    } = run;
+    let (published, mut records) = tokio::sync::mpsc::unbounded_channel();
+    *finish.finish_observer.lock().expect("observe publication") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            let _ = published.send((record, Instant::now()));
+        }
+    }));
+    if matches!(child, MailChild::Cancelled(_)) {
+        assert!(control.cancel(), "cancel the run before its mail fails");
+    }
+    let (entered, admitted) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    *writer.next.lock().expect("install admitted fault") = Some(ConfirmationHold {
+        entered,
+        release: held,
+    });
+    release_acknowledgement
+        .send(())
+        .expect("start the acknowledgement");
+    timeout(HANG_GUARD, admitted)
+        .await
+        .expect("writer is entered")
+        .expect("acknowledgement proof read");
+
+    let gate = serial.lock_owned();
+    tokio::pin!(gate);
+    let gate = timeout(HANG_GUARD, gate)
+        .await
+        .expect("the worker left the gate before its acknowledgement");
+    let cutoff = Instant::now() + 2 * SUPERVISION_GRACE;
+    owner.storage.set_write_drain_deadline(cutoff.into_std());
+    owner.lifecycle.arm_worker_shutdown(cutoff, || {});
+    assert!(!finish.writer_closed());
+    let release = if fault == MailFault::Expired {
+        pause();
+        advance(SUPERVISION_GRACE).await;
+        resume();
+        Some(release)
+    } else {
+        release
+            .send(())
+            .expect("return admitted error after arming");
+        None
+    };
+    let outcome = job.wait();
+    tokio::pin!(outcome);
+    let (record, published_at) = tokio::select! {
+        result = &mut outcome => panic!("worker returned before durable handoff: {result:?}"),
+        publication = timeout(HANG_GUARD, records.recv()) => publication
+            .expect("reaped finish publishes during Stop grace").expect("exact published record"),
+    };
+    assert!(published_at < cutoff, "the writer was still in its grace");
+    if let Some(release) = release {
+        release
+            .send(())
+            .expect("the original transaction was still pending at publication");
+    }
+    let exact = spool
+        .select_exact(record.clone())
+        .await
+        .expect("read synced finish file")
+        .expect("exact finish record at its derived file name");
+    assert_eq!(exact.record(), &StoredFinish::V2(Box::new(record.clone())));
+    drop(exact);
+    assert_eq!(record.task, ORIGINAL_TASK);
+    let error = record.outcome.error.as_deref();
+    match child {
+        MailChild::Exited(0) => {
+            assert_eq!((record.outcome.status, error), (RunStatus::Succeeded, None));
+        }
+        MailChild::Exited(code) => {
+            assert_eq!(
+                (record.outcome.status, error),
+                (
+                    RunStatus::Failed,
+                    Some(format!("Shell command exited with code {code}").as_str())
+                )
+            );
+        }
+        MailChild::Cancelled(_) => {
+            assert_eq!((record.outcome.status, error), (RunStatus::Cancelled, None));
+        }
+        MailChild::Live => {
+            assert_eq!(record.outcome.status, RunStatus::Failed);
+            assert!(
+                error.is_some_and(|e| e.starts_with("Shell command terminated by signal ")),
+                "{error:?}"
+            );
+        }
+    }
+
+    pause();
+    advance(cutoff.saturating_duration_since(Instant::now())).await;
+    resume();
+    drop(gate);
+    timeout(HANG_GUARD, owner.lifecycle.shutdown())
+        .await
+        .expect("join the stopped owner");
+    let outcome = outcome.await.expect("worker reports both causes");
+    let Err(Error::Completion {
+        primary,
+        finish: Disposition::RecoveryRequired,
+        cleanup: None,
+    }) = outcome.0.as_ref()
+    else {
+        panic!("{outcome:?}");
+    };
+    match (fault, primary.as_ref()) {
+        (
+            MailFault::Refused,
+            Error::Mail {
+                primary,
+                cleanup: None,
+            },
+        ) => assert!(
+            matches!(primary.as_ref(), StoreError::Backend(cause)
+                if cause.to_string() == "synthetic admitted confirmation error"),
+            "{primary:?}"
+        ),
+        (MailFault::Expired, Error::Store(StoreError::Backend(cause))) => {
+            assert_eq!(
+                cause.to_string(),
+                "supervised lease renewal deadline elapsed"
+            );
+        }
+        _ => panic!("{outcome:?}"),
+    }
+    assert!(
+        records.try_recv().is_err(),
+        "one finish published for the reaped worker"
+    );
+    let sql = owner.storage.as_ref().clone();
+    drop(finish);
+    drop(writer);
+    drop(control);
+    drop(owner);
+    // As in the confirmation case, discard the stopping runtime's clock jump.
+    tokio::task::spawn_blocking(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("create the restart runtime")
+            .block_on(async {
+                let view = sql.read(caller()).await.expect("read before restart");
+                let lease = view
+                    .read_lease(ORIGINAL_TASK)
+                    .await
+                    .expect("read lease")
+                    .expect("finish has not applied");
+                assert_eq!(
+                    (
+                        &record.task,
+                        &record.run,
+                        &record.agent,
+                        &record.lineage,
+                        record.epoch
+                    ),
+                    (
+                        &lease.task,
+                        &lease.run,
+                        &lease.agent,
+                        &lease.lineage,
+                        lease.epoch
+                    )
+                );
+                assert_eq!(
+                    view.read_totals().await.expect("unsettled accounting").runs,
+                    0
+                );
+                drop(view);
+                replay_spooled_finishes(sql, spool, &[record]).await;
+            });
+    })
+    .await
+    .expect("restart verification completes");
+    drop(fixture);
+}
+
+/// Without a stop the writer is open: the mail error is the whole answer and
+/// no finish is built for the reaped child.
+#[tokio::test]
+async fn refused_mail_acknowledgement_with_an_open_writer_publishes_no_finish() {
+    use crate::orchestrator::lifecycle_v2::finish::owner::FinishEvent;
+    use tokio::time::timeout;
+
+    let MailRun {
+        fixture,
+        owner,
+        writer,
+        spool: _spool,
+        control: _control,
+        finish,
+        serial: _serial,
+        job,
+        release_acknowledgement,
+    } = start_with_pending_mail(MailChild::Exited(1)).await;
+    let (published, mut records) = tokio::sync::mpsc::unbounded_channel();
+    *finish.finish_observer.lock().expect("observe publication") = Some(Box::new(move |event| {
+        if let FinishEvent::Published(record) = event {
+            let _ = published.send(record);
+        }
+    }));
+    let (entered, admitted) = oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    *writer.next.lock().expect("install admitted fault") = Some(ConfirmationHold {
+        entered,
+        release: held,
+    });
+    release_acknowledgement
+        .send(())
+        .expect("start the acknowledgement");
+    timeout(HANG_GUARD, admitted)
+        .await
+        .expect("writer is entered")
+        .expect("acknowledgement proof read");
+    release.send(()).expect("return the admitted error");
+    let outcome = timeout(HANG_GUARD, job.wait())
+        .await
+        .expect("join the worker")
+        .expect("worker reports the mail error");
+    assert!(
+        matches!(
+            outcome.0.as_ref(),
+            Err(Error::Mail { primary, cleanup: None })
+                if matches!(primary.as_ref(), StoreError::Backend(_))
+        ),
+        "{outcome:?}"
+    );
+    assert!(records.try_recv().is_err(), "no finish was built");
+    let view = owner
+        .storage
+        .read(caller())
+        .await
+        .expect("read the held claim");
+    assert!(
+        view.read_lease(ORIGINAL_TASK)
+            .await
+            .expect("read lease")
+            .is_some()
+    );
+    assert_eq!(view.read_totals().await.expect("accounting").runs, 0);
+    drop(view);
+    drop(finish);
+    drop(writer);
+    timeout(HANG_GUARD, owner.lifecycle.shutdown())
+        .await
+        .expect("join the owner");
+    drop(owner);
+    drop(fixture);
+}
+
+struct MailRun {
+    fixture: BoundFixture,
+    owner: crate::container::assembly::Inactive,
+    writer: Arc<ConfirmationWriter>,
+    spool: Arc<dyn FinishSpool>,
+    control: Arc<Control>,
+    finish: Arc<crate::orchestrator::lifecycle_v2::finish::owner::Owner>,
+    serial: Arc<Mutex<()>>,
+    job: crate::orchestrator::lifecycle_v2::assembly::Job,
+    release_acknowledgement: oneshot::Sender<()>,
+}
+
+/// Start the original child with one pending message and hold its worker before
+/// the acknowledgement. A child that exits has been reaped on return.
+async fn start_with_pending_mail(child: MailChild) -> MailRun {
+    use tokio::time::timeout;
+
+    let fixture = BoundFixture::new();
+    fixture.init_git();
+    let root = fixture.root.path();
+    let (installed, writer) = oneshot::channel();
+    *fixture.probe.install.lock().expect("observe fixture ports") =
+        Some(Box::new(move |deps, spool| {
+            let writer = Arc::new(ConfirmationWriter {
+                inner: deps.storage.clone(),
+                next: std::sync::Mutex::new(None),
+                daemon_owned: true,
+            });
+            deps.storage = writer.clone();
+            assert!(installed.send((writer, spool.clone())).is_ok());
+            spool
+        }));
+    let (at_acknowledgement, acknowledging) = oneshot::channel();
+    let (release_acknowledgement, release) = oneshot::channel();
+    let (proof_ready, proof) = oneshot::channel();
+    let (control_ready, control) = oneshot::channel();
+    fixture
+        .probe
+        .controls
+        .lock()
+        .expect("observe the acknowledgement")
+        .insert(
+            ORIGINAL_TASK.into(),
+            Box::new(move |control| {
+                let _ = control_ready.send(control.clone());
+                *control
+                    .seams
+                    .original_proof
+                    .lock()
+                    .expect("observe the original child") = Some(proof_ready);
+                *control
+                    .seams
+                    .before_acknowledgement
+                    .lock()
+                    .expect("hold acknowledgement") = Some((at_acknowledgement, release));
+            }),
+        );
+    let (owner, _) = fixture.build(None).await;
+    let (writer, spool) = writer.await.expect("fixture ports");
+    seed_bound_children(owner.storage.as_ref()).await;
+    let code = match child {
+        MailChild::Exited(code) | MailChild::Cancelled(code) => code,
+        MailChild::Live => 0,
+    };
+    owner
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let id = child_request(ORIGINAL_TASK).agent;
+            let row = unit.get(EntityKind::Agent, &id)?.expect("seeded agent");
+            let Entity::Agent(mut agent) = row.entity else {
+                unreachable!("an agent row");
+            };
+            agent.config.command = Some(format!(
+                r#"printf ready > "$HOME/original.ready"
+while [ ! -f "$HOME/original.exit" ]; do /bin/sleep 0.04; done
+exit {code}"#
+            ));
+            unit.update(Entity::Agent(agent), row.revision)?;
+            unit.create(Entity::Message(Box::new(orch_domain::Message {
+                id: "msg_mailexit".into(),
+                channel: orch_domain::MessageChannel::Direct,
+                from_agent_id: "lead".into(),
+                to_agent_id: Some(id),
+                subject: "synthetic".into(),
+                body: "synthetic".into(),
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                expires_at: None,
+                status: orch_domain::MessageStatus::Pending,
+                delivered_at: None,
+                team_id: None,
+                reply_to: None,
+            })))?;
+            Ok(())
+        })
+        .await
+        .expect("seed the exit and its mail");
+    let (finish, serial) = at_bound_runtime(&owner.lifecycle, &fixture.probe, |runtime, send| {
+        Box::pin(async move {
+            assert!(
+                send.send((runtime.finish.clone(), runtime.serial.clone()))
+                    .is_ok()
+            );
+        })
+    })
+    .await;
+    let job = owner
+        .lifecycle
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("start synthetic child");
+    marker(root, "original.ready", b"ready").await;
+    timeout(HANG_GUARD, acknowledging)
+        .await
+        .expect("reach the acknowledgement")
+        .expect("acknowledgement is held");
+    let control = control.await.expect("worker control");
+    let (_, proof) = proof.await.expect("original child observed");
+    let proof = proof.expect("original completion");
+    if child != MailChild::Live {
+        std::fs::write(root.join("original.exit"), []).expect("let the child exit");
+        let state = proof.wait_within(HANG_GUARD).await;
+        // The proof's type is outside this module's layer: compare its rendering.
+        let exited = orch_core::process::ExitOutcome {
+            code: Some(code),
+            signal: None,
+        };
+        assert_eq!(format!("{state:?}"), format!("Reaped({exited:?})"));
+        assert!(!proof.signalled_by_shutdown());
+    }
+    MailRun {
+        fixture,
+        owner,
+        writer,
+        spool,
+        control,
+        finish,
+        serial,
+        job,
+        release_acknowledgement,
+    }
 }
 
 #[tokio::test]

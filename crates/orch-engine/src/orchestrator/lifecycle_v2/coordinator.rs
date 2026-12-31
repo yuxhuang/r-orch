@@ -3543,6 +3543,9 @@ async fn execute(
         // otherwise participate in the older collector's error fallback.
         let completed_by_provider =
             reported_completion || (agent.adapter == "pi" && result.is_some());
+        // A failed mail acknowledgement skips collection, so only the reaper
+        // saw how this child ended.
+        let mail_failed = mail_failure.is_some() || mail_wait_expired.is_some();
         let reaped = reaped.map(|outcome| {
             if (reported_completion && ordinary_eof)
                 || (completed_by_provider && signalled_by_shutdown && !stream_failed)
@@ -3550,7 +3553,9 @@ async fn execute(
                 error = None;
             }
 
-            if (unconfirmed_exit || (shutdown_output_until.is_some() && !completed_by_provider))
+            if (unconfirmed_exit
+                || mail_failed
+                || (shutdown_output_until.is_some() && !completed_by_provider))
                 && !token.is_cancelled()
                 && error.is_none()
                 && let Some(cause) = classify_shell_exit(outcome)
