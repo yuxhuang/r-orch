@@ -94,6 +94,8 @@ const MESSAGE_EXPIRY_FIRST: &str = "SELECT id_form,id FROM messages
     WHERE project_id=?1 ORDER BY id_form,id LIMIT ?2";
 const MESSAGE_EXPIRY_AFTER: &str = "SELECT id_form,id FROM messages
     WHERE project_id=?1 AND (id_form,id)>(?3,?4) ORDER BY id_form,id LIMIT ?2";
+const MESSAGE_EXPIRY_LAST: &str = "SELECT id_form,id FROM messages
+    WHERE project_id=?1 ORDER BY id_form DESC,id DESC LIMIT 1";
 
 #[cfg(any(test, feature = "test-support"))]
 pub(in crate::sqlite) mod expiry_probe {
@@ -646,6 +648,28 @@ impl<'a> MessageReader<'a> {
             return Err(corrupt(form, "blob registration", "refs"));
         }
         Ok(())
+    }
+
+    /// The place of the project's last message in the expiry walk.
+    pub(in crate::sqlite) fn expiry_anchor(&self) -> Result<Option<RowExpiryCursor>> {
+        let mut stmt = self.conn.prepare(MESSAGE_EXPIRY_LAST)?;
+        let mut keys = stmt.query(params![self.project])?;
+        let Some(row) = keys.next()? else {
+            return Ok(None);
+        };
+        let SqlValue::Integer(form @ (0 | 1)) = row.get::<_, SqlValue>(0)? else {
+            return Err(corrupt(-1, "identity metadata", "id"));
+        };
+        let stored = row.get::<_, SqlValue>(1).map_err(|e| read_error(form, e))?;
+        let SqlValue::Text(stored) = stored else {
+            return Err(corrupt(form, "identity metadata", "id"));
+        };
+        Ok(Some(RowExpiryCursor {
+            project: self.project.into(),
+            family: RowExpiryFamily::Message,
+            form,
+            key: stored,
+        }))
     }
 
     pub(in crate::sqlite) fn expiry_page(

@@ -466,7 +466,10 @@ fn a_digest_is_never_an_identity_and_a_long_identity_is_found_by_its_original_by
 
 #[test]
 fn row_expiry_message_index_seek_and_bounded_hydrations() {
-    use super::super::{MESSAGE_EXPIRY_AFTER, MESSAGE_EXPIRY_FIRST, RowExpiryCursor, expiry_probe};
+    use super::super::{
+        MESSAGE_EXPIRY_AFTER, MESSAGE_EXPIRY_FIRST, MESSAGE_EXPIRY_LAST, RowExpiryCursor,
+        expiry_probe,
+    };
     use rusqlite::{StatementStatus, params_from_iter, types::Value};
 
     let mut db = rig();
@@ -498,7 +501,17 @@ fn row_expiry_message_index_seek_and_bounded_hydrations() {
     assert_eq!(tail.rows[0].entity.id(), "key-255");
     assert!(tail.next.is_none());
 
+    let anchor = reader
+        .expiry_anchor()
+        .expect("read the last place")
+        .expect("a seeded family");
+    assert_eq!((anchor.form, anchor.key.as_str()), (0, "key-255"));
+
     for (query, bindings) in [
+        (
+            MESSAGE_EXPIRY_LAST,
+            vec![Value::Text("expiry-project".into())],
+        ),
         (
             MESSAGE_EXPIRY_FIRST,
             vec![Value::Text("expiry-project".into()), Value::Integer(2)],
@@ -536,4 +549,19 @@ fn row_expiry_message_index_seek_and_bounded_hydrations() {
         assert!(steps < 80, "{plan}, {steps} VM steps");
         assert_eq!(stmt.get_status(StatementStatus::Sort), 0);
     }
+}
+
+#[test]
+fn row_expiry_message_anchor_with_an_invalid_identity_is_corrupt() {
+    let mut db = rig();
+    db.commit("expiry-project", |writer| {
+        writer.create(&message("key"), 7).expect("seed a message");
+    });
+    db.conn
+        .execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             UPDATE messages SET id=CAST(x'ff' AS TEXT)",
+        )
+        .expect("damage the stored id");
+    assert!(db.reader("expiry-project").expiry_anchor().is_err());
 }

@@ -1976,7 +1976,14 @@ fn row_expiry_context_index_seek_and_bounded_hydrations() {
     assert_eq!(tail.rows[0].entity.id(), "key-255");
     assert!(tail.next.is_none());
 
+    let anchor = native
+        .expiry_anchor()
+        .expect("read the last place")
+        .expect("a seeded family");
+    assert_eq!((anchor.form, anchor.key.as_str()), (0, "key-255"));
+
     for (query, bindings) in [
+        (CONTEXT_EXPIRY_LAST, vec![SqlValue::Text(P.into())]),
         (
             CONTEXT_EXPIRY_FIRST,
             vec![SqlValue::Text(P.into()), SqlValue::Integer(2)],
@@ -2013,4 +2020,23 @@ fn row_expiry_context_index_seek_and_bounded_hydrations() {
         assert!(steps < 80, "{plan}, {steps} VM steps");
         assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
     }
+}
+
+#[test]
+fn row_expiry_context_anchor_with_an_invalid_identity_is_corrupt() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let disk = DiskBlobStore::open(data.root()).expect("open isolated blobs");
+    let mut conn = conn();
+    let tx = conn.transaction().expect("begin synthetic transaction");
+    let principal = owner();
+    let mut native = sql(&tx, &disk, &principal);
+    native
+        .create(ctx("key", "synthetic"))
+        .expect("seed a context row");
+    tx.execute_batch(
+        "PRAGMA defer_foreign_keys=ON;
+         UPDATE context_entries SET key=CAST(x'ff' AS TEXT)",
+    )
+    .expect("damage the stored key");
+    assert!(sql(&tx, &disk, &principal).expiry_anchor().is_err());
 }

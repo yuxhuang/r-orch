@@ -72,7 +72,7 @@ pub struct RowExpiryPage {
     pub next: Option<RowExpiryCursor>,
 }
 
-/// One page of the row expiry walk as an operation of its own.
+/// The row expiry walk, one read at a time, each an operation of its own.
 #[async_trait]
 pub trait RowExpiryStore: Send + Sync {
     /// Read at most `limit` physical rows (1 through 100) of `family` in the
@@ -89,6 +89,20 @@ pub trait RowExpiryStore: Send + Sync {
         _after: Option<&RowExpiryCursor>,
         _limit: usize,
     ) -> Result<RowExpiryPage> {
+        Err(StoreError::Unrepresentable)
+    }
+
+    /// The place of the last row of `family` in the caller's project, in the
+    /// order that [`Self::read_expiry_page`] walks them, or `None` when the
+    /// family has no row. A walk that stops there ends, whatever is added
+    /// behind it. A refusal or a failed read is an error, never `None`.
+    ///
+    /// Admission and settlement are those of a page.
+    async fn read_expiry_anchor(
+        &self,
+        _caller: Caller,
+        _family: RowExpiryFamily,
+    ) -> Result<Option<RowExpiryCursor>> {
         Err(StoreError::Unrepresentable)
     }
 }
@@ -165,6 +179,10 @@ mod tests {
                 store
                     .read_expiry_page(caller.clone(), family, None, 1)
                     .await,
+                Err(StoreError::Unrepresentable)
+            ));
+            assert!(matches!(
+                store.read_expiry_anchor(caller.clone(), family).await,
                 Err(StoreError::Unrepresentable)
             ));
         }

@@ -1012,6 +1012,30 @@ impl<'a, 'conn> NativeSql<'a, 'conn> {
         }))
     }
 
+    /// The place of the project's last context row in the expiry walk.
+    pub(super) fn expiry_anchor(&self) -> NativeResult<Option<RowExpiryCursor>> {
+        let family = Family::Context;
+        let mut stmt = self.tx.prepare(CONTEXT_EXPIRY_LAST)?;
+        let mut keys = stmt.query(params![self.project])?;
+        let Some(row) = keys.next()? else {
+            return Ok(None);
+        };
+        let ValueRef::Integer(form @ (0 | 1)) = row.get_ref(0)? else {
+            return Err(native_corrupt(family, -1, "identity metadata", "id"));
+        };
+        let ValueRef::Text(stored) = row.get_ref(1)? else {
+            return Err(native_corrupt(family, form, "identity metadata", "id"));
+        };
+        let stored = std::str::from_utf8(stored)
+            .map_err(|_| native_corrupt(family, form, "text encoding", "native/id"))?;
+        Ok(Some(RowExpiryCursor {
+            project: self.project.into(),
+            family: RowExpiryFamily::Context,
+            form,
+            key: stored.into(),
+        }))
+    }
+
     pub(super) fn expiry_page(
         &self,
         after: Option<&RowExpiryCursor>,
@@ -1594,6 +1618,8 @@ const CONTEXT_EXPIRY_FIRST: &str = "SELECT key_form,key FROM context_entries
     WHERE project_id=?1 ORDER BY key_form,key LIMIT ?2";
 const CONTEXT_EXPIRY_AFTER: &str = "SELECT key_form,key FROM context_entries
     WHERE project_id=?1 AND (key_form,key)>(?3,?4) ORDER BY key_form,key LIMIT ?2";
+const CONTEXT_EXPIRY_LAST: &str = "SELECT key_form,key FROM context_entries
+    WHERE project_id=?1 ORDER BY key_form DESC,key DESC LIMIT 1";
 
 #[cfg(any(test, feature = "test-support"))]
 pub(in crate::sqlite) mod expiry_probe {

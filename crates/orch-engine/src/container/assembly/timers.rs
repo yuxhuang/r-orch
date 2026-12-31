@@ -267,6 +267,17 @@ impl RowExpiryStore for Fenced<dyn RowExpiryStore> {
             )
             .await
     }
+
+    async fn read_expiry_anchor(
+        &self,
+        caller: Caller,
+        family: RowExpiryFamily,
+    ) -> store::Result<Option<RowExpiryCursor>> {
+        let port = self.port.clone();
+        self.handover
+            .admit(async move { port.read_expiry_anchor(caller, family).await }.boxed())
+            .await
+    }
 }
 
 #[async_trait]
@@ -1414,100 +1425,10 @@ mod tests {
         });
     }
 
-    /// The expiry pass at the cap leaves rows behind and is due again at once.
-    /// The stored row has to say so before a restart, not only the driver.
-    async fn a_backlog_at_the_cap_survives_a_restart(job: Job, key: DueJob, cap: i64) {
-        let root = fixture_root();
-        let time = Arc::new(Manual::default());
-        let runtime = open_at(root.path(), time.clone()).await;
-        let engine = runtime.inner.clone();
-        // One row more than a pass removes.
-        let rows = (0..=100).map(|n| match job {
-            Job::ExpireContext => context_row(format!("due{n:03}"), EXPIRED),
-            _ => message_row(format!("msg_due{n:03}"), EXPIRED),
-        });
-        create(&engine.storage, rows.collect()).await;
-        let left = async |storage: &SqliteStorage| match job {
-            Job::ExpireContext => contexts(storage).await.len(),
-            _ => messages(storage).await.len(),
-        };
-        let due = engine
-            .storage
-            .due_times(caller())
-            .expect("the due times of an owner");
-        due.save(key, T0 + 3_600_000)
-            .await
-            .expect("a saved due time");
-        let stored =
-            async |due: &DueTimeStore| due.load().await.expect("the saved due times")[&key];
-
-        // The pass stays under way once its time is stored, so that no
-        // second one starts.
-        let gate = Arc::new(Gate::default());
-        let (saved, _, mut ports) = real_ports(&engine).await;
-        ports.due = Arc::new(HeldAnswer {
-            real: ports.due,
-            held: (job, T0 + cap),
-            gate: gate.clone(),
-        });
-        engine
-            .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
-            .await
-            .expect("a started timer");
-        two_ticks().await;
-        assert_eq!(left(&engine.storage).await, 101, "{job:?} ran early");
-
-        time.advance_to(u64::try_from(cap).expect("a cap is not negative"));
-        until("the pass at the cap", async || {
-            stored(&due).await == T0 + cap || left(&engine.storage).await == 0
-        })
-        .await;
-        assert_eq!(stored(&due).await, T0 + cap, "{job:?} due row at the cap");
-        assert_eq!(left(&engine.storage).await, 1);
-        engine.timers.close();
-        gate.open();
-        drop((engine, due));
-        stop(runtime).await;
-
-        // The clock has not moved, so only the stored time can say that
-        // the last row is due.
-        let runtime = open_at(root.path(), time.clone()).await;
-        let engine = runtime.inner.clone();
-        start(&engine, &Arc::default(), &time).await;
-        until("the rest of the backlog", async || {
-            left(&engine.storage).await == 0
-        })
-        .await;
-        drop(engine);
-        stop(runtime).await;
-    }
-
+    /// A round reads page after page on a clock that does not move, and saves
+    /// its next time only when it has ended.
     #[test]
-    fn a_context_backlog_reached_at_the_cap_is_still_due_after_a_restart() {
-        with_stop_test_runtime(|| {
-            a_backlog_at_the_cap_survives_a_restart(
-                Job::ExpireContext,
-                DueJob::ExpireContext,
-                1_000,
-            )
-        });
-    }
-
-    #[test]
-    fn a_message_backlog_reached_at_the_cap_is_still_due_after_a_restart() {
-        with_stop_test_runtime(|| {
-            a_backlog_at_the_cap_survives_a_restart(
-                Job::ExpireMessages,
-                DueJob::ExpireMessages,
-                30_000,
-            )
-        });
-    }
-
-    /// A pass reads one page of each family, and the next one goes on from
-    /// there, so the timer holds its two places over its passes.
-    #[test]
-    fn row_expiry_takes_a_page_a_period_and_goes_on_from_it() {
+    fn row_expiry_runs_a_whole_round_a_period() {
         with_stop_test_runtime(|| async {
             let root = fixture_root();
             let time = Arc::new(Manual::default());
@@ -1526,31 +1447,13 @@ mod tests {
                 .storage
                 .due_times(caller())
                 .expect("the due times of an owner");
-            let stored = async || {
-                let [context, messages, _] = additional(&due).await;
-                [context, messages]
-            };
-            let left = async || {
-                [
-                    contexts(&engine.storage).await.len(),
-                    messages(&engine.storage).await.len(),
-                ]
-            };
-
             start(&engine, &Arc::default(), &time).await;
-            until("the first pages", async || {
-                stored().await == [at(1_000), at(30_000)]
+            until("the first rounds", async || {
+                row_due(&due).await == [at(1_000), at(30_000)]
             })
             .await;
-            assert_eq!(left().await, [150, 150]);
-
-            time.advance_to(30_000);
-            until("the second pages", async || {
-                stored().await == [at(31_000), at(60_000)]
-            })
-            .await;
-            assert_eq!(left().await, [149, 149]);
-
+            assert_eq!(contexts(&engine.storage).await.len(), 149);
+            assert_eq!(messages(&engine.storage).await.len(), 149);
             drop((engine, due));
             stop(runtime).await;
         });
@@ -1817,14 +1720,9 @@ mod tests {
             let scans = observe(&engine.storage);
             start(&engine, &Arc::default(), &time).await;
 
-            // At each of these times each family is due once.
-            for (ms, page) in [
-                (0, "F 100/100"),
-                (30_000, "R 100/100"),
-                (60_000, "R 1/1"),
-                (90_000, "F 100/100"),
-            ] {
-                if ms == 90_000 {
+            // At each of these times each family is due once, for a round.
+            for ms in [0, 30_000] {
+                if ms == 30_000 {
                     for (_, _, family) in ROW_FAMILIES {
                         let kind = kind_of(family);
                         engine
@@ -1842,14 +1740,15 @@ mod tests {
                 time.advance_to(ms);
                 let now = i64::try_from(ms).expect("a test moves time by minutes");
                 let done = [at(now + 1_000), at(now + 30_000)];
-                until("a page of each family", async || {
+                until("a round of each family", async || {
                     row_due(&due).await == done
                 })
                 .await;
                 for (_, _, family) in ROW_FAMILIES {
-                    assert_eq!(pages_of(&scans, family), [page], "{family:?} at {ms}");
+                    let round = ["F 100/100", "R 100/100", "R 1/1"];
+                    assert_eq!(pages_of(&scans, family), round, "{family:?} at {ms}");
                     let left = family_ids(&engine.storage, family).await;
-                    let (count, first) = if ms == 90_000 {
+                    let (count, first) = if ms == 30_000 {
                         (200, "r001")
                     } else {
                         (201, "r000")
@@ -1874,7 +1773,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fully_expired_walk_is_due_at_once_and_ends_on_an_empty_page() {
+    fn a_fully_expired_round_ends_at_its_last_row_without_a_pause() {
         with_stop_test_runtime(|| async {
             let root = fixture_root();
             let time = Arc::new(Manual::default());
@@ -1891,13 +1790,13 @@ mod tests {
             let scans = observe(&engine.storage);
             start(&engine, &Arc::default(), &time).await;
 
-            // The clock does not move: a full batch removed is due at once.
+            // The clock does not move: the next page needs no time to pass.
             let done = [at(1_000), at(30_000)];
             until("both walks", async || row_due(&due).await == done).await;
             for (_, _, family) in ROW_FAMILIES {
                 assert_eq!(
                     pages_of(&scans, family),
-                    ["F 100/100", "R 100/100", "R 0/0"],
+                    ["F 100/100", "R 100/100"],
                     "{family:?}"
                 );
                 assert!(family_ids(&engine.storage, family).await.is_empty());
@@ -1908,7 +1807,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_due_save_keeps_the_due_time_and_the_walk_goes_on() {
+    fn a_refused_due_save_keeps_the_due_time_and_a_new_round_runs() {
         with_stop_test_runtime(|| async {
             for (job, key, family) in ROW_FAMILIES {
                 let root = fixture_root();
@@ -1936,16 +1835,17 @@ mod tests {
                     .expect("a started timer");
 
                 gate.entered.notified().await;
-                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                let round = ["F 100/100", "R 50/50"];
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
                 assert!(!stored_row(&engine.storage, family, "r010").await);
-                assert!(stored_row(&engine.storage, family, "r110").await);
+                assert!(!stored_row(&engine.storage, family, "r110").await);
                 assert_eq!(due_of(&due, key).await, T0, "{family:?}");
                 gate.open();
 
                 let done = T0 + period_of(family);
                 until("the next save", async || due_of(&due, key).await == done).await;
-                assert_eq!(pages_of(&scans, family), ["R 50/50"], "{family:?}");
-                assert!(!stored_row(&engine.storage, family, "r110").await);
+                let round = ["F 100/100", "R 48/48"];
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
                 drop((engine, due));
                 stop(runtime).await;
             }
@@ -1969,9 +1869,10 @@ mod tests {
             let scans = observe(&engine.storage);
             start(&engine, &Arc::default(), &time).await;
             let done = [at(1_000), at(30_000)];
-            until("the first pages", async || row_due(&due).await == done).await;
+            until("the first rounds", async || row_due(&due).await == done).await;
             for (_, _, family) in ROW_FAMILIES {
-                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                let round = ["F 100/100", "R 50/50"];
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
             }
             drop((engine, due));
             stop(runtime).await;
@@ -1986,9 +1887,10 @@ mod tests {
             time.advance_to(30_000);
             start(&engine, &Arc::default(), &time).await;
             let done = [at(31_000), at(60_000)];
-            until("the pages after it", async || row_due(&due).await == done).await;
+            until("the rounds after it", async || row_due(&due).await == done).await;
             for (_, _, family) in ROW_FAMILIES {
-                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                let round = ["F 100/100", "R 50/50"];
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
             }
             drop((engine, due));
             stop(runtime).await;
@@ -2027,13 +1929,128 @@ mod tests {
                 let period = period_of(family);
                 let done = T0 + period;
                 until("the retry", async || due_of(&due, key).await == done).await;
-                assert_eq!(pages_of(&scans, family), ["F 100/100"], "{family:?}");
+                let round = ["F 100/100", "R 50/50"];
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
                 assert!(!stored_row(&engine.storage, family, "r010").await);
+                drop((engine, due));
+                stop(runtime).await;
+            }
+        });
+    }
 
+    /// A round that a stop cut in two has saved no time, so a restart finds it
+    /// still due. While its second page is held, a claim goes in.
+    #[test]
+    fn a_stop_between_two_pages_keeps_the_round_due_for_a_restart() {
+        with_stop_test_runtime(|| async {
+            for (_, key, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 150, &[10, 110])).await;
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                only_due(&due, key).await;
+                let (entered, mut at_second) = tokio::sync::mpsc::unbounded_channel();
+                let (release, released) = mpsc::channel::<()>();
+                let released = Mutex::new(released);
+                engine.storage.observe_expiry_pages(move |scan| {
+                    if scan.resumed {
+                        let _ = entered.send(());
+                        let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+                        let _ = released.recv_timeout(Duration::from_secs(10));
+                    }
+                });
+                start(&engine, &Arc::default(), &time).await;
+                at_second.recv().await.expect("the held second page");
+
+                // The first page is committed, and the round holds no writer.
+                assert!(!stored_row(&engine.storage, family, "r010").await);
+                let claimed = Entity::Config(ConfigEntry {
+                    key: "between-pages".into(),
+                    value: "synthetic".into(),
+                });
+                engine
+                    .storage
+                    .transaction(caller(), Lane::Claims, move |unit| unit.create(claimed))
+                    .await
+                    .expect("a claim between two pages");
+                assert!(stored_row(&engine.storage, family, "r110").await);
+
+                engine.timers.close();
+                {
+                    let mut settled = pin!(engine.timers.settled());
+                    waits_past_the_driver(&engine.timers, &mut settled).await;
+                    drop(release);
+                    settled.await;
+                }
+                assert!(stored_row(&engine.storage, family, "r110").await);
+                assert_eq!(due_of(&due, key).await, T0, "{family:?}");
+                drop((engine, due));
+                stop(runtime).await;
+
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                start(&engine, &Arc::default(), &time).await;
+                let done = T0 + period_of(family);
+                until("the whole round", async || due_of(&due, key).await == done).await;
+                assert!(!stored_row(&engine.storage, family, "r110").await);
+                drop((engine, due));
+                stop(runtime).await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_row_that_expires_behind_the_walk_is_gone_within_the_next_round() {
+        with_stop_test_runtime(|| async {
+            for (_, key, family) in ROW_FAMILIES {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let runtime = open_at(root.path(), time.clone()).await;
+                let engine = runtime.inner.clone();
+                create(&engine.storage, numbered(family, 300, &[])).await;
+                let due = engine
+                    .storage
+                    .due_times(caller())
+                    .expect("the due times of an owner");
+                only_due(&due, key).await;
+                let scans = observe(&engine.storage);
+                start(&engine, &Arc::default(), &time).await;
+                let period = period_of(family);
+                until("the first round", async || {
+                    due_of(&due, key).await == T0 + period
+                })
+                .await;
+                let round = ["F 100/100", "R 100/100", "R 100/100"];
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
+
+                let kind = kind_of(family);
+                engine
+                    .storage
+                    .transaction(caller(), Lane::Entities, move |unit| {
+                        let row = unit.get(kind, "r010")?.expect("the row to expire");
+                        let expired = family_row(family, "r010".into(), EXPIRED);
+                        unit.update(expired, row.revision)?;
+                        Ok(())
+                    })
+                    .await
+                    .expect("the row is made due");
                 time.advance_to(u64::try_from(period).expect("a period is not negative"));
-                let done = T0 + 2 * period;
-                until("the next page", async || due_of(&due, key).await == done).await;
-                assert_eq!(pages_of(&scans, family), ["R 50/50"], "{family:?}");
+                until("the next round", async || {
+                    due_of(&due, key).await == T0 + 2 * period
+                })
+                .await;
+                assert_eq!(pages_of(&scans, family), round, "{family:?}");
+                assert_eq!(family_ids(&engine.storage, family).await.len(), 299);
+                assert!(!stored_row(&engine.storage, family, "r010").await);
                 drop((engine, due));
                 stop(runtime).await;
             }
@@ -2045,14 +2062,14 @@ mod tests {
         "x".repeat(INLINE_TEXT_MAX_BYTES + 1)
     }
 
-    /// 150 rows with `r110` due and the text of `r105` in an object, and where
-    /// that object is in the fixture's data directory.
+    /// 150 rows with the text of `r105` in an object, and where that object is
+    /// in the fixture's data directory.
     async fn rows_with_an_object(
         root: &Path,
         storage: &SqliteStorage,
         family: RowExpiryFamily,
     ) -> PathBuf {
-        let mut rows = numbered(family, 150, &[110]);
+        let mut rows = numbered(family, 150, &[]);
         match &mut rows[105] {
             Entity::Context(entry) => entry.value = long_text(),
             Entity::Message(message) => message.body = long_text(),
@@ -2064,6 +2081,20 @@ mod tests {
             .join(&hash[0..2])
             .join(&hash[2..4])
             .join(&hash)
+    }
+
+    /// Make `r110` due between two rounds.
+    async fn expire_r110(storage: &SqliteStorage, family: RowExpiryFamily) {
+        let kind = kind_of(family);
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let row = unit.get(kind, "r110")?.expect("the row to expire");
+                let expired = family_row(family, "r110".into(), EXPIRED);
+                unit.update(expired, row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("the row is made due");
     }
 
     #[test]
@@ -2084,16 +2115,17 @@ mod tests {
             let scans = observe(&engine.storage);
             start(&engine, &Arc::default(), &time).await;
             let done = T0 + 30_000;
-            until("the first page", async || due_of(&due, key).await == done).await;
-            assert_eq!(pages_of(&scans, family), ["F 100/100"]);
+            until("the first round", async || due_of(&due, key).await == done).await;
+            assert_eq!(pages_of(&scans, family), ["F 100/100", "R 50/50"]);
 
             let aside = root.path().join("aside");
             std::fs::rename(&object, &aside).expect("move the object aside");
+            expire_r110(&engine.storage, family).await;
             time.advance_to(30_000);
             let mut seen = Vec::new();
             until("a failed page", async || {
                 seen.extend(pages_of(&scans, family));
-                !seen.is_empty()
+                seen.len() > 1
             })
             .await;
             assert_eq!(due_of(&due, key).await, T0 + 30_000);
@@ -2106,6 +2138,7 @@ mod tests {
             })
             .await;
             seen.extend(pages_of(&scans, family));
+            assert_eq!(seen.remove(0), "F 100/100");
             let (last, failed) = seen.split_last().expect("pages were recorded");
             assert_eq!(last, "R 50/50");
             assert!(!failed.is_empty());
@@ -2134,18 +2167,20 @@ mod tests {
             let scans = observe(&engine.storage);
             start(&engine, &Arc::default(), &time).await;
             let done = T0 + 1_000;
-            until("the first page", async || due_of(&due, key).await == done).await;
-            assert_eq!(pages_of(&scans, family), ["F 100/100"]);
+            until("the first round", async || due_of(&due, key).await == done).await;
+            assert_eq!(pages_of(&scans, family), ["F 100/100", "R 50/50"]);
             assert!(engine.storage.failure_state().failure().is_none());
 
             std::fs::rename(&object, root.path().join("aside")).expect("move the object aside");
+            expire_r110(&engine.storage, family).await;
             time.advance_to(1_000);
             let mut seen = Vec::new();
             until("a failed page", async || {
                 seen.extend(pages_of(&scans, family));
-                !seen.is_empty()
+                seen.len() > 1
             })
             .await;
+            assert_eq!(seen.remove(0), "F 100/100");
             assert!(seen.iter().all(|page| page == "R 6/5!"), "{seen:?}");
             assert!(engine.storage.failure_state().failure().is_some());
             assert!(stored_row(&engine.storage, family, "r110").await);
@@ -2195,17 +2230,16 @@ mod tests {
                     .expect("a started timer");
 
                 let period = period_of(family);
-                for (passes, page, kept) in [
-                    (0, "F 100/100", [true, true, false]),
-                    (1, "R 50/50", [true, true, false]),
-                    (2, "F 100/100", [true, false, false]),
+                for (passes, pages, kept) in [
+                    (0, ["F 100/100", "R 50/50"], [true, true, false]),
+                    (1, ["F 100/100", "R 49/49"], [true, false, false]),
                 ] {
                     time.advance_to(
                         u64::try_from(passes * period).expect("a time is not negative"),
                     );
                     let done = T0 + (passes + 1) * period;
-                    until("the next page", async || due_of(&due, key).await == done).await;
-                    assert_eq!(pages_of(&scans, family), [page], "{family:?} {passes}");
+                    until("the next round", async || due_of(&due, key).await == done).await;
+                    assert_eq!(pages_of(&scans, family), pages, "{family:?} {passes}");
                     for (id, kept) in ["r001", "r002", "r003"].into_iter().zip(kept) {
                         let stored = stored_row(&engine.storage, family, id).await;
                         assert_eq!(stored, kept, "{family:?} {passes} {id}");
@@ -4310,7 +4344,7 @@ mod tests {
 /// because only assembly may name the concrete storage.
 #[cfg(test)]
 mod row_expiry_passes {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use orch_core::{
         clock::epoch_ms_from_iso,
@@ -4319,6 +4353,7 @@ mod row_expiry_passes {
     };
     use orch_domain::{Message, MessageChannel, MessageStatus};
     use orch_infra::{data_dir::DataDir, sqlite::StorageOptions};
+    use sha2::{Digest, Sha256};
     use tempfile::TempDir;
 
     use super::*;
@@ -4357,15 +4392,25 @@ mod row_expiry_passes {
         }
     }
 
-    fn period_later() -> Ran {
-        Ran::Completed {
-            next_due_at: Fixed.now_ms() + 10_000,
+    /// Forwards pages only, as a storage without the anchor read would.
+    struct NoAnchor(Arc<SqliteStorage>);
+
+    #[async_trait]
+    impl RowExpiryStore for NoAnchor {
+        async fn read_expiry_page(
+            &self,
+            caller: store::Caller,
+            family: RowExpiryFamily,
+            after: Option<&RowExpiryCursor>,
+            limit: usize,
+        ) -> store::Result<RowExpiryPage> {
+            self.0.read_expiry_page(caller, family, after, limit).await
         }
     }
 
-    fn at_once() -> Ran {
+    fn period_later() -> Ran {
         Ran::Completed {
-            next_due_at: Fixed.now_ms(),
+            next_due_at: Fixed.now_ms() + 10_000,
         }
     }
 
@@ -4382,6 +4427,8 @@ mod row_expiry_passes {
     struct Scripted {
         real: Arc<SqliteStorage>,
         read_fails: AtomicBool,
+        anchor_fails: AtomicBool,
+        anchors: AtomicUsize,
         write: Mutex<Option<Fault>>,
     }
 
@@ -4461,6 +4508,18 @@ mod row_expiry_passes {
                 .read_expiry_page(caller, family, after, limit)
                 .await
         }
+
+        async fn read_expiry_anchor(
+            &self,
+            caller: store::Caller,
+            family: RowExpiryFamily,
+        ) -> store::Result<Option<RowExpiryCursor>> {
+            if self.anchor_fails.swap(false, Ordering::SeqCst) {
+                return Err(orch_core::Error::other("injected anchor failure").into());
+            }
+            self.anchors.fetch_add(1, Ordering::SeqCst);
+            self.real.read_expiry_anchor(caller, family).await
+        }
     }
 
     fn caller(project: &str) -> store::Caller {
@@ -4493,6 +4552,8 @@ mod row_expiry_passes {
             let scripted = Arc::new(Scripted {
                 real: sql.clone(),
                 read_fails: AtomicBool::new(false),
+                anchor_fails: AtomicBool::new(false),
+                anchors: AtomicUsize::new(0),
                 write: Mutex::default(),
             });
             let clock: Arc<dyn Clock> = Arc::new(Fixed);
@@ -4647,17 +4708,17 @@ mod row_expiry_passes {
     }
 
     #[tokio::test]
-    async fn a_pass_reads_one_page_and_the_next_one_goes_on_from_it() {
+    async fn a_round_reads_a_page_a_pass_and_reads_its_end_once() {
         for job in JOBS {
             let store = Store::new();
             store.create(TARGET, numbered(job, 250, &[150, 249])).await;
-            let foreign = ["r000", "r150"].map(|id| row(job, id, Some(EXPIRED), None));
+            let foreign = ["r000", "r150", "z999"].map(|id| row(job, id, Some(EXPIRED), None));
             store.create(OTHER, foreign.to_vec()).await;
             let jobs = store.jobs();
             let watched = ["a000", "r150", "r249"];
 
-            // A page with nothing to remove still moves the scan on.
-            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            // A page with nothing to remove still moves the round on.
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
             assert_eq!(store.kept(job, &watched).await, ["r150", "r249"], "{job:?}");
 
             // The last row read goes away, and a due one appears before it.
@@ -4665,19 +4726,138 @@ mod row_expiry_passes {
             store
                 .create(TARGET, vec![row(job, "a000", Some(EXPIRED), None)])
                 .await;
-            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(pass(&jobs, job).await, Ran::Continue);
             assert_eq!(store.kept(job, &watched).await, ["a000", "r249"], "{job:?}");
 
             // A short page ends the round.
             store.delete(job, "r199").await;
             assert_eq!(pass(&jobs, job).await, period_later());
             assert_eq!(store.kept(job, &watched).await, ["a000"], "{job:?}");
+            assert_eq!(store.scripted.anchors.load(Ordering::SeqCst), 1);
 
             // The next one starts from the first row again.
-            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(pass(&jobs, job).await, Ran::Continue);
             assert!(store.kept(job, &watched).await.is_empty(), "{job:?}");
+            assert_eq!(store.scripted.anchors.load(Ordering::SeqCst), 2);
             assert_eq!(store.ids(TARGET, job).await.len(), 246, "{job:?}");
-            assert_eq!(store.ids(OTHER, job).await, ["r000", "r150"], "{job:?}");
+            assert_eq!(store.ids(OTHER, job).await, ["r000", "r150", "z999"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn rows_added_behind_a_round_in_every_step_do_not_keep_it_open() {
+        for job in JOBS {
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 250, &[])).await;
+            let jobs = store.jobs();
+            // A full page and more of due rows behind the last one, each step.
+            let grow = async |step: usize| {
+                let rows = (0..100)
+                    .map(|n| row(job, &format!("s{step}{n:03}"), Some(EXPIRED), None))
+                    .collect();
+                store.create(TARGET, rows).await;
+            };
+
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
+            // An early row expires once the walk is past it.
+            store.make_due(job, "r000").await;
+            grow(1).await;
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
+            grow(2).await;
+            // This page is full, and half of it is behind the end.
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(store.ids(TARGET, job).await.len(), 450, "{job:?}");
+
+            assert_eq!(pass(&jobs, job).await, Ran::Continue);
+            assert!(store.kept(job, &["r000"]).await.is_empty(), "{job:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_round_ends_at_its_place_when_the_row_there_is_gone() {
+        for job in JOBS {
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 150, &[])).await;
+            let jobs = store.jobs();
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
+
+            store.delete(job, "r149").await;
+            store
+                .create(TARGET, vec![row(job, "r150", Some(EXPIRED), None)])
+                .await;
+            // A short page that reaches past the end.
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(store.kept(job, &["r150"]).await, ["r150"], "{job:?}");
+        }
+    }
+
+    /// Ids over 64 KiB are walked behind all others, in the order of their
+    /// digests, which is not the order of the ids.
+    #[tokio::test]
+    async fn a_round_ends_in_the_order_of_the_walk_for_long_ids_too() {
+        let long = |n: usize| format!("a{n}{}", "x".repeat(65_536));
+        let digest = |id: &str| format!("{:x}", Sha256::digest(id.as_bytes()));
+        let mut ids: Vec<String> = (0..8).map(long).collect();
+        ids.sort_by_key(|id| digest(id));
+        for job in JOBS {
+            // The end is a long id: the one added behind it has a later digest.
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 99, &[])).await;
+            let rows = [&ids[1], &ids[2]].map(|id| row(job, id, Some(EXPIRED), None));
+            store.create(TARGET, rows.to_vec()).await;
+            let jobs = store.jobs();
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
+            let added = [&ids[0], &ids[3]].map(|id| row(job, id, Some(EXPIRED), None));
+            store.create(TARGET, added.to_vec()).await;
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            let left = store.ids(TARGET, job).await;
+            assert_eq!(left.len(), 101, "{job:?}");
+            assert!(left.contains(&ids[0]) && left.contains(&ids[3]), "{job:?}");
+            assert!(!left.contains(&ids[1]) && !left.contains(&ids[2]));
+
+            // The end is a short id: every long one is behind it.
+            let store = Store::new();
+            store.create(TARGET, numbered(job, 150, &[])).await;
+            let jobs = store.jobs();
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
+            store
+                .create(TARGET, vec![row(job, &ids[0], Some(EXPIRED), None)])
+                .await;
+            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(store.ids(TARGET, job).await.len(), 151, "{job:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_family_ends_its_round_and_an_unread_end_is_an_error() {
+        for job in JOBS {
+            let store = Store::new();
+            store
+                .create(OTHER, vec![row(job, "r000", Some(EXPIRED), None)])
+                .await;
+            let scans = Arc::new(AtomicUsize::new(0));
+            let seen = scans.clone();
+            store.sql.observe_expiry_pages(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+            assert_eq!(pass(&store.jobs(), job).await, period_later(), "{job:?}");
+            assert_eq!(scans.load(Ordering::SeqCst), 0, "{job:?}");
+            assert_eq!(store.ids(OTHER, job).await, ["r000"]);
+
+            store
+                .create(TARGET, vec![row(job, "r000", Some(EXPIRED), None)])
+                .await;
+            let pages = NoAnchor(store.sql.clone());
+            let jobs = WithRowExpiry {
+                jobs: &store.handlers,
+                handlers: &store.handlers,
+                context_period: PERIOD,
+                message_period: PERIOD,
+            }
+            .scanning(&pages);
+            jobs.run(job).await.expect_err("no anchor read");
+            assert_eq!(scans.load(Ordering::SeqCst), 0, "{job:?}");
+            assert_eq!(store.ids(TARGET, job).await, ["r000"]);
         }
     }
 
@@ -4689,26 +4869,36 @@ mod row_expiry_passes {
             let jobs = store.jobs();
             let watched = ["r010", "r110"];
 
+            // An end that was not read is not an empty family.
+            store.scripted.anchor_fails.store(true, Ordering::SeqCst);
+            jobs.run(job).await.expect_err("a failed anchor read");
+            assert_eq!(store.ids(TARGET, job).await.len(), 150, "{job:?}");
+
             store.scripted.on_the_next_write(Fault::RollBack);
             jobs.run(job).await.expect_err("a rolled back write");
             assert_eq!(store.ids(TARGET, job).await.len(), 150, "{job:?}");
-            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(pass(&jobs, job).await, Ran::Continue);
             assert_eq!(store.kept(job, &watched).await, ["r110"], "{job:?}");
 
-            // Now on the second page.
+            // Now on the second page. The round keeps the end it has read.
             store.scripted.fail_the_next_read();
             jobs.run(job).await.expect_err("a failed read");
+            store
+                .create(TARGET, vec![row(job, "r900", Some(EXPIRED), None)])
+                .await;
             assert_eq!(pass(&jobs, job).await, period_later());
             assert!(store.kept(job, &watched).await.is_empty(), "{job:?}");
+            assert_eq!(store.kept(job, &["r900"]).await, ["r900"], "{job:?}");
+            assert_eq!(store.scripted.anchors.load(Ordering::SeqCst), 1);
 
-            // Back at the first page. The write commits, its reply is lost, and
-            // the same page is read once more.
+            // A new round. The write commits, its reply is lost, and the same
+            // page is read once more.
             store.make_due(job, "r020").await;
             store.scripted.on_the_next_write(Fault::LoseReply);
             jobs.run(job).await.expect_err("an unconfirmed write");
             assert!(store.kept(job, &["r020"]).await.is_empty(), "{job:?}");
             store.make_due(job, "r005").await;
-            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(pass(&jobs, job).await, Ran::Continue);
             assert!(store.kept(job, &["r005"]).await.is_empty(), "{job:?}");
         }
     }
@@ -4736,33 +4926,33 @@ mod row_expiry_passes {
                     Ok(())
                 })));
 
-            assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
             assert_eq!(store.kept(job, &watched).await, ["r001", "r002", "r110"]);
             assert_eq!(pass(&jobs, job).await, period_later());
             assert_eq!(store.kept(job, &watched).await, ["r001", "r002"]);
-            assert_eq!(pass(&jobs, job).await, period_later());
+            assert_eq!(pass(&jobs, job).await, Ran::Continue);
             assert_eq!(store.kept(job, &watched).await, ["r001"], "{job:?}");
         }
     }
 
     #[tokio::test]
-    async fn only_a_full_batch_removed_is_due_again_at_once() {
+    async fn a_round_is_due_again_only_when_it_ends() {
         for job in JOBS {
             let store = Store::new();
             let all: Vec<usize> = (0..101).collect();
             store.create(TARGET, numbered(job, 101, &all)).await;
             let jobs = store.jobs();
-            assert_eq!(pass(&jobs, job).await, at_once(), "{job:?}");
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
             assert_eq!(store.ids(TARGET, job).await, ["r100"]);
             assert_eq!(pass(&jobs, job).await, period_later());
             assert!(store.ids(TARGET, job).await.is_empty(), "{job:?}");
 
-            // One row short of a batch, out of a full page.
+            // Exactly two pages: the second ends at the end of the round.
             let store = Store::new();
-            store.create(TARGET, numbered(job, 101, &all[1..])).await;
+            store.create(TARGET, numbered(job, 200, &[])).await;
             let jobs = store.jobs();
+            assert_eq!(pass(&jobs, job).await, Ran::Continue, "{job:?}");
             assert_eq!(pass(&jobs, job).await, period_later(), "{job:?}");
-            assert_eq!(store.ids(TARGET, job).await, ["r000", "r100"]);
         }
     }
 

@@ -1,10 +1,10 @@
 //! One inactive `messages.expire` step.
 
 use orch_core::clock::iso_from_epoch_ms;
-use orch_core::store::expiry::{RowExpiryCursor, RowExpiryFamily, RowExpiryStore};
+use orch_core::store::expiry::{RowExpiryFamily, RowExpiryStore};
 use orch_core::store::{Caller, Entity, Filter, Result, Storage};
 
-use super::context_expiry::{delete_expired, delete_expired_scanned};
+use super::context_expiry::{Round, delete_expired, delete_expired_scanned};
 
 const DELIVERED_RETENTION_MS: i64 = 3_600_000;
 
@@ -24,20 +24,20 @@ pub(crate) async fn expire(storage: &dyn Storage, caller: Caller, now_ms: i64) -
     .await
 }
 
-/// [`expire`] over one page of the storage's physical scan, from `cursor`.
+/// [`expire`] over the next page of `round`, or of a new one.
 pub(super) async fn expire_scanned(
     storage: &dyn Storage,
     pages: &dyn RowExpiryStore,
     caller: Caller,
     now_ms: i64,
-    cursor: &mut Option<RowExpiryCursor>,
+    round: &mut Option<Round>,
 ) -> Result<usize> {
     delete_expired_scanned(
         storage,
         pages,
         caller,
         RowExpiryFamily::Message,
-        cursor,
+        round,
         expired_at(now_ms),
     )
     .await
