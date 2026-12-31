@@ -2280,6 +2280,12 @@ impl Runtime {
         }
     }
 
+    /// The instant armed for the workers by the stop, if one is armed.
+    #[cfg(test)]
+    pub(super) fn worker_cutoff(&self) -> Option<tokio::time::Instant> {
+        self.finish.shutdown_cutoff()
+    }
+
     pub(super) async fn shutdown(&self) -> Report {
         self.closed.store(true, Ordering::Release);
         // An armed Stop owns the live tickets until the writer cutoff. An
@@ -3296,7 +3302,6 @@ async fn execute(
     // Leave the adapter's cancel token open: some adapters use their shorter
     // user-cancel grace on that token. Observe the original reaper directly so
     // a descendant holding stderr open cannot delay an early leader exit.
-    const STOP_REAP_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
     const STOP_OUTPUT_DRAIN: std::time::Duration = std::time::Duration::from_millis(100);
     let mut shutdown_output_until = None;
     let mut shutdown_cutoff: Option<tokio::time::Instant> = None;
@@ -4290,6 +4295,12 @@ impl Control {
 }
 
 const RENEWAL_TICK: Duration = Duration::from_secs(1);
+/// How long past the worker cutoff a stop still waits for the original reaper
+/// of a run: its output and its proof of exit (R139, E868). The cutoff is the
+/// drain, 11 s after admission, so the last wait ends at the absolute 15 s of the
+/// survivor report and never later; `assembly::STOP_REAP_WINDOW` shares the
+/// number with the engine's own deadlines, which prove the sum at compile time.
+pub(super) const STOP_REAP_WINDOW: Duration = Duration::from_secs(4);
 const SUPERVISION_GRACE: Duration =
     Duration::from_millis(orch_core::store::leases::LEASE_MS as u64 / 2);
 /// The most a reaped run waits for the serial gate, over all its attempts.

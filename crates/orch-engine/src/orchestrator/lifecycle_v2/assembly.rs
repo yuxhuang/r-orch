@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) mod admission;
 
 pub(crate) use super::coordinator::TimerExpiry;
+/// How long past the worker cutoff a stop waits for the reapers (R139, E868).
+pub(crate) const STOP_REAP_WINDOW: std::time::Duration = super::coordinator::STOP_REAP_WINDOW;
 use super::coordinator::{self, Dependencies};
 use super::finish::collector::{Collector, standing_leases};
 pub(crate) use super::start::Receipts;
@@ -1080,6 +1082,12 @@ impl Lifecycle {
 
     pub(crate) fn arm_worker_shutdown(&self, cutoff: tokio::time::Instant, arm: impl FnOnce()) {
         self.inner.arm_worker_shutdown(cutoff, arm);
+    }
+
+    /// The instant a stop armed for the workers, if it armed one.
+    #[cfg(test)]
+    pub(crate) fn worker_cutoff(&self) -> Option<tokio::time::Instant> {
+        self.inner.worker_cutoff()
     }
     /// Settle the exact retained execution before opening its final unit.
     pub(crate) async fn stop_agent(

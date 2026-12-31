@@ -1251,8 +1251,8 @@ async fn stop_after_spool_removal(scenario: StopDisposal) {
     let (give_back, returned) = oneshot::channel();
     let mut admitted = tokio::time::Instant::now();
     if scenario == StopDisposal::Cutoff {
-        // The existing 10 s cutoff has elapsed before releasing the return.
-        admitted -= std::time::Duration::from_secs(10);
+        // The drain deadline (11 s, E868) has elapsed before releasing the return.
+        admitted -= crate::container::assembly::STOP_DRAIN;
     }
     let mut stop = runtime.stop_admitted_reporting(
         admitted,
