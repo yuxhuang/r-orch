@@ -2142,6 +2142,63 @@ async fn an_empty_continuing_retry_page_after_a_valid_prefix_is_refused(storage:
     assert_eq!(measured.last(), Some(&sample), "the last good sample stays");
 }
 
+async fn a_short_retry_page_with_a_matching_cursor_refuses_the_tick(storage: &dyn TickStore) {
+    seed_reserved_agent_and_waiting_retries(storage).await;
+    let capture = Capture::default();
+    let clock = Shared::default();
+    let mut measured = MeasuredTick::new(capture.clone(), clock.clone()).with_page_limit(2);
+    let snapshot = storage
+        .tick_snapshot(caller())
+        .await
+        .expect("a tick snapshot");
+    let whole = Tap::of(snapshot.as_ref());
+    let decision = measured
+        .tick_snapshot(&whole, 1_000, TickSettings::default())
+        .await
+        .expect("a short terminal page is valid");
+    assert_eq!(whole.reads()[3], 2);
+    assert_eq!(capture.view().retries.len(), 3);
+    assert_eq!(pairs(&decision), [("tsk_control", "agt_other")]);
+    let sample = measured
+        .last()
+        .cloned()
+        .expect("the complete tick was sampled");
+    let clock_reads = clock.reads();
+
+    let mut short = Tap::of(snapshot.as_ref());
+    short.reshape_retries = Some(|call, page| {
+        if call == 1 {
+            page.rows.remove(0);
+            assert_eq!(
+                page.next.as_ref(),
+                Some(&RetryCursor::after(&retry("tsk_wait_b", 6_000)))
+            );
+            assert_eq!(page.rows[0].task, "tsk_wait_b");
+        }
+    });
+    let error = measured
+        .tick_snapshot(&short, 1_000, TickSettings::default())
+        .await
+        .expect_err("a continuing page must be full even with the correct cursor");
+    assert!(
+        matches!(
+            error,
+            StoredInputError::Incomplete {
+                list: "retries",
+                defect: Defect::Count { total: 2, read: 1 },
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(short.reads()[3], 1, "the missing row stops the walk");
+    assert!(
+        !capture.decided(),
+        "the shortened view never reaches the scheduler"
+    );
+    assert_eq!(clock.reads(), clock_reads);
+    assert_eq!(measured.last(), Some(&sample));
+}
+
 async fn a_failed_lease_run_or_retry_read_decides_and_records_nothing(storage: &dyn TickStore) {
     seed_reserved_agent_and_waiting_retries(storage).await;
     for (read, call, list) in [
@@ -6094,6 +6151,7 @@ on_both_stores!(
     the_duration_is_the_decision_alone,
     a_reserved_agent_and_a_future_retry_decide_the_tick,
     an_empty_continuing_retry_page_after_a_valid_prefix_is_refused,
+    a_short_retry_page_with_a_matching_cursor_refuses_the_tick,
     lease_phase_and_locality_come_from_the_same_snapshot,
     a_failed_run_drains_while_its_task_stays_held,
     a_timed_out_run_drains_while_its_task_stays_held,

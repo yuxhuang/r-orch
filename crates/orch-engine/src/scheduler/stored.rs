@@ -74,6 +74,7 @@ mod admission;
 mod claim;
 mod provider;
 pub use admission::{Admission, AdmissionPolicy, Pass};
+pub(crate) use claim::{AdmittedPlan, PlanEvidence, PlanInput};
 pub use claim::{ClaimAttempt, Planned, Selection, select};
 pub use provider::{Provider, Refresh};
 
@@ -106,7 +107,8 @@ pub struct RetryDeadline {
 pub struct RetryDeadlinePage {
     /// The rows, ascending in (deadline, task id as bytes).
     pub rows: Vec<RetryDeadline>,
-    /// The cursor after the last row, only when a further row exists.
+    /// The cursor after the last row. Only a full page with further rows
+    /// supplies a cursor.
     pub next: Option<RetryCursor>,
 }
 
@@ -267,7 +269,7 @@ pub enum Defect {
     #[error("a page with no rows named a next page")]
     EmptyPage,
     /// The rows end short of the total or pass it, or a page that meets it
-    /// names another.
+    /// names another. A continuing retry page must also fill its own limit.
     #[error("the pages do not end at the total: {read} rows read of {total}")]
     Count { total: u64, read: u64 },
     #[error("row {0} was read twice")]
@@ -622,6 +624,13 @@ async fn retry_waits<P: TickSource + ?Sized>(
         let last = page.rows.last();
         if !last.is_some_and(|row| row.due_at == next.due_at && row.task == next.task) {
             return Err(incomplete(Defect::NotContinued));
+        }
+        // A cursor promises more rows, so this page had to fill its limit.
+        if page.rows.len() < limit {
+            return Err(incomplete(Defect::Count {
+                total: limit as u64,
+                read: page.rows.len() as u64,
+            }));
         }
         after = Some(next);
     }

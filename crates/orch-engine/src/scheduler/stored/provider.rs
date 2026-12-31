@@ -20,8 +20,8 @@ use orch_core::store::attention::DiskSubject;
 use orch_core::store::{Caller, Principal, StoreError};
 
 use super::{
-    Admission, AdmissionPolicy, ClaimAttempt, Pass, Planned, Selection, StoredInputError,
-    TickStore, claim, select,
+    Admission, AdmissionPolicy, AdmittedPlan, ClaimAttempt, Pass, PlanEvidence, PlanInput, Planned,
+    Selection, StoredInputError, TickStore, claim, select,
 };
 use crate::disk_floor::{FilesystemSpace, below_disk_floor};
 
@@ -140,6 +140,28 @@ where
         .await
     }
 
+    /// The inactive joined proposal, bound to the authenticated caller before
+    /// any read. Only its existing writer may act on the returned evidence.
+    pub(crate) async fn plan_admitted<S: Scheduler>(
+        &self,
+        scheduler: S,
+        input: PlanInput<'_>,
+    ) -> Result<AdmittedPlan, StoredInputError> {
+        if *input.caller != self.owner {
+            return Ok(AdmittedPlan::NotAdmitted);
+        }
+        claim::plan_admitted(scheduler, &self.admission, input).await
+    }
+
+    /// Check the exact context on the writer, after replay and before effects.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the joined writer consumes the evidence in C2")
+    )]
+    pub(crate) fn plan_context_is_current(&self, evidence: &PlanEvidence) -> bool {
+        self.admission.stands()(&evidence.admitted)
+    }
+
     /// [`Selection::claim`] on the bound admission. A caller other than the
     /// bound owner and project is refused here, before the writer: a selection
     /// that another provider made would match its own caller.
@@ -199,13 +221,23 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
     use orch_core::store::fake::FakeStorage;
     use orch_core::store::leases::Lease;
-    use orch_core::store::{Entity, EntityKind, Lane, Record, Storage, StorageExt};
+    use orch_core::store::{
+        CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, Storage, StorageExt,
+        WriteWork,
+    };
     use orch_core::test_support::{FixedClock, make_agent, make_task};
+    use orch_domain::{Goal, GoalStatus, TaskStatus};
 
     use super::*;
+    use crate::joined_controls::Origin;
     use crate::scheduler::LegacyScheduler;
+    use crate::scheduler::stored::TickSnapshot;
 
     /// The floor of a filesystem too small for its 5% to matter.
     const FLOOR: u64 = 5 * 1024 * 1024 * 1024;
@@ -227,6 +259,195 @@ mod tests {
                 identity: "owner".into(),
             },
             project: "synthetic".into(),
+        }
+    }
+
+    /// Count the planner snapshots and forbid access through any other read.
+    struct PlanningStore<'a> {
+        store: &'a FakeStorage,
+        reads: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Storage for PlanningStore<'_> {
+        async fn read(&self, _: Caller) -> Result<Box<dyn ReadSnapshot>, StoreError> {
+            panic!("planning must read through its tick snapshot")
+        }
+
+        async fn write(&self, _: Caller, _: Lane, _: WriteWork) -> Result<(), StoreError> {
+            panic!("planning must not write")
+        }
+
+        async fn write_daemon_owned(
+            &self,
+            caller: Caller,
+            lane: Lane,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> Result<(), StoreError> {
+            self.store
+                .write_daemon_owned(caller, lane, work, evidence)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl TickStore for PlanningStore<'_> {
+        async fn tick_snapshot(&self, caller: Caller) -> Result<Box<dyn TickSnapshot>, StoreError> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.store.tick_snapshot(caller).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_joined_plan_is_refused_before_any_read() {
+        let store = seeded().await;
+        let probe = PlanningStore {
+            store: &store,
+            reads: AtomicUsize::new(0),
+        };
+        let provider = Provider::bind(&probe, owner(), AdmissionPolicy::new()).expect("an owner");
+        let none = BTreeSet::new();
+        let pass = Pass {
+            origin: Origin::Automatic,
+            controller: None,
+            below_disk_floor: false,
+            skip_tasks: &none,
+            skip_agents: &none,
+        };
+        for caller in [
+            Caller {
+                project: "other".into(),
+                ..owner()
+            },
+            Caller {
+                principal: Principal::Owner {
+                    identity: "other".into(),
+                },
+                ..owner()
+            },
+        ] {
+            let answer = provider
+                .plan_admitted(
+                    LegacyScheduler,
+                    PlanInput {
+                        caller: &caller,
+                        request: Request::Tick,
+                        pass: &pass,
+                        page_limit: 1,
+                        now_ms: NOW,
+                    },
+                )
+                .await
+                .expect("foreign callers are refused without a store error");
+            assert!(matches!(answer, AdmittedPlan::NotAdmitted), "{answer:?}");
+        }
+        assert_eq!(probe.reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn joined_candidates_keep_their_single_snapshot_marks_and_admission() {
+        for exhausted in [false, true] {
+            let store = FakeStorage::default();
+            let mut task = make_task();
+            let mut agent = make_agent();
+            let goal = Goal {
+                id: "goal_synthetic".into(),
+                title: "Synthetic goal".into(),
+                description: String::new(),
+                status: GoalStatus::Active,
+                assignee: None,
+                created_at: task.created_at.clone(),
+                updated_at: None,
+            };
+            task.goal_id = Some(goal.id.clone());
+            if exhausted {
+                task.status = TaskStatus::Retrying;
+                task.attempts = task.max_attempts;
+                task.assignee = Some(agent.id.clone());
+            }
+            let mut skipped = agent.clone();
+            skipped.id = "skipped".into();
+            let skipped_id = skipped.id.clone();
+            let pair = (task.id.clone(), agent.id.clone());
+            // The actual agent is past the first page and has a newer revision.
+            agent.role = Some("original".into());
+            let (task_mark, agent_mark) = store
+                .transaction(owner(), Lane::Entities, move |unit| {
+                    unit.create(Entity::Goal(Box::new(goal)))?;
+                    unit.create(Entity::Agent(Box::new(skipped)))?;
+                    let t = unit.create(Entity::Task(Box::new(task)))?;
+                    let a = unit.create(Entity::Agent(Box::new(agent.clone())))?;
+                    agent.role = Some("updated".into());
+                    let a = unit.update(Entity::Agent(Box::new(agent)), a.revision)?;
+                    Ok(((t.revision, t.position), (a.revision, a.position)))
+                })
+                .await
+                .expect("the planning rows are stored");
+            let probe = PlanningStore {
+                store: &store,
+                reads: AtomicUsize::new(0),
+            };
+            let policy = AdmissionPolicy::new();
+            let caller = owner();
+            let provider =
+                Provider::bind(&probe, caller.clone(), policy.clone()).expect("an owner");
+            provider
+                .refresh_dispatch(&caller, policy.clone(), 7)
+                .await
+                .expect("the revision is admitted");
+            let before = stored(&store).await;
+            let none = BTreeSet::new();
+            let skip_agents = BTreeSet::from([skipped_id]);
+            let pass = Pass {
+                origin: Origin::Automatic,
+                controller: Some("controller".into()),
+                below_disk_floor: false,
+                skip_tasks: &none,
+                skip_agents: &skip_agents,
+            };
+            let answer = provider
+                .plan_admitted(
+                    LegacyScheduler,
+                    PlanInput {
+                        caller: &caller,
+                        request: Request::Tick,
+                        pass: &pass,
+                        page_limit: 1,
+                        now_ms: NOW,
+                    },
+                )
+                .await
+                .expect("one complete planning snapshot");
+            let AdmittedPlan::Proposed(evidence) = answer else {
+                panic!("expected a candidate: {answer:?}")
+            };
+            assert_eq!(probe.reads.load(Ordering::SeqCst), 1);
+            assert_eq!(stored(&store).await, before);
+            assert_eq!(
+                (
+                    evidence.pair.task_id.as_str(),
+                    evidence.pair.agent_id.as_str()
+                ),
+                (pair.0.as_str(), pair.1.as_str())
+            );
+            assert_eq!((evidence.task, evidence.agent), (task_mark, agent_mark));
+            assert!(evidence.goal_seen);
+            assert_eq!(evidence.exhausted, exhausted);
+            assert_eq!(evidence.request, Request::Tick);
+            assert_eq!(evidence.origin, pass.origin);
+            assert_eq!(evidence.controller, pass.controller);
+            assert_eq!(evidence.admitted.caller, caller);
+            assert_eq!(evidence.admitted.dispatch_revision, Some(7));
+            assert!(provider.plan_context_is_current(&evidence));
+            let other =
+                Provider::bind(&probe, caller.clone(), policy.clone()).expect("another binding");
+            assert!(!other.plan_context_is_current(&evidence));
+            provider
+                .refresh_dispatch(&caller, policy, 7)
+                .await
+                .expect("identical facts are refreshed");
+            assert!(!provider.plan_context_is_current(&evidence));
         }
     }
 
