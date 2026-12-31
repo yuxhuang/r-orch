@@ -2,8 +2,11 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use super::*;
+use crate::ops::authorization::db_query::reply::query_error;
 use crate::ops::authorization::joined_reads::native_error;
 use crate::ops::authorization::tests::session;
+use crate::session::joined::joined_db::DbFrame;
+use orch_core::store::wal::WalStore;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
 use orch_engine::container::commit::{CommitRecord, Publication};
 use orch_engine::events::EventSubscription;
@@ -261,6 +264,8 @@ pub(super) struct Refusing {
     before_hydration: Option<Arc<TestBarrier>>,
     remote_status_projection: Option<(Paths, Arc<TestBarrier>)>,
     bootstrap_sample: Option<orch_engine::joined_controls::Sample>,
+    /// The host measures one free byte, under R85's floor, on either filesystem.
+    disk_below_floor: bool,
     staging: Arc<StagingChanges>,
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
@@ -409,6 +414,63 @@ impl Runtime for Refusing {
             .failure
             .map_or(NativeReadError::Stopping, |failure| failure()))
     }
+
+    // The three database reads answer from the invented database when there is
+    // one, and are otherwise refused as the trait's defaults refuse them.
+    fn database_records(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
+    {
+        let storage = self.storage.clone();
+        async move {
+            let storage = storage.ok_or(NativeReadError::Stopping)?;
+            let wal = storage
+                .wal_backlog(caller.clone())
+                .map_err(NativeReadError::Store)?;
+            let records = storage
+                .database_records(caller)
+                .await
+                .map_err(NativeReadError::Store)?;
+            Ok((wal, records))
+        }
+    }
+
+    fn verify_database(
+        &self,
+        caller: Caller,
+        options: VerifyOptions,
+    ) -> impl Future<Output = Result<VerifiedStatus, NativeReadError>> + Send + 'static {
+        let storage = self.storage.clone();
+        async move {
+            let storage = storage.ok_or(NativeReadError::Stopping)?;
+            let project = caller.project.clone();
+            storage
+                .verified_status(caller, &project, options)
+                .await
+                .map_err(NativeReadError::Store)
+        }
+    }
+
+    fn query_database(
+        &self,
+        caller: Caller,
+        statement: String,
+        limit: Option<u32>,
+        deadline: Instant,
+        sink: Encoding,
+    ) -> impl Future<Output = Result<Encoding, ErrorBody>> + Send + 'static {
+        let storage = self.storage.clone();
+        async move {
+            let storage = storage.ok_or_else(|| native_error(NativeReadError::Stopping))?;
+            let project = caller.project.clone();
+            storage
+                .query(caller, &project, statement, limit, deadline, sink)
+                .await
+                .map_err(query_error)
+        }
+    }
+
     fn read<T, W>(
         &self,
         caller: Caller,
@@ -889,13 +951,15 @@ impl Host for Refusing {
 
     fn disk_sampler(&self) -> impl FnMut(DiskSubject) -> DiskSample + Send + 'static {
         self.note("disk_sampler");
-        let roomy = self.scratch.is_some();
+        let available = if self.disk_below_floor {
+            Some(1)
+        } else {
+            self.scratch.as_ref().map(|_| 1 << 40)
+        };
         move |_| -> DiskSample {
-            if !roomy {
-                never::<()>("disk_sampler");
-            }
+            let available_bytes = available.unwrap_or_else(|| never("disk_sampler"));
             Box::pin(std::future::ready(Ok(FilesystemSpace {
-                available_bytes: 1 << 40,
+                available_bytes,
                 total_bytes: 1 << 41,
             })))
         }
@@ -2951,4 +3015,128 @@ async fn a_held_template_lock_does_not_stall_the_project() {
     assert_eq!(applied["ok"]["description"], "after", "{applied}");
     assert!(org().contains("after"));
     assert!(daemon.boundary.current_commit_seq() > seen, "{applied}");
+}
+
+/// What a read reply says of the seeded rows.
+fn seeded_facts(operation: &str, ok: &Value) -> Value {
+    use serde_json::json;
+    let ids = |rows: &Value| {
+        rows.as_array()
+            .map(|rows| rows.iter().map(|row| row["id"].clone()).collect::<Vec<_>>())
+    };
+    match operation {
+        "task.list" | "goal.list" | "run.list" => json!(ids(&ok["items"])),
+        "task.get" => json!([ok["id"], ok["title"]]),
+        "goal.get" => json!([ok["goal"]["id"], ok["goal"]["title"]]),
+        "run.events_tail" => json!(ok[0]["data"].as_str().map(str::len)),
+        "db.status" => ok["tasks"].clone(),
+        // Not `stop`: some checks are not built yet, so no walk ends clean.
+        "db.verify" => json!([
+            ok["checks"]["integrity"],
+            ok["checks"]["foreign_keys"],
+            ok["findings"]
+        ]),
+        "db.query" => ok["rows"].clone(),
+        other => unreachable!("{other} is not one of the nine reads"),
+    }
+}
+
+/// R85.d: reading goes on under the disk floor. One host, database and
+/// connection take the refused creation and every read. The runtime is this
+/// file's double over SQLite, so this covers the joined router, not the composed
+/// runtime.
+#[tokio::test]
+async fn reads_return_stored_data_on_the_host_whose_full_disk_refuses_a_new_task() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("a new invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let mut host = with_database(root.path());
+    host.disk_below_floor = true;
+    let storage = host.storage.clone().expect("an invented database");
+    storage
+        .transaction(owner_of(project), Lane::Entities, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = HYDRATION_TASK.into();
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = HYDRATION_RUN.into();
+            run.task_id = HYDRATION_TASK.into();
+            unit.create(Entity::Run(Box::new(run)))?;
+            let goal: orch_domain::goal::Goal = serde_json::from_value(serde_json::json!({
+                "id": "goal_seeded", "title": "Invented goal", "description": "",
+                "status": "active", "created_at": "2026-01-01T00:00:00.000Z"
+            }))
+            .expect("an invented goal");
+            unit.create(Entity::Goal(Box::new(goal)))?;
+            Ok(())
+        })
+        .await
+        .expect("seed one task, run and goal");
+    seed_read_payloads(&host, &storage, project).await;
+
+    let host = Arc::new(host);
+    let daemon = daemon_over(project, owner_of(project), &host);
+    let (base, _channel) = joined_session();
+    let mut requests = requests::bind(&base, &daemon).expect("the owner is bound to the session");
+
+    // The floor is in force on this host. The task reads below also show that
+    // the refused creation stored nothing.
+    let create = frame("task.create", r#"{"title":"invented work"}"#);
+    let refused = terminal(joined::Requests::accept(&mut requests, create).await);
+    assert_eq!(refused["err"]["code"], "quota_exceeded", "{refused}");
+    assert_eq!(refused["err"]["execution"], "not_executed", "{refused}");
+
+    let mut answered = Vec::new();
+    for (operation, args) in [
+        ("task.list", "{}"),
+        ("task.get", r#"{"id":"tsk_hydration"}"#),
+        ("run.list", "{}"),
+        ("run.events_tail", r#"{"run_id":"run_hydration","count":2}"#),
+        ("goal.list", "{}"),
+        ("goal.get", r#"{"id":"goal_seeded"}"#),
+    ] {
+        let request = frame(operation, args);
+        let reply = terminal(joined::Requests::accept(&mut requests, request).await);
+        answered.push((operation, reply));
+    }
+    for (operation, args) in [
+        ("db.status", "{}"),
+        ("db.verify", r#"{"quick":true,"blobs":false}"#),
+        ("db.query", r#"{"statement":"SELECT id FROM diag_tasks"}"#),
+    ] {
+        let line = format!(r#"{{"id":1,"req":{{"op":"{operation}","args":{args}}}}}"#);
+        let request = DbFrame::decode(line.as_bytes())
+            .expect("the fixture names a DB read")
+            .expect("the fixture DB frame decodes");
+        let reply = terminal(joined::Requests::accept_db(&mut requests, request).await);
+        answered.push((operation, reply));
+    }
+    let answered: Vec<(&str, Value)> = answered
+        .into_iter()
+        .map(|(operation, reply)| match reply.get("ok") {
+            Some(ok) => (operation, seeded_facts(operation, ok)),
+            None => (operation, reply),
+        })
+        .collect();
+
+    assert_eq!(
+        answered,
+        [
+            ("task.list", json!(["tsk_hydration"])),
+            ("task.get", json!(["tsk_hydration", "Test task"])),
+            ("run.list", json!(["run_hydration"])),
+            ("run.events_tail", json!(EVENT_BLOB_BYTES)),
+            ("goal.list", json!(["goal_seeded"])),
+            ("goal.get", json!(["goal_seeded", "Invented goal"])),
+            ("db.status", json!(1)),
+            ("db.verify", json!([true, true, []])),
+            (
+                "db.query",
+                json!([[{"type": "text", "value": "tsk_hydration"}]])
+            ),
+        ]
+    );
+    drop(requests);
+    storage.close().await.expect("close invented database");
 }
