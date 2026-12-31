@@ -1,6 +1,7 @@
 //! SQLite-only producer extension. Core callbacks remain FnOnce and Send.
 use super::*;
 use crate::blob::{BlobError, BlobHash, BlobReferences, ReferenceError};
+use crate::sqlite::writer::Withdrawal;
 use crate::sqlite::writer::policy::Episode;
 use crate::sqlite::{DeletionExclusion, DeletionHold, blob_delete::ObjectHold};
 use crate::sqlite::{RetryCode, WriteAccounting, WriteOutcome};
@@ -160,6 +161,7 @@ pub struct RetainedWrite {
     lane: store::Lane,
     pub(super) episode: Episode,
     pending: Option<tokio::task::JoinHandle<Result<()>>>,
+    withdrawal: Option<Withdrawal>,
     unknown_attachment_hold: Option<Arc<Mutex<Option<AttachmentHold>>>>,
     may_submit: bool,
     unknown: bool,
@@ -179,6 +181,7 @@ impl SqliteStorage {
             lane,
             episode: Episode::new(self.owner.shared.state.clone(), deadline),
             pending: None,
+            withdrawal: None,
             unknown_attachment_hold: None,
             may_submit: true,
             unknown: false,
@@ -245,7 +248,8 @@ impl RetainedWrite {
     /// Submit a fresh FnOnce. The producer may rebuild only after a confirmed
     /// noncommit; the writer never replays a callback it has already consumed.
     pub async fn attempt(&mut self, work: WriteWork) -> store::Result<WriteAttempt> {
-        self.attempt_unit(Box::new(move |unit| work(unit))).await
+        self.attempt_retained(Box::new(move |unit| work(unit)), None)
+            .await
     }
 
     /// Check naming rows that are not projected into Task detail. The callback
@@ -255,12 +259,19 @@ impl RetainedWrite {
         names: Vec<String>,
         work: AttachedWork,
     ) -> store::Result<WriteAttempt> {
-        self.attempt_unit(Box::new(move |unit| {
-            if let Some(task) = work(unit)? {
-                check_attachment_name_collisions(unit, &task, names.iter().map(String::as_str))?;
-            }
-            Ok(())
-        }))
+        self.attempt_retained(
+            Box::new(move |unit| {
+                if let Some(task) = work(unit)? {
+                    check_attachment_name_collisions(
+                        unit,
+                        &task,
+                        names.iter().map(String::as_str),
+                    )?;
+                }
+                Ok(())
+            }),
+            None,
+        )
         .await
     }
 
@@ -312,7 +323,7 @@ impl RetainedWrite {
             }
             Ok(())
         });
-        self.attempt_with_custody(work, None, Some(hold)).await
+        self.attempt_retained(work, Some(hold)).await
     }
 
     /// Extend the final stop unit with the same indexed absence check used
@@ -325,15 +336,33 @@ impl RetainedWrite {
         + Send
         + 'static,
     ) -> store::Result<WriteAttempt> {
-        self.attempt_unit(Box::new(move |unit| {
-            let lease = unit.get_agent_lease(&agent)?;
-            let conflict = unit.observed(
-                unit.router
-                    .has_other_unfinished_run(&agent, except_run.as_deref()),
-            )?;
-            work(unit, lease, conflict)
-        }))
+        self.attempt_retained(
+            Box::new(move |unit| {
+                let lease = unit.get_agent_lease(&agent)?;
+                let conflict = unit.observed(
+                    unit.router
+                        .has_other_unfinished_run(&agent, except_run.as_deref()),
+                )?;
+                work(unit, lease, conflict)
+            }),
+            None,
+        )
         .await
+    }
+
+    async fn attempt_retained(
+        &mut self,
+        work: UnitWork,
+        attachment_hold: Option<AttachmentHold>,
+    ) -> store::Result<WriteAttempt> {
+        #[cfg(not(test))]
+        let withdraw_while_queued = true;
+        // The admission fixture supplies synthetic deadlines for the injected
+        // writer clock. They cannot be compared with the caller's Tokio clock.
+        #[cfg(test)]
+        let withdraw_while_queued = self.storage.owner.shared.write_admission.is_none();
+        self.attempt_with_custody(work, None, attachment_hold, withdraw_while_queued)
+            .await
     }
 
     pub(in crate::sqlite) async fn attempt_unit(
@@ -348,7 +377,8 @@ impl RetainedWrite {
         work: UnitWork,
         prune: Option<&super::prune::PruneLease>,
     ) -> store::Result<WriteAttempt> {
-        self.attempt_with_custody(work, prune, None).await
+        // The ordinary port and daemon-owned units keep their writer receipt.
+        self.attempt_with_custody(work, prune, None, false).await
     }
 
     async fn attempt_with_custody(
@@ -356,6 +386,7 @@ impl RetainedWrite {
         work: UnitWork,
         prune: Option<&super::prune::PruneLease>,
         attachment_hold: Option<AttachmentHold>,
+        withdraw_while_queued: bool,
     ) -> store::Result<WriteAttempt> {
         if !self.may_submit || self.pending.is_some() {
             return Err(backend(
@@ -403,24 +434,27 @@ impl RetainedWrite {
             };
             let writer = &self.storage.owner.writer;
             let episode = self.episode.clone();
-            match attachment_hold.zip(writer_hold) {
-                Some((hold, slot)) => {
-                    writer.submit_episode_with_settlement(lane, episode, work, move |outcome| {
+            writer.submit_retained_episode(
+                lane,
+                episode,
+                work,
+                withdraw_while_queued,
+                attachment_hold.zip(writer_hold).map(|(hold, slot)| {
+                    Box::new(move |outcome| {
                         if outcome == WriteOutcome::Unknown {
                             *slot
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hold);
                         }
-                    })
-                }
-                None => writer.submit_episode(lane, episode, work, || {}),
-            }
+                    }) as Box<dyn FnOnce(WriteOutcome) + Send>
+                }),
+            )
         };
         let submitted = match prune {
             Some(prune) => prune.hand_over(submit),
             None => submit(),
         };
-        let receipt = match submitted {
+        let mut receipt = match submitted {
             Ok(receipt) => receipt,
             Err(error) => {
                 // Admission refused before invoking the new callback. Retain
@@ -439,6 +473,7 @@ impl RetainedWrite {
         // The writer fills the slot only for an unknown outcome. Keep that
         // custody through receipt collection, even if the producer disappears.
         self.unknown_attachment_hold = unknown_hold.clone();
+        self.withdrawal = receipt.take_withdrawal();
         self.pending = Some(tokio::task::spawn_blocking(move || {
             let _hold = unknown_hold;
             let result = receipt.wait();
@@ -511,10 +546,24 @@ impl RetainedWrite {
             .pending
             .as_mut()
             .ok_or_else(|| backend("no pending write receipt"))?;
-        let result = pending
-            .await
-            .map_err(|_| backend("SQLite receipt worker failed"))?;
+        let result = if let (Some(deadline), Some(withdrawal)) =
+            (self.episode.deadline, &self.withdrawal)
+        {
+            match tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), &mut *pending)
+                .await
+            {
+                Ok(result) => result,
+                Err(_) if withdrawal.withdraw() => Ok(Err(SqliteError::Overloaded)),
+                // The writer took the job, including a possible wait in BEGIN.
+                // Only its receipt can establish the outcome now.
+                Err(_) => pending.await,
+            }
+        } else {
+            pending.await
+        }
+        .map_err(|_| backend("SQLite receipt worker failed"))?;
         self.pending.take();
+        self.withdrawal.take();
         if let Err(error) = &result {
             self.storage.owner.shared.memory.observe(error);
         }
@@ -2855,6 +2904,182 @@ mod tests {
             .unwrap();
         storage.close().await.unwrap();
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_first_withdraws_both_waiting_clients_before_unlock() {
+        retained_deadlines_under_lock(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_first_waits_for_its_begin_then_maintenance_cannot_delay_the_next_client() {
+        retained_deadlines_under_lock(true).await;
+    }
+
+    async fn retained_deadlines_under_lock(client_first: bool) {
+        use std::sync::mpsc;
+        use std::task::Poll;
+        use tokio::time::{Instant as TestInstant, advance, timeout, timeout_at};
+
+        let (_root, data) = crate::sqlite::test_data();
+        let path = data.database_path();
+        let now = Arc::new(Mutex::new(TestInstant::now().into_std()));
+        let clock = now.clone();
+        let (retrying, retry) = mpsc::channel();
+        let storage = SqliteStorage::open(
+            Arc::new(data),
+            StorageOptions {
+                writer_setup: Some(Box::new(|connection| {
+                    connection
+                        .busy_timeout(Duration::ZERO)
+                        .expect("surface BUSY to the writer");
+                })),
+                writer_clock_wait: Some((
+                    Arc::new(move || *clock.lock().expect("read writer clock")),
+                    Arc::new(move |_| {
+                        let (release, wait) = mpsc::channel();
+                        retrying.send(release).expect("announce BEGIN retry");
+                        wait.recv_timeout(Duration::from_secs(5))
+                            .expect("test releases the retry");
+                    }),
+                )),
+                ..Default::default()
+            },
+        )
+        .expect("open invented storage");
+        let holder = rusqlite::Connection::open(path).expect("open an external lock holder");
+        holder
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold the writer lock");
+        let rows = || {
+            holder
+                .query_row("SELECT count(*) FROM teams", [], |row| row.get::<_, i64>(0))
+                .expect("count physical team rows")
+        };
+        let retry_turn = || {
+            retry
+                .recv_timeout(Duration::from_secs(5))
+                .expect("writer reached BUSY retry")
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let marker = |id| -> store::WriteWork {
+            let calls = calls.clone();
+            Box::new(move |unit| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                unit.create(team(id)).map(|_| ())
+            })
+        };
+        let limit = TestInstant::now() + Duration::from_secs(1);
+        let mut first =
+            storage.retained_write(owner(), store::Lane::Entities, Some(limit.into_std()));
+        let mut first = Box::pin(first.attempt(marker("first")));
+        let mut maintenance = storage.retained_write(owner(), store::Lane::Maintenance, None);
+        let mut maintenance = Box::pin(maintenance.attempt(marker("maintenance")));
+
+        let mut active_client = None;
+        if client_first {
+            assert!(futures::poll!(&mut first).is_pending());
+            active_client = Some(retry_turn());
+        }
+        assert!(futures::poll!(&mut maintenance).is_pending());
+        let mut maintenance_retry = if client_first {
+            None
+        } else {
+            Some(retry_turn())
+        };
+        assert!(futures::poll!(&mut first).is_pending());
+        // Tokio's timer wheel rounds the deadline to a millisecond tick.
+        advance((limit + Duration::from_millis(2)).saturating_duration_since(TestInstant::now()))
+            .await;
+        if let Some(release) = active_client {
+            {
+                let mut check = Box::pin(timeout_at(limit + Duration::from_millis(4), &mut first));
+                assert!(futures::poll!(&mut check).is_pending());
+                advance(Duration::from_millis(4)).await;
+                assert!(
+                    matches!(futures::poll!(&mut check), Poll::Ready(Err(_))),
+                    "the writer took this request before the deadline and still owns it"
+                );
+            }
+            *now.lock().expect("advance writer clock") = limit.into_std();
+            release.send(()).expect("allow the taken request to settle");
+        }
+        let first_answer = timeout(Duration::from_secs(1), &mut first)
+            .await
+            .expect("first answer while the database is locked")
+            .expect("first write receipt");
+        assert_eq!(
+            first_answer.retry_code,
+            client_first.then_some(RetryCode::Busy)
+        );
+        assert_retained_deadline_refusal("first", first_answer);
+
+        if client_first {
+            maintenance_retry = Some(retry_turn());
+        }
+        let limit = TestInstant::now() + Duration::from_secs(1);
+        let mut second =
+            storage.retained_write(owner(), store::Lane::Entities, Some(limit.into_std()));
+        let mut second = Box::pin(second.attempt(marker("second")));
+        assert!(futures::poll!(&mut second).is_pending());
+        advance((limit + Duration::from_millis(2)).saturating_duration_since(TestInstant::now()))
+            .await;
+        assert_retained_deadline_refusal(
+            "second",
+            timeout(Duration::from_secs(1), &mut second)
+                .await
+                .expect("second answer while maintenance is retrying")
+                .expect("second write receipt"),
+        );
+        assert!(
+            futures::poll!(&mut maintenance).is_pending(),
+            "maintenance still owns its write"
+        );
+        assert_eq!(rows(), 0, "no row changed while the lock was held");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        holder
+            .execute_batch("ROLLBACK")
+            .expect("release the external lock");
+        maintenance_retry
+            .expect("maintenance reached BUSY retry")
+            .send(())
+            .expect("allow maintenance to proceed");
+        tokio::time::resume();
+        let result = timeout(Duration::from_secs(5), &mut maintenance)
+            .await
+            .expect("maintenance makes progress")
+            .expect("maintenance receipt");
+        assert_eq!(result.outcome, WriteOutcome::Committed);
+        result.result.expect("maintenance commits");
+        assert_eq!(rows(), 1, "only maintenance committed before resends");
+        for id in ["first", "second"] {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut resend = storage.retained_write(owner(), store::Lane::Entities, Some(deadline));
+            let result = resend
+                .attempt(marker(id))
+                .await
+                .expect("one resend receipt");
+            assert_eq!(result.outcome, WriteOutcome::Committed);
+            result.result.expect("the one resend commits");
+        }
+        assert_eq!(rows(), 3);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "only maintenance and one resend per client ran"
+        );
+        storage.close().await.expect("close invented storage");
+    }
+
+    fn assert_retained_deadline_refusal(client: &str, attempt: WriteAttempt) {
+        assert_eq!(attempt.outcome, WriteOutcome::NotStarted);
+        assert!(!attempt.retryable());
+        let error = attempt.result.expect_err("deadline refuses the write");
+        assert!(
+            error.to_string().contains("overloaded"),
+            "{client}: {error}"
+        );
+    }
     #[tokio::test]
     async fn retained_rebuild_uses_the_running_slot_before_a_full_queue_of_claims() {
         let (_root, data) = crate::sqlite::test_data();
@@ -2955,8 +3180,7 @@ mod tests {
                 let state = storage.failure_state();
                 assert!(state.claims_suppressed());
 
-                // An already-passed deadline is admitted into the real queue:
-                // it is the worker, after retirement, that must withdraw it.
+                // Even an expired request is admitted into the real queue.
                 let deadline = match deadline_kind {
                     "expired" => Some(Instant::now() - Duration::from_secs(1)),
                     "future" => Some(Instant::now() + Duration::from_secs(3600)),
@@ -2974,25 +3198,40 @@ mod tests {
                     );
                     unit.create(team("queued")).map(|_| ())
                 })));
-                assert!(futures::poll!(&mut waiting).is_pending());
+                let expired_answer = if expired {
+                    Some(
+                        tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+                            .await
+                            .expect("expire without waiting for retirement")
+                            .unwrap(),
+                    )
+                } else {
+                    assert!(futures::poll!(&mut waiting).is_pending());
+                    None
+                };
                 let writer = storage.owner.writer.clone();
                 tokio::task::spawn_blocking(move || writer.wait_for_park_test())
                     .await
                     .unwrap();
-                assert!(
-                    futures::poll!(&mut waiting).is_pending(),
-                    "{lane:?} answered before retirement"
-                );
+                if !expired {
+                    assert!(
+                        futures::poll!(&mut waiting).is_pending(),
+                        "{lane:?} answered before retirement"
+                    );
+                }
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
                 assert!(state.claims_suppressed());
 
                 // Dropping the known-noncommit producer retires its episode.
                 // No retry or new deadline is granted to the queued operation.
                 drop(retained);
-                let answer = tokio::time::timeout(Duration::from_secs(5), &mut waiting)
-                    .await
-                    .expect("retirement did not release queued work")
-                    .unwrap();
+                let answer = match expired_answer {
+                    Some(answer) => answer,
+                    None => tokio::time::timeout(Duration::from_secs(5), &mut waiting)
+                        .await
+                        .expect("retirement did not release queued work")
+                        .unwrap(),
+                };
                 drop(waiting);
                 if expired {
                     assert_eq!(answer.outcome, WriteOutcome::NotStarted);

@@ -3,6 +3,38 @@ use std::cell::Cell;
 use std::sync::atomic::AtomicUsize;
 
 #[test]
+fn the_deadline_and_writer_take_have_one_winner() {
+    use std::sync::Barrier;
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    struct Capture(Arc<AtomicUsize>);
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let capture = Capture(dropped.clone());
+    let job: Job = Box::new(move |_, _| {
+        drop(capture);
+        panic!("this test races for custody only");
+    });
+    let slot = Arc::new(Mutex::new(Some(job)));
+    let withdrawal = Withdrawal(Arc::downgrade(&slot));
+    let deadline = Barrier::new(2);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            deadline.wait();
+            take_job(&slot).is_some()
+        });
+        deadline.wait();
+        let withdrew = withdrawal.withdraw();
+        let taken = writer.join().expect("writer handoff race finishes");
+        assert_ne!(withdrew, taken, "one side must win the job");
+    });
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn persistent_busy_commit_rolls_back_at_original_deadline_without_replay() {
     if !in_scenario_child(
         "sqlite::writer::tests::retained_bounds::persistent_busy_commit_rolls_back_at_original_deadline_without_replay",
@@ -371,6 +403,7 @@ impl WriterHandle {
         WriteReceipt {
             response: receiver,
             state: self.state.clone(),
+            withdrawal: None,
         }
     }
 }
