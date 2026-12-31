@@ -47,6 +47,21 @@ pub(in crate::orchestrator::lifecycle_v2) struct Collector {
 #[cfg(test)]
 type SampleHook = Box<dyn FnMut(&Collector, bool) -> Result<()> + Send>;
 
+/// Coordinates an abandoned-release tail with the SQLite custody owner's
+/// single cutoff and prune exclusion without holding any lock across an `.await`.
+pub(in crate::orchestrator::lifecycle_v2) trait TailExclusion:
+    Send + Sync
+{
+    /// Admit entering the abandoned-release tail path. Returns `false` once
+    /// Stop cutoff has run.
+    fn enter_tail(&self, high: u64, confirmed_through: u64) -> bool;
+    /// Admit advancing `Held.numbers` to `next`. Returns `false` once Stop
+    /// cutoff has run.
+    fn admit_number(&self, next: u64) -> bool;
+    /// Advance durable confirmation of tail numbers through `end`.
+    fn confirm_through(&self, end: u64);
+}
+
 struct Held {
     /// The run's high when this collector began. Every number it holds or
     /// drops is above it.
@@ -63,6 +78,13 @@ struct Held {
     intake: Intake,
     /// SQLite's initial inventory, kept through any unconfirmed settlement.
     claim: Option<Claim>,
+    /// Shared cutoff and prune exclusion for the post-release tail, when backed
+    /// by retained SQLite custody.
+    tail: Option<Arc<dyn TailExclusion>>,
+    /// Stop cutoff ran and froze abandoned-release tail entry and advancement.
+    tail_stopped: bool,
+    /// At least one line arrived after custody cutoff and received no number.
+    refused_after_cutoff: bool,
     /// Native file output, or the numbered tail once the SQLite claim is cut.
     rows: VecDeque<SequencedEvent>,
     numbers: RunEventSequence,
@@ -148,6 +170,9 @@ impl Held {
             self.numbers = RunEventSequence::resume(end, 0, 0);
         }
         self.settled = end;
+        if let Some(tail) = &self.tail {
+            tail.confirm_through(end);
+        }
         if self
             .offered
             .is_some_and(|(after, dropped)| after.saturating_add(dropped) <= end)
@@ -225,7 +250,18 @@ impl Cut {
     pub(in crate::orchestrator::lifecycle_v2) fn give_up(self) {
         let mut held = self.0.held();
         if matches!(held.intake, Intake::Cut(_) | Intake::Sampled { .. }) {
-            held.numbers = RunEventSequence::resume(held.high(), 0, 0);
+            let high = held.high();
+            let settled = held.settled;
+            if let Some(tail) = &held.tail
+                && !tail.enter_tail(high, settled)
+            {
+                held.tail_stopped = true;
+                if let Some(claim) = &mut held.claim {
+                    claim.accepts_output = false;
+                }
+                return;
+            }
+            held.numbers = RunEventSequence::resume(high, 0, 0);
             if let Some(claim) = &mut held.claim {
                 claim.accepts_output = false;
             }
@@ -341,9 +377,16 @@ impl Collector {
     /// `numbers` is the run's one counter (R61), resumed by the caller above
     /// what the store and the stop record already hold.
     pub(in crate::orchestrator::lifecycle_v2) fn new(numbers: RunEventSequence) -> Self {
-        Self::with_claim(numbers, None)
+        Self::with_claim(numbers, None, None)
     }
     /// The same run over the retained writer; `high` is what it was claimed at.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "retained assembly uses retaining_with_tail; unit tests construct bare claims"
+        )
+    )]
     pub(in crate::orchestrator::lifecycle_v2) fn retaining(
         inventory: CustodyInventory,
         high: u64,
@@ -357,9 +400,33 @@ impl Collector {
                 accepts_output: true,
                 drained: false,
             }),
+            None,
         )
     }
-    fn with_claim(numbers: RunEventSequence, claim: Option<Claim>) -> Self {
+    /// Retained writer claim paired with its owner's tail cutoff and prune
+    /// exclusion.
+    pub(in crate::orchestrator::lifecycle_v2) fn retaining_with_tail(
+        inventory: CustodyInventory,
+        high: u64,
+        tail: Arc<dyn TailExclusion>,
+    ) -> Self {
+        Self::with_claim(
+            RunEventSequence::resume(high, 0, 0),
+            Some(Claim {
+                inventory: Arc::new(tokio::sync::Mutex::new(inventory)),
+                changed: Arc::default(),
+                last: high,
+                accepts_output: true,
+                drained: false,
+            }),
+            Some(tail),
+        )
+    }
+    fn with_claim(
+        numbers: RunEventSequence,
+        claim: Option<Claim>,
+        tail: Option<Arc<dyn TailExclusion>>,
+    ) -> Self {
         let high = numbers.last();
         Self {
             held: Arc::new(Mutex::new(Held {
@@ -370,6 +437,9 @@ impl Collector {
                 run: None,
                 intake: Intake::Open,
                 claim,
+                tail,
+                tail_stopped: false,
+                refused_after_cutoff: false,
                 numbers,
                 rows: VecDeque::new(),
                 offered: None,
@@ -434,11 +504,30 @@ impl Collector {
             claim.last = match inventory.keep(event) {
                 // A stopped owner refuses numbering even below the ceiling.
                 // Keep reading the child so supervision can reap it normally.
-                Err(StoreError::CounterExhausted) if claim.last < MAX_SEQUENCE => return Ok(None),
+                Err(StoreError::CounterExhausted) if claim.last < MAX_SEQUENCE => {
+                    drop(inventory);
+                    held.refused_after_cutoff = true;
+                    return Ok(None);
+                }
                 result => result?,
             };
             claim.changed.notify_one();
             return Ok(Some(claim.last));
+        }
+        if held.numbers.last() == MAX_SEQUENCE {
+            return Err(StoreError::CounterExhausted);
+        }
+        if held.tail_stopped {
+            held.refused_after_cutoff = true;
+            return Ok(None);
+        }
+        if let Some(tail) = &held.tail {
+            let next = held.numbers.last() + 1;
+            if !tail.admit_number(next) {
+                held.tail_stopped = true;
+                held.refused_after_cutoff = true;
+                return Ok(None);
+            }
         }
         let row = held
             .numbers
@@ -609,6 +698,10 @@ impl Collector {
     /// as gone.
     pub(in crate::orchestrator::lifecycle_v2) fn released(&self) -> bool {
         matches!(self.held().intake, Intake::Released)
+    }
+    /// Whether this collector had output refused after Stop cutoff.
+    pub(in crate::orchestrator::lifecycle_v2) fn refused_after_cutoff(&self) -> bool {
+        self.held().refused_after_cutoff
     }
     /// Whether a retained claim still lacks a confirmed row or gap for a line
     /// of this run. A finish may not release the run before it has one.

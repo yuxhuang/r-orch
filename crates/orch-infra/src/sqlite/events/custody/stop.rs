@@ -20,6 +20,7 @@ use crate::data_dir::stop_record::{
     self, RetireError, Step, StopRange, StopRecord, StopRecordError,
 };
 use crate::sqlite::events::producer::EventProducer;
+use crate::sqlite::storage::{CloseState, OwnedClose};
 use crate::sqlite::writer::WriterEnded;
 use crate::sqlite::{
     ConnectionHandle, ConnectionRole, Result, SqliteError, SqliteStorage, Synchronous,
@@ -42,7 +43,7 @@ impl Given {
 }
 
 /// What one stop did, for the stop report.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct StopReport {
     /// The ranges this stop published.
     pub recorded: Vec<StopRange>,
@@ -52,11 +53,54 @@ pub struct StopReport {
     pub cause: Option<String>,
     /// Stored records that publication removed as unusable.
     pub replaced: usize,
-    /// Every storage worker was joined within the bound.
+    /// Every storage worker was joined cleanly within the bound.
     pub closed: bool,
+    /// Typed settlement state of the single owned storage close.
+    pub close: CloseState,
+    close_handle: Option<OwnedClose>,
+}
+
+impl Default for StopReport {
+    fn default() -> Self {
+        Self {
+            recorded: Vec::new(),
+            unrecorded: BTreeSet::new(),
+            cause: None,
+            replaced: 0,
+            closed: false,
+            close: CloseState::Pending,
+            close_handle: None,
+        }
+    }
 }
 
 impl StopReport {
+    /// Continue waiting on the same owned storage close that this stop started.
+    /// A pending close at the bound can still settle to `Ok(())` once a held
+    /// backup or writer finishes; an already-settled failure stays `Err`.
+    pub async fn wait_for_close(&mut self) -> std::result::Result<(), String> {
+        match &self.close {
+            CloseState::Done => return Ok(()),
+            CloseState::Failed(error) => return Err(error.clone()),
+            CloseState::Pending => {}
+        }
+        let result = match &mut self.close_handle {
+            Some(handle) => handle.wait().await,
+            None => Err("SQLite close task did not finish".to_owned()),
+        };
+        match &result {
+            Ok(()) => {
+                self.close = CloseState::Done;
+                self.closed = true;
+            }
+            Err(error) => {
+                self.close = CloseState::Failed(error.clone());
+                self.closed = false;
+            }
+        }
+        result
+    }
+
     pub(super) fn lose(&mut self, run: (String, String), cause: &dyn std::fmt::Display) {
         self.unrecorded.insert(run);
         self.cause.get_or_insert_with(|| cause.to_string());
@@ -184,7 +228,19 @@ pub(super) async fn stop_with(
     };
     report.unrecorded.extend(refused.unrecorded);
     report.cause = refused.cause.or(report.cause);
-    report.closed = storage.close_by(bound).await;
+    let mut handle = storage.owned_close();
+    report.close = handle.wait_by(bound).await;
+    report.closed = report.close == CloseState::Done;
+    if report.close == CloseState::Pending
+        && let Some((operation, step)) = storage.pending_copy()
+    {
+        tracing::warn!(
+            operation,
+            step,
+            "the stop still waits for an export or a backup, which keeps the data directory locked"
+        );
+    }
+    report.close_handle = Some(handle);
     report
 }
 

@@ -2670,3 +2670,105 @@ async fn database_status_that_detects_corruption_latches_the_writer() {
     assert!(!storage.admits_writes());
     storage.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn writer_ended_by_observes_passively_before_and_after_end_with_admission_open() {
+    let (_temp, data) = crate::sqlite::test_data();
+    let storage = SqliteStorage::open(Arc::new(data), without_admission_expiry())
+        .expect("open invented storage");
+
+    // Before writer end: passive observation times out and leaves admission open.
+    assert!(
+        !storage
+            .writer_ended_by(Instant::now() + Duration::from_millis(40))
+            .await,
+        "running writer has not ended"
+    );
+    storage
+        .transaction(owner(), orch_core::store::Lane::Entities, |u| {
+            u.create(team("after-passive-observe"))
+        })
+        .await
+        .expect("passive writer_ended_by must leave write admission open");
+
+    // Subscribe before ending writes, then end writer and verify immediate wakeup.
+    let mut passive = std::pin::pin!(storage.writer_ended_by(Instant::now() + TEST_WAIT));
+    assert!(futures::poll!(passive.as_mut()).is_pending());
+    assert!(
+        storage
+            .end_writer_by(Instant::now(), Instant::now() + TEST_WAIT)
+            .await
+            .is_some(),
+        "writer ends cleanly"
+    );
+    assert!(
+        tokio::time::timeout(TEST_WAIT, passive)
+            .await
+            .expect("passive observer wakes before watchdog"),
+        "passive observer sees WriterEnded"
+    );
+
+    // After writer end: passive observation returns true immediately.
+    assert!(
+        storage
+            .writer_ended_by(Instant::now() + Duration::from_millis(40))
+            .await,
+        "already-ended writer answers true"
+    );
+    storage.close().await.expect("close invented storage");
+}
+
+#[tokio::test]
+async fn owned_close_reports_lost_task_as_failed_before_and_at_bound() {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    drop(tx);
+    let mut handle = OwnedClose::from_receiver_for_test(rx);
+    let expected = CloseState::Failed(LOST_CLOSE_TASK.to_owned());
+    assert_eq!(
+        handle
+            .wait_by(Instant::now() + Duration::from_secs(5))
+            .await,
+        expected
+    );
+    assert_eq!(
+        handle
+            .wait_by(Instant::now() - Duration::from_millis(10))
+            .await,
+        expected
+    );
+    assert_eq!(handle.wait().await, Err(LOST_CLOSE_TASK.to_owned()));
+}
+
+#[tokio::test]
+async fn owned_close_retains_worker_panic_across_dropped_waits_and_repeated_joins() {
+    let (temp, data) = crate::sqlite::test_data();
+    let path = temp.path().join("data");
+    crate::sqlite::test_support::hook_next_storage_close(&path, true, |_| {})
+        .expect("install worker fault hook");
+    let storage = SqliteStorage::open(Arc::new(data), without_admission_expiry())
+        .expect("open invented storage");
+
+    // Start the single owned close and drop the first waiter immediately.
+    let dropped = storage.owned_close();
+    drop(dropped);
+
+    let mut second = storage.owned_close();
+    let first_outcome = second.wait_by(Instant::now() + TEST_WAIT).await;
+    assert!(
+        matches!(&first_outcome, CloseState::Failed(msg) if msg.contains("SQLite worker panicked")),
+        "expected worker panic failure, got {first_outcome:?}"
+    );
+
+    // Even at an already-expired bound, a repeated join returns Failed and never Done or Pending.
+    let mut third = storage.owned_close();
+    assert_eq!(
+        third
+            .wait_by(Instant::now() - Duration::from_millis(10))
+            .await,
+        first_outcome
+    );
+    assert!(
+        !storage.close_by(Instant::now() + TEST_WAIT).await,
+        "close_by after ordered stop failure must stay false"
+    );
+}

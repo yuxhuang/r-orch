@@ -29,7 +29,8 @@ mod owner;
 mod settlement;
 mod stop;
 
-pub use owner::{CustodyClaim, CustodyOwner, RefusedRows};
+pub use owner::{CustodyClaim, CustodyOwner, CustodyTail, RefusedRows};
+pub use stop::StopReport;
 
 const BATCH_ROWS: usize = 256;
 const BATCH_BYTES: usize = 4 * 1024 * 1024;

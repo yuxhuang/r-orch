@@ -50,11 +50,80 @@ pub struct RefusedRows {
 type Inventory = Arc<Mutex<Custody>>;
 
 #[derive(Default)]
+struct TailState {
+    /// Highest tail sequence number given out by the engine for this run.
+    high: u64,
+    /// Highest sequence number durably confirmed in storage for this tail.
+    confirmed_through: u64,
+    /// Set atomically under the registry lock when Stop captures an unconfirmed
+    /// tail interval, pinning prune protection until reopen even if a late
+    /// confirmation arrives before Stop's final read.
+    stop_captured: bool,
+}
+
+#[derive(Default)]
 struct Registry {
     stopped: bool,
     /// By project and run. An inventory stays here when its handle is dropped,
     /// so no second counter can start for the run.
     claims: HashMap<(String, String), Inventory>,
+    /// Retained engine tails allocated after an abandoned release, fenced under
+    /// the same exclusion as `stopped` and prune protection.
+    tails: HashMap<(String, String), TailState>,
+}
+
+/// Handle binding one run's post-release engine tail to the custody owner's
+/// cutoff and prune exclusion without holding any lock across an `.await`.
+#[derive(Clone)]
+pub struct CustodyTail {
+    registry: Arc<Mutex<Registry>>,
+    project: String,
+    run: String,
+}
+
+impl CustodyTail {
+    /// Admit entry into the abandoned-release tail path under the same
+    /// exclusion as Stop cutoff. Returns `false` once Stop cutoff has run.
+    pub fn enter_tail(&self, high: u64, confirmed_through: u64) -> bool {
+        let mut registry = lock(&self.registry);
+        if registry.stopped {
+            return false;
+        }
+        let state = registry
+            .tails
+            .entry((self.project.clone(), self.run.clone()))
+            .or_default();
+        state.confirmed_through = state.confirmed_through.max(confirmed_through);
+        state.high = state.high.max(high).max(state.confirmed_through);
+        true
+    }
+
+    /// Admit one new tail sequence number under the same exclusion as Stop
+    /// cutoff. Returns `false` once Stop cutoff has run.
+    pub fn admit_number(&self, next: u64) -> bool {
+        let mut registry = lock(&self.registry);
+        if registry.stopped {
+            return false;
+        }
+        let state = registry
+            .tails
+            .entry((self.project.clone(), self.run.clone()))
+            .or_default();
+        state.high = state.high.max(next);
+        true
+    }
+
+    /// Advance durable confirmation of the tail after a confirmed storage write
+    /// or gap. Preserves `stop_captured` if Stop has already captured this tail.
+    pub fn confirm_through(&self, end: u64) {
+        let mut registry = lock(&self.registry);
+        if let Some(state) = registry
+            .tails
+            .get_mut(&(self.project.clone(), self.run.clone()))
+        {
+            state.confirmed_through = state.confirmed_through.max(end);
+        }
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -68,7 +137,7 @@ pub struct CustodyOwner {
     producer: Arc<EventProducer>,
     writer: WriterHandle,
     options: EventProducerOptions,
-    registry: Mutex<Registry>,
+    registry: Arc<Mutex<Registry>>,
     stop_started: AtomicBool,
 }
 
@@ -86,7 +155,7 @@ impl CustodyOwner {
             storage,
             writer,
             options,
-            registry: Mutex::default(),
+            registry: Arc::default(),
             stop_started: AtomicBool::new(false),
         })
     }
@@ -114,6 +183,9 @@ impl CustodyOwner {
         slot.insert(state.clone());
         Ok(CustodyClaim {
             state,
+            registry: self.registry.clone(),
+            project: caller.project.clone(),
+            run: lease.run.clone(),
             producer: self.producer.clone(),
             writer: self.writer.clone(),
             envelope: Envelope::for_producer(&self.options),
@@ -124,10 +196,18 @@ impl CustodyOwner {
     /// Checked by retention on the writer. Neither lookup nor inventory
     /// inspection waits for a writer receipt, and the locks do not nest.
     pub(in crate::sqlite) fn protects_from_prune(&self, project: &str, run: &str) -> bool {
-        let inventory = lock(&self.registry)
-            .claims
-            .get(&(project.to_owned(), run.to_owned()))
-            .cloned();
+        let key = (project.to_owned(), run.to_owned());
+        let (inventory, tail_protected) = {
+            let registry = lock(&self.registry);
+            let tail_protected = registry
+                .tails
+                .get(&key)
+                .is_some_and(|tail| tail.stop_captured || tail.confirmed_through < tail.high);
+            (registry.claims.get(&key).cloned(), tail_protected)
+        };
+        if tail_protected {
+            return true;
+        }
         inventory.is_some_and(|inventory| {
             let claim = lock(&inventory);
             claim.stop_captured || claim.covered_through < claim.high
@@ -185,10 +265,26 @@ impl CustodyOwner {
         tails: &[StopRange],
         report: &mut stop::StopReport,
     ) -> Vec<stop::Given> {
-        let (claims, tail_claims): (Vec<_>, Vec<_>) = {
+        let (claims, tracked_tails, tail_claims) = {
             let mut registry = lock(&self.registry);
             registry.stopped = true;
-            let tail_claims = tails
+            let mut tracked_tails = Vec::new();
+            let tail_keys: Vec<(String, String)> = registry.tails.keys().cloned().collect();
+            for key in tail_keys {
+                let captured = registry.tails.get_mut(&key).and_then(|tail| {
+                    if tail.confirmed_through < tail.high {
+                        tail.stop_captured = true;
+                        Some((tail.confirmed_through + 1, tail.high))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((first, last)) = captured {
+                    let claim = registry.claims.get(&key).cloned();
+                    tracked_tails.push((key, claim, first, last));
+                }
+            }
+            let tail_claims: Vec<_> = tails
                 .iter()
                 .map(|tail| {
                     registry
@@ -197,12 +293,23 @@ impl CustodyOwner {
                         .cloned()
                 })
                 .collect();
-            (registry.claims.values().cloned().collect(), tail_claims)
+            (
+                registry.claims.values().cloned().collect::<Vec<_>>(),
+                tracked_tails,
+                tail_claims,
+            )
         };
         let mut given: Vec<_> = claims
             .iter()
             .filter_map(|claim| lock(claim).stop_numbering())
             .collect();
+        for (key, claim, first, last) in tracked_tails {
+            if let Some(claim) = claim {
+                given.extend(lock(&claim).capture_unconfirmed(first, last));
+            } else {
+                report.lose(key, &"unknown event tail run");
+            }
+        }
         for (tail, claim) in tails.iter().zip(tail_claims) {
             if !tail.valid() {
                 report.lose(
@@ -241,6 +348,9 @@ impl SqliteStorage {
 /// One claim's side of the owner. It holds at most one fragment at a time.
 pub struct CustodyClaim {
     pub(super) state: Inventory,
+    registry: Arc<Mutex<Registry>>,
+    project: String,
+    run: String,
     producer: Arc<EventProducer>,
     writer: WriterHandle,
     envelope: Envelope,
@@ -249,6 +359,15 @@ pub struct CustodyClaim {
 }
 
 impl CustodyClaim {
+    /// Tail handle sharing this owner's cutoff and prune exclusion for this run.
+    pub fn tail(&self) -> CustodyTail {
+        CustodyTail {
+            registry: self.registry.clone(),
+            project: self.project.clone(),
+            run: self.run.clone(),
+        }
+    }
+
     /// The run's next number. `None` once no further number is given.
     pub fn number(&mut self) -> Option<u64> {
         lock(&self.state).number().1

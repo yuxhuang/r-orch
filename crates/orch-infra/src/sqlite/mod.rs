@@ -196,8 +196,9 @@ pub(crate) mod events;
 mod read_pool;
 mod writer;
 pub use events::{
-    CustodyClaim, CustodyOwner, EventBatch, EventProducer, EventProducerOptions, MaskedEvent,
-    ProducerHeld, RefusedRows, Rejected, Submission, SubmitFailure, TransactionReport,
+    CustodyClaim, CustodyOwner, CustodyTail, EventBatch, EventProducer, EventProducerOptions,
+    MaskedEvent, ProducerHeld, RefusedRows, Rejected, StopReport, Submission, SubmitFailure,
+    TransactionReport,
 };
 pub use read_pool::{CheckpointObservation, ReadPool};
 pub use retry_message::{RetryDeadline, RetryDeadlinePage};
@@ -360,8 +361,8 @@ mod non_task_cursor;
 mod storage;
 pub use storage::{
     ActiveClaim, AttachedWork, AttachmentDamage, AttachmentRead, BlobReplayFence, BlobRetirement,
-    BootstrapSnapshot, CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd, DueJob,
-    DueTimeStore, ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES,
+    BootstrapSnapshot, CloseState, CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd,
+    DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES,
     MAX_ATTACHED_WRITE_BYTES, PeerRoute, PendingBlobPage, PublishedAttachments, RetainedWrite,
     SavedDispatch, SavedDispatchStore, SnapshotRetirement, SqliteStorage, SqliteTickSnapshot,
     StorageOptions, VerifiedFacts, VerifiedStatus, VerifyOptions, WriteAttempt,
