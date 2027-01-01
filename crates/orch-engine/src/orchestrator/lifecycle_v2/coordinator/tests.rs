@@ -7165,6 +7165,7 @@ mod peer_contest {
         attach_release: Semaphore,
         terminal_queries: StdMutex<Vec<PeerTransition>>,
         acknowledgements: StdMutex<Vec<PeerReservation>>,
+        acknowledged: Notify,
         fail_ack: AtomicBool,
         ack_failed: AtomicUsize,
         fail_attachments: AtomicBool,
@@ -7176,6 +7177,23 @@ mod peer_contest {
     }
 
     impl Transport {
+        fn open_stream(&self) -> RemoteExecuteHandle {
+            let (sender, events) = mpsc::unbounded_channel();
+            assert!(
+                self.events
+                    .lock()
+                    .expect("stream slot")
+                    .replace(sender)
+                    .is_none()
+            );
+            RemoteExecuteHandle {
+                pid: 0,
+                events: Box::pin(futures::stream::unfold(events, |mut events| async move {
+                    events.recv().await.map(|event| (event, events))
+                })),
+            }
+        }
+
         fn buffer_event(&self) {
             use orch_core::adapter::{AgentEvent, AgentEventKind};
 
@@ -7242,15 +7260,8 @@ mod peer_contest {
                 self.pin.lock().unwrap().as_deref(),
                 Some(request.exec_key.as_str())
             );
-            let (sender, events) = mpsc::unbounded_channel();
-            assert!(self.events.lock().unwrap().replace(sender).is_none());
             self.submitted.lock().unwrap().push(request);
-            Ok(RemoteExecuteHandle {
-                pid: 0,
-                events: Box::pin(futures::stream::unfold(events, |mut events| async move {
-                    events.recv().await.map(|event| (event, events))
-                })),
-            })
+            Ok(self.open_stream())
         }
 
         fn original_binding(&self, alias: &str, key: &str) -> orch_core::Result<ExecutionIdentity> {
@@ -7345,17 +7356,15 @@ mod peer_contest {
             if let Some(queue) = self.cancel_queue.lock().expect("cancel queue").as_mut() {
                 queue.retain(|key| key != &closure.reservation().execution_key);
             }
+            self.acknowledged.notify_one();
             Ok(())
         }
     }
 
-    async fn install_transport(
-        owner: &crate::container::assembly::Inactive,
-        controller: String,
-    ) -> Arc<Transport> {
-        let transport = Arc::new(Transport {
+    fn scripted_transport(controller: String, issuer: Box<dyn PeerAuthority>) -> Arc<Transport> {
+        Arc::new(Transport {
             controller,
-            issuer: owner.peer.take_issuer().unwrap(),
+            issuer,
             link: Default::default(),
             pin: Default::default(),
             submitted: Default::default(),
@@ -7366,13 +7375,21 @@ mod peer_contest {
             attach_release: Semaphore::new(0),
             terminal_queries: Default::default(),
             acknowledgements: Default::default(),
+            acknowledged: Default::default(),
             fail_ack: Default::default(),
             ack_failed: Default::default(),
             fail_attachments: Default::default(),
             cancellations: Default::default(),
             cancel_queue: Default::default(),
             terminal_outcome: Default::default(),
-        });
+        })
+    }
+
+    async fn install_transport(
+        owner: &crate::container::assembly::Inactive,
+        controller: String,
+    ) -> Arc<Transport> {
+        let transport = scripted_transport(controller, owner.peer.take_issuer().expect("issuer"));
         assert!(owner.peer.prepare().await.unwrap().is_empty());
         owner
             .peer
@@ -7773,8 +7790,9 @@ mod peer_contest {
                 .lock()
                 .expect("late acknowledgement")
                 .len(),
-            2
+            1
         );
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
         assert!(
             case.transport
                 .terminal_queries
@@ -7856,6 +7874,14 @@ mod peer_contest {
         assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
         assert!(case.owner.peer.aliases.registered_number(ALIAS).is_none());
         case.assert_queue(&[]);
+        assert_eq!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("closed evictions")
+                .as_slice(),
+            std::slice::from_ref(&case.reservation)
+        );
         assert!(
             case.transport
                 .cancellations
@@ -7863,6 +7889,224 @@ mod peer_contest {
                 .expect("cancel attempts")
                 .is_empty()
         );
+        e903_closed(&case.owner, &case.reservation).await;
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_terminal_observation_after_owner_close_keeps_the_cancel() {
+        e903_terminal_owner_close(false).await;
+    }
+
+    #[tokio::test]
+    async fn e903_terminal_observation_without_owner_outcome_keeps_the_stale_error() {
+        e903_terminal_owner_close(true).await;
+    }
+
+    async fn e903_terminal_owner_close(unrelated_close: bool) {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        let transport = case.transport.clone();
+        transport
+            .events
+            .lock()
+            .expect("stream slot")
+            .as_ref()
+            .expect("live sender")
+            .send(RemoteRunEvent::terminal_hint(
+                "2027-01-01T00:00:00.000Z".into(),
+            ))
+            .expect("terminal hint delivered");
+        tokio::time::timeout(HANG_GUARD, transport.attached.notified())
+            .await
+            .expect("consumer enters terminal observation before close");
+        assert!(matches!(
+            case.cancel(OwnerCancel::order()).await,
+            Ok(Outcome::Cancelled)
+        ));
+        let expected = case.reservation.clone();
+        if unrelated_close {
+            let run = expected.lease.run.clone();
+            case.owner
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let entry = unit.get(EntityKind::Run, &run)?.expect("closed run");
+                    let Entity::Run(mut changed) = entry.entity else {
+                        panic!("run row")
+                    };
+                    changed.error = Some("synthetic unrelated cancellation".into());
+                    unit.update(Entity::Run(changed), entry.revision)?;
+                    Ok(())
+                })
+                .await
+                .expect("store the unrelated cancellation outcome");
+        }
+        transport.attach_release.add_permits(1);
+        if unrelated_close {
+            tokio::time::timeout(HANG_GUARD, case.owner.peer.consumer_failed.notified())
+                .await
+                .expect("the unrelated stale error reaches the shutdown report");
+            assert!(case.owner.peer.shutdown().await.iter().any(|result| {
+                matches!(result, Ok(phase) if matches!(phase.as_ref(), Err(PeerError::Store(StoreError::StaleEpoch))))
+            }));
+        } else {
+            e903_closed(&case.owner, &expected).await;
+        }
+        assert_eq!(
+            case.close_with_report().await.failed(),
+            usize::from(unrelated_close)
+        );
+        assert_eq!(
+            transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(
+            transport
+                .cancel_queue
+                .lock()
+                .expect("retained Cancel")
+                .as_deref(),
+            Some(std::slice::from_ref(&expected.execution_key))
+        );
+    }
+
+    #[tokio::test]
+    async fn e903_cancel_before_first_restart_registry_observation_retires_and_enqueues() {
+        use super::super::super::cancel::Outcome;
+
+        let OwnerCancel {
+            fixture,
+            directory,
+            owner,
+            transport,
+            reservation,
+        } = OwnerCancel::open().await;
+        let peer_report = owner.peer.shutdown().await;
+        let mut report = owner.lifecycle.shutdown().await;
+        report.include_peer(peer_report);
+        assert_eq!(report.failed(), 0, "{report:?}");
+        let storage = owner.storage.clone();
+        drop(owner);
+        storage.close().await.expect("close original storage");
+        drop(storage);
+        drop(transport);
+
+        let fixture = fixture.reacquire_for_restart();
+        let (owner, _) = fixture.build(None).await;
+        assert_eq!(
+            owner
+                .peer
+                .prepare()
+                .await
+                .expect("recover the original stream")
+                .len(),
+            1
+        );
+        let transport = scripted_transport(
+            reservation.controller_id.clone(),
+            owner.peer.take_issuer().expect("issuer"),
+        );
+        *transport.pin.lock().expect("recovered binding") = Some(reservation.execution_key.clone());
+        *transport.cancel_queue.lock().expect("arm queue") = Some(vec![]);
+        owner
+            .install_peer_transport(
+                transport.clone(),
+                transport.clone(),
+                vec![transport.open_stream()],
+                None,
+            )
+            .expect("install the recovered stream");
+        assert!(owner.peer.aliases.registered_number(ALIAS).is_none());
+        assert!(owner.peer.retains_stream(ALIAS, &reservation.execution_key));
+        assert!(matches!(
+            tokio::time::timeout(
+                HANG_GUARD,
+                owner.lifecycle.cancel_unleased(OwnerCancel::order())
+            )
+            .await
+            .expect("cancel watchdog"),
+            Ok(Outcome::Cancelled)
+        ));
+        e903_closed(&owner, &reservation).await;
+        assert!(!owner.peer.retains_stream(ALIAS, &reservation.execution_key));
+        assert_eq!(
+            transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&reservation)
+        );
+        assert_eq!(
+            transport
+                .cancel_queue
+                .lock()
+                .expect("retained Cancel")
+                .as_deref(),
+            Some(std::slice::from_ref(&reservation.execution_key))
+        );
+        assert!(transport.submitted.lock().expect("submits").is_empty());
+        assert!(owner.peer.shutdown().await.is_empty());
+        assert_eq!(owner.lifecycle.shutdown().await.failed(), 0);
+        drop(transport);
+        directory.close().await;
+        fixture.close(owner).await;
+    }
+
+    #[tokio::test]
+    async fn e903_cancel_during_refused_removal_retires_and_enqueues_once() {
+        use super::super::super::cancel::Outcome;
+        use crate::peer_facade::runtime::RemoveAnswer;
+
+        let case = OwnerCancel::open().await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let removal = case
+            .owner
+            .peer
+            .remove_remote(
+                ALIAS.into(),
+                false,
+                case.owner.storage.clone(),
+                Arc::new({
+                    let (entered, release) = (entered.clone(), release.clone());
+                    move || {
+                        let (entered, release) = (entered.clone(), release.clone());
+                        Box::pin(async move {
+                            entered.notify_one();
+                            release.notified().await;
+                        })
+                    }
+                }),
+                Box::new(|_| {
+                    Box::pin(async { panic!("a refused removal must never edit the registry") })
+                }),
+            )
+            .expect("removal admitted");
+        tokio::time::timeout(HANG_GUARD, entered.notified())
+            .await
+            .expect("removal owns the alias");
+        let mut cancel = Box::pin(case.cancel(OwnerCancel::order()));
+        tokio::select! {
+            () = case.transport.acknowledged.notified() => {}
+            result = &mut cancel => panic!("cancel returned before removal settled: {result:?}"),
+        }
+        case.assert_queue(&[]);
+        assert!(
+            !case
+                .owner
+                .peer
+                .retains_stream(ALIAS, &case.reservation.execution_key)
+        );
+        release.notify_one();
+        assert!(matches!(removal.await, Ok(RemoveAnswer::Unconfirmed(_))));
+        assert!(matches!(cancel.await, Ok(Outcome::Cancelled)));
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
         e903_closed(&case.owner, &case.reservation).await;
         case.close().await;
     }

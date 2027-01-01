@@ -119,11 +119,14 @@ impl Entry {
 }
 
 #[derive(Default)]
-pub(crate) struct AliasTable(Mutex<BTreeMap<String, Entry>>);
+pub(crate) struct AliasTable {
+    entries: Mutex<BTreeMap<String, Entry>>,
+    removal_settled: tokio::sync::Notify,
+}
 
 impl AliasTable {
     fn entries(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The registration numbers to capture before reading the registry. An
@@ -145,17 +148,33 @@ impl AliasTable {
 
     /// Prevent removal from overtaking the enqueue for this registration.
     /// Unlike a start, this may use a registration with no usable live link.
-    pub(crate) fn hold_registered(&self, alias: &str, number: u64) -> Option<RegistrationHold<'_>> {
-        let mut entries = self.entries();
-        let entry = entries.get_mut(alias)?;
-        if entry.removing.is_some() || entry.number != number || entry.registered.is_none() {
-            return None;
+    pub(crate) async fn hold_registered(
+        &self,
+        alias: &str,
+        number: u64,
+    ) -> Option<RegistrationHold<'_>> {
+        loop {
+            let settled = self.removal_settled.notified();
+            {
+                let mut entries = self.entries();
+                let entry = entries.get_mut(alias)?;
+                if entry.number != number || entry.registered.is_none() {
+                    return None;
+                }
+                match entry.removing {
+                    Some(Removing::Owned | Removing::Reconciling) => {}
+                    Some(Removing::Unsettled) => return None,
+                    None => {
+                        entry.claims += 1;
+                        return Some(RegistrationHold {
+                            table: self,
+                            alias: alias.to_owned(),
+                        });
+                    }
+                }
+            }
+            settled.await;
         }
-        entry.claims += 1;
-        Some(RegistrationHold {
-            table: self,
-            alias: alias.to_owned(),
-        })
     }
 
     /// The registration number of `alias`, to present to [`Self::enter_claim`].
@@ -488,6 +507,7 @@ impl Removal {
         if let Some(entry) = self.table.entries().get_mut(&self.alias) {
             change(entry);
         }
+        self.table.removal_settled.notify_waiters();
     }
 }
 
@@ -619,7 +639,7 @@ mod tests {
         assert_eq!(table.admit_pin("w1", number, || "pin"), None);
         table.link_ready(&ticket, &status("w1"));
         assert_eq!(
-            table.admit_pin("w1", number, || table.0.try_lock().is_err()),
+            table.admit_pin("w1", number, || table.entries.try_lock().is_err()),
             Some(true),
             "no failed save lands between the check and the pin"
         );

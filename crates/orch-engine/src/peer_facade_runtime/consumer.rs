@@ -322,7 +322,7 @@ impl PeerRuns {
                 // A concurrent exact close may retire the stream first.
                 Ok(None) | Err(Error::Association) => {
                     return Ok(self
-                        .retire_closed(transport, &reservation, Some(task.attempts))
+                        .retire_closed(transport, &reservation, task.attempts)
                         .await?
                         .unwrap_or(Phase::ConsumerEnded));
                 }
@@ -364,8 +364,9 @@ impl PeerRuns {
                         {
                             Ok(()) => running = true,
                             Err(Error::Store(StoreError::StaleEpoch)) => {
-                                if let Some(phase) =
-                                    self.retire_closed(transport, &reservation, None).await?
+                                if let Some(phase) = self
+                                    .retire_closed(transport, &reservation, task.attempts)
+                                    .await?
                                 {
                                     return Ok(phase);
                                 }
@@ -390,18 +391,24 @@ impl PeerRuns {
                             )
                             .await
                         {
-                            Err(Error::Store(StoreError::StaleEpoch)) => {
-                                if let Some(phase) =
-                                    self.retire_closed(transport, &reservation, None).await?
+                            Err(error @ Error::Store(StoreError::StaleEpoch)) => {
+                                // Reprove a revoked challenge only while the
+                                // exact reservation remains open.
+                                if KnownPeerClosure::read(
+                                    self.storage.as_ref(),
+                                    self.caller.clone(),
+                                    &reservation,
+                                )
+                                .await?
+                                .is_some()
                                 {
-                                    return Ok(phase);
+                                    return Err(error);
                                 }
                             }
-                            Err(
-                                Error::Association | Error::ReplayAppend(StoreError::StaleEpoch),
-                            ) => {
-                                if let Some(phase) =
-                                    self.retire_closed(transport, &reservation, None).await?
+                            Err(Error::Association) => {
+                                if let Some(phase) = self
+                                    .retire_closed(transport, &reservation, task.attempts)
+                                    .await?
                                 {
                                     return Ok(phase);
                                 }
@@ -445,7 +452,11 @@ impl PeerRuns {
         }
     }
 
-    async fn owner_cancelled(&self, reservation: &PeerReservation, attempt: u32) -> Result<bool> {
+    pub(super) async fn owner_cancelled(
+        &self,
+        reservation: &PeerReservation,
+        attempt: u32,
+    ) -> Result<bool> {
         let lease = &reservation.lease;
         let view = self.storage.read(self.caller.clone()).await?;
         if !view
@@ -471,16 +482,14 @@ impl PeerRuns {
         &self,
         transport: &Transport,
         reservation: &PeerReservation,
-        ended_attempt: Option<u32>,
+        attempt: u32,
     ) -> Result<Option<Phase>> {
         match KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await
         {
             Ok(Some(closure)) => {
                 // Owner eviction can wake a pending read with EOF after
                 // Cancel is queued. Leave that closure to the owner path.
-                if let Some(attempt) = ended_attempt
-                    && self.owner_cancelled(reservation, attempt).await?
-                {
+                if self.owner_cancelled(reservation, attempt).await? {
                     return Ok(Some(Phase::ConsumerEnded));
                 }
                 self.acknowledge_closure(transport, &closure);
