@@ -68,13 +68,7 @@ pub(super) fn enter<'a, T>(
         .filter(|record| record.session_id == connection.session_id)
         .ok_or_else(refusal)?;
     let lease = match (&authenticated.lease, served.lease) {
-        (Some(bound), Some(current)) => Some(LeaseState {
-            current,
-            lineage: &bound.lineage,
-            epoch: bound.epoch,
-            held_by_caller: (&bound.task, &bound.agent, &bound.run)
-                == (&current.task, &current.agent, &current.run),
-        }),
+        (Some(bound), Some(current)) => Some(LeaseState::compare(bound, current)),
         // A bound lease that is gone does not leave an unbound connection.
         (Some(_), None) => return Err(refusal()),
         (None, _) => None,

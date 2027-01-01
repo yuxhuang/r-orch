@@ -199,6 +199,28 @@ pub struct LeaseState<'a> {
     pub held_by_caller: bool,
 }
 
+impl<'a> LeaseState<'a> {
+    fn compare(bound: &'a Lease, current: &'a Lease) -> Self {
+        Self {
+            current,
+            lineage: &bound.lineage,
+            epoch: bound.epoch,
+            held_by_caller: (&bound.task, &bound.agent, &bound.run)
+                == (&current.task, &current.agent, &current.run),
+        }
+    }
+
+    fn is_current(self) -> bool {
+        self.held_by_caller
+            && self.lineage == self.current.lineage
+            && self.epoch == self.current.epoch
+    }
+}
+
+pub(super) fn same_lease_holder(bound: &Lease, current: &Lease) -> bool {
+    LeaseState::compare(bound, current).is_current()
+}
+
 /// The trusted inputs of one decision.
 #[derive(Debug, Clone, Copy)]
 pub struct Authority<'a> {
@@ -414,11 +436,7 @@ pub fn authorize(authority: &Authority<'_>, subject: Subject<'_>) -> Result<(), 
         return Err(refusal());
     };
     let lease = authority.lease;
-    let superseded = lease.is_some_and(|lease| {
-        !lease.held_by_caller
-            || lease.lineage != lease.current.lineage
-            || lease.epoch != lease.current.epoch
-    });
+    let superseded = lease.is_some_and(|lease| !lease.is_current());
     if authority.caller.project != authority.project || superseded {
         return Err(refusal());
     }
