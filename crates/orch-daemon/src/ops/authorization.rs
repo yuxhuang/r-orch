@@ -127,7 +127,12 @@ where
     let reply =
         joined_reads::AdmittedRead::admit(&served, &connection, Some(&authenticated), &request, 0)
             .expect("admit fixture remote.status")
-            .run_remote_status_with(read, || std::future::ready(files), |_| false, listener)
+            .run_remote_status_with(
+                read,
+                || std::future::ready(files),
+                |_| (false, None),
+                listener,
+            )
             .await
             .expect("answer fixture remote.status");
     let line = reply.lines().next().expect("remote.status returns a frame");

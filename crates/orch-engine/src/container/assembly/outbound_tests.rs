@@ -789,6 +789,43 @@ async fn a_refused_link_blocks_remote_and_commits_nothing() {
 }
 
 #[tokio::test]
+async fn an_unsaved_peer_status_claims_nothing_until_the_same_link_saves() {
+    let e = entry().await;
+    e.advertise(true, vec![advertised("w-agent", "WAgent")])
+        .await;
+    e.seed("tsk_a", |_| {}).await;
+    let facade = &e.engine.facade;
+    let registry = facade.remotes().await.expect("remotes");
+    let ticket = facade
+        .link_begin(&registry[0], facade.link_numbers()[ALIAS])
+        .expect("link attempt");
+    let ready = status(true, vec![advertised("w-agent", "WAgent")]);
+    facade.link_ready(&ticket, &ready);
+    facade.link_unsaved(&ticket);
+    assert_eq!(
+        e.engine
+            .outbound
+            .dispatch(e.request("tsk_a", REMOTE, "unsaved"))
+            .await
+            .expect("dispatch beside an unsaved status"),
+        Dispatched::Blocked("unavailable")
+    );
+    assert_eq!(e.link.calls(), Vec::<String>::new(), "no pin or Submit");
+    e.untouched("tsk_a").await;
+    // The same link saves again and nobody has to do anything else.
+    facade.link_ready(&ticket, &ready);
+    assert!(matches!(
+        e.engine
+            .outbound
+            .dispatch(e.request("tsk_a", REMOTE, "unsaved"))
+            .await
+            .expect("dispatch once the link saved again"),
+        Dispatched::Submitted { .. }
+    ));
+    e.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_large_prompt_is_stored_with_the_run_and_sent_unchanged() {
     let e = entry().await;
     e.advertise(true, vec![advertised("w-agent", "WAgent")])

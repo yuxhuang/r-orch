@@ -1550,18 +1550,22 @@ async fn run_link(ctx: LinkContext, hub: Arc<LinkHub>, config: RemoteConfig, num
     }
 }
 
-/// Whether the status was published.
-async fn persist_status(ctx: &LinkContext, config: &RemoteConfig, status: &RemoteStatus) -> bool {
-    let published = ctx.publish_status(config, status).await;
-    if let Err(error) = &published {
-        ctx.status_error(&status.alias, error);
-    }
-    // A revoked publication wrote nothing: not published, and not an error.
-    matches!(published, Ok(true))
+/// Whether the status was published, or `None` if saving it failed. A revoked
+/// publication writes nothing and is `Some(false)`, not a failure.
+async fn persist_status(
+    ctx: &LinkContext,
+    config: &RemoteConfig,
+    status: &RemoteStatus,
+) -> Option<bool> {
+    ctx.publish_status(config, status)
+        .await
+        .inspect_err(|error| ctx.status_error(&status.alias, error))
+        .ok()
 }
 
 /// Publish a connected link's status. Once the link has passed its Pong fence,
-/// a published status is also what the owner's view shows as online.
+/// a published status is also what the owner's view shows as online, and a
+/// failed save withdraws that until a later save of this link succeeds.
 async fn publish_connected(
     attempt: &Attempt<'_>,
     config: &RemoteConfig,
@@ -1569,8 +1573,10 @@ async fn publish_connected(
     fenced: bool,
 ) {
     let ctx = attempt.0;
-    if persist_status(ctx, config, status).await && fenced {
-        ctx.link_ready(&attempt.1, status);
+    match persist_status(ctx, config, status).await {
+        Some(true) if fenced => ctx.link_ready(&attempt.1, status),
+        None if fenced => ctx.link_unsaved(&attempt.1),
+        _ => {}
     }
 }
 
@@ -5169,6 +5175,53 @@ mod tests {
             assert_eq!(late_counts(&hub), (0, LOOKUP_LIMIT as u64 + 2));
         }
 
+        #[tokio::test]
+        async fn only_a_failed_save_of_a_fenced_link_withdraws_its_readiness() {
+            let (_listener, owner, ctx) = peer().await;
+            let config = owner
+                .config
+                .lock()
+                .expect("config")
+                .clone()
+                .expect("registered");
+            let status = RemoteStatus {
+                alias: config.alias.clone(),
+                addr: config.addr.clone(),
+                online: true,
+                last_seen: None,
+                last_error: None,
+                peer_name: None,
+                instance_id: None,
+                os: None,
+                agents: vec![],
+                peer_version: None,
+                link_state: LinkState::Online,
+                next_retry_at: None,
+                attempts: 0,
+            };
+            let attempt = Attempt(&ctx, LinkTicket::default(), 0);
+            let told = || {
+                let mut events = owner.events();
+                events.retain(|event| !event.starts_with("error "));
+                events
+            };
+
+            owner.refuse_publish.store(true, Ordering::SeqCst);
+            publish_connected(&attempt, &config, &status, false).await;
+            assert_eq!(told(), Vec::<String>::new(), "not ready before the fence");
+            publish_connected(&attempt, &config, &status, true).await;
+            assert_eq!(told(), ["unsaved"]);
+
+            owner.refuse_publish.store(false, Ordering::SeqCst);
+            owner.revoke_publish.store(true, Ordering::SeqCst);
+            publish_connected(&attempt, &config, &status, true).await;
+            assert_eq!(told(), ["unsaved"], "a revoked publication changes nothing");
+
+            owner.revoke_publish.store(false, Ordering::SeqCst);
+            publish_connected(&attempt, &config, &status, true).await;
+            assert_eq!(told(), ["unsaved", "ready None"], "the next save recovers");
+        }
+
         impl Owner {
             fn note(&self, event: String) {
                 self.events.lock().expect("events").push(event);
@@ -5252,6 +5305,9 @@ mod tests {
                 if !self.events().iter().any(|event| event.starts_with("ready")) {
                     self.note(format!("ready {:?}", status.instance_id));
                 }
+            }
+            fn link_unsaved(&self, _: &LinkTicket) {
+                self.note("unsaved".into());
             }
             fn link_gone(&self, _: &LinkTicket) {
                 self.note("gone".into());
