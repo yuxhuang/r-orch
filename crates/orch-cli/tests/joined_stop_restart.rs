@@ -4,11 +4,11 @@
 //!
 //! Every event number of the run must be covered exactly once, by an event row
 //! or by a gap row. Each stop must be observed to end within 20 s of its
-//! request. A clean stop's exit status is printed and not judged here. SP-1
-//! and SP-2 stop after their lines are committed, so they say nothing about
-//! lines still on the way to the store. Out of scope: a kill around the
-//! publication of the stop record (SP-4), the order of the stop (SP-5) and
-//! power loss.
+//! request. In this file a clean stop's exit status is printed and not judged.
+//! SP-1 and SP-2 stop after their lines are committed, so they say nothing
+//! about lines still on the way to the store. A kill around the publication of
+//! the stop record (SP-4), the order of the stop (SP-5) and the strict clean
+//! exit are in `ordered_stop`. Out of scope: power loss.
 //!
 //! The `coverage_*`, `naming_*`, `record_*`, `replay_*`, `stop_time_*`, `wal_*`
 //! and `limit_*` tests judge the checks alone and start no process. Every other
@@ -17,11 +17,13 @@
 //! cases start scripts of their own.
 
 mod daemon_support;
+#[path = "joined_stop_restart/ordered_stop.rs"]
+mod ordered_stop;
 
 use daemon_support::*;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
-use nix::sys::signal::{Signal, killpg};
+use nix::sys::signal::Signal;
 use nix::unistd::{Pid, getpgid};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
@@ -503,8 +505,9 @@ fn assert_each_stored_once(rows: &[Row], lines: &[String]) {
 }
 
 /// The fake agent. It takes the lock that [`AgentGroup`] reads, names itself,
-/// prints group 1, then group 2 and group 3 each at its cue file, then sleeps.
-/// A cue that never comes ends it.
+/// prints group 1, then group 2 and group 3 each at its cue file, then waits.
+/// On `end-group` it kills its own process group. At `close-output` it closes
+/// its output and goes on. A cue that never comes ends it.
 const AGENT: &str = r#"#!/bin/sh
 dir=$1
 exec 9>"$dir/alive.lock"
@@ -517,6 +520,11 @@ print_group() {
 await_cue() {
     turns=0
     while [ ! -e "$dir/cue-$1" ]; do
+        [ ! -e "$dir/end-group" ] || kill -s KILL -- "-$$"
+        if [ -e "$dir/close-output" ] && [ ! -e "$dir/output-closed" ]; then
+            exec >/dev/null 2>&1
+            : > "$dir/output-closed"
+        fi
         turns=$((turns + 1))
         [ "$turns" -lt 1200 ] || exit 1
         /bin/sleep 0.05
@@ -530,17 +538,16 @@ for next in 2 3; do
     fi
     print_group "$next"
 done
-exec /bin/sleep 120
+await_cue never
 "#;
 
 /// The process group of a script that holds `alive.lock`, a lock each of its
-/// children inherits. While the lock is held a member is alive, so the group's
-/// number cannot have been given to anyone else, and signalling the group
-/// reaches only the fixture's processes. Once the lock is free nothing is
-/// signalled: the number may be someone else's by then.
+/// children inherits. The test never signals the group's number: a check of the
+/// lock followed by a signal would leave a moment in which the group ends and
+/// its number is given to someone else. The test writes `end-group` instead and
+/// the script, a member of the group while it runs, kills its own group.
 struct AgentGroup {
-    leader: Pid,
-    lock: PathBuf,
+    dir: PathBuf,
 }
 
 impl AgentGroup {
@@ -551,15 +558,14 @@ impl AgentGroup {
         let leader = Pid::from_raw(i32::try_from(pid).expect("a pid"));
         assert_eq!(getpgid(Some(leader)), Ok(leader), "not the group's leader");
         let group = AgentGroup {
-            leader,
-            lock: dir.join("alive.lock"),
+            dir: dir.to_owned(),
         };
         assert!(group.running(), "the script holds no lock");
         group
     }
 
     fn running(&self) -> bool {
-        let Ok(file) = fs::File::open(&self.lock) else {
+        let Ok(file) = fs::File::open(self.dir.join("alive.lock")) else {
             return false;
         };
         matches!(
@@ -568,11 +574,13 @@ impl AgentGroup {
         )
     }
 
-    /// Signal the whole group, if a member is alive. Returns whether one was.
+    /// Ask the group to end itself, if a member is alive. Returns whether one
+    /// was.
     fn end(&self) -> bool {
         let running = self.running();
         if running {
-            let _ = killpg(self.leader, Signal::SIGKILL);
+            // A folder that is already gone leaves the script to its own limit.
+            let _ = fs::write(self.dir.join("end-group"), "");
         }
         running
     }
@@ -625,6 +633,11 @@ struct Scene {
 
 impl Scene {
     fn start() -> Scene {
+        Scene::start_with(|_, _| {})
+    }
+
+    /// [`start`](Scene::start), with `prepare` adding to the daemon's command.
+    fn start_with(prepare: impl FnOnce(&Sandbox, &mut Command)) -> Scene {
         switch_fixture::require_hosted_ci();
         let limit = CaseLimit::hosted();
         let sandbox = Sandbox::new();
@@ -640,6 +653,7 @@ impl Scene {
         // The names of lost runs are hidden at the default level.
         let mut start = sandbox.start_cmd(&["--dispatch", "on"]);
         start.env("RUST_LOG", "info");
+        prepare(&sandbox, &mut start);
         let mut daemon = DaemonChild::spawn(start, sandbox.short_dir().join("first.err"));
         daemon.expect_ready(&sandbox.socket());
         let run = wait_for(READY, "the dispatched run", || {
@@ -1069,14 +1083,20 @@ fn a_kill_keeps_committed_lines_that_were_only_in_the_wal() {
 
 // ── hosted only: the cleanup of the agent's group ─────────────────────────
 
-/// A script that holds the lock as the fake agent does, with one child.
+/// A script that holds the lock as the fake agent does, with one child. It
+/// kills its own group on `end-group`, or at its turn limit.
 const HOLDER: &str = r#"#!/bin/sh
 dir=$1
 exec 9>"$dir/alive.lock"
 /usr/bin/flock -n 9 || exit 1
 /bin/sleep 120 &
 printf '%s\n' "$$" > "$dir/agent-pid"
-wait
+turns=0
+while [ ! -e "$dir/end-group" ] && [ "$turns" -lt 1200 ]; do
+    turns=$((turns + 1))
+    /bin/sleep 0.05
+done
+kill -s KILL -- "-$$"
 "#;
 
 /// `program` in a group of its own, with no environment and no pipes.
@@ -1127,11 +1147,14 @@ fn agent_group_with_a_free_lock_is_not_signalled() {
         .spawn()
         .expect("start the bystander");
     let group = AgentGroup {
-        leader: Pid::from_raw(i32::try_from(bystander.id()).expect("a pid")),
-        lock,
+        dir: dir.path().to_owned(),
     };
 
     let found = group.end();
+    assert!(
+        !dir.path().join("end-group").exists(),
+        "a group with a free lock was asked to end"
+    );
     // Had the group been killed, that signal would have ended it, not this one.
     signal(bystander.id(), Signal::SIGTERM);
     let ended_by = bystander.wait().expect("reap the bystander").signal();
