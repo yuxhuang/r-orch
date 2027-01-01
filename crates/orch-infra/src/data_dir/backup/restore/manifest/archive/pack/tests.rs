@@ -764,9 +764,14 @@ fn system_tar_lists_the_emitted_members_in_order() {
         Publication::Durable
     ));
     let listing = f.root.path().join("listing");
+    let extracted = f.root.path().join("extracted");
+    fs::create_dir(&extracted).expect("create the extraction folder");
+    // Extracting verbosely lists each name as it is read, in archive order.
     let child = fixture_command(Command::new("/usr/bin/tar"), &f)
-        .arg("-tf")
+        .arg("-xvf")
         .arg(f.output())
+        .arg("-C")
+        .arg(&extracted)
         .stdout(File::create(&listing).unwrap())
         .spawn()
         .unwrap();
@@ -792,6 +797,14 @@ fn system_tar_lists_the_emitted_members_in_order() {
             "repos/"
         ],
     );
+    // And each file holds the bytes of the backup that was packed.
+    for name in [MANIFEST, &abc, &empty, DATABASE] {
+        assert_eq!(
+            fs::read(extracted.join(name)).expect(name),
+            fs::read(f.root.path().join("backup").join(name)).expect(name),
+            "{name}"
+        );
+    }
 }
 
 #[test]
