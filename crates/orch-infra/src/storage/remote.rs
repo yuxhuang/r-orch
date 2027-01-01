@@ -1099,7 +1099,9 @@ impl FileRemoteStore {
 
     /// Remove the registration and its cached status, in that order, if
     /// `selected` accepts the one listed under the registry lock. `false` means
-    /// it did not, and nothing was touched.
+    /// it did not, and nothing was touched. Once the registry no longer lists
+    /// the alias the removal has happened: a cached status that cannot be
+    /// deleted is only logged.
     pub async fn remove_bounded(
         &self,
         alias: &str,
@@ -1169,13 +1171,14 @@ impl FileRemoteStore {
                 match std::fs::remove_file(&status) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        return Err(RegistryEditError::Unknown(Error::io(
-                            "remove remote status",
-                            status,
-                            error,
-                        )));
-                    }
+                    // Readers go by the registry, so the file is not shown
+                    // while the alias is unlisted. A link of a later
+                    // registration of the alias overwrites it.
+                    Err(error) => tracing::warn!(
+                        path = %status.display(),
+                        %error,
+                        "Remote removed, but its cached status file is left over; delete it"
+                    ),
                 }
             }
             Ok(())
@@ -1472,7 +1475,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_registry_reports_status_cleanup_failure_after_removal() {
+    async fn bounded_registry_removal_stands_when_status_cleanup_fails() {
         let root = tempfile::tempdir().expect("a new project");
         let paths = Paths::new(root.path());
         let store = FileRemoteStore::new(paths.clone());
@@ -1484,8 +1487,12 @@ mod tests {
             .expect("the status path is a directory");
         assert!(matches!(
             store.remove_bounded("peer", |_| true).await,
-            Err(RegistryEditError::Unknown(_))
+            Ok(true)
         ));
+        assert!(
+            paths.remotes_dir().join("peer.json").exists(),
+            "the leftover stays for its cleanup"
+        );
         assert!(
             store
                 .list_bounded()

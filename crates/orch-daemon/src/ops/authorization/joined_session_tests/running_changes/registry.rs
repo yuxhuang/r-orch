@@ -10,7 +10,7 @@ use crate::ops::authorization::tests::worker;
 use crate::ops::get_reply::config;
 use orch_core::store::ConfigEntry;
 use orch_engine::container::OperationBoundary;
-use orch_engine::peer_facade::RemoveAnswer;
+use orch_engine::peer_facade::{EditError, RemoveAnswer};
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::ops::{Request, results::RemoteStatusReport};
 
@@ -562,11 +562,9 @@ async fn round_trip() {
         .expect("seed a partial removal");
     std::fs::create_dir_all(paths.remotes_dir().join("partial.json"))
         .expect("status cleanup will find a directory");
-    let partial = call
-        .remove(&remove("partial"))
+    call.remove(&remove("partial"))
         .await
-        .expect_err("status cleanup fails");
-    assert_eq!(partial.execution, Execution::Unknown);
+        .expect("a leftover status file does not change the answer");
     let absent = call
         .remove(&remove("partial"))
         .await
@@ -620,11 +618,29 @@ async fn hinted_changes() {
     std::fs::create_dir_all(paths.remotes_dir().join("partial.json"))
         .expect("status cleanup will find a directory");
     let partial = with_write_hints(&boundary, call.remove(&remove("partial"))).await;
+    partial
+        .value
+        .expect("a leftover status file does not change the answer");
+    assert_eq!(partial.commit_seq, 3);
+    let uncertain = with_write_hints(
+        &boundary,
+        call.admit(&remove("peer"))
+            .expect("admit before asking the owner")
+            .run_remote_remove(
+                |_, _, _| {
+                    std::future::ready(Ok(RemoveAnswer::Edit(EditError::Unknown(
+                        orch_core::Error::other("torn"),
+                    ))))
+                },
+                || panic!("the owner runs no edit here"),
+            ),
+    )
+    .await;
     assert_eq!(
-        partial.value.expect_err("status cleanup fails").execution,
+        uncertain.value.expect_err("an unknown edit").execution,
         Execution::Unknown
     );
-    assert_eq!(partial.commit_seq, 3, "an uncertain edit is reread");
+    assert_eq!(uncertain.commit_seq, 4, "an uncertain edit is reread");
 
     let before = std::fs::read(paths.remotes_path()).expect("the registry before a cancel");
     call.connection.cancelled.store(true, Ordering::SeqCst);
@@ -632,7 +648,7 @@ async fn hinted_changes() {
     let error = cancelled.value.expect_err("a cancelled edit never starts");
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(error.execution, Execution::NotExecuted);
-    assert_eq!(cancelled.commit_seq, 3);
+    assert_eq!(cancelled.commit_seq, 4);
     assert_eq!(
         std::fs::read(paths.remotes_path()).expect("the registry after a cancel"),
         before

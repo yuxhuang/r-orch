@@ -94,10 +94,9 @@ fn reread(
     })
 }
 
-fn start(
-    f: &Fixture,
-    edit: RegistryEdit,
-) -> tokio::sync::oneshot::Receiver<std::result::Result<RemoveAnswer, runtime::Error>> {
+type Reply = BoxFuture<'static, std::result::Result<RemoveAnswer, runtime::Error>>;
+
+fn start(f: &Fixture, edit: RegistryEdit) -> Reply {
     f.runs
         .remove_remote(
             ALIAS.into(),
@@ -109,10 +108,7 @@ fn start(
 }
 
 async fn remove(f: &Fixture, edit: RegistryEdit) -> RemoveAnswer {
-    start(f, edit)
-        .await
-        .expect("the removal answers")
-        .expect("the removal settles")
+    start(f, edit).await.expect("the removal settles")
 }
 
 fn ok() -> std::result::Result<(), EditError> {
@@ -234,7 +230,7 @@ async fn one_removal_owns_the_alias_and_a_re_added_one_survives_it() {
     );
 
     release.send(()).expect("the first edit waits");
-    let first = first.await.expect("answered").expect("settled");
+    let first = first.await.expect("settled");
     assert!(matches!(first, RemoveAnswer::Removed), "{first:?}");
     assert_eq!(ran.load(SeqCst), 1);
     assert!(!f.runs.aliases.online(ALIAS));
@@ -267,7 +263,8 @@ async fn each_end_of_the_edit_settles_the_alias() {
     assert_eq!(f.runs.aliases.number(ALIAS), 0, "nothing was superseded");
     assert!(f.runs.aliases.online(ALIAS));
 
-    // Unknown and a panic: the number rises and a registry read settles it.
+    // Unknown and a panic: the number rises, and the read still lists the
+    // selected registration, so nothing was removed.
     let reads = Arc::new(AtomicUsize::new(0));
     for (number, result) in [
         (
@@ -287,10 +284,9 @@ async fn each_end_of_the_edit_settles_the_alias() {
             )
             .expect("admit the removal")
             .await
-            .expect("answered")
             .expect("settled");
         assert!(
-            matches!(answer, RemoveAnswer::Edit(EditError::Unknown(_))),
+            matches!(answer, RemoveAnswer::Edit(EditError::NotExecuted(_))),
             "{answer:?}"
         );
         assert_eq!(f.runs.aliases.number(ALIAS), number);
@@ -353,11 +349,7 @@ fn failed_reread() -> Reread {
     Arc::new(|| Box::pin(async {}))
 }
 
-fn start_with(
-    f: &Fixture,
-    reread: Reread,
-    edit: RegistryEdit,
-) -> tokio::sync::oneshot::Receiver<std::result::Result<RemoveAnswer, runtime::Error>> {
+fn start_with(f: &Fixture, reread: Reread, edit: RegistryEdit) -> Reply {
     f.runs
         .remove_remote(ALIAS.into(), f.storage.clone(), reread, edit)
         .expect("admit the removal")
@@ -384,7 +376,7 @@ async fn a_second_removal_never_reaches_a_re_added_alias() {
     };
 
     release.send(()).expect("the first edit waits");
-    let first = first.await.expect("answered").expect("settled");
+    let first = first.await.expect("settled");
     assert!(matches!(first, RemoveAnswer::Removed), "{first:?}");
     online(&f.runs);
     release_read.notify_one();
@@ -393,7 +385,6 @@ async fn a_second_removal_never_reaches_a_re_added_alias() {
         Some(answer) => answer,
         None => second.await,
     }
-    .expect("answered")
     .expect("settled");
     assert!(matches!(second, RemoveAnswer::Removing), "{second:?}");
     assert_eq!(second_ran.load(SeqCst), 0, "the second edit never runs");
@@ -413,7 +404,6 @@ async fn one_removal_reconciles_an_unknown_edit_and_no_other_follows_it() {
         }),
     )
     .await
-    .expect("answered")
     .expect("settled");
     assert!(
         matches!(torn, RemoveAnswer::Edit(EditError::Unknown(_))),
@@ -424,9 +414,11 @@ async fn one_removal_reconciles_an_unknown_edit_and_no_other_follows_it() {
     // Without a registry read nothing is removed and nothing is settled.
     let blind = start_with(&f, failed_reread(), edit(&ran, ok))
         .await
-        .expect("answered")
         .expect("settled");
-    assert!(matches!(blind, RemoveAnswer::Removing), "{blind:?}");
+    assert!(
+        matches!(blind, RemoveAnswer::Edit(EditError::Unknown(_))),
+        "{blind:?}"
+    );
     assert_eq!(ran.load(SeqCst), 1, "only the torn edit ran");
     assert_eq!(f.runs.aliases.number(ALIAS), number);
 
@@ -437,14 +429,13 @@ async fn one_removal_reconciles_an_unknown_edit_and_no_other_follows_it() {
     let beside = Arc::new(AtomicUsize::new(0));
     let answer = start_with(&f, reread(&f, &reads), edit(&beside, ok))
         .await
-        .expect("answered")
         .expect("settled");
     assert!(matches!(answer, RemoveAnswer::Removing), "{answer:?}");
     assert_eq!(reads.load(SeqCst), 0, "one removal reconciles");
     assert_eq!(beside.load(SeqCst), 0);
 
     release_read.notify_one();
-    let reconciled = reconciling.await.expect("answered").expect("settled");
+    let reconciled = reconciling.await.expect("settled");
     assert!(
         matches!(reconciled, RemoveAnswer::Removed),
         "{reconciled:?}"
@@ -537,8 +528,7 @@ async fn an_unreadable_history_refuses_without_an_edit() {
             edit(&ran, ok),
         )
         .expect("admit the removal")
-        .await
-        .expect("answered");
+        .await;
     assert!(
         matches!(answer, Err(runtime::Error::Store(_))),
         "{answer:?}"
@@ -658,10 +648,7 @@ impl Registry {
                 Box::pin(async {})
             }
         });
-        let answer = start_with(f, read, edit)
-            .await
-            .expect("answered")
-            .expect("settled");
+        let answer = start_with(f, read, edit).await.expect("settled");
         assert!(
             matches!(answer, RemoveAnswer::Edit(EditError::Unknown(_))),
             "{answer:?}"
@@ -670,10 +657,7 @@ impl Registry {
 }
 
 async fn settled(f: &Fixture, reread: Reread, edit: RegistryEdit) -> RemoveAnswer {
-    start_with(f, reread, edit)
-        .await
-        .expect("answered")
-        .expect("settled")
+    start_with(f, reread, edit).await.expect("settled")
 }
 
 #[tokio::test]
@@ -701,10 +685,11 @@ async fn an_unknown_edit_that_deleted_the_registration_is_done_without_an_edit()
     assert_eq!(ran.load(SeqCst), 0, "nothing is left to remove");
 }
 
-/// A stale removal is refused although the replacement is equal in every byte.
-/// Only a removal asked after that refusal may take the replacement.
+/// A retry of the unknown removal answers for the registration it selected,
+/// although the replacement is equal in every byte. Only a removal asked after
+/// that answer may take the replacement.
 #[tokio::test]
-async fn a_replacement_of_an_unknown_edit_is_refused_and_untouched() {
+async fn a_replacement_of_an_unknown_edit_is_removed_for_and_untouched() {
     let f = fixture().await;
     let registry = Registry::new(&f).await;
     registry.torn(&f, true).await;
@@ -712,7 +697,7 @@ async fn a_replacement_of_an_unknown_edit_is_refused_and_untouched() {
     let ran = Arc::new(AtomicUsize::new(0));
 
     let answer = settled(&f, registry.reread(), registry.edit(&ran)).await;
-    assert!(matches!(answer, RemoveAnswer::Replaced), "{answer:?}");
+    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
     assert_eq!(ran.load(SeqCst), 0);
     assert_eq!(registry.listed().await, [config()], "the replacement stays");
 
@@ -761,7 +746,7 @@ async fn no_removal_follows_an_unknown_edit_before_its_read_ends() {
     let beside = settled(&f, registry.reread(), registry.edit(&ran)).await;
     assert!(matches!(beside, RemoveAnswer::Removing), "{beside:?}");
     release.notify_one();
-    first.await.expect("answered").expect("settled");
+    first.await.expect("settled");
     registry.add().await;
     assert_eq!(ran.load(SeqCst), 0);
     assert_eq!(registry.listed().await, [config()]);
@@ -782,6 +767,182 @@ async fn a_reconciliation_with_a_lost_caller_leaves_a_replacement() {
     release.notify_one();
     assert_eq!(f.runs.shutdown().await.len(), 2, "both removals joined");
 
+    assert_eq!(ran.load(SeqCst), 0);
+    assert_eq!(registry.listed().await, [config()]);
+}
+
+/// What the edit of a table row does to the registry before it reports.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Did {
+    Success,
+    UnknownDeleted,
+    UnknownReplaced,
+    UnknownUntouched,
+    Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Said {
+    Removed,
+    NotRemoved,
+    Unknown,
+}
+
+fn said(answer: &RemoveAnswer) -> Said {
+    match answer {
+        RemoveAnswer::Removed => Said::Removed,
+        RemoveAnswer::Edit(EditError::NotExecuted(_)) => Said::NotRemoved,
+        RemoveAnswer::Edit(EditError::Unknown(_)) => Said::Unknown,
+        other => panic!("no table answer: {other:?}"),
+    }
+}
+
+impl Registry {
+    fn edit_doing(self: &Arc<Self>, did: Did) -> RegistryEdit {
+        let registry = self.clone();
+        Box::new(move |still| {
+            Box::pin(async move {
+                let torn = || EditError::Unknown(orch_core::Error::other("torn"));
+                match did {
+                    Did::Success => {
+                        let removed = registry.files.remove_bounded(ALIAS, still).await;
+                        assert!(removed.expect("the edit"), "the selected row");
+                        Ok(())
+                    }
+                    Did::UnknownDeleted => {
+                        registry.delete().await;
+                        Err(torn())
+                    }
+                    Did::UnknownReplaced => {
+                        registry.delete().await;
+                        registry.add().await;
+                        Err(torn())
+                    }
+                    Did::UnknownUntouched => Err(torn()),
+                    Did::Refused => Err(EditError::NotExecuted(orch_core::Error::other("locked"))),
+                }
+            })
+        })
+    }
+
+    /// A read that selects, then fails after the edit.
+    fn blind_after_selecting(self: &Arc<Self>) -> Reread {
+        let (first, reads) = (self.reread(), AtomicUsize::new(0));
+        Arc::new(move || {
+            if reads.fetch_add(1, SeqCst) == 0 {
+                first()
+            } else {
+                Box::pin(async {})
+            }
+        })
+    }
+}
+
+/// Every row of the signed removal table, and every retry of a kept number.
+#[tokio::test]
+async fn the_removal_table_answers_and_keeps_by_row() {
+    use Did::*;
+    use Said::*;
+    // (edit, read after it, answer, rows left listed)
+    for (did, read, answer, left) in [
+        (Success, true, Removed, 0),
+        (Success, false, Removed, 0),
+        (UnknownDeleted, true, Removed, 0),
+        (UnknownReplaced, true, Removed, 1),
+        (UnknownUntouched, true, NotRemoved, 1),
+        (UnknownDeleted, false, Unknown, 0),
+        (UnknownReplaced, false, Unknown, 1),
+        (UnknownUntouched, false, Unknown, 1),
+        (Refused, true, NotRemoved, 1),
+        (Refused, false, NotRemoved, 1),
+    ] {
+        let row = format!("{did:?}, read {read}");
+        let f = fixture().await;
+        let registry = Registry::new(&f).await;
+        let reread = if read {
+            registry.reread()
+        } else {
+            registry.blind_after_selecting()
+        };
+        let first = settled(&f, reread, registry.edit_doing(did)).await;
+        assert_eq!(said(&first), answer, "{row}");
+        assert_eq!(registry.listed().await.len(), left, "{row}");
+        let removal = f.runs.aliases.begin_removal(ALIAS).expect("free");
+        assert_eq!(removal.kept().is_some(), answer == Unknown, "{row}");
+    }
+
+    // A retry of a kept number: (what the edit did, added again in between,
+    // answer, edits the retry runs, rows left listed).
+    for (did, replaced, answer, edits, left) in [
+        (UnknownDeleted, false, Removed, 0, 0),
+        (UnknownDeleted, true, Removed, 0, 1),
+        (UnknownReplaced, false, Removed, 0, 1),
+        (UnknownUntouched, false, Removed, 1, 0),
+        (UnknownUntouched, true, Removed, 0, 1),
+    ] {
+        let row = format!("retry after {did:?}, added again {replaced}");
+        let f = fixture().await;
+        let registry = Registry::new(&f).await;
+        let first = settled(
+            &f,
+            registry.blind_after_selecting(),
+            registry.edit_doing(did),
+        )
+        .await;
+        assert_eq!(said(&first), Unknown, "{row}");
+        if replaced {
+            if did == UnknownUntouched {
+                registry.delete().await;
+            }
+            registry.add().await;
+        }
+        let listed = registry.listed().await;
+        let ran = Arc::new(AtomicUsize::new(0));
+        // Failed reads, repeated: still Unknown, no edit, the number kept.
+        for _ in 0..2 {
+            let blind = settled(&f, failed_reread(), registry.edit(&ran)).await;
+            assert_eq!(said(&blind), Unknown, "{row}");
+        }
+        assert_eq!(ran.load(SeqCst), 0, "{row}");
+        assert_eq!(registry.listed().await, listed, "{row}");
+
+        let retry = settled(&f, registry.reread(), registry.edit(&ran)).await;
+        assert_eq!(said(&retry), answer, "{row}");
+        assert_eq!(ran.load(SeqCst), edits, "{row}");
+        assert_eq!(registry.listed().await.len(), left, "{row}");
+        let removal = f.runs.aliases.begin_removal(ALIAS).expect("free");
+        assert_eq!(removal.kept(), None, "{row}");
+    }
+}
+
+/// A lost job answers Unknown only if its edit was reached, and then the
+/// number is kept.
+#[tokio::test]
+async fn a_lost_job_answers_by_whether_its_edit_was_reached() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    let panicking: Reread = Arc::new(|| Box::pin(async { panic!("the read is lost") }));
+
+    let before = settled(&f, panicking, registry.edit(&ran)).await;
+    assert_eq!(said(&before), Said::NotRemoved);
+    assert_eq!(ran.load(SeqCst), 0);
+    assert_eq!(registry.listed().await, [config()]);
+
+    // The read before the edit lists the alias; the one after it panics.
+    let (first, reads) = (registry.reread(), AtomicUsize::new(0));
+    let after: Reread = Arc::new(move || {
+        if reads.fetch_add(1, SeqCst) == 0 {
+            first()
+        } else {
+            Box::pin(async { panic!("the read is lost") })
+        }
+    });
+    let lost = settled(&f, after, registry.edit_doing(Did::UnknownDeleted)).await;
+    assert_eq!(said(&lost), Said::Unknown);
+    registry.add().await;
+    let retry = settled(&f, registry.reread(), registry.edit(&ran)).await;
+    assert_eq!(said(&retry), Said::Removed);
     assert_eq!(ran.load(SeqCst), 0);
     assert_eq!(registry.listed().await, [config()]);
 }

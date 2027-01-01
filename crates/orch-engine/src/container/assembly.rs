@@ -77,8 +77,7 @@ use crate::{
         Lifecycle, MergeMarkers, PromptStaging, Receipts, Report, StagedPrompt, TrustedNormalSource,
     },
     peer_facade::{
-        EditError, RegistrationNote, RegistryEdit, RemoveAnswer, alias::AliasTable,
-        runtime::Associations,
+        RegistrationNote, RegistryEdit, RemoveAnswer, alias::AliasTable, runtime::Associations,
     },
     scheduler::metrics::TickSample,
 };
@@ -2305,15 +2304,11 @@ impl NativeRuntime {
         };
         async move {
             match admitted??.await {
-                Ok(Ok(answer)) => Ok(answer),
-                Ok(Err(crate::peer_facade::runtime::Error::Store(error))) => {
+                Ok(answer) => Ok(answer),
+                Err(crate::peer_facade::runtime::Error::Store(error)) => {
                     Err(NativeReadError::Store(error))
                 }
-                Ok(Err(_)) => Err(NativeReadError::Stopping),
-                // The job was lost, perhaps with its edit under way.
-                Err(_) => Ok(RemoveAnswer::Edit(EditError::Unknown(Error::other(
-                    "peer removal result lost",
-                )))),
+                Err(_) => Err(NativeReadError::Stopping),
             }
         }
     }

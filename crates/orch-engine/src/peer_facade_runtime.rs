@@ -9,7 +9,7 @@ use crate::{
     },
     joined_controls::{Acceptance, Accepted, Effect, Launch, Refusal, Start},
     orchestrator::lifecycle_v2::evaluate_finish,
-    peer_facade::alias::{AliasTable, Held, Selection},
+    peer_facade::alias::{AliasTable, Held},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use orch_core::{
@@ -26,7 +26,7 @@ use orch_domain::{RemoteConfig, RunStatus, SchedulingConfig, TaskStatus};
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{sync::oneshot, task::JoinSet};
 
@@ -179,7 +179,8 @@ pub type RegistrationNote = Box<dyn FnOnce(&RemoteConfig) + Send>;
 pub type RegistryEdit =
     Box<dyn FnOnce(StillSelected) -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
 /// What became of one `remote.remove`. Only [`Self::Removed`] and an unknown
-/// [`Self::Edit`] may have changed the registry.
+/// [`Self::Edit`] may have changed the registry. An unknown one is given only
+/// while the selected registration stays kept for the next removal to settle.
 #[derive(Debug)]
 pub enum RemoveAnswer {
     Removed,
@@ -193,6 +194,65 @@ pub enum RemoveAnswer {
     Replaced,
     Edit(EditError),
 }
+/// The registration number a reread lists under the alias: `None` if the read
+/// failed, `Some(None)` if the alias is not listed.
+type Listed = Option<Option<u64>>;
+
+/// The signed removal table. Every answer that depends on an edit comes from
+/// here, and so does what stays kept: see [`keeps`].
+///
+/// | Edit    | Reread            | Answer                    | Kept       |
+/// |---------|-------------------|---------------------------|------------|
+/// | success | any               | Removed                   | nothing    |
+/// | unknown | alias not listed  | Removed                   | nothing    |
+/// | unknown | other number      | Removed, that one stays   | nothing    |
+/// | unknown | the same number   | not removed, may repeat   | nothing    |
+/// | unknown | failed            | Unknown                   | the number |
+/// | refused | any               | the refusal               | nothing    |
+///
+/// An edit with no selected number deletes nothing (see [`StillSelected`]), so
+/// its unknown result is "not removed" and leaves nothing to keep.
+fn decide(
+    selected: Option<u64>,
+    edit: std::result::Result<(), EditError>,
+    listed: Listed,
+) -> RemoveAnswer {
+    match edit {
+        Ok(()) => RemoveAnswer::Removed,
+        Err(EditError::Replaced) => RemoveAnswer::Replaced,
+        Err(refusal @ EditError::NotExecuted(_)) => RemoveAnswer::Edit(refusal),
+        Err(EditError::Unknown(error)) => match (selected, listed) {
+            (None, _) => RemoveAnswer::Edit(EditError::NotExecuted(error)),
+            (Some(_), None) => RemoveAnswer::Edit(EditError::Unknown(error)),
+            (Some(selected), Some(Some(listed))) if selected == listed => {
+                RemoveAnswer::Edit(EditError::NotExecuted(error))
+            }
+            (Some(_), Some(_)) => RemoveAnswer::Removed,
+        },
+    }
+}
+
+/// Whether the selected registration stays kept after `answer`.
+fn keeps(answer: &RemoveAnswer) -> bool {
+    matches!(answer, RemoveAnswer::Edit(EditError::Unknown(_)))
+}
+
+fn unknown_edit(reason: &str) -> std::result::Result<(), EditError> {
+    Err(EditError::Unknown(orch_core::Error::other(reason)))
+}
+
+/// The answer for a removal whose job was lost. `reached` is the number its
+/// edit was given, set only once the edit was about to run. Such an edit has an
+/// unknown result and no read; before it nothing was changed.
+fn lost(reached: Option<&Option<u64>>) -> RemoveAnswer {
+    match reached {
+        Some(selected) => decide(*selected, unknown_edit("peer removal result lost"), None),
+        None => RemoveAnswer::Edit(EditError::NotExecuted(orch_core::Error::other(
+            "peer removal ended before its edit",
+        ))),
+    }
+}
+
 /// Whether the other machine is known to have ended `run`. Nothing stored says
 /// so. A status, a closed reservation, a binding or a local close records only
 /// what happened here, and a retry or a restore removes even part of that
@@ -417,25 +477,31 @@ impl PeerRuns {
     /// the one edit has settled, so no claim and no second removal runs beside
     /// it, and a lost caller changes nothing. It needs no transport. `reread`
     /// reads the registry into the alias table, which is what settles an edit
-    /// whose result is unknown.
+    /// whose result is unknown. The returned future answers even if the job
+    /// is lost.
     pub(crate) fn remove_remote(
         self: &Arc<Self>,
         alias: String,
         associations: Arc<dyn Associations>,
         reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
         edit: RegistryEdit,
-    ) -> Result<oneshot::Receiver<Result<RemoveAnswer>>> {
+    ) -> Result<BoxFuture<'static, Result<RemoveAnswer>>> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         if work.stopped {
             return Err(Error::Stopped);
         }
         let owner = self.clone();
         let (sender, receiver) = oneshot::channel();
+        let reached = Arc::new(OnceLock::new());
+        let at_edit = reached.clone();
         work.tasks.spawn(async move {
-            let _ = sender.send(owner.removal(alias, associations, reread, edit).await);
+            let answer = owner.removal(alias, associations, reread, edit, &at_edit);
+            let _ = sender.send(answer.await);
             Arc::new(Ok(Phase::RemovalSettled))
         });
-        Ok(receiver)
+        Ok(Box::pin(async move {
+            receiver.await.unwrap_or_else(|_| Ok(lost(reached.get())))
+        }))
     }
     async fn removal(
         &self,
@@ -443,6 +509,7 @@ impl PeerRuns {
         associations: Arc<dyn Associations>,
         reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
         edit: RegistryEdit,
+        reached: &OnceLock<Option<u64>>,
     ) -> Result<RemoveAnswer> {
         // Ownership is asked once. A removal that finds another one never
         // retries: the alias may name a new registration by then.
@@ -453,19 +520,29 @@ impl PeerRuns {
         };
         // The registration is selected from a read made while owning the alias.
         reread().await;
-        if removal.awaits_read() {
-            return Ok(RemoveAnswer::Removing);
-        }
-        let selected = match removal.selection() {
-            Selection::Remove(selected) => selected,
-            Selection::Done => {
-                removal.ended();
-                return Ok(RemoveAnswer::Removed);
+        let listed = removal.listed();
+        let selected = match removal.kept() {
+            // A kept number is settled first, by the same table. Only the same
+            // registration still listed is edited again.
+            Some(kept) => {
+                let listed = listed.map(|now| now.map(|now| now.number()));
+                let earlier = unknown_edit("the earlier removal of this remote is not settled");
+                match decide(Some(kept.number()), earlier, listed) {
+                    RemoveAnswer::Edit(EditError::NotExecuted(_)) => Some(kept),
+                    answer => {
+                        // Dropped while it still awaits a read, the removal
+                        // keeps the number and the alias held.
+                        if !keeps(&answer) {
+                            removal.released();
+                        }
+                        return Ok(answer);
+                    }
+                }
             }
-            Selection::Replaced => {
-                removal.refused();
-                return Ok(RemoveAnswer::Replaced);
-            }
+            None => match listed {
+                Some(now) => now,
+                None => return Ok(RemoveAnswer::Removing),
+            },
         };
         let mut runs = match associations
             .runs_of(self.caller.clone(), alias.clone())
@@ -473,16 +550,18 @@ impl PeerRuns {
         {
             Ok(runs) => runs,
             Err(error) => {
-                removal.refused();
+                removal.released();
                 return Err(error.into());
             }
         };
         runs.retain(|run| !end_confirmed(run));
         if !runs.is_empty() {
-            removal.refused();
+            removal.released();
             return Ok(RemoveAnswer::Unconfirmed(runs));
         }
+        let number = selected.as_ref().map(|selected| selected.number());
         removal.editing(selected.clone());
+        let _ = reached.set(number);
         let table = self.aliases.clone();
         let still: StillSelected = Box::new(move |listed| {
             listed.alias == alias
@@ -493,31 +572,23 @@ impl PeerRuns {
         let edited = AssertUnwindSafe(async move { edit(still).await })
             .catch_unwind()
             .await
-            .unwrap_or_else(|_| {
-                Err(EditError::Unknown(orch_core::Error::other(
-                    "the registry edit did not finish",
-                )))
-            });
-        Ok(match edited {
-            Ok(()) => {
-                removal.ended();
-                RemoveAnswer::Removed
-            }
-            Err(EditError::Replaced) => {
-                removal.refused();
-                RemoveAnswer::Replaced
-            }
-            Err(error @ EditError::NotExecuted(_)) => {
-                removal.refused();
-                RemoveAnswer::Edit(error)
-            }
-            Err(error) => {
-                removal.unknown();
-                reread().await;
-                removal.after_read();
-                RemoveAnswer::Edit(error)
-            }
-        })
+            .unwrap_or_else(|_| unknown_edit("the registry edit did not finish"));
+        let succeeded = edited.is_ok();
+        let listed = if matches!(edited, Err(EditError::Unknown(_))) {
+            removal.unknown();
+            reread().await;
+            removal.listed().map(|now| now.map(|now| now.number()))
+        } else {
+            None
+        };
+        let answer = decide(number, edited, listed);
+        if succeeded {
+            removal.ended();
+        } else if !keeps(&answer) {
+            removal.released();
+        }
+        // A removal not ended here is dropped: the number and the alias stay.
+        Ok(answer)
     }
     /// Forget one admitted key whose claim is decided.
     fn end_claim(&self, key: &(String, String)) {
