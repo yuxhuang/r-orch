@@ -2702,18 +2702,19 @@ fn invalid_recipient_in_either_direction_is_terminal_and_link_stays_online() {
             "valid-after-bogus",
         ]);
         let good_id = valid[0]["id"].as_str().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut samples = 0;
-        let mut completed = false;
-        while Instant::now() < deadline {
+        let assert_online = || {
+            let status = controller.status("w1");
             assert_eq!(
-                controller.status("w1")["online"],
-                true,
-                "link went offline after invalid recipient: {}",
-                controller.status("w1")
+                status["online"], true,
+                "link went offline after invalid recipient: {status}"
             );
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        while !completed && Instant::now() < deadline {
+            assert_online();
             let bad = sender.message(bad_id);
-            completed |= bad["status"] == "delivered"
+            completed = bad["status"] == "delivered"
                 && bad["subject"]
                     .as_str()
                     .is_some_and(|s| s.starts_with("[rejected]"))
@@ -2722,16 +2723,39 @@ fn invalid_recipient_in_either_direction_is_terminal_and_link_stays_online() {
                     .is_some_and(|s| s.contains("local agent"))
                 && sender.message(good_id)["status"] == "delivered"
                 && receiver.message(good_id)["body"] == "valid-after-bogus";
-            samples += 1;
             thread::sleep(POLL);
         }
-        assert!(samples >= 50, "insufficient online samples: {samples}");
         assert!(
             completed,
-            "messages did not reach terminal rejection/delivery: bad={} good={} receiver={}",
+            "{alias}: messages did not reach terminal rejection/delivery: bad={} good={} receiver={}",
             sender.message(bad_id),
             sender.message(good_id),
             receiver.message(good_id)
+        );
+        // With both messages settled, watch the link for the whole window.
+        // Bound the gap as well as the count, so that a stalled poll cannot
+        // step over an outage.
+        let began = Instant::now();
+        let window_end = began + Duration::from_secs(5);
+        let mut previous = began;
+        let mut widest_gap = Duration::ZERO;
+        let mut samples = 0;
+        while Instant::now() < window_end {
+            assert_online();
+            let sampled = Instant::now();
+            widest_gap = widest_gap.max(sampled - previous);
+            previous = sampled;
+            samples += 1;
+            thread::sleep(POLL);
+        }
+        widest_gap = widest_gap.max(window_end.saturating_duration_since(previous));
+        assert!(
+            samples >= 20,
+            "{alias}: insufficient online samples: {samples}"
+        );
+        assert!(
+            widest_gap <= Duration::from_millis(500),
+            "{alias}: online sample gap {widest_gap:?} in {samples} samples"
         );
         let log = sender.json(&["msg", "list"]);
         assert!(

@@ -174,7 +174,7 @@ mod prespawn_usage;
 mod publication_retry;
 mod read_overload;
 mod refusal_receipts;
-mod regressions;
+pub(in crate::orchestrator::lifecycle_v2) mod regressions;
 pub(crate) use regressions::held_durable_eof;
 mod renewal_overload;
 mod supervision_grace;
@@ -823,7 +823,7 @@ fn caller() -> Caller {
     }
 }
 
-// Each owner test runs the owned runtime and its regressions on one storage adapter.
+// Owned-runtime dispatch matrix on one storage adapter.
 pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime(kind: &str) {
     for (worktree, approve, revoke, criteria, unknown_prepare) in [
         (false, false, 0, 0, false),
@@ -1344,7 +1344,6 @@ pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime(kind: &s
             );
         }
     }
-    regressions::run(kind).await;
 }
 
 #[test]
