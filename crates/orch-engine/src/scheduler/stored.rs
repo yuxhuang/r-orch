@@ -74,7 +74,7 @@ mod admission;
 mod claim;
 mod provider;
 pub use admission::{Admission, AdmissionPolicy, Pass};
-pub(crate) use claim::{AdmittedPlan, PlanEvidence, PlanInput};
+pub(crate) use claim::{AdmittedPlan, PlanEvidence, PlanInput, RemoteCandidate};
 pub use claim::{ClaimAttempt, Planned, Selection, select};
 pub use provider::{Provider, Refresh};
 

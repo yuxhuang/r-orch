@@ -14,12 +14,17 @@ use orch_domain::RunStatus;
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use super::{Caller, Inactive, NativeReadError, SqliteStorage, StoreError, saved_dispatch, write};
+use super::{
+    Caller, Inactive, NativeReadError, PersistedRemote, SqliteStorage, StoreError, saved_dispatch,
+    write,
+};
 use crate::attention::inputs::DiskProbe;
 use crate::joined_controls::{BatchRefusal, Controls, Launch, LaunchSample, Origin, Row};
+use crate::orchestrator::claim_v2::Refusal as ClaimRefusal;
 use crate::orchestrator::lifecycle_v2::assembly::{
     Began, Lifecycle, Request, StartDisposition, StartRefusal, admission::DiskAdmission,
 };
+use crate::orchestrator::lifecycle_v2::outbound::{Dispatched, Outbound};
 use crate::scheduler::{
     LegacyScheduler,
     metrics::{SystemMonotonic, TickRecorder, TickSample},
@@ -174,6 +179,8 @@ pub(super) async fn answer_round(
 }
 
 pub(super) struct Routes {
+    outbound: Arc<Outbound>,
+    remote_projection: Arc<PersistedRemote>,
     controls: Arc<Controls>,
     port: Arc<saved_dispatch::SavedRow>,
     storage: Arc<SqliteStorage>,
@@ -295,6 +302,8 @@ impl Inactive {
             self.outbound.bind_authority(self.authority.clone());
             installed = true;
             Arc::new(Routes {
+                outbound: self.outbound.clone(),
+                remote_projection: self.remote_projection.clone(),
                 controls: controls.clone(),
                 port: port.clone(),
                 storage: self.storage.clone(),
@@ -386,7 +395,7 @@ impl Inactive {
 }
 
 impl Routes {
-    async fn read_row(&self) -> Result<Row, LaunchError> {
+    pub(super) async fn read_row(&self) -> Result<Row, LaunchError> {
         self.port
             .read_for_launch()
             .await
@@ -505,7 +514,7 @@ impl Routes {
         })
     }
 
-    async fn plan_round(
+    pub(super) async fn plan_round(
         &self,
         launch: &Arc<Launch>,
         row: Row,
@@ -519,6 +528,20 @@ impl Routes {
         let mut recorder = TickRecorder::new(SystemMonotonic::new());
         let mut measured = recorder.pass();
         let mut recorded = false;
+        let acceptance = (launch.origin() == Origin::Automatic)
+            .then(|| self.outbound.acceptance())
+            .flatten();
+        let remote = if acceptance.is_some() {
+            match self.remote_projection.candidates().await {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    tracing::warn!(%error, "automatic launch could not read remote agents");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         while let Some(request) = requests.next(&skips.tasks) {
             if let Some(reason) = refusal(&self.controls, launch.origin(), row) {
                 return Ok(Some(reason));
@@ -571,6 +594,7 @@ impl Routes {
                         caller: &self.caller,
                         request,
                         pass: &pass,
+                        remote: &remote,
                         page_limit: PAGE_LIMIT,
                         now_ms: self.clock.now_ms(),
                     },
@@ -589,6 +613,65 @@ impl Routes {
                 AdmittedPlan::NotAdmitted => return Ok(Some("not_admitted")),
                 AdmittedPlan::NoPair => {
                     requests.advance();
+                    continue;
+                }
+                AdmittedPlan::Remote(evidence) => {
+                    let Some(acceptance) = &acceptance else {
+                        return Ok(Some("not_admitted"));
+                    };
+                    let Assignment {
+                        task_id: task,
+                        agent_id: agent,
+                    } = evidence.pair.clone();
+                    let request = crate::orchestrator::lifecycle_v2::outbound::Request {
+                        task: task.clone(),
+                        agent: agent.clone(),
+                        key: launch_key(self.ids.as_ref()),
+                        explicit: false,
+                    };
+                    let provider = self.port.provider.clone();
+                    let projection = self.remote_projection.clone();
+                    let Some(answer) = within_replan(
+                        replanning,
+                        self.outbound.dispatch_planned(
+                            request,
+                            launch.clone(),
+                            acceptance.clone(),
+                            evidence,
+                            move |evidence, task| {
+                                provider.plan_context_is_current(evidence)
+                                    && projection.current_candidate(&evidence.agent, task)
+                            },
+                        ),
+                    )
+                    .await
+                    else {
+                        return Ok(None);
+                    };
+                    match answer {
+                        Ok(Dispatched::Blocked(
+                            reason @ ("shutting_down" | "ownership_lost" | "interrupted"
+                            | "switched_off" | "switch_unreadable" | "disk_floor"
+                            | "disk_unavailable" | "seat_mismatch"),
+                        )) => return Ok(Some(reason)),
+                        Ok(
+                            Dispatched::Refused(
+                                ClaimRefusal::AgentUnavailable | ClaimRefusal::LocalCollision,
+                            )
+                            | Dispatched::Blocked("remote"),
+                        ) => {
+                            skips.agents.insert(agent);
+                        }
+                        // A submitted run is queued. Held and replayed runs
+                        // already have custody and are never submitted here.
+                        Ok(_) => {
+                            skips.tasks.insert(task);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "automatic remote start lost its answer");
+                            return Err(LaunchError::Lost);
+                        }
+                    }
                     continue;
                 }
                 AdmittedPlan::Proposed(evidence) => evidence,

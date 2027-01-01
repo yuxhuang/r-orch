@@ -107,6 +107,7 @@ async fn the_joined_plan_records_its_first_decision_and_keeps_the_proposal() {
                     caller: &caller,
                     request: Request::Tick,
                     pass: &facts,
+                    remote: &[],
                     page_limit: 1,
                     now_ms,
                 },

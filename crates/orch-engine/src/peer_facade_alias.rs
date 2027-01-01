@@ -231,6 +231,25 @@ impl AliasTable {
             .filter(|_| entry.registered.as_ref() == Some(expected))
     }
 
+    /// Inspect the live advertisement and the exact link that published it.
+    /// The reader only examines memory, under the same lock as link updates.
+    pub(crate) fn ready_for_start<T>(
+        &self,
+        alias: &str,
+        read: impl FnOnce(&RemoteConfig, (u64, u64), &RemoteStatus) -> T,
+    ) -> Option<T> {
+        let entries = self.entries();
+        let entry = entries.get(alias)?;
+        if entry.removing.is_some() {
+            return None;
+        }
+        Some(read(
+            entry.registered.as_ref()?,
+            (entry.number, entry.generation),
+            entry.view.as_ref()?,
+        ))
+    }
+
     pub(crate) fn online(&self, alias: &str) -> bool {
         self.entries()
             .get(alias)

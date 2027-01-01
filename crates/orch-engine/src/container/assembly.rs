@@ -238,6 +238,7 @@ pub(crate) struct Inactive {
     pub(crate) storage: Arc<SqliteStorage>,
     pub(crate) peer: Arc<crate::peer_facade::runtime::PeerRuns>,
     pub(crate) outbound: Arc<crate::orchestrator::lifecycle_v2::outbound::Outbound>,
+    remote_projection: Arc<PersistedRemote>,
     pub(crate) facade: Arc<native_facade::NativeFacade>,
     events: Arc<EventBus>,
     /// The last scheduler tick this owner recorded. Empty until its first.
@@ -2686,6 +2687,21 @@ impl NativeRuntime {
             .map_err(|e| Error::other(e.to_string()))
     }
 
+    /// Install the prepared transport and its ordered acceptance together,
+    /// before starting any links or automatic rounds.
+    pub fn install_transport_with_acceptance(
+        &self,
+        bridge: Arc<dyn RemoteBridge>,
+        authority: Arc<dyn RemoteExecutionAuthority>,
+        recovered: Vec<RemoteExecuteHandle>,
+        acceptance: Arc<dyn crate::joined_controls::Acceptance>,
+    ) -> Result<()> {
+        self.inner
+            .peer
+            .install_with_acceptance(bridge, authority, recovered, Some(acceptance))
+            .map_err(|e| Error::other(e.to_string()))
+    }
+
     /// Dispatch through the same stored-entity selection, claim, held launch
     /// and finish path the native owner retains. Caller loss drops only the
     /// response; shutdown still drains the admitted job.
@@ -3352,25 +3368,87 @@ impl PersistedRemote {
                     None => continue,
                 },
             };
-            for mut agent in status.agents {
+            for agent in status.agents {
                 if limit.is_some_and(|limit| observed.len() >= limit) {
                     return Ok(None);
                 }
-                agent.id = format!("{}@{}", agent.id, config.alias);
-                agent.name = format!("{}@{}", agent.name, config.alias);
-                agent.adapter = "remote".into();
-                agent.autonomous = Some(false);
-                agent.remote = Some(orch_domain::RemoteRef {
-                    alias: config.alias.clone(),
-                    online,
-                });
-                if !online {
-                    agent.status = orch_domain::AgentStatus::Offline;
-                }
-                observed.push((agent, status.instance_id.clone()));
+                observed.push((
+                    Self::project(agent, &config.alias, online),
+                    status.instance_id.clone(),
+                ));
             }
         }
         Ok(Some(observed))
+    }
+
+    fn project(mut agent: orch_domain::Agent, alias: &str, online: bool) -> orch_domain::Agent {
+        agent.id = format!("{}@{alias}", agent.id);
+        agent.name = format!("{}@{alias}", agent.name);
+        agent.adapter = "remote".into();
+        agent.autonomous = Some(false);
+        agent.remote = Some(orch_domain::RemoteRef {
+            alias: alias.to_owned(),
+            online,
+        });
+        if !online {
+            agent.status = orch_domain::AgentStatus::Offline;
+        }
+        agent
+    }
+
+    async fn candidates(&self) -> Result<Vec<crate::scheduler::stored::RemoteCandidate>> {
+        let mut candidates = Vec::new();
+        for config in self.metadata.list().await? {
+            self.aliases
+                .ready_for_start(&config.alias, |registered, generation, status| {
+                    if registered == &config
+                        && let Some(instance) = &status.instance_id
+                    {
+                        candidates.extend(
+                            status
+                                .agents
+                                .iter()
+                                .filter(|agent| {
+                                    agent.status == orch_domain::AgentStatus::Idle
+                                        && agent.current_task.is_none()
+                                })
+                                .map(|agent| crate::scheduler::stored::RemoteCandidate {
+                                    agent: Self::project(agent.clone(), &config.alias, true),
+                                    generation,
+                                    instance: instance.clone(),
+                                }),
+                        );
+                    }
+                });
+        }
+        Ok(candidates)
+    }
+
+    fn current_candidate(
+        &self,
+        selected: &crate::scheduler::stored::RemoteCandidate,
+        task: &orch_domain::Task,
+    ) -> bool {
+        let Some(remote) = &selected.agent.remote else {
+            return false;
+        };
+        let Some((worker, _)) = selected.agent.id.rsplit_once('@') else {
+            return false;
+        };
+        self.aliases
+            .ready_for_start(&remote.alias, |_, generation, status| {
+                if generation != selected.generation
+                    || status.instance_id.as_ref() != Some(&selected.instance)
+                {
+                    return false;
+                }
+                let mut matching = status.agents.iter().filter(|agent| agent.id == worker);
+                matches!((matching.next(), matching.next()), (Some(agent), None)
+                if agent.current_task.is_none()
+                    && crate::scheduler::agent_eligible(task, agent)
+                    && format!("{}@{}", agent.name, remote.alias) == selected.agent.name)
+            })
+            == Some(true)
     }
 }
 
@@ -3781,16 +3859,17 @@ async fn build_gated(
         .map_err(|e| Error::other(e.to_string()))?,
     );
     let aliases = peer.aliases.clone();
+    let remote_projection = Arc::new(PersistedRemote {
+        metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+        aliases: aliases.clone(),
+    });
     let outbound = Arc::new(
         crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
             storage.clone(),
             caller.clone(),
             lifecycle.clone(),
             peer.clone(),
-            Arc::new(PersistedRemote {
-                metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
-                aliases: aliases.clone(),
-            }),
+            remote_projection.clone(),
             Arc::new(orch_infra::template::LiquidTemplateEngine::new()),
             Arc::new(orch_infra::skills::FileSkillLoader::new()),
             config.clone(),
@@ -3822,6 +3901,7 @@ async fn build_gated(
         last_tick: Default::default(),
         peer,
         outbound,
+        remote_projection,
         lifecycle,
         storage,
         adapters,
@@ -9738,6 +9818,7 @@ mod remote_entry {
     };
     use orch_domain::{RemoteConfig, RemoteStatus, TaskStatus, WorkspaceMode};
     use orch_infra::storage::remote::FileRemoteStore;
+    use std::time::Duration;
 
     const TASK: &str = "tsk_remote";
 
@@ -9778,7 +9859,13 @@ mod remote_entry {
         link: Arc<Link>,
     }
 
-    async fn served() -> Served {
+    async fn prepared() -> (
+        tempfile::TempDir,
+        Inactive,
+        Arc<Link>,
+        RemoteConfig,
+        RemoteStatus,
+    ) {
         let root = tempfile::tempdir().expect("an invented project");
         let path = root.path();
         std::fs::create_dir(path.join(".orchestry")).expect("the invented project");
@@ -9800,19 +9887,15 @@ mod remote_entry {
             engine.peer.take_issuer().expect("the one issuer"),
         );
         engine.peer.prepare().await.expect("no earlier original");
-        engine
-            .peer
-            .install(link.clone(), link.clone(), Vec::new())
-            .expect("the scripted link");
-
         let paths = Paths::new(path);
         let directory = FileRemoteStore::new(paths.clone());
+        let remote = RemoteConfig {
+            alias: ALIAS.into(),
+            addr: "127.0.0.1:7690".into(),
+            added_at: "2026-12-28T00:00:00Z".into(),
+        };
         directory
-            .add(RemoteConfig {
-                alias: ALIAS.into(),
-                addr: "127.0.0.1:7690".into(),
-                added_at: "2026-12-28T00:00:00Z".into(),
-            })
+            .add(remote.clone())
             .await
             .expect("the remote is configured");
         let mut agent = orch_core::test_support::make_agent();
@@ -9838,18 +9921,337 @@ mod remote_entry {
             .write_status(&status)
             .await
             .expect("the remote is advertised");
-        // The scripted link reports itself ready, as the transport would.
-        let registry = engine.facade.remotes().await.expect("the registry");
+        engine.facade.remotes().await.expect("the registry");
+        (root, engine, link, remote, status)
+    }
+
+    fn advertise(engine: &Inactive, remote: &RemoteConfig, status: &RemoteStatus) {
+        let number = engine.remote_projection.aliases.numbers()[&remote.alias];
         let ticket = engine
             .facade
-            .link_begin(&registry[0], 0)
+            .link_begin(remote, number)
             .expect("the registered alias");
-        engine.facade.link_ready(&ticket, &status);
+        engine.facade.link_ready(&ticket, status);
+    }
+
+    async fn served() -> Served {
+        let (root, engine, link, remote, status) = prepared().await;
+        engine
+            .peer
+            .install(link.clone(), link.clone(), Vec::new())
+            .expect("the scripted link");
+        advertise(&engine, &remote, &status);
         Served {
             runtime: NativeRuntime::served(engine).expect("the served form"),
             link,
             _root: root,
         }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Installation {
+        Absent,
+        Incomplete,
+        DialOnly,
+        StopsAtEnqueue,
+    }
+
+    struct StopAtEnqueue {
+        controls: Arc<Controls>,
+        link: Arc<Link>,
+        at_cutoff: Arc<AtomicBool>,
+    }
+
+    impl Acceptance for StopAtEnqueue {
+        fn accept_original(&self, request: RemoteSubmit, permit: &dyn Fn() -> bool) -> Accepted {
+            assert!(permit(), "the start passed its second permission");
+            assert!(
+                self.controls
+                    .fences()
+                    .publish_stop(std::time::Instant::now())
+            );
+            // A start admitted before Stop may enqueue through the drain.
+            // Advance the controls' clock to the cutoff before the link asks.
+            self.at_cutoff.store(true, Ordering::SeqCst);
+            Accepts(self.link.clone()).accept_original(request, permit)
+        }
+
+        fn discard_unsent(&self, _: &str, _: &str) -> bool {
+            false
+        }
+    }
+
+    struct Room;
+    #[async_trait::async_trait]
+    impl DiskProbe for Room {
+        async fn space(&self, _: &Path) -> io::Result<FilesystemSpace> {
+            Ok(FilesystemSpace {
+                available_bytes: 20 << 30,
+                total_bytes: 40 << 30,
+            })
+        }
+    }
+
+    async fn automatic_fixture(
+        installation: Installation,
+        on: bool,
+    ) -> (Served, Arc<Controls>, RemoteConfig, RemoteStatus) {
+        let (root, engine, link, remote, status) = prepared().await;
+        let at_cutoff = Arc::new(AtomicBool::new(false));
+        let clock_cutoff = at_cutoff.clone();
+        let controls = Arc::new(Controls::new(move || {
+            let now = std::time::Instant::now();
+            if clock_cutoff.load(Ordering::SeqCst) {
+                now + crate::joined_controls::DRAIN_BOUND
+            } else {
+                now
+            }
+        }));
+        let runtime = NativeRuntime::over(engine);
+        match installation {
+            Installation::Absent => {}
+            Installation::Incomplete => runtime
+                .install_transport(link.clone(), link.clone(), vec![])
+                .expect("the old install entry"),
+            Installation::DialOnly | Installation::StopsAtEnqueue => {
+                let acceptance: Arc<dyn Acceptance> =
+                    if matches!(installation, Installation::StopsAtEnqueue) {
+                        Arc::new(StopAtEnqueue {
+                            controls: controls.clone(),
+                            link: link.clone(),
+                            at_cutoff,
+                        })
+                    } else {
+                        Arc::new(Accepts(link.clone()))
+                    };
+                runtime
+                    .install_transport_with_acceptance(
+                        link.clone(),
+                        link.clone(),
+                        vec![],
+                        acceptance,
+                    )
+                    .expect("the transport without a listener");
+            }
+        }
+        runtime
+            .serve_dispatch(controls.clone(), false, Some(on), None)
+            .await
+            .expect("install saved switch writer");
+        runtime
+            .inner
+            .install_launches(Arc::new(Room))
+            .expect("install launch routes");
+        assert!(runtime.inner.peer_listener.get().is_none());
+        controls.step(Book::activate);
+        (
+            Served {
+                runtime,
+                link,
+                _root: root,
+            },
+            controls,
+            remote,
+            status,
+        )
+    }
+
+    async fn round(served: &Served, controls: &Arc<Controls>) {
+        let launch = Arc::new(
+            Launch::open(controls.clone(), Origin::Automatic, Row::On)
+                .expect("an automatic launch"),
+        );
+        let routes = served
+            .runtime
+            .inner
+            .launch_routes
+            .get()
+            .expect("staged launch routes");
+        let row = routes.read_row().await.expect("read the saved switch");
+        routes
+            .plan_round(&launch, row, Round::Tick, &mut Vec::new())
+            .await
+            .expect("a planned round");
+        launch.release();
+    }
+
+    #[tokio::test]
+    async fn automatic_tick_selects_online_assigned_or_capable_workers_once() {
+        for assigned in [true, false] {
+            let (served, controls, remote, status) =
+                automatic_fixture(Installation::DialOnly, true).await;
+            served
+                .seed(move |task| {
+                    task.labels.push("cap:linux".into());
+                    if assigned {
+                        task.assignee = Some(REMOTE.into());
+                    }
+                })
+                .await;
+            let before = served.task().await;
+            round(&served, &controls).await;
+            served.assert_nothing_given_out(&before).await;
+
+            advertise(&served.runtime.inner, &remote, &status);
+            let second = "tsk_second_remote";
+            served
+                .runtime
+                .inner
+                .storage
+                .transaction(owner(), Lane::Entities, move |unit| {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = second.into();
+                    task.assignee = Some(REMOTE.into());
+                    task.priority = 4;
+                    unit.create(Entity::Task(Box::new(task))).map(|_| ())
+                })
+                .await
+                .expect("a second task for the same worker agent");
+
+            served
+                .runtime
+                .inner
+                .start_automatic()
+                .expect("start the in-process automatic loop");
+            served.runtime.inner.wake_automatic();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while served.link.count("submit") == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the projected agent receives its original submit");
+            round(&served, &controls).await;
+            let view = served
+                .runtime
+                .inner
+                .storage
+                .read(owner())
+                .await
+                .expect("read claims");
+            let lease = view
+                .read_lease(TASK)
+                .await
+                .expect("read the first lease")
+                .expect("one lease");
+            assert_eq!(lease.agent, REMOTE);
+            assert!(
+                view.read_lease(second)
+                    .await
+                    .expect("read the second lease")
+                    .is_none()
+            );
+            assert_eq!(served.link.count("submit"), 1);
+            drop(view);
+            served.runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn automatic_tick_requires_acceptance_and_the_saved_on_switch() {
+        for installation in [Installation::Absent, Installation::Incomplete] {
+            let (served, controls, remote, status) = automatic_fixture(installation, true).await;
+            advertise(&served.runtime.inner, &remote, &status);
+            served
+                .seed(|task| task.assignee = Some(REMOTE.into()))
+                .await;
+            let before = served.task().await;
+            round(&served, &controls).await;
+            served.assert_nothing_given_out(&before).await;
+            served.runtime.shutdown().await;
+        }
+
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let before = served.task().await;
+        // A saved Off refuses the round even with the last live Book state On.
+        served.save(false).await;
+        round(&served, &controls).await;
+        served.assert_nothing_given_out(&before).await;
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automatic_start_rechecks_the_link_generation_on_the_writer() {
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let before = served.task().await;
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *served
+            .link
+            .preflight_gate
+            .lock()
+            .expect("the scripted preflight probe") = Some((entered, released));
+        let replace = async {
+            tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)))
+                .await
+                .expect("the observation task")
+                .expect("the preflight began");
+            // Same alias registration, worker and advertisement, new link.
+            advertise(&served.runtime.inner, &remote, &status);
+            release.send(()).expect("preflight still owns its wait");
+        };
+        tokio::join!(round(&served, &controls), replace);
+        assert_eq!(served.link.count("pin"), 1);
+        assert_eq!(served.link.count("submit"), 0);
+        assert_eq!(served.task().await, before);
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("read claims");
+        assert!(
+            view.read_lease(TASK)
+                .await
+                .expect("read the lease")
+                .is_none()
+        );
+        drop(view);
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_start_stop_at_enqueue_leaves_one_fenced_reservation() {
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::StopsAtEnqueue, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        round(&served, &controls).await;
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("read claims");
+        let lease = view
+            .read_lease(TASK)
+            .await
+            .expect("read lease")
+            .expect("the held reservation");
+        assert!(
+            view.read_peer_reservation(ALIAS, &lease.run)
+                .await
+                .expect("read reservation")
+                .is_some()
+        );
+        assert_eq!(served.link.count("pin"), 1);
+        assert_eq!(served.link.count("submit"), 0);
+        drop(view);
+        served.runtime.shutdown().await;
     }
 
     impl Served {

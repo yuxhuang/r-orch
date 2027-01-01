@@ -187,6 +187,7 @@ pub(crate) struct PlanInput<'a> {
     pub(crate) caller: &'a Caller,
     pub(crate) request: Request,
     pub(crate) pass: &'a Pass<'a>,
+    pub(crate) remote: &'a [RemoteCandidate],
     pub(crate) page_limit: usize,
     pub(crate) now_ms: i64,
 }
@@ -196,20 +197,30 @@ pub(crate) enum AdmittedPlan {
     NotAdmitted,
     NoPair,
     Proposed(Box<PlanEvidence>),
+    Remote(Box<PlanEvidence<RemoteCandidate>>),
 }
 
 /// The proposal from one snapshot. Only the joined writer can reserve it.
 #[derive(Debug)]
-pub(crate) struct PlanEvidence {
+pub(crate) struct PlanEvidence<A = RowMark> {
     pub(crate) pair: Assignment,
     pub(crate) task: RowMark,
-    pub(crate) agent: RowMark,
+    pub(crate) agent: A,
     pub(crate) goal_seen: bool,
     pub(crate) exhausted: bool,
     pub(crate) request: Request,
     pub(crate) origin: Origin,
     pub(crate) controller: Option<String>,
     pub(crate) admitted: Arc<Context>,
+}
+
+/// A live remote advertisement has no stored agent row. Its link and worker
+/// are part of the proposal and are checked again on the writer.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteCandidate {
+    pub(crate) agent: orch_domain::Agent,
+    pub(crate) generation: (u64, u64),
+    pub(crate) instance: String,
 }
 
 struct PlanningView {
@@ -254,12 +265,19 @@ where
     let PlanInput {
         request,
         pass,
+        remote,
         page_limit,
         now_ms,
         ..
     } = input;
-    let Some(planning) = planning_view(admission, page_limit, &request, pass, now_ms).await? else {
+    let Some(mut planning) = planning_view(admission, page_limit, &request, pass, now_ms).await?
+    else {
         return Ok(AdmittedPlan::NotAdmitted);
+    };
+    let remote = if pass.origin == Origin::Automatic && request == Request::Tick {
+        append_remote(&mut planning, pass, remote)
+    } else {
+        BTreeMap::new()
     };
     let decision = scheduler.decide(&planning.view);
     let (pair, exhausted) = if let Some(pair) = decision.assignments.into_iter().next() {
@@ -269,19 +287,13 @@ where
     } else {
         return Ok(AdmittedPlan::NoPair);
     };
-    let (Some(task), Some(agent), Some(&task_revision), Some(&agent_revision)) = (
+    let (Some(task), Some(&task_revision)) = (
         planning
             .view
             .tasks
             .iter()
             .find(|row| row.task.id == pair.task_id),
-        planning
-            .view
-            .agents
-            .iter()
-            .find(|row| row.agent.id == pair.agent_id),
         planning.revisions.tasks.get(&pair.task_id),
-        planning.revisions.agents.get(&pair.agent_id),
     ) else {
         return Ok(AdmittedPlan::NoPair);
     };
@@ -298,17 +310,96 @@ where
             .is_some(),
         None => false,
     };
-    Ok(AdmittedPlan::Proposed(Box::new(PlanEvidence {
+    let agent = remote.get(pair.agent_id.as_str()).map(|row| (*row).clone());
+    let local = planning
+        .view
+        .agents
+        .iter()
+        .find(|row| row.agent.id == pair.agent_id)
+        .zip(planning.revisions.agents.get(&pair.agent_id))
+        .map(|(row, &revision)| (revision, row.ordinal));
+    let evidence = PlanEvidence {
         pair,
         task: (task_revision, task.ordinal),
-        agent: (agent_revision, agent.ordinal),
+        agent: local,
         goal_seen,
         exhausted,
         request,
         origin: pass.origin,
         controller: pass.controller.clone(),
         admitted: planning.admitted,
-    })))
+    };
+    Ok(match (local, agent) {
+        (Some(local), _) => AdmittedPlan::Proposed(Box::new(evidence.with_agent(local))),
+        (None, Some(agent)) => AdmittedPlan::Remote(Box::new(evidence.with_agent(agent))),
+        _ => AdmittedPlan::NoPair,
+    })
+}
+
+impl<A> PlanEvidence<A> {
+    fn with_agent<B>(self, agent: B) -> PlanEvidence<B> {
+        PlanEvidence {
+            pair: self.pair,
+            task: self.task,
+            agent,
+            goal_seen: self.goal_seen,
+            exhausted: self.exhausted,
+            request: self.request,
+            origin: self.origin,
+            controller: self.controller,
+            admitted: self.admitted,
+        }
+    }
+}
+
+fn append_remote<'a>(
+    planning: &mut PlanningView,
+    pass: &Pass<'_>,
+    remote: &'a [RemoteCandidate],
+) -> BTreeMap<&'a str, &'a RemoteCandidate> {
+    let mut seen = BTreeSet::new();
+    let mut duplicate = BTreeSet::new();
+    for row in remote {
+        if !seen.insert(row.agent.id.as_str()) {
+            duplicate.insert(row.agent.id.as_str());
+        }
+    }
+    // Every remote lease holds its agent through settlement, even after the
+    // worker advertises it idle. Stored rows retain their positions and win
+    // ties with projected agents.
+    let leased: BTreeSet<_> = planning
+        .view
+        .leases
+        .iter()
+        .filter_map(|lease| lease.agent_id.as_deref())
+        .collect();
+    let first = planning
+        .view
+        .agents
+        .iter()
+        .map(|agent| agent.ordinal)
+        .max()
+        .unwrap_or(0);
+    let mut offered = BTreeMap::new();
+    for (position, row) in remote.iter().enumerate() {
+        let agent = &row.agent;
+        if agent.status != AgentStatus::Idle
+            || agent.current_task.is_some()
+            || !agent.remote.as_ref().is_some_and(|remote| remote.online)
+            || leased.contains(agent.id.as_str())
+            || planning.revisions.agents.contains_key(&agent.id)
+            || pass.skip_agents.contains(&agent.id)
+            || duplicate.contains(agent.id.as_str())
+        {
+            continue;
+        }
+        planning.view.agents.push(SchedAgent {
+            ordinal: first.saturating_add(position as u64).saturating_add(1),
+            agent: agent.clone(),
+        });
+        offered.insert(agent.id.as_str(), row);
+    }
+    offered
 }
 
 /// Keep the joined route's exhaustion order and exact assignee semantics.
