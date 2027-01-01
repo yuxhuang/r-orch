@@ -1,4 +1,4 @@
-use super::{CancellationToken, LocalWorkspace, Task, criterion_params};
+use super::{CancellationToken, LocalWorkspace, Task, criterion_params, restore_path};
 use orch_core::{
     adapter::ExecuteParams,
     process::{EnvInheritance, secret_env_names},
@@ -64,5 +64,21 @@ fn remote_criterion_launch_policy_keeps_the_exact_passthrough_name() {
     assert_eq!(
         removed,
         ["example_allowed_token", "EXAMPLE_OTHER_TOKEN"].map(OsString::from),
+    );
+}
+
+#[test]
+fn restoring_the_daemon_path_keeps_a_mirror_filtered_and_adds_only_its_carrier() {
+    let mut task = make_task();
+    task.labels.push("remote-ctl:synthetic".into());
+    let mut params = launch_params(&task);
+    let mut expected = params.env.clone();
+    expected.insert("ORCH_CRITERION_PATH".into(), "/synthetic/bin".into());
+    restore_path(&mut params, "/synthetic/bin".into());
+    assert_eq!(params.inherit_env, EnvInheritance::WithoutSecrets);
+    assert_eq!(params.env, expected);
+    assert_eq!(
+        params.config.command.as_deref(),
+        Some("export PATH=\"$ORCH_CRITERION_PATH\"; unset ORCH_CRITERION_PATH; synthetic-command")
     );
 }
