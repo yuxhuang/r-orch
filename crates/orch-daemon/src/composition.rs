@@ -533,6 +533,11 @@ impl Composition {
             transport.bridge(),
             transport.execution_authority(),
             transport.take_recovered(),
+        )?;
+        owner.install_peer_listener(
+            transport
+                .listener_observation()
+                .expect("prepared listener observation"),
         )
     }
 

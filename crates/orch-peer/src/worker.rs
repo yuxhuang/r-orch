@@ -674,6 +674,17 @@ pub(crate) struct Listener {
     backend: ListenerBackend,
 }
 
+type ListenerPublication =
+    tokio::sync::watch::Sender<Option<orch_engine::peer_facade::PeerListenerSnapshot>>;
+
+struct Listening<'a>(&'a ListenerPublication);
+
+impl Drop for Listening<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(None);
+    }
+}
+
 enum ListenerBackend {
     Legacy(Arc<Worker>),
     Native {
@@ -683,9 +694,19 @@ enum ListenerBackend {
         cleanup_errors: std::sync::Mutex<Vec<orch_engine::peer_facade::PeerWorkerCleanupFailure>>,
         metadata: orch_infra::storage::remote::FileRemoteStore,
         status: crate::native::NativeListenerStatus,
+        publication: ListenerPublication,
         session: Box<tokio::sync::Mutex<SessionSlot>>,
         events: broadcast::Sender<(String, Frame)>,
     },
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        if let ListenerBackend::Native { publication, .. } = &self.backend {
+            // Also retire a bound socket that never reached the accept loop.
+            publication.send_replace(None);
+        }
+    }
 }
 
 impl Listener {
@@ -702,6 +723,7 @@ impl Listener {
         admission: orch_engine::peer_facade::PeerWorkerAdmission,
         metadata: orch_infra::storage::remote::FileRemoteStore,
         status: crate::native::NativeListenerStatus,
+        publication: ListenerPublication,
     ) -> Self {
         Self {
             ctx,
@@ -712,11 +734,24 @@ impl Listener {
                 cleanup_errors: std::sync::Mutex::new(vec![]),
                 metadata,
                 status,
+                publication,
                 session: Box::new(tokio::sync::Mutex::new(SessionSlot::default())),
                 events: broadcast::channel(RING_CAPACITY).0,
             },
         }
     }
+    fn publish_controller(&self, controller: Option<&str>) {
+        if let ListenerBackend::Native { publication, .. } = &self.backend {
+            publication.send_if_modified(|live| {
+                let Some(live) = live else {
+                    return false;
+                };
+                live.controller = controller.map(str::to_owned);
+                true
+            });
+        }
+    }
+
     fn ctx(&self) -> &crate::transport::LinkContext {
         &self.ctx
     }
@@ -1058,6 +1093,10 @@ impl Listener {
     }
 
     pub(crate) async fn listen(self: Arc<Self>, listener: TcpListener) -> Result<()> {
+        let listening = match &self.backend {
+            ListenerBackend::Native { publication, .. } => Some(Listening(publication)),
+            ListenerBackend::Legacy(_) => None,
+        };
         let addr = listener
             .local_addr()
             .map_err(|e| Error::other(format!("peer listener: {e}")))?
@@ -1116,6 +1155,7 @@ impl Listener {
                 }
             }
         }
+        drop(listening);
         drop(listener);
         // Every session observes the same stop signal between state phases.
         // JoinSet::drop would only abort them and abandon blocking fs work.
@@ -1227,8 +1267,11 @@ impl Listener {
             // under the session lock like every other session phase.
             self.admit(addr, &instance_id, &name, agents, version)
                 .await?;
-            slot.claim(&instance_id, &name)
-                .expect("admission checked while holding session lock")
+            let claimed = slot
+                .claim(&instance_id, &name)
+                .expect("admission checked while holding session lock");
+            self.publish_controller(Some(&name));
+            claimed
         };
         let mut write = SessionWriter::new(write, &session_stop);
         let result = async {
@@ -1437,6 +1480,7 @@ impl Listener {
         let mut slot = self.session().lock().await;
         if slot.is_current(generation) {
             slot.controller = None;
+            self.publish_controller(None);
             self.depart(addr, &instance_id, &name).await?;
         }
         result

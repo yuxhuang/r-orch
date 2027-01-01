@@ -6,7 +6,9 @@ use orch_core::{
     remote::{RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority, RemoteRecovery},
     store::leases::restart::{ExecutionIdentity, PeerAuthority},
 };
-use orch_engine::peer_facade::{PeerFacade, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup};
+use orch_engine::peer_facade::{
+    PeerFacade, PeerListenerSnapshot, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup,
+};
 use orch_infra::storage::remote::FileRemoteStore;
 
 use crate::{AbortOnDrop, Shutdown, link::LinkHub, transport::LinkContext};
@@ -309,6 +311,7 @@ pub struct NativePeerRuntime {
     listener_start: Option<tokio::sync::oneshot::Sender<PreparedListener>>,
     listener: Option<PreparedListener>,
     listen_addr: Option<std::net::SocketAddr>,
+    listener_status: Option<tokio::sync::watch::Receiver<Option<PeerListenerSnapshot>>>,
     #[cfg(feature = "test-support")]
     boundary: Option<PeerBoundaryObservation>,
 }
@@ -402,6 +405,7 @@ impl NativePeerRuntime {
             listener_start: None,
             listener: None,
             listen_addr: None,
+            listener_status: None,
             #[cfg(feature = "test-support")]
             boundary: None,
         })
@@ -471,11 +475,15 @@ impl NativePeerRuntime {
         let listener = tokio::net::TcpListener::bind(listen)
             .await
             .map_err(|error| Error::other(format!("Listen on {listen}: {error}")))?;
-        runtime.listen_addr = Some(
-            listener
-                .local_addr()
-                .map_err(|error| Error::other(format!("peer listener: {error}")))?,
-        );
+        let bound = listener
+            .local_addr()
+            .map_err(|error| Error::other(format!("peer listener: {error}")))?;
+        runtime.listen_addr = Some(bound);
+        let (publish, observe) = tokio::sync::watch::channel(Some(PeerListenerSnapshot {
+            bound,
+            controller: None,
+        }));
+        runtime.listener_status = Some(observe);
         runtime.listener = Some(PreparedListener {
             worker: Arc::new(crate::worker::Listener::native(
                 runtime.ctx.clone(),
@@ -483,13 +491,11 @@ impl NativePeerRuntime {
                 runtime.admission.clone(),
                 metadata,
                 status.clone(),
+                publish,
             )),
             socket: listener,
             status,
-            addr: runtime
-                .listen_addr
-                .expect("prepared listener address")
-                .to_string(),
+            addr: bound.to_string(),
         });
         Ok(runtime)
     }
@@ -497,6 +503,13 @@ impl NativePeerRuntime {
     /// Bound address is available during preparation; admission starts at start.
     pub fn listen_addr(&self) -> Option<std::net::SocketAddr> {
         self.listen_addr
+    }
+
+    /// Observe the live listener without retaining its socket or session owner.
+    pub fn listener_observation(
+        &self,
+    ) -> Option<tokio::sync::watch::Receiver<Option<PeerListenerSnapshot>>> {
+        self.listener_status.clone()
     }
 
     /// Transfer recovered streams once. Until then the transport retains them,

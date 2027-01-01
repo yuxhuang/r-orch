@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use orch_core::store::{ConfigEntry, Entity, Lane, StorageExt};
 use orch_domain::{AgentConfig, InboundStatus, LinkState, RemoteConfig};
+use orch_engine::peer_facade::PeerListenerSnapshot;
 use orch_infra::sqlite::SqliteStorage;
 use orch_infra::storage::{Paths, fs_utils::MAX_YAML_READ_SIZE};
 use orch_proto::handshake::{CallerKind, SessionMode};
@@ -192,7 +193,13 @@ async fn joined_remote_status_returns_configured_snapshots_in_registry_order() {
 #[tokio::test]
 async fn joined_remote_status_refuses_wrong_project_and_cancellation_before_reads() {
     let root = tempfile::tempdir().expect("an invented project");
-    let (front, storage) = fixture(root.path());
+    let mut runtime = with_database(root.path());
+    runtime.listener = Some(PeerListenerSnapshot {
+        bound: "127.0.0.1:37690".parse().expect("fixture address"),
+        controller: Some("live-controller".into()),
+    });
+    let storage = Arc::clone(runtime.storage.as_ref().expect("fixture database"));
+    let (front, _) = front(root.path(), runtime);
     storage
         .close()
         .await
@@ -208,6 +215,10 @@ async fn joined_remote_status_refuses_wrong_project_and_cancellation_before_read
         assert_eq!(error.code, expected);
         assert_eq!(error.execution, Execution::NotExecuted);
     }
+    assert!(
+        front.runtime.calls().is_empty(),
+        "refusal precedes all suppliers"
+    );
 }
 
 #[tokio::test]
@@ -260,5 +271,42 @@ async fn joined_remote_status_asks_the_runtime_which_peers_are_online() {
     assert!(status.remotes[0].online, "{status:?}");
     assert_eq!(status.remotes[0].link_state, LinkState::Online);
     assert_eq!(status.remotes[1], offline(remote("other")));
+    storage.close().await.expect("settle fixture storage");
+}
+
+#[tokio::test]
+async fn joined_remote_status_reports_live_address_separately_and_bounds_a_maximum_name() {
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("fixture path is UTF-8");
+    let mut runtime = with_database(root.path());
+    let controller = "\"\\".repeat(32);
+    runtime.listener = Some(PeerListenerSnapshot {
+        bound: "127.0.0.1:37690".parse().expect("fixture address"),
+        controller: Some(controller.clone()),
+    });
+    let storage = Arc::clone(runtime.storage.as_ref().expect("fixture database"));
+    let (front, _) = front(root.path(), runtime);
+    storage
+        .transaction(owner_of(project), Lane::Entities, |unit| {
+            unit.create(Entity::Config(ConfigEntry {
+                key: "peer.listen".into(),
+                value: r#""127.0.0.1:0""#.into(),
+            }))
+        })
+        .await
+        .expect("store the project's listen preference");
+
+    let wire = request(&front, "remote.status", "{}", true, false)
+        .await
+        .expect("encode a report with the largest escaped controller name");
+    assert_eq!(wire["listen"], "127.0.0.1:37690");
+    assert_eq!(wire["listen_configured"], "127.0.0.1:0");
+    assert_eq!(wire["controller"], controller);
+    assert!(wire["inbound"].is_null());
+    let bytes = serde_json::to_vec(&wire)
+        .expect("encode the returned report")
+        .len();
+    assert!(bytes <= crate::session::MAX_STREAMED_RESULT_BYTES);
+    assert!(front.runtime.calls().contains(&"peer_listener"));
     storage.close().await.expect("settle fixture storage");
 }

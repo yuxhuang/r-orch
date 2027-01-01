@@ -8,6 +8,7 @@ use std::future::Future;
 
 use orch_core::store::{Caller, ReadSnapshot};
 use orch_domain::LinkState;
+use orch_engine::peer_facade::PeerListenerSnapshot;
 use orch_engine::{NativeReadError, SnapshotWork};
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::error::ErrorBody;
@@ -54,7 +55,7 @@ impl AdmittedRead {
     where
         F: Future<Output = Result<Result<ConfigValue, ErrorBody>, NativeReadError>>,
     {
-        self.run_remote_status_with(setting, || std::future::ready(files()), links)
+        self.run_remote_status_with(setting, || std::future::ready(files()), links, || None)
             .await
     }
 
@@ -63,6 +64,7 @@ impl AdmittedRead {
         setting: impl FnOnce(Caller, ReadSetting) -> F,
         files: impl FnOnce() -> H,
         links: impl Fn(&str) -> bool,
+        listener: impl FnOnce() -> Option<PeerListenerSnapshot>,
     ) -> Result<ReadReply, ErrorBody>
     where
         F: Future<Output = Result<Result<ConfigValue, ErrorBody>, NativeReadError>>,
@@ -92,10 +94,14 @@ impl AdmittedRead {
             .map(str::to_owned);
         let files = files().await;
         let inbound = files.read_inbound_snapshot().await.map_err(service_error)?;
+        let (listen, controller) = match listener() {
+            Some(live) => (Some(live.bound.to_string()), live.controller),
+            None => (None, None),
+        };
         let mut report = RemoteStatusReport {
-            listen: None,
+            listen,
             listen_configured,
-            controller: None,
+            controller,
             last_session_error: None,
             inbound,
             remotes: Vec::new(),
