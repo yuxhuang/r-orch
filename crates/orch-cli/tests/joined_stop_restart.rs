@@ -8,7 +8,9 @@
 //! SP-1 and SP-2 stop after their lines are committed, so they say nothing
 //! about lines still on the way to the store. A kill around the publication of
 //! the stop record (SP-4), the order of the stop (SP-5) and the strict clean
-//! exit are in `ordered_stop`. Out of scope: power loss.
+//! exit are in `ordered_stop`. The installed `daemon stop`, the end of the
+//! agent's group and the first release of the data lock are in `service_stop`.
+//! Out of scope: power loss.
 //!
 //! The `coverage_*`, `naming_*`, `record_*`, `replay_*`, `stop_time_*`, `wal_*`
 //! and `limit_*` tests judge the checks alone and start no process. Every other
@@ -23,6 +25,8 @@
 mod daemon_support;
 #[path = "joined_stop_restart/ordered_stop.rs"]
 mod ordered_stop;
+#[path = "joined_stop_restart/service_stop.rs"]
+mod service_stop;
 #[path = "joined_stop_restart/teardown.rs"]
 mod teardown;
 
@@ -54,6 +58,8 @@ const STOP_DRAIN: Duration = Duration::from_secs(11);
 /// another connection holds the write lock nothing outside the daemon shows
 /// that it has read them.
 const PIPE_SETTLE: Duration = Duration::from_secs(1);
+/// The file that tells the fake agent to ignore TERM.
+const IGNORE_TERM: &str = "ignore-term";
 /// Lines in each group the agent prints.
 const GROUP_LINES: u32 = 5;
 
@@ -514,11 +520,22 @@ fn assert_each_stored_once(rows: &[Row], lines: &[String]) {
 /// The fake agent. It takes the lock that [`AgentGroup`] reads, names itself,
 /// prints group 1, then group 2 and group 3 each at its cue file, then waits.
 /// On `end-group` it kills its own process group. At `close-output` it closes
-/// its output and goes on. A cue that never comes ends it.
+/// its output and goes on. A cue that never comes ends it. With
+/// [`IGNORE_TERM`] it and one more child of it ignore TERM.
 const AGENT: &str = r#"#!/bin/sh
 dir=$1
 exec 9>"$dir/alive.lock"
 /usr/bin/flock -n 9 || exit 1
+if [ -e "$dir/ignore-term" ]; then
+    trap '' TERM
+    (
+        turns=0
+        while [ ! -e "$dir/end-group" ] && [ "$turns" -lt 1200 ]; do
+            turns=$((turns + 1))
+            /bin/sleep 0.05
+        done
+    ) &
+fi
 printf '%s\n' "$$" > "$dir/agent-pid"
 print_group() {
     for line in 1 2 3 4 5; do printf '<g%s-%s>\n' "$1" "$line"; done
