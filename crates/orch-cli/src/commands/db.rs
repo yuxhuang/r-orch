@@ -2,8 +2,9 @@
 //! R79, R130; plan T22 and T23).
 //!
 //! Online commands map invocations to protocol 3 requests and render their
-//! successful replies. Restore uses the offline front end. [`crate::tree::Cli`] has no
-//! `db` command and nothing here connects to a daemon. The transport owns the
+//! successful replies. Restore uses the offline front end; vacuum is parsed and
+//! has none yet. [`crate::tree::Cli`] has no `db` command and nothing here
+//! connects to a daemon. The transport owns the
 //! frames of the reply, and an `err` frame is reported as every other one is.
 
 use crate::output::{StructuredFormat, Styles};
@@ -51,6 +52,8 @@ pub enum DbSub {
     },
     /// Restore a verified backup while the daemon is stopped.
     Restore(RestoreArgs),
+    /// Rebuild the database while the daemon is stopped.
+    Vacuum,
     /// Run one statement over the database's diagnostic views.
     Query {
         /// One statement of at most 16 KiB that reads the diag_ views.
@@ -103,6 +106,7 @@ impl DbSub {
                 req: DbVerifyRequest::Verify(DbVerifyArgs { quick, blobs }),
             })),
             DbSub::Restore(_) => Err(refused("db restore requires the offline restore command")),
+            DbSub::Vacuum => Err(refused("db vacuum requires the offline vacuum command")),
             DbSub::Query { statement, limit } => {
                 let statement = Statement::new(statement.as_str()).map_err(|_| {
                     refused(&format!(
@@ -144,6 +148,7 @@ impl DbSub {
                 return diagnostics::verify(DbVerifyArgs { quick, blobs }, result, format);
             }
             DbSub::Restore(_) => Err(refused("db restore has no daemon reply")),
+            DbSub::Vacuum => Err(refused("db vacuum has no daemon reply")),
             DbSub::Query { .. } => {
                 let result = DbQueryResult::decode(result).map_err(|_| unreadable(db_query::OP))?;
                 match format {

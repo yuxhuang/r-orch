@@ -134,6 +134,10 @@ fn exactly(available: u64, total: u64) -> impl FnOnce(&DataDir) -> super::super:
     move |_| Ok(DiskSpace { available, total })
 }
 
+fn vacuum(path: &Path, holder: &Holder) -> Result<(), VacuumError> {
+    vacuum_at(path, holder, DiskSpace::read, &mut |_| Ok(()))
+}
+
 fn run(path: &Path) -> Result<(), VacuumError> {
     vacuum_at(path, &holder(LockKind::Vacuum), roomy, &mut |_| Ok(()))
 }
@@ -577,4 +581,104 @@ fn a_reader_that_holds_the_log_is_refused_before_the_rebuild() {
     assert_refused(result, "open elsewhere");
     assert_eq!(inode(&path), replaced);
     assert_no_scratch(&path);
+}
+
+/// An invented project whose pointer file names `p`, beside a stopped data
+/// directory.
+fn project() -> tempfile::TempDir {
+    let project = tempfile::tempdir().expect("make an invented project");
+    fs::write(project.path().join(".orch-project"), b"p\n").expect("write the pointer");
+    project
+}
+
+fn offline(
+    project: &Path,
+    data: &Path,
+    space: impl FnOnce(&DataDir) -> super::super::Result<DiskSpace>,
+) -> Result<(), Refusal> {
+    offline_at(
+        &Place {
+            project,
+            data_home: &project.join("no-home"),
+            data_dir: Some(data),
+            holder: &holder(LockKind::Vacuum),
+        },
+        space,
+        &mut |_| Ok(()),
+    )
+}
+
+#[test]
+fn the_offline_form_finds_the_recorded_directory_and_keeps_rows_and_order() {
+    let (_temp, path) = fixture();
+    let project = project();
+    let home = project.path().join("home");
+    crate::data_dir::paths::write_project_record(&home, "p", &path).expect("record the project");
+    let before = contents(&path);
+    let replaced = inode(&path);
+
+    offline_at(
+        &Place {
+            project: project.path(),
+            data_home: &home,
+            data_dir: None,
+            holder: &holder(LockKind::Vacuum),
+        },
+        roomy,
+        &mut |_| Ok(()),
+    )
+    .expect("vacuum the stopped directory");
+
+    assert_ne!(inode(&path), replaced);
+    assert_eq!(contents(&path), before);
+    assert_released(&path);
+}
+
+#[test]
+fn the_offline_form_refuses_a_held_directory_without_changes() {
+    let (_temp, path) = fixture();
+    let project = project();
+    let data = DataDir::acquire(&path, &holder(LockKind::Daemon)).expect("hold the directory");
+    let before = snapshot(&path);
+    let refusal = offline(project.path(), &path, roomy).expect_err("a held directory");
+    assert_eq!(refusal.exit_code(), 4);
+    assert!(!refusal.quota_exceeded(), "{refusal}");
+    assert!(refusal.to_string().contains("daemon"), "{refusal}");
+    assert_eq!(snapshot(&path), before);
+    drop(data);
+}
+
+#[test]
+fn the_offline_form_types_a_space_shortage_as_quota_exceeded() {
+    let (_temp, path) = fixture();
+    let project = project();
+    let size = length(&path, "orch.db");
+    let before = unlocked(&path);
+    let refusal = offline(project.path(), &path, exactly(5 * GIB + size - 1, 50 * GIB))
+        .expect_err("one byte short");
+    assert!(refusal.quota_exceeded(), "{refusal}");
+    assert_eq!(refusal.exit_code(), 1);
+    assert!(
+        refusal.to_string().starts_with("quota_exceeded: "),
+        "{refusal}"
+    );
+    assert_eq!(unlocked(&path), before);
+    assert_released(&path);
+
+    offline(project.path(), &path, exactly(5 * GIB + size, 50 * GIB)).expect("equality passes");
+}
+
+#[test]
+fn the_offline_form_refuses_an_unusable_pointer_without_changes() {
+    let (_temp, path) = fixture();
+    let before = snapshot(&path);
+    let project = tempfile::tempdir().expect("make an invented project");
+    let absent = offline(project.path(), &path, roomy).expect_err("no pointer");
+    fs::write(project.path().join(".orch-project"), b"p").expect("write a cut pointer");
+    let cut = offline(project.path(), &path, roomy).expect_err("no newline");
+    for refusal in [absent, cut] {
+        assert_eq!(refusal.exit_code(), 1, "{refusal}");
+        assert!(!refusal.quota_exceeded(), "{refusal}");
+    }
+    assert_eq!(snapshot(&path), before);
 }

@@ -36,12 +36,10 @@ pub use restore::facade::{
     Refusal as RestoreRefusal, RestorePreview, Session as RestoreSession,
 };
 pub(crate) mod statement_cache;
-#[allow(
-    dead_code,
-    reason = "T23 vacuum stays switched off pending first-use admission"
-)]
 mod vacuum;
 pub use memory::SqliteMemory;
+/// The offline form of `orch db vacuum`. No command is registered.
+pub use vacuum::{Place as VacuumPlace, Refusal as VacuumRefusal, offline as vacuum_offline};
 mod growth;
 pub(crate) mod heap;
 pub mod migrations;
