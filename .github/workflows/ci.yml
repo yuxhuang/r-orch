@@ -344,10 +344,19 @@ jobs:
               exit "$peer_status"
             }
             if [[ "$DRAFT_1664_DIAGNOSTIC" == true ]]; then
-              # Keep log stdout in the launcher. No saved log descriptor
-              # crosses into the suppressed Cargo or second-user processes.
-              trap 'printf "DRAFT ONLY second-user proof exit %s\n" "$?"' EXIT
-              ( run_proof ) >/dev/null 2>&1
+              # Retain one line of stderr in the launcher, never the full log.
+              diagnostic=$(/usr/bin/mktemp /tmp/orch-second-user.XXXXXX)
+              trap '/usr/bin/rm -f -- "$diagnostic"' EXIT
+              set +e
+              ( set -e; run_proof ) 2>&1 >/dev/null | /usr/bin/tail -n 1 >"$diagnostic"
+              proof_results=("${PIPESTATUS[@]}")
+              set -e
+              if (( proof_results[0] != 0 )); then
+                # Only fixed proof messages and numeric fields may reach CI.
+                LC_ALL=C /usr/bin/grep -Ex 'RuntimeError: (daemon [0-9]+: (listener not ready|silent peer refusal missing|hello peer refusal missing) \(exit=(None|-?[0-9]+)\)|daemon exited with status -?[0-9]+|daemon shutdown timed out and required SIGKILL|proof interrupted by signal [0-9]+|dispatch must be off|missing complete frame)' "$diagnostic" || :
+                exit "${proof_results[0]}"
+              fi
+              exit "${proof_results[1]}"
             else
               run_proof
             fi
