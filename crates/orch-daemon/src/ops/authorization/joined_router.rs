@@ -1157,7 +1157,7 @@ impl<'a> Call<'a> {
         let request = &self.request;
         let ctx = self.context();
         let route = admit_route(&self.served, ctx, Some(self.authenticated), request)?;
-        // One check, before anything is handed out: a read or a dispatch
+        // Before anything is handed out, a read or a dispatch
         // switch that was cancelled, or whose connection was retired, starts
         // nothing. A change settles this for itself, and a stop is not called
         // off.
@@ -1169,9 +1169,11 @@ impl<'a> Call<'a> {
             ));
         }
         if route.reads_project_snapshot() {
-            return runtime::with_snapshot_sequence(self.boundary, |commit, pin| {
-                self.run_admitted(runtime, host, route, commit, pin)
-            })
+            return runtime::with_snapshot_sequence(
+                self.boundary,
+                Arc::clone(&ctx.cancelled),
+                |commit, pin| self.run_admitted(runtime, host, route, commit, pin),
+            )
             .await;
         }
         self.run_admitted(

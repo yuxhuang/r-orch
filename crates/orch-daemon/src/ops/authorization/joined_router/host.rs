@@ -315,7 +315,7 @@ pub(super) struct Front<R, H> {
 
 /// The record of a connection whose peer the kernel reports as `uid`: the
 /// project's owner. No request has a part in it.
-fn owner_record<R, H>(front: &Front<R, H>, uid: u32) -> requests::Daemon<R, H> {
+pub(super) fn owner_record<R, H>(front: &Front<R, H>, uid: u32) -> requests::Daemon<R, H> {
     requests::Daemon {
         project: front.project.clone(),
         caller: Caller {

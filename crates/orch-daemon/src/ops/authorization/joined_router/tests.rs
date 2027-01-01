@@ -536,6 +536,36 @@ impl Runtime for Refusing {
         self.refuse("read_active")
     }
 
+    fn read_active_at_pin<T, W>(
+        &self,
+        caller: Caller,
+        after_pin: impl Future<Output = Result<(), StoreError>> + Send + 'static,
+        work: W,
+    ) -> impl Future<Output = Result<Result<T, ErrorBody>, NativeReadError>> + Send + 'static
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(
+                &'s dyn ReadSnapshot,
+                Vec<ActiveClaim>,
+            ) -> SnapshotWork<'s, Result<T, ErrorBody>>
+            + Send
+            + 'static,
+    {
+        let storage = self
+            .storage
+            .clone()
+            .filter(|_| self.before_hydration.is_some());
+        let pause = self.pause_before_hydration(after_pin);
+        let refused = storage.is_none().then(|| self.refuse("read_active"));
+        async move {
+            let Some(storage) = storage else {
+                return refused.expect("missing fixture supplier").await;
+            };
+            let (snapshot, claims) = storage.read_with_activity_at_pin(caller, pause).await?;
+            Ok(work(snapshot.as_ref(), claims).await)
+        }
+    }
+
     fn team_page_at_pin<T, P>(
         &self,
         caller: Caller,
@@ -1308,6 +1338,95 @@ async fn task_read_returns_the_sequence_of_its_priority_snapshot() {
 }
 
 #[tokio::test]
+async fn owner_reads_retired_in_the_sqlite_queue_refuse_before_project_rows() {
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("fixture path is UTF-8");
+    let mut runtime = with_database(root.path());
+    let storage = runtime.storage.clone().expect("invented SQLite database");
+    let before_rows = TestBarrier::new();
+    runtime.before_hydration = Some(before_rows.clone());
+    let runtime = Arc::new(runtime);
+    let daemon = daemon_over(project, owner_of(project), &runtime);
+    let operations = [
+        ("task.get", r#"{"id":"tsk_queued"}"#),
+        ("agent.get", r#"{"id":"agt_queued@invented"}"#),
+        ("remote.status", "{}"),
+        ("ui.bootstrap", "{}"),
+        ("state.get", "{}"),
+        ("status.get", "{}"),
+        ("daemon.status", "{}"),
+        ("team.list", r#"{"with_count":true}"#),
+        ("run.events", r#"{"run_id":"run_queued"}"#),
+        ("run.events_tail", r#"{"run_id":"run_queued","count":1}"#),
+        (
+            "task.attachment.read",
+            r#"{"task_id":"tsk_queued","filename":"queued.txt"}"#,
+        ),
+    ];
+
+    for (name, args) in operations {
+        let mut occupied = Vec::new();
+        for _ in 0..StorageOptions::default().read_connections {
+            occupied.push(
+                storage
+                    .read(owner_of(project))
+                    .await
+                    .expect("occupy a reader"),
+            );
+        }
+        let (base, _channel) = joined_session();
+        let mut connection = requests::bind(&base, &daemon).expect("bind the owner");
+        let mut read = joined::Requests::accept(&mut connection, frame(name, args));
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("{name} answered while every reader was occupied"),
+            () = std::future::ready(()) => {}
+        }
+        let boundary_probe = daemon.boundary.run(false, std::future::ready(()));
+        tokio::select! {
+            biased;
+            _ = boundary_probe => panic!("{name} did not reach the snapshot queue"),
+            () = std::future::ready(()) => {}
+        }
+        joined::Requests::retire(&mut connection);
+        drop(occupied);
+        let answer = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                answer = read => answer,
+                () = before_rows.wait_arrived() => panic!("{name} reached project rows"),
+            }
+        })
+        .await
+        .expect("the retired queued read settles");
+        assert!(
+            matches!(
+                answer,
+                Answer::Read(Err(error))
+                    if error.code == ErrorCode::Conflict
+                        && error.execution == Execution::NotExecuted
+                        && error.message.as_str() == "request cancelled before execution"
+            ),
+            "{name}"
+        );
+    }
+    let retired = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let skipped = super::runtime::with_snapshot_sequence(&daemon.boundary, retired, |_, pin| {
+        runtime.read(
+            owner_of(project),
+            super::runtime::when_pinned::<()>(pin, |_| {
+                panic!("a retired lent snapshot must never enter its project row callback")
+            }),
+        )
+    })
+    .await
+    .expect("SQLite supplied a pinned view")
+    .expect_err("the pin check fenced the row callback");
+    assert_eq!(skipped.code, ErrorCode::Conflict);
+    assert_eq!(skipped.execution, Execution::NotExecuted);
+    storage.close().await.expect("close invented database");
+}
+
+#[tokio::test]
 async fn remote_status_keeps_its_pinned_sequence_while_host_projection_waits() {
     use orch_core::store::EntityKind;
 
@@ -1435,7 +1554,9 @@ async fn read_while_an_edit_commits(request: RequestFrame3) -> Value {
     let storage = runtime.storage.clone().expect("invented SQLite database");
     let pause = TestBarrier::new();
     runtime.before_hydration = Some(pause.clone());
-    let boundary = Arc::new(OperationBoundary::new());
+    let runtime = Arc::new(runtime);
+    let daemon = daemon_over(project, owner_of(project), &runtime);
+    let boundary = &daemon.boundary;
     let seed = boundary
         .run(true, async {
             storage
@@ -1453,8 +1574,9 @@ async fn read_while_an_edit_commits(request: RequestFrame3) -> Value {
         .await;
     assert_eq!(seed.commit_seq, 1);
 
-    let read = run_frame_on(project, &runtime, request, false, boundary.clone());
-    tokio::pin!(read);
+    let (base, _channel) = joined_session();
+    let mut connection = requests::bind(&base, &daemon).expect("bind the owner");
+    let mut read = joined::Requests::accept(&mut connection, request);
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
             _ = &mut read => panic!("the read returned before the post-pin pause"),
@@ -1463,6 +1585,7 @@ async fn read_while_an_edit_commits(request: RequestFrame3) -> Value {
     })
     .await
     .expect("SQLite acknowledges the pin before hydration");
+    joined::Requests::retire(&mut connection);
 
     let edit = boundary.run(true, async {
         storage
@@ -1503,8 +1626,8 @@ async fn read_while_an_edit_commits(request: RequestFrame3) -> Value {
     assert_eq!(written.commit_seq, 2);
 
     pause.release();
-    let Reply::Read(reply) = read.await.expect("the pinned read succeeds") else {
-        panic!("expected a read reply");
+    let Answer::Read(Ok(reply)) = read.await else {
+        panic!("retirement after the pin check must preserve the read");
     };
     let wire = terminal(Answer::Read(Ok(reply)));
     assert_eq!(wire["commit_seq"], seed.commit_seq, "{wire}");

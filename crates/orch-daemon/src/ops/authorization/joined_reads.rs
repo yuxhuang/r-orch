@@ -43,7 +43,7 @@ use std::future::Future;
 use std::ops::ControlFlow;
 
 use orch_core::clock::iso_from_epoch_ms;
-use orch_core::store::{Caller, Page, PageRequest, Principal, ReadSnapshot, Record};
+use orch_core::store::{Caller, Page, PageRequest, Principal, ReadSnapshot, Record, StoreError};
 use orch_engine::{NativeReadError, SnapshotWork};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::CallerKind;
@@ -292,12 +292,33 @@ where
     })
 }
 
+/// Carry a reply-side refusal through the existing storage pin callbacks.
+/// The typed cause distinguishes it from a backend failure with similar text.
+#[derive(Debug, thiserror::Error)]
+#[error("request cancelled before execution")]
+pub(super) struct RetiredRead;
+
+impl RetiredRead {
+    fn caused(error: &StoreError) -> bool {
+        matches!(
+            error,
+            StoreError::Backend(orch_core::Error::Io { source, .. })
+                if source.get_ref().is_some_and(|cause| cause.is::<Self>())
+        )
+    }
+}
+
 pub(super) fn native_error(error: NativeReadError) -> ErrorBody {
     match error {
         NativeReadError::NotPermitted => refusal(),
         NativeReadError::Stopping => ErrorBody::new(
             ErrorCode::ShuttingDown,
             "daemon is stopping",
+            Execution::NotExecuted,
+        ),
+        NativeReadError::Store(error) if RetiredRead::caused(&error) => ErrorBody::new(
+            ErrorCode::Conflict,
+            &RetiredRead.to_string(),
             Execution::NotExecuted,
         ),
         NativeReadError::Store(error) => read_error(&error),
