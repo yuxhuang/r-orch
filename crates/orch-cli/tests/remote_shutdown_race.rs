@@ -579,8 +579,8 @@ fn daemon_sigterm_exits_only_after_the_owners_own_shutdown() {
     );
     let deadline = Instant::now() + WAIT;
     loop {
-        let rows = controller.task_rows(&task);
-        if settled(&rows) {
+        let row = controller.json(&["task", "show", &task]);
+        if matches!(row["status"].as_str(), Some("retrying" | "failed")) {
             break;
         }
         assert!(

@@ -25,6 +25,14 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use orch_client::{Project, protocol3::call::Session};
+use orch_proto::{
+    handshake::{Caller, CallerKind, SessionMode},
+    ops::{
+        Request,
+        args::{RunEventsArgs, StateGetArgs},
+    },
+};
 use serde_json::{Value, json};
 
 #[path = "common/hang.rs"]
@@ -745,7 +753,7 @@ impl Peer {
         self.release_seed();
         let began = Instant::now();
         let deadline = began + WAIT;
-        let joined = self.path(".orch-project").is_file();
+        let joined = self.joined();
         loop {
             let copied = self.home.join("orch-copy");
             let executable = if copied.exists() {
@@ -947,7 +955,64 @@ impl Peer {
         self.json(&args)["id"].as_str().expect("task id").into()
     }
 
+    fn joined(&self) -> bool {
+        self.path(".orch-project").is_file()
+    }
+
+    // An observation must never start a seed: recovery could change the
+    // evidence, and a failed query must be distinguishable from an empty list.
+    fn served_list(&self, args: &[&str], phase: &'static str) -> Vec<Value> {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let output = self.raw_cli(&args);
+        assert!(output.status.success(), "{phase} read failed");
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{phase} read invalid"))
+    }
+
+    fn joined_read(&self, request: Request, phase: &'static str) -> Value {
+        let root = self.dir.path();
+        let project = Project::discover(root, Some(root)).expect("fixture project identity");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture client runtime")
+            .block_on(async {
+                tokio::time::timeout(CLI_WAIT, async {
+                    let stream = tokio::net::UnixStream::connect(self.sockets.path().join("s"))
+                        .await
+                        .expect("connect to fixture owner");
+                    let mut session = Session::from_stream(
+                        project,
+                        stream,
+                        Caller {
+                            kind: CallerKind::Cli,
+                            agent_id: None,
+                            pid: None,
+                        },
+                        SessionMode::Normal,
+                    )
+                    .await
+                    .expect("fixture protocol handshake");
+                    let reply = session
+                        .call(request.into())
+                        .await
+                        .unwrap_or_else(|_| panic!("{phase} read failed"));
+                    serde_json::from_str(reply.ok.get())
+                        .unwrap_or_else(|_| panic!("{phase} read invalid"))
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{phase} read deadline"))
+            })
+    }
+
     fn tasks(&self) -> Vec<Value> {
+        if self.joined() {
+            return self.served_list(&["task", "list"], "task list");
+        }
+        self.legacy_tasks()
+    }
+
+    fn legacy_tasks(&self) -> Vec<Value> {
         read_json(self.path(".orchestry/tasks/_index.json"))
             .as_array()
             .cloned()
@@ -955,20 +1020,22 @@ impl Peer {
     }
 
     fn task_value(&self, id: &str) -> Value {
-        self.tasks()
-            .into_iter()
-            .find(|task| task["id"] == id)
-            .unwrap_or(Value::Null)
+        task_by_id(self.tasks(), id)
     }
 
-    fn wait_task(&self, id: &str, status: &str, peers: &[&Peer]) -> Value {
-        wait(&format!("{id} becomes {status}"), peers, || {
-            self.task_value(id)["status"] == status
-        });
+    fn wait_task(&self, id: &str, status: &str, phase: &'static str, peers: &[&Peer]) -> Value {
+        wait(phase, peers, || self.task_value(id)["status"] == status);
         self.json(&["task", "show", id])
     }
 
     fn runs(&self, task: &str) -> Vec<Value> {
+        if self.joined() {
+            return self.served_list(&["logs", "--task", task], "task runs");
+        }
+        self.legacy_runs(task)
+    }
+
+    fn legacy_runs(&self, task: &str) -> Vec<Value> {
         fs::read_dir(self.path(".orchestry/runs"))
             .expect("runs dir")
             .filter_map(Result::ok)
@@ -978,12 +1045,36 @@ impl Peer {
             .collect()
     }
 
+    fn state(&self) -> Value {
+        if self.joined() {
+            return self.joined_read(Request::StateGet(StateGetArgs {}), "owner state");
+        }
+        read_json(self.path(".orchestry/state.json"))
+    }
+
     fn status(&self, alias: &str) -> Value {
+        if self.joined() {
+            let output = self.raw_cli(&["remote", "status", "--json"]);
+            assert!(output.status.success(), "remote status read failed");
+            let report: Value =
+                serde_json::from_slice(&output.stdout).expect("remote status read invalid");
+            return report["remotes"]
+                .as_array()
+                .expect("remote status rows")
+                .iter()
+                .find(|row| row["alias"] == alias)
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        self.legacy_status(alias)
+    }
+
+    fn legacy_status(&self, alias: &str) -> Value {
         read_json(self.path(&format!(".orchestry/remotes/{alias}.json")))
     }
 
     fn online(&self, alias: &str, peers: &[&Peer]) {
-        wait(&format!("{alias} online"), peers, || {
+        wait("peer link online", peers, || {
             remote_is_online(&self.json(&["remote", "status"]), alias)
         });
     }
@@ -1019,6 +1110,17 @@ impl Peer {
     }
 
     fn message(&self, id: &str) -> Value {
+        if self.joined() {
+            return self
+                .served_list(&["msg", "list"], "message list")
+                .into_iter()
+                .find(|message| message["id"] == id)
+                .unwrap_or(Value::Null);
+        }
+        self.legacy_message(id)
+    }
+
+    fn legacy_message(&self, id: &str) -> Value {
         read_json(self.path(&format!(".orchestry/messages/{id}.json")))
     }
 
@@ -1081,7 +1183,7 @@ impl Peer {
             self.name,
             self.dir.path().display(),
             text(self.path(".orchestry/state.json")),
-            self.tasks(),
+            self.legacy_tasks(),
             tail
         )
     }
@@ -1122,6 +1224,13 @@ impl Drop for Peer {
 
 // The cached snapshot can precede the health lease. Wait for the same
 // authoritative availability that CLI consumers observe.
+fn task_by_id(tasks: Vec<Value>, id: &str) -> Value {
+    tasks
+        .into_iter()
+        .find(|task| task["id"] == id)
+        .unwrap_or(Value::Null)
+}
+
 fn remote_is_online(report: &Value, alias: &str) -> bool {
     report["remotes"].as_array().is_some_and(|remotes| {
         remotes
@@ -1130,11 +1239,16 @@ fn remote_is_online(report: &Value, alias: &str) -> bool {
     })
 }
 
-fn wait(label: &str, peers: &[&Peer], predicate: impl FnMut() -> bool) {
-    wait_for(label, WAIT, peers, predicate);
+fn wait(phase: &'static str, peers: &[&Peer], predicate: impl FnMut() -> bool) {
+    wait_for(phase, WAIT, peers, predicate);
 }
 
-fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl FnMut() -> bool) {
+fn wait_for(
+    phase: &'static str,
+    within: Duration,
+    peers: &[&Peer],
+    mut predicate: impl FnMut() -> bool,
+) {
     let began = Instant::now();
     let deadline = began + within;
     loop {
@@ -1143,7 +1257,7 @@ fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl 
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label} after {:?}\n{}",
+            "timed out waiting for {phase}\nElapsed {:?}\n{}",
             began.elapsed(),
             peers
                 .iter()
@@ -1156,10 +1270,10 @@ fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl 
 }
 
 /// Observe several real engine ticks while an invariant must remain true.
-fn remains(label: &str, duration: Duration, mut predicate: impl FnMut() -> bool) {
+fn remains(phase: &'static str, duration: Duration, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
-        assert!(predicate(), "invariant failed: {label}");
+        assert!(predicate(), "invariant failed: {phase}");
         thread::sleep(POLL);
     }
 }
@@ -1553,13 +1667,25 @@ fn s01_agents_snapshot_exposes_online_agents_and_host_capabilities() {
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo done", "shared");
     connect_ephemeral(&controller, &worker, "w1");
+    let status = controller.json(&["remote", "status"]);
     let agents = controller.json(&["agent", "list"]);
+    let projected_id = remote_id(&agent, "w1");
+    let phase = if status["remotes"][0]["agents"]
+        .as_array()
+        .expect("remote snapshot contains an agent list")
+        .iter()
+        .any(|entry| entry["id"] == agent)
+    {
+        "remote agent missing from list projection"
+    } else {
+        "remote agent missing from status snapshot"
+    };
     let agent = agents
         .as_array()
-        .unwrap()
+        .expect("agent list contains an array")
         .iter()
-        .find(|a| a["id"] == remote_id(&agent, "w1"))
-        .expect("remote agent visible");
+        .find(|entry| entry["id"] == projected_id)
+        .expect(phase);
     assert_eq!(agent["remote"]["online"], true);
     assert_eq!(agent["adapter"], "remote");
     assert!(
@@ -1576,7 +1702,6 @@ fn s01_agents_snapshot_exposes_online_agents_and_host_capabilities() {
             .iter()
             .all(|agent| !agent["id"].as_str().unwrap().contains('@'))
     );
-    let status = controller.json(&["remote", "status"]);
     assert_eq!(status["remotes"][0]["peer_name"], "worker-one");
     let inbound = worker.json(&["remote", "status"]);
     assert_eq!(inbound["inbound"]["controller_name"], "controller");
@@ -1598,7 +1723,12 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
         Some(&remote_id(&agent, "w1")),
         &["--description", "delegated-input-marker"],
     );
-    let task_value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let task_value = controller.wait_task(
+        &task,
+        "done",
+        "delegated task done",
+        &[&controller, &worker],
+    );
     assert_eq!(task_value["proof"]["remote"], "w1");
     assert_eq!(
         fs::canonicalize(text(worker.path("effect")).trim()).unwrap(),
@@ -1629,6 +1759,17 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
         "forwarded output in controller run log",
         &[&controller, &worker],
         || {
+            if controller.joined() {
+                return controller
+                    .joined_read(
+                        Request::RunEvents(RunEventsArgs {
+                            run_id: orch_proto::bounded::Id::new(run_id).expect("fixture run id"),
+                        }),
+                        "forwarded run events",
+                    )
+                    .to_string()
+                    .contains("remote-event-marker");
+            }
             text(controller.path(&format!(".orchestry/runs/{run_id}.jsonl")))
                 .contains("remote-event-marker")
         },
@@ -1877,7 +2018,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
     );
     let task = controller.task("wait while offline", Some(&remote_id(&agent, "w1")), &[]);
     remains(
-        "offline task stays todo without a run",
+        "offline task stays todo without any run",
         Duration::from_millis(500),
         || controller.task_value(&task)["status"] == "todo" && controller.runs(&task).is_empty(),
     );
@@ -1901,7 +2042,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
         alias: "w1",
     }
     .online_during("worker restart reconnect");
-    controller.wait_task(&task, "done", &[&controller, &worker]);
+    controller.wait_task(&task, "done", "outage task done", &[&controller, &worker]);
     assert_eq!(controller.runs(&task).len(), 1);
 }
 
@@ -2130,7 +2271,7 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
         || controller.json(&["remote", "status"])["remotes"][0]["online"] == false,
     );
     assert_eq!(
-        controller.status("w1")["online"],
+        controller.legacy_status("w1")["online"],
         true,
         "fault must retain the stale snapshot"
     );
@@ -2144,18 +2285,23 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
     let reconnects_before = reconnects(&controller);
     worker.stop(Signal::SIGKILL);
     wait(
-        "socket loss logged by the daemon under RUST_LOG",
+        "daemon records peer socket loss",
         &[&controller, &worker],
         || reconnects(&controller) > reconnects_before,
     );
     let task = controller.task("wait for healthy link", Some(&remote_id(&agent, "w1")), &[]);
     let local_task = controller.task("local dispatch unaffected", Some(&local), &[]);
-    controller.wait_task(&local_task, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &local_task,
+        "done",
+        "local task done during status failure",
+        &[&controller, &worker],
+    );
     remains(
         "no remote attempt or reservation while status is unwritable",
         Duration::from_millis(500),
         || {
-            let state = read_json(controller.path(".orchestry/state.json"));
+            let state = controller.state();
             let valid = controller.task_value(&task)["status"] == "todo"
                 && controller.task_value(&task)["attempts"] == 0
                 && controller.runs(&task).is_empty()
@@ -2170,14 +2316,19 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
             .contains("remote w1 offline")
     );
     assert!(
-        worker.tasks().is_empty(),
+        worker.legacy_tasks().is_empty(),
         "no submit may create a worker mirror"
     );
 
     controller.stop(Signal::SIGKILL);
     controller.start(None);
     let another_local = controller.task("local dispatch after restart", Some(&local), &[]);
-    controller.wait_task(&another_local, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &another_local,
+        "done",
+        "local task done after restart",
+        &[&controller, &worker],
+    );
     assert_eq!(controller.task_value(&task)["status"], "todo");
     assert_eq!(controller.task_value(&task)["attempts"], 0);
     assert!(controller.runs(&task).is_empty());
@@ -2185,7 +2336,12 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
     drop(permissions);
     worker.start(Some(addr));
     controller.online("w1", &[&controller, &worker]);
-    controller.wait_task(&task, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &task,
+        "done",
+        "remote task done after status recovery",
+        &[&controller, &worker],
+    );
     assert_eq!(controller.task_value(&task)["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.tasks().len(), 1);
@@ -2224,7 +2380,7 @@ fn s06_inflight_link_outage_beyond_stall_timeout_never_retries_or_duplicates_eff
     // Four times the configured controller stall timeout. The worker still
     // emits progress; only the network is unavailable.
     remains(
-        "outage cannot fail or retry a remote run",
+        "outage cannot fail or retry the remote run",
         Duration::from_secs(2),
         || {
             let value = controller.task_value(&task);
@@ -2240,13 +2396,18 @@ fn s06_inflight_link_outage_beyond_stall_timeout_never_retries_or_duplicates_eff
         || worker.path("effect").exists(),
     );
     remains(
-        "finished effect remains outcome-pending offline",
+        "finished effect awaits outcome while offline",
         Duration::from_millis(300),
         || controller.task_value(&task)["status"] == "in_progress",
     );
     fs::remove_file(controller.path("peer-block")).unwrap();
     controller.online("w1", &[&controller, &worker]);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "remote task done after link recovery",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.tasks().len(), 1);
@@ -2289,7 +2450,12 @@ fn s07_controller_restart_rehydrates_a_remote_run_without_cancelling_its_mirror(
     );
     assert_eq!(worker.tasks()[0]["id"], mirror);
     release(&worker);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "rehydrated task done",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 1);
     // One run, one effect: a rehydrated execution is never submitted again.
     let runs = controller.runs(&task);
@@ -2437,7 +2603,12 @@ fn s22c_sigterm_tui_leaves_the_daemon_and_its_remote_run_untouched() {
     assert_eq!(controller.task_value(&task)["status"], "in_progress");
     assert_eq!(controller.status("w1")["online"], true);
     release(&worker);
-    let value = controller.wait_task(&task, "done", &peers);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "remote task done after dashboard exits",
+        &peers,
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(text(worker.path("effect")), "effect\n");
     sigterm_owner(&controller);
@@ -2543,11 +2714,14 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
         "in_progress",
         "no cancel may reach the worker on a graceful exit"
     );
-    assert_eq!(controller.task_value(&task)["status"], "in_progress");
+    assert_eq!(
+        task_by_id(controller.legacy_tasks(), &task)["status"],
+        "in_progress"
+    );
     let detached = read_json(controller.path(".orchestry/state.json"));
     let entry = &detached["running"][&task];
     assert_eq!(entry["remote"]["phase"], "unknown", "{detached}");
-    assert_eq!(controller.runs(&task)[0]["status"], "running");
+    assert_eq!(controller.legacy_runs(&task)[0]["status"], "running");
     drop(TcpListener::bind(controller_addr).expect("controller listener released"));
 
     if !watch {
@@ -2555,7 +2729,7 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
         controller.start(Some("127.0.0.1:0".parse().unwrap()));
         controller.online("w1", &peers);
         release(&worker);
-        let value = controller.wait_task(&task, "done", &peers);
+        let value = controller.wait_task(&task, "done", "detached task done after restart", &peers);
         assert_eq!(value["attempts"], 1);
         assert_eq!(controller.runs(&task).len(), 1);
         assert_eq!(worker.tasks().len(), 1);
@@ -2631,14 +2805,17 @@ fn offline_shutdown_keeps_the_remote_run(mode: ShutdownMode) {
     });
 
     sigterm_owner(&controller);
-    assert_eq!(controller.task_value(&task)["status"], "in_progress");
+    assert_eq!(
+        task_by_id(controller.legacy_tasks(), &task)["status"],
+        "in_progress"
+    );
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
         "the worker keeps executing while its controller is away"
     );
     let detached = read_json(controller.path(".orchestry/state.json"));
     assert_eq!(detached["running"][&task]["remote"]["phase"], "unknown");
-    let run = &controller.runs(&task)[0];
+    let run = &controller.legacy_runs(&task)[0];
     assert_eq!(run["status"], "running", "{run}");
     assert_eq!(run["error"], Value::Null, "nothing was cancelled: {run}");
     assert!(
@@ -2658,7 +2835,12 @@ fn offline_shutdown_keeps_the_remote_run(mode: ShutdownMode) {
         || worker.tasks()[0]["status"] == "in_progress",
     );
     release(&worker);
-    let value = controller.wait_task(&task, "done", &peers);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "offline detached task done after restart",
+        &peers,
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(text(worker.path("effect")), "effect\n");
@@ -2746,7 +2928,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
         state["running"][&mirror]["pid"] = json!(unrelated.child.id());
     }
     fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let run = worker.runs(&mirror)[0].clone();
+    let run = worker.legacy_runs(&mirror)[0].clone();
     let run_path = worker.path(&format!(
         ".orchestry/runs/{}.json",
         run["id"].as_str().unwrap()
@@ -2782,7 +2964,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     } else {
         assert!(diagnostic.contains("before its PID was persisted"));
     }
-    let value = controller.wait_task(&task, "cancelled", &peers);
+    let value = controller.wait_task(&task, "cancelled", "lost collector task cancelled", &peers);
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert!(
@@ -2865,7 +3047,12 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     // Only the fixture signals its decoy; production recovery must not.
     unrelated.terminate(Signal::SIGKILL);
     release(&worker);
-    controller.wait_task(&next, "done", &peers);
+    controller.wait_task(
+        &next,
+        "done",
+        "replacement task done after reservation release",
+        &peers,
+    );
     wait("original shell finishes its single effect", &peers, || {
         text(worker.path("effect"))
             .lines()
@@ -2907,7 +3094,12 @@ fn s18_known_worker_application_failure_still_retries_on_controller() {
     let agent = worker.add_agent("executor", "echo known-failure >&2\nexit 7", "shared");
     connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task("known failure", Some(&remote_id(&agent, "w1")), &[]);
-    let value = controller.wait_task(&task, "failed", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "failed",
+        "application failure task failed",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 3);
     assert_eq!(controller.runs(&task).len(), 3);
     assert_eq!(worker.tasks().len(), 3);
@@ -2944,7 +3136,12 @@ fn s08a_worker_review_failure_cannot_autoapprove_or_release_a_dependent() {
         Some(&remote_id(&agent, "w1")),
         &["--depends-on", &task],
     );
-    let value = controller.wait_task(&task, "review", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "review",
+        "worker review failure reaches review",
+        &[&controller, &worker],
+    );
     assert!(
         value["proof"]["agent_summary"]
             .as_str()
@@ -3010,7 +3207,12 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
     worker.git(&["add", "conflict.txt"]);
     worker.git(&["commit", "-m", "diverge worker main"]);
     release(&worker);
-    let value = controller.wait_task(&task, "review", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "review",
+        "merge conflict task reaches review",
+        &[&controller, &worker],
+    );
     let summary = value["proof"]["agent_summary"].as_str().unwrap();
     assert!(summary.contains("REMOTE MERGE CONFLICT on w1"), "{value}");
     assert!(
@@ -3069,7 +3271,12 @@ fn s09_capability_labels_route_to_matching_worker_and_unsatisfied_tasks_wait() {
         &["--labels", "cap:freebsd", "--priority", "1"],
     );
     let task = controller.task("linux work", None, &["--labels", "cap:linux"]);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker_one, &worker_two]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "capability matched task done",
+        &[&controller, &worker_one, &worker_two],
+    );
     assert_eq!(value["assignee"], remote_id(&linux, "w2"));
     assert_eq!(value["proof"]["remote"], "w2");
     assert_eq!(controller.task_value(&impossible)["status"], "todo");
@@ -3106,8 +3313,18 @@ fn s10_one_remote_agent_is_reserved_until_its_first_mirror_finishes() {
         },
     );
     release(&worker);
-    controller.wait_task(&first, "done", &[&controller, &worker]);
-    controller.wait_task(&second, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &first,
+        "done",
+        "first reserved task done",
+        &[&controller, &worker],
+    );
+    controller.wait_task(
+        &second,
+        "done",
+        "second reserved task done",
+        &[&controller, &worker],
+    );
     assert_eq!(worker.tasks().len(), 2);
     assert_eq!(text(worker.path("effect")).lines().count(), 2);
 }
@@ -3133,7 +3350,12 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
         || worker.path("started").exists(),
     );
     controller.ok(&["remote", "remove", "w1"]);
-    controller.wait_task(&task, "failed", &[&controller, &worker]);
+    controller.wait_task(
+        &task,
+        "failed",
+        "removed link task failed",
+        &[&controller, &worker],
+    );
     wait(
         "worker sees disconnected controller",
         &[&controller, &worker],
@@ -3231,7 +3453,12 @@ fn s13_registry_metadata_change_preserves_inflight_execution_and_exactly_one_eff
         },
     );
     release(&worker);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "task done after registry update",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.tasks().len(), 1);
@@ -3267,7 +3494,7 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
             None,
             &["--labels", &format!("cap:{cap}")],
         );
-        let done = controller.wait_task(&task, "done", &peers);
+        let done = controller.wait_task(&task, "done", "initial routed task done", &peers);
         assert_eq!(done["assignee"], agent);
     }
     mac.stop(Signal::SIGKILL);
@@ -3284,7 +3511,7 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
         None,
         &["--labels", "cap:linux", "--priority", "2"],
     );
-    let done = controller.wait_task(&available, "done", &peers);
+    let done = controller.wait_task(&available, "done", "available worker task done", &peers);
     assert_eq!(done["assignee"], remote_id(&linux_agent, "linux"));
     assert_eq!(done["proof"]["remote"], "linux");
     assert_eq!(controller.task_value(&waiting)["status"], "todo");
@@ -3296,7 +3523,7 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
     );
     mac.start(Some(mac_addr));
     controller.online("mac", &peers);
-    let done = controller.wait_task(&waiting, "done", &peers);
+    let done = controller.wait_task(&waiting, "done", "returning worker task done", &peers);
     assert_eq!(done["assignee"], remote_id(&mac_agent, "mac"));
     assert_eq!(done["proof"]["remote"], "mac");
     assert_eq!(mac.tasks().len(), 2);
@@ -3326,7 +3553,7 @@ fn s15_offline_message_survives_controller_restart_and_delivers_after_worker_rec
     ]);
     let id = sent[0]["id"].as_str().unwrap();
     assert_eq!(controller.message(id)["status"], "pending");
-    assert!(worker.message(id).is_null());
+    assert!(worker.legacy_message(id).is_null());
     controller.stop(Signal::SIGTERM);
     controller.start(None);
     assert_eq!(controller.message(id)["status"], "pending");
