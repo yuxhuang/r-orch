@@ -19,6 +19,7 @@ use orch_engine::container::{
     Round, RoundResult,
 };
 use orch_engine::joined_controls::{Answer, Sample, SetRefusal, Setting};
+use orch_engine::peer_facade::PeerListenerSnapshot;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::sqlite::{
@@ -236,6 +237,10 @@ impl Runtime for HandleRuntime {
 
     fn peer_online(&self, alias: &str) -> bool {
         self.handle.peer_online(alias)
+    }
+
+    fn peer_listener(&self) -> Option<PeerListenerSnapshot> {
+        self.handle.peer_listener()
     }
 
     fn database_records(

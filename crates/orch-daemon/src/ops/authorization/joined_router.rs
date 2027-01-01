@@ -23,6 +23,7 @@ use orch_engine::container::{
 };
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::events::EventBus;
+use orch_engine::peer_facade::PeerListenerSnapshot;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::models::DiscoveryRuntime;
@@ -369,6 +370,11 @@ pub(super) trait Runtime: Sync {
     /// A runtime that owns no transport has none.
     fn peer_online(&self, _alias: &str) -> bool {
         false
+    }
+
+    /// The live inbound listener's display state, if this runtime has one.
+    fn peer_listener(&self) -> Option<PeerListenerSnapshot> {
+        None
     }
 
     fn database_records(

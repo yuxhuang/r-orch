@@ -10,10 +10,18 @@
 //! complete state phases; dropping transport revokes authority and aborts tasks.
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 
 use async_trait::async_trait;
 use orch_core::{error::Result, remote::RemoteRecovery};
 use orch_domain::{Agent, Message, RemoteConfig, RemoteStatus};
+
+/// Display-only observation from the live inbound listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerListenerSnapshot {
+    pub bound: SocketAddr,
+    pub controller: Option<String>,
+}
 
 /// Complete startup discovery, never a partial page or a custody assertion.
 /// Errors in any row must fail the whole preparation. The owner must exclude

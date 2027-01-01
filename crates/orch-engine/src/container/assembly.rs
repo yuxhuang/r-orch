@@ -231,6 +231,9 @@ pub(crate) struct Inactive {
     launch_port: std::sync::OnceLock<Arc<saved_dispatch::SavedRow>>,
     automatic: std::sync::OnceLock<Arc<launches::Automatic>>,
     requests: Arc<RequestGate>,
+    peer_listener: std::sync::OnceLock<
+        tokio::sync::watch::Receiver<Option<crate::peer_facade::PeerListenerSnapshot>>,
+    >,
     #[cfg(test)]
     cancel_between_units: Mutex<Option<stop_tests::CancelPhase>>,
     #[cfg(test)]
@@ -2618,6 +2621,17 @@ impl NativeRuntime {
             .map_err(|e| Error::other(e.to_string()))
     }
 
+    /// Attach the prepared listener's read-only observation before serving requests.
+    pub fn install_peer_listener(
+        &self,
+        listener: tokio::sync::watch::Receiver<Option<crate::peer_facade::PeerListenerSnapshot>>,
+    ) -> Result<()> {
+        self.inner
+            .peer_listener
+            .set(listener)
+            .map_err(|_| Error::other("Peer listener observation is already installed"))
+    }
+
     /// Retain every execution stream the transport recovered, in its discovery
     /// order, so this owner consumes each one through native finish. Until this
     /// succeeds the transport must not start a link.
@@ -3824,6 +3838,7 @@ async fn build_gated(
         launch_port: Default::default(),
         automatic: Default::default(),
         requests: Default::default(),
+        peer_listener: Default::default(),
         #[cfg(test)]
         cancel_between_units: Default::default(),
         #[cfg(test)]
@@ -4123,6 +4138,45 @@ mod tests {
             .await
             .expect("the state is saved");
         runtime
+    }
+
+    #[tokio::test]
+    async fn joined_request_reads_the_live_listener_until_the_owner_stops() {
+        let root = fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).expect("create fixture state root");
+        let data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &holder()).expect("hold fixture data"),
+        );
+        let runtime = NativeRuntime::build(
+            root.path().to_path_buf(),
+            data,
+            caller(),
+            image(root.path()),
+            environment(root.path()),
+            seams(root.path()),
+        )
+        .await
+        .expect("build the inactive fixture runtime");
+        let requests = runtime.joined_request_handle();
+        assert_eq!(requests.peer_listener(), None);
+
+        let (listener, observation) = tokio::sync::watch::channel(None);
+        runtime
+            .install_peer_listener(observation)
+            .expect("install fixture listener");
+        let live = crate::peer_facade::PeerListenerSnapshot {
+            bound: "127.0.0.1:37690".parse().expect("fixture address"),
+            controller: Some("invented-controller".into()),
+        };
+        listener.send_replace(Some(live.clone()));
+        assert_eq!(requests.peer_listener(), Some(live.clone()));
+        listener.send_replace(None);
+        assert_eq!(requests.peer_listener(), None);
+
+        listener.send_replace(Some(live));
+        let mut stop = runtime.stop();
+        assert_eq!(requests.peer_listener(), None);
+        stop.wait().await.as_ref().expect("stop fixture runtime");
     }
 
     #[tokio::test]
