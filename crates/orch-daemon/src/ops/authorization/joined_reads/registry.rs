@@ -55,8 +55,14 @@ impl AdmittedRead {
     where
         F: Future<Output = Result<Result<ConfigValue, ErrorBody>, NativeReadError>>,
     {
-        self.run_remote_status_with(setting, || std::future::ready(files()), links, || None)
-            .await
+        self.run_remote_status_with(
+            setting,
+            || std::future::ready(files()),
+            links,
+            |_| None,
+            || None,
+        )
+        .await
     }
 
     pub(in crate::ops::authorization) async fn run_remote_status_with<F, H>(
@@ -64,6 +70,7 @@ impl AdmittedRead {
         setting: impl FnOnce(Caller, ReadSetting) -> F,
         files: impl FnOnce() -> H,
         links: impl Fn(&str) -> bool,
+        faults: impl Fn(&str) -> Option<&'static str>,
         listener: impl FnOnce() -> Option<PeerListenerSnapshot>,
     ) -> Result<ReadReply, ErrorBody>
     where
@@ -118,6 +125,10 @@ impl AdmittedRead {
             status.online = links(&status.alias);
             if status.online {
                 status.link_state = LinkState::Online;
+            } else if let Some(fault) = faults(&status.alias) {
+                // The link is up and not ready; the stored record is stale.
+                status.link_state = LinkState::Online;
+                status.last_error = Some(fault.into());
             }
             // Charge the encoded rows as they arrive. A large registry may
             // reference many individually valid snapshots.

@@ -84,6 +84,15 @@ impl JoinedRequestHandle {
             .unwrap_or(false)
     }
 
+    /// The fixed public reason a connected link to `alias` is not ready, if
+    /// there is one. For display only.
+    pub fn peer_link_fault(&self, alias: &str) -> Option<&'static str> {
+        self.owner
+            .admit(|owner| owner.facade.link_fault(alias))
+            .ok()
+            .flatten()
+    }
+
     /// Open the served owner's launch log, and register a batch if requested.
     pub fn open_launch(
         &self,
