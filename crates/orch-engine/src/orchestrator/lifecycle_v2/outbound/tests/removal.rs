@@ -603,22 +603,25 @@ impl runtime::Associations for Unreadable {
 async fn an_unreadable_history_refuses_without_an_edit() {
     let f = fixture().await;
     let ran = Arc::new(AtomicUsize::new(0));
-    let answer = f
-        .runs
-        .remove_remote(
-            ALIAS.into(),
-            false,
-            Arc::new(Unreadable),
-            reread(&f, &Arc::default()),
-            edit(&ran, ok),
-        )
-        .expect("admit the removal")
-        .await;
-    assert!(
-        matches!(answer, Err(runtime::Error::Store(_))),
-        "{answer:?}"
-    );
-    assert_eq!(ran.load(SeqCst), 0);
+    // The owner's confirmation does not stand in for the history.
+    for assume_stopped in [false, true] {
+        let answer = f
+            .runs
+            .remove_remote(
+                ALIAS.into(),
+                assume_stopped,
+                Arc::new(Unreadable),
+                reread(&f, &Arc::default()),
+                edit(&ran, ok),
+            )
+            .expect("admit the removal")
+            .await;
+        assert!(
+            matches!(answer, Err(runtime::Error::Store(_))),
+            "{assume_stopped}: {answer:?}"
+        );
+        assert_eq!(ran.load(SeqCst), 0, "{assume_stopped}");
+    }
     assert!(f.runs.aliases.begin_removal(ALIAS).is_ok(), "released");
 }
 

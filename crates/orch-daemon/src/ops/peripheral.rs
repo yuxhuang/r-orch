@@ -1337,7 +1337,7 @@ mod tests {
             &ctx,
             RemoteRemoveArgs {
                 assume_stopped: true,
-                alias: "worker".try_into().unwrap(),
+                alias: "worker".try_into().expect("a short alias"),
             },
         )
         .await

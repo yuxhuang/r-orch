@@ -11,7 +11,9 @@ that ever had a run could not be removed, also when the machine is gone
 ## Decision
 `remote.remove` takes `assume_stopped`, false by default. The owner sets it to confirm that the closed runs of
 the remote have ended. orch does not check this and does not ask the other machine. Open runs still refuse.
-The confirmation applies to one request and is not stored. It is not offered over MCP.
+The confirmation applies to one request and is not stored. It is not offered over MCP. The joined daemon admits
+it from the owner's command line alone, not from the other sessions that keep the 1.0 catalogue, an agent's
+among them. The caller kind is what the client declares, as for the other operations of the command line.
 
 ## Consequences
 A dead or retired machine can be removed. The owner can be wrong, and a process may then still run there. A

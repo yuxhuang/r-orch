@@ -25,7 +25,7 @@ The owner's decision on [issue 1573](https://github.com/yuxhuang/r-orch/issues/1
 | R3 | With it, the joined daemon shall remove the selected registration when every such run is closed. | 2 | must | `orch-engine` `assumed_stopped_removes_closed_runs_and_a_re_added_alias_asks_again` |
 | R4 | With it, the daemon shall refuse while any such run is open, name the open runs and say to cancel them. | 3 | must | `orch-engine` `assumed_stopped_still_refuses_open_runs_and_rereads_the_set` |
 | R5 | The runs shall be read inside the removal, under its ownership of the alias, on every request. | 5 | must | the R4 test |
-| R6 | A caller that is not the owner shall be refused before any read or edit. | 4 | must | `orch-daemon` `ops_authorization` row of `remote.remove`; `NativeRuntime::remove_remote` |
+| R6 | A caller that is not the owner shall be refused before any read or edit. With `assume_stopped`, the joined daemon shall also refuse every owner session but the command line: an agent's, the TUI and the web server. | 4 | must | `orch-daemon` `tests/ops_authorization.rs::only_the_local_owner_confirms_a_remote_removal`; `registry_confirmed_removal_is_refused_before_the_host_is_asked` |
 | R7 | `orch remote remove` shall offer `--assume-stopped`; its help and success text shall say orch could not check. MCP shall not offer the operation. | 4, 5 | must | `orch-cli` `remote` unit tests; `tests/mcp_contract.rs` |
 | R8 | The file daemon, which does not check a remote's runs, shall refuse a request that sets `assume_stopped` before it changes anything. Without it, its removal is unchanged. | 2 | must | `orch-daemon` `ops::peripheral::tests::remote_handlers_validate_and_round_trip_registry_and_listen_preferences`; `orch-cli` `remote_registry_and_preferences_round_trip_via_rpc` |
 
@@ -48,7 +48,8 @@ confirms runs they were not shown.
 Security checklist: n/a (no new listener, process or file; the field is a boolean).
 
 ## Verification environment
-In-process tests with an invented project in a temporary folder, locally and on Linux CI. No daemon is started.
+In-process tests with an invented project in a temporary folder, locally and on Linux CI. The one exception is
+R8's `remote_registry_and_preferences_round_trip_via_rpc`, which starts a temporary daemon and runs on Linux CI.
 
 ## Open questions
 - The 64 KiB gap above, before the joined daemon is first used.

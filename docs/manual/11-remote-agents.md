@@ -236,7 +236,7 @@ This applies to the SQLite daemon of 1.1, which is not wired into `orch` yet. Th
 - The confirmation is not stored. A remote added again under the same name asks again.
 - The error message holds at most 64 KiB. Past that it counts the remaining runs instead of naming them, and `--assume-stopped` confirms those too.
 
-Only the owner can do this. It is not offered over MCP.
+Only the owner can do this, at the command line. The daemon refuses `--assume-stopped` from an agent's session, the TUI and the web server. It is not offered over MCP.
 
 ## What happens when a worker goes offline
 
