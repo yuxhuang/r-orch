@@ -322,7 +322,7 @@ impl PeerRuns {
                 // A concurrent exact close may retire the stream first.
                 Ok(None) | Err(Error::Association) => {
                     return Ok(self
-                        .retire_closed(transport, &reservation)
+                        .retire_closed(transport, &reservation, task.attempts)
                         .await?
                         .unwrap_or(Phase::ConsumerEnded));
                 }
@@ -364,8 +364,9 @@ impl PeerRuns {
                         {
                             Ok(()) => running = true,
                             Err(Error::Store(StoreError::StaleEpoch)) => {
-                                if let Some(phase) =
-                                    self.retire_closed(transport, &reservation).await?
+                                if let Some(phase) = self
+                                    .retire_closed(transport, &reservation, task.attempts)
+                                    .await?
                                 {
                                     return Ok(phase);
                                 }
@@ -390,18 +391,24 @@ impl PeerRuns {
                             )
                             .await
                         {
-                            Err(Error::Store(StoreError::StaleEpoch)) => {
-                                if let Some(phase) =
-                                    self.retire_closed(transport, &reservation).await?
+                            Err(error @ Error::Store(StoreError::StaleEpoch)) => {
+                                // Reprove a revoked challenge only while the
+                                // exact reservation remains open.
+                                if KnownPeerClosure::read(
+                                    self.storage.as_ref(),
+                                    self.caller.clone(),
+                                    &reservation,
+                                )
+                                .await?
+                                .is_some()
                                 {
-                                    return Ok(phase);
+                                    return Err(error);
                                 }
                             }
-                            Err(
-                                Error::Association | Error::ReplayAppend(StoreError::StaleEpoch),
-                            ) => {
-                                if let Some(phase) =
-                                    self.retire_closed(transport, &reservation).await?
+                            Err(Error::Association) => {
+                                if let Some(phase) = self
+                                    .retire_closed(transport, &reservation, task.attempts)
+                                    .await?
                                 {
                                     return Ok(phase);
                                 }
@@ -421,15 +428,17 @@ impl PeerRuns {
                     else {
                         continue;
                     };
+                    let advances = seq > events.high;
                     match events
                         .append(self, &reservation, &evidence, seq, event)
                         .await
                     {
                         Ok(()) => {}
-                        Err(StoreError::StaleEpoch) => {
-                            if let Some(phase) = self.retire_closed(transport, &reservation).await?
-                            {
-                                return Ok(phase);
+                        Err(StoreError::StaleEpoch) if advances => {
+                            if self.owner_cancelled(&reservation, task.attempts).await? {
+                                // The owner retires the stream before queuing
+                                // Cancel. A second acknowledgement can erase it.
+                                return Ok(Phase::ConsumerEnded);
                             }
                             // The event did not reach storage. This consumer
                             // cannot settle from a cursor with uncertain custody.
@@ -443,14 +452,46 @@ impl PeerRuns {
         }
     }
 
+    pub(super) async fn owner_cancelled(
+        &self,
+        reservation: &PeerReservation,
+        attempt: u32,
+    ) -> Result<bool> {
+        let lease = &reservation.lease;
+        let view = self.storage.read(self.caller.clone()).await?;
+        if !view
+            .read_peer_reservation(&reservation.alias, &reservation.execution_key)
+            .await?
+            .is_some_and(|row| {
+                row.reservation == *reservation && row.state == PeerReservationState::Closed
+            })
+            || view.read_lease(&lease.task).await?.is_some()
+        {
+            return Ok(false);
+        }
+        Ok(matches!(
+            view.get(EntityKind::Run, &lease.run).await?,
+            Some(Record { entity: Entity::Run(run), .. })
+                if run.id == lease.run && run.task_id == lease.task && run.agent_id == lease.agent
+                    && run.attempt == attempt && run.status == RunStatus::Cancelled
+                    && run.error.as_deref() == Some("Remote run cancelled by owner; outcome unknown")
+        ))
+    }
+
     async fn retire_closed(
         &self,
         transport: &Transport,
         reservation: &PeerReservation,
+        attempt: u32,
     ) -> Result<Option<Phase>> {
         match KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await
         {
             Ok(Some(closure)) => {
+                // Owner eviction can wake a pending read with EOF after
+                // Cancel is queued. Leave that closure to the owner path.
+                if self.owner_cancelled(reservation, attempt).await? {
+                    return Ok(Some(Phase::ConsumerEnded));
+                }
                 self.acknowledge_closure(transport, &closure);
                 Ok(Some(Phase::AlreadyClosed))
             }

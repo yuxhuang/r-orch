@@ -538,6 +538,30 @@ impl ExportFailureCode {
 }
 
 impl Inactive {
+    pub(crate) fn install_peer_transport(
+        &self,
+        bridge: Arc<dyn RemoteBridge>,
+        authority: Arc<dyn RemoteExecutionAuthority>,
+        recovered: Vec<RemoteExecuteHandle>,
+        acceptance: Option<Arc<dyn crate::joined_controls::Acceptance>>,
+    ) -> Result<()> {
+        let policy = crate::peer_facade::runtime::RecoveryPolicy::new(
+            self.clock.clone(),
+            self.config.scheduling.clone(),
+            self.remote_projection.clone(),
+        );
+        self.peer
+            .install_with_acceptance(
+                bridge,
+                authority,
+                recovered,
+                acceptance,
+                Some(policy),
+                same_peer_event,
+            )
+            .map_err(|e| Error::other(e.to_string()))
+    }
+
     #[allow(dead_code, reason = "the blob sweep has no active driver")]
     fn blob_sweeper(&self) -> sweep::SqliteBlobSweeper {
         sweep::SqliteBlobSweeper {
@@ -2752,7 +2776,8 @@ impl NativeRuntime {
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
     ) -> Result<()> {
-        self.install_peer_transport(bridge, authority, recovered, None)
+        self.inner
+            .install_peer_transport(bridge, authority, recovered, None)
     }
 
     /// Install the prepared transport and its ordered acceptance together,
@@ -2764,32 +2789,8 @@ impl NativeRuntime {
         recovered: Vec<RemoteExecuteHandle>,
         acceptance: Arc<dyn crate::joined_controls::Acceptance>,
     ) -> Result<()> {
-        self.install_peer_transport(bridge, authority, recovered, Some(acceptance))
-    }
-
-    fn install_peer_transport(
-        &self,
-        bridge: Arc<dyn RemoteBridge>,
-        authority: Arc<dyn RemoteExecutionAuthority>,
-        recovered: Vec<RemoteExecuteHandle>,
-        acceptance: Option<Arc<dyn crate::joined_controls::Acceptance>>,
-    ) -> Result<()> {
-        let policy = crate::peer_facade::runtime::RecoveryPolicy::new(
-            self.inner.clock.clone(),
-            self.inner.config.scheduling.clone(),
-            self.inner.remote_projection.clone(),
-        );
         self.inner
-            .peer
-            .install_with_acceptance(
-                bridge,
-                authority,
-                recovered,
-                acceptance,
-                Some(policy),
-                same_peer_event,
-            )
-            .map_err(|e| Error::other(e.to_string()))
+            .install_peer_transport(bridge, authority, recovered, Some(acceptance))
     }
 
     /// Dispatch through the same stored-entity selection, claim, held launch
@@ -3999,6 +4000,7 @@ async fn build_gated(
     lifecycle.receipts_from(storage.clone());
     lifecycle.mark_merges(storage.clone());
     inbound.bind(lifecycle.clone());
+    let registry = orch_infra::storage::remote::FileRemoteStore::new(paths.clone());
     let peer = Arc::new(
         crate::peer_facade::runtime::PeerRuns::new(
             caller.clone(),
@@ -4006,12 +4008,19 @@ async fn build_gated(
             storage.install_peer_authority(&data).map_err(store_error)?,
         )
         .await
-        .map_err(|e| Error::other(e.to_string()))?,
+        .map_err(|e| Error::other(e.to_string()))?
+        .with_registry(Arc::new({
+            let registry = registry.clone();
+            move || {
+                let registry = registry.clone();
+                Box::pin(async move { registry.list().await })
+            }
+        })),
     );
     let aliases = peer.aliases.clone();
     lifecycle.cancel_peers_with(&peer);
     let remote_projection = Arc::new(PersistedRemote {
-        metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+        metadata: registry,
         aliases: aliases.clone(),
     });
     let outbound = Arc::new(

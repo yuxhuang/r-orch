@@ -206,6 +206,8 @@ pub type RegistrationNote = Box<dyn FnOnce(&RemoteConfig) + Send>;
 /// deletes only an entry [`StillSelected`] accepts.
 pub type RegistryEdit =
     Box<dyn FnOnce(StillSelected) -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
+type RegistryRead =
+    Arc<dyn Fn() -> BoxFuture<'static, orch_core::Result<Vec<RemoteConfig>>> + Send + Sync>;
 /// What became of one `remote.remove`. Only [`Self::Removed`],
 /// [`Self::RemovedReplaced`] and an unknown [`Self::Edit`] say that the
 /// registry changed or may have. An unknown one is given only while the
@@ -348,6 +350,7 @@ pub(crate) struct PeerRuns {
     /// One table: the links write it, outbound selection reads it, and claims
     /// and removals exclude each other on it.
     pub(crate) aliases: Arc<AliasTable>,
+    registry: Option<RegistryRead>,
     streams: Mutex<BTreeMap<(String, String), RetainedStream>>,
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
@@ -379,6 +382,7 @@ impl PeerRuns {
             attempted: Mutex::new(BTreeMap::new()),
             claiming: Mutex::new(BTreeSet::new()),
             aliases: Arc::new(AliasTable::default()),
+            registry: None,
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
             stop_consumers: CancellationToken::new(),
@@ -392,6 +396,11 @@ impl PeerRuns {
             }),
         })
     }
+    pub(crate) fn with_registry(mut self, registry: RegistryRead) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
     pub(crate) fn take_issuer(&self) -> Result<Box<dyn PeerAuthority>> {
         let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         if work.stopped {
@@ -1202,11 +1211,6 @@ impl PeerRuns {
             return Err(Error::Association);
         };
         self.evict(closure.reservation());
-        let Some(_registration) =
-            number.and_then(|number| self.aliases.hold_registered(&reservation.alias, number))
-        else {
-            return Ok(());
-        };
         let transport = {
             let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
             if work.stopped {
@@ -1215,6 +1219,24 @@ impl PeerRuns {
             work.transport.clone().ok_or(Error::Stopped)?
         };
         transport.authority.acknowledge_closed(&closure)?;
+        if number.is_none()
+            && let Some(registry) = &self.registry
+        {
+            // On startup the recovered transport can precede the first link
+            // poll. A registry read must still respect the captured generation.
+            let captured = self.aliases.numbers();
+            if captured.get(&reservation.alias).copied().unwrap_or(0) == 0 {
+                self.aliases.observe(&captured, &registry().await?);
+            }
+        }
+        let registration = tokio::select! {
+            biased;
+            () = self.stop_consumers.cancelled() => return Err(Error::Stopped),
+            hold = self.aliases.hold_registered(&reservation.alias, number.unwrap_or(0)) => hold,
+        };
+        let Some(_registration) = registration else {
+            return Ok(());
+        };
         transport
             .bridge
             .cancel(&reservation.alias, &reservation.execution_key)
@@ -1276,38 +1298,21 @@ impl PeerRuns {
         &self,
         transport: &Transport,
         reservation: &PeerReservation,
-        record: FinishRecord,
-        scheduling: &SchedulingConfig,
-        replay: Option<&mut consumer::EventCursor<'_>>,
-    ) -> Result<Phase> {
-        let (phase, closure) = self
-            .finish_terminal(transport, reservation, record, scheduling, replay)
-            .await?;
-        self.acknowledge_closure(transport, &closure);
-        Ok(phase)
-    }
-
-    fn acknowledge_closure(&self, transport: &Transport, closure: &KnownPeerClosure) {
-        self.evict(closure.reservation());
-        if let Err(error) = transport.authority.acknowledge_closed(closure) {
-            tracing::debug!(%error, "Peer closure acknowledgement deferred");
-        }
-    }
-
-    async fn finish_terminal(
-        &self,
-        transport: &Transport,
-        reservation: &PeerReservation,
         mut record: FinishRecord,
         scheduling: &SchedulingConfig,
         replay: Option<&mut consumer::EventCursor<'_>>,
-    ) -> Result<(Phase, KnownPeerClosure)> {
+    ) -> Result<Phase> {
         self.authority.sample()?;
         let current = self.authority.session.clone();
+        let attempt = record.policy.attempt;
         if let Some(closure) =
             KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await?
         {
-            return Ok((Phase::AlreadyClosed, closure));
+            // A second acknowledgement could discard the owner's Cancel.
+            if !self.owner_cancelled(reservation, attempt).await? {
+                self.acknowledge_closure(transport, &closure);
+            }
+            return Ok(Phase::AlreadyClosed);
         }
         let stream = self.stream(&reservation.alias, &reservation.execution_key)?;
         if !stream.lock().await.terminal_hint {
@@ -1341,13 +1346,21 @@ impl PeerRuns {
             // Drain even when the challenge was refused. Its offered events
             // remain progress, and make room for the next bounded challenge.
             let mut reader = stream.lock().await;
-            record.last_event_number = replay
+            record.last_event_number = match replay
                 .drain(self, &mut reader, reservation, &evidence)
-                .await?;
+                .await
+            {
+                Err(Error::ReplayAppend(StoreError::StaleEpoch))
+                    if self.owner_cancelled(reservation, attempt).await? =>
+                {
+                    return Ok(Phase::AlreadyClosed);
+                }
+                result => result?,
+            };
         }
         let outcome = outcome?;
         apply_terminal_outcome(&reservation.alias, &mut record, &outcome, scheduling)?;
-        let (closure, close) = KnownPeerClosure::commit(
+        let committed = KnownPeerClosure::commit(
             self.storage.as_ref(),
             self.caller.clone(),
             reservation.clone(),
@@ -1373,12 +1386,26 @@ impl PeerRuns {
                 Ok(close)
             },
         )
-        .await?;
+        .await;
+        let (closure, close) = match committed {
+            Err(StoreError::StaleEpoch) if self.owner_cancelled(reservation, attempt).await? => {
+                return Ok(Phase::AlreadyClosed);
+            }
+            result => result?,
+        };
         let phase = match close {
             ReservationClose::Settled(_) => Phase::Settled,
             ReservationClose::AlreadyClosed => Phase::AlreadyClosed,
         };
-        Ok((phase, closure))
+        self.acknowledge_closure(transport, &closure);
+        Ok(phase)
+    }
+
+    fn acknowledge_closure(&self, transport: &Transport, closure: &KnownPeerClosure) {
+        self.evict(closure.reservation());
+        if let Err(error) = transport.authority.acknowledge_closed(closure) {
+            tracing::debug!(%error, "Peer closure acknowledgement deferred");
+        }
     }
 
     pub(crate) fn evict(&self, reservation: &PeerReservation) {
