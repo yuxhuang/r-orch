@@ -142,6 +142,25 @@ fn assert_closed(actual: &Mirror, now: i64) {
     assert!(!actual.retries);
 }
 
+#[tokio::test]
+async fn dead_worker_mirror_reports_collector_loss_at_startup() {
+    let fixture = diagnostic_fixture::Fixture::new("memory").await;
+    let data = fixture.root.path().join("mirror-data");
+    earlier_generation(&data, async |storage| {
+        seed_mirror(storage, RunStatus::Running, Some(PID), Some(IDENTITY)).await;
+    })
+    .await;
+    let process = Arc::new(Processes::new(None));
+    let (runtime, storage) = restarted(&fixture, &data, process.clone(), 100).await;
+    let closed = mirror(storage.as_ref()).await;
+    assert_closed(&closed, 100);
+    assert_eq!(process.probes.load(Ordering::SeqCst), 1);
+    let expected = Some("Worker execution collector lost; outcome unknown");
+    assert_eq!(closed.task.feedback.as_deref(), expected);
+    assert_eq!(closed.run.error.as_deref(), expected);
+    stop(runtime, storage).await;
+}
+
 /// Replaces `s17c_worker_restart_without_running_entry_cancels_partial_reservation`.
 /// The joined store cannot hold a claim without its running entry, both being the
 /// lease and run row, so the partial reservation here is a run with no lease.
