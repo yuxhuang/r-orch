@@ -54,7 +54,7 @@ const BOOT: &str = "synthetic-boot";
 /// The clock every settlement is written at.
 const AT: i64 = 100;
 /// The first retry's wait under the default scheduling: base 10 s, attempt 1.
-const FIRST_DELAY_MS: i64 = 20_000;
+const FIRST_DELAY_MS: i64 = 10_000;
 
 /// What runs inside the first stop of a test, once it is asked and before it
 /// answers.
@@ -354,6 +354,10 @@ async fn restart(
 
 impl Started {
     async fn close(self) {
+        drop(self.close_and_keep_root().await);
+    }
+
+    async fn close_and_keep_root(self) -> tempfile::TempDir {
         let Self {
             runtime,
             storage,
@@ -365,7 +369,8 @@ impl Started {
         } = self;
         drop((runtime, storage, control, process));
         store.close().await.unwrap();
-        drop((_fixture, _root));
+        drop(_fixture);
+        _root
     }
 }
 
@@ -612,6 +617,65 @@ async fn an_owned_task_out_of_attempts_fails_and_schedules_no_retry() {
         None,
     );
     started.close().await;
+}
+
+#[tokio::test]
+async fn survivor_shutdown_retry_uses_zero_based_delay_and_survives_restart() {
+    for (attempt, expected_retry) in [
+        (1, Some((2, 10_000))),
+        (2, Some((3, 20_000))),
+        (6, Some((7, 300_000))),
+        (7, None),
+    ] {
+        let root = tempfile::tempdir().expect("private shutdown project");
+        let path = root.path().join("recovery-data");
+        earlier(&path, 1, None, true, move |unit, lease| {
+            let row = unit
+                .get(EntityKind::Task, &lease.task)?
+                .expect("seeded task");
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.attempts = attempt;
+            task.max_attempts = 7;
+            unit.update(Entity::Task(task), row.revision)?;
+            let row = unit.get(EntityKind::Run, &lease.run)?.expect("seeded run");
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!()
+            };
+            run.attempt = attempt;
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await;
+        let process = Scripted::default();
+        process.alive(PID, START);
+        let started = restart(root, process, None, None).await;
+        let before = rows(&started.storage, 1).await;
+        let report = started.runtime.shutdown().await;
+        assert_eq!(report.survivors.settled, vec![case(1, recorded(PID))]);
+        assert!(report.survivors.open.is_empty());
+        let settled = rows(&started.storage, 1).await;
+        assert_settled(
+            &before,
+            &settled,
+            PID,
+            if expected_retry.is_some() {
+                TaskStatus::Retrying
+            } else {
+                TaskStatus::Failed
+            },
+            expected_retry.map(|(next, delay)| (next, AT + delay)),
+        );
+        assert_eq!(task(&settled).attempts, attempt);
+
+        let root = started.close_and_keep_root().await;
+        let restarted = restart(root, Scripted::default(), None, None).await;
+        let report = restarted.runtime.shutdown().await;
+        assert_eq!(report.survivors, Survivors::default());
+        assert_eq!(rows(&restarted.storage, 1).await, settled);
+        restarted.close().await;
+    }
 }
 
 /// B: `NotRunning` and `Replaced` both establish that the original is gone. A

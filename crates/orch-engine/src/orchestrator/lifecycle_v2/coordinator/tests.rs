@@ -3421,7 +3421,7 @@ async fn bound_c0_case(
     let retries = matches!(case, C0Completion::Retry);
     let retires = preapproved && !retries;
     let check_retention = retries || denied;
-    let retry_delay_ms = 20_000;
+    let retry_delay_ms = 10_000;
     if denied {
         use std::os::unix::fs::PermissionsExt;
         let npm = root.join("npm");

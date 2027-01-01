@@ -5806,14 +5806,18 @@ the following warning, with the worktree branch substituted for `<branch>`.
 The writer, closure and both client projections use the same `merge started: ` prefix. The marker records
 possible effects and grants no authority to merge, approve, mark Done or remove the workspace. A marked
 Running run is fenced against cancel, pause and agent stop. A checked finish settles first, including when
-replayed at startup. It clears the marker if the task is Done and retains the warning in the existing terminal
-error text otherwise, including when Git fails after the marker.
+replayed at startup. It clears the marker if the task is Done. When Git reports a conflict with unmerged
+index entries for the intended merge and the checked abort exits successfully, the finish replaces the marker
+with the conflict. The run keeps its execution outcome, the task goes to Review with a `MERGE CONFLICT:`
+summary, and peers see IntegrationFailed. Dependents stay blocked, the workspace is retained and admission
+stays open. Other Git errors, including unconfirmed aborts, set a `MERGE ERROR:` task summary, retain the
+run warning and close admission.
 
 After settlement, a waiting cancellation that observed that in-flight run returns the existing `conflict`
-with execution `not_executed`, the actual task state and the warning if that run carries the marker and
-the task is in any state except `done`. Only the request-key record may change in that refusal. Without a
-marker, the waiting request may proceed as an ordinary cancellation. A renewed cancellation moves the task
-from `review` to `cancelled` and leaves the warning on the run. R51 still applies.
+with execution `not_executed`, the actual task state and either the warning or the confirmed conflict if
+the task is in any state except `done`. Only the request-key record may change in that refusal. A waiting
+request may proceed as an ordinary cancellation if the observed run carries neither. A renewed cancellation
+moves the task from `review` to `cancelled` and leaves the run diagnostic in place. R51 still applies.
 
 At first closure without a checked finish, read the raw run in the closure transaction. A failed read leaves
 the run open. For a marked run, close it as `cancelled` with the warning in its terminal error. Apply the
@@ -7691,7 +7695,7 @@ the source below was read there; nothing here is built, and no test named by R14
 |---|---|---|---|
 | `prepare_for_task` | the trusted `Task`, `Agent` and configuration | the mode as 1.0 resolves it; for a task directory, everything in R145 (2) and the creation rule of (3), by the id of the `Task` and nothing stored | `LocalWorkspace::TaskDirectory` with the display path, the branch the checkout really holds and an owned handle; or `SharedRoot` with the trusted project root; or `workspace` |
 | `changed_files_for_task` | the task id, the recorded branch | R145 (1) and (3) | the files, an empty list when git itself fails (1.0's answer), or `workspace` |
-| `merge_back_for_task` | the task id, the recorded branch | R145 (1) and (3) | `MergeResult` as 1.0 gives it (`Success`, or `Conflict`, with `merge --abort` run only after a reported conflict; the message `Merge <branch>` kept), or `workspace` |
+| `merge_back_for_task` | the task id, the recorded branch | R145 (1) and (3) | `Success`, or `Conflict` after Git reports a conflict for the intended merge and the checked `merge --abort` exits successfully; otherwise `workspace`. The message `Merge <branch>` is kept |
 | `cleanup_for_task` | the task id, an optional recorded branch | R145 (2) before a directory is removed; (1) and (3) before a branch is deleted | `Ok` when it removed what was the task's, or found nothing, or left another name's alone; or `workspace` |
 
 A branch is accepted only when it is the whole name that the daemon would give this task's run (R106). The id comes from
