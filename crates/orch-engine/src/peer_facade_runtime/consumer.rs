@@ -89,37 +89,39 @@ impl Consumer {
 }
 
 impl PeerRuns {
-    /// Register the owner before the synchronous transport acceptance. The
-    /// handoff fails closed if acceptance refuses or the claim phase unwinds.
+    /// Reserve the reader under the same admission lock as the claim.
+    /// Stop cancels reads after handoff. Until then the claim owns the
+    /// sender, and dropping it ends the reader without touching a stream.
     pub(super) fn attach_consumer(
         self: &Arc<Self>,
+        transport: Arc<Transport>,
+        tasks: &mut JoinSet<PhaseCompletion>,
         consumer: Consumer,
-    ) -> Result<oneshot::Sender<(PeerReservation, Record)>> {
+    ) -> oneshot::Sender<(PeerReservation, Record)> {
         let (send, recv) = oneshot::channel::<(PeerReservation, Record)>();
-        self.phase(move |owner, transport| {
-            Box::pin(async move {
-                let Ok((
-                    reservation,
-                    Record {
-                        entity: Entity::Task(task),
-                        ..
-                    },
-                )) = recv.await
-                else {
-                    return Ok(Phase::ConsumerEnded);
-                };
-                let run = reservation.lease.run.clone();
-                let result = owner.consume(&transport, reservation, task, consumer).await;
-                if let Err(error) = &result {
-                    // Failed persistence leaves custody held. Let Stop account
-                    // for this consumer without taking any further outcomes.
-                    tracing::warn!(%run, %error, "Native peer consumer retained custody");
-                    owner.stop_consumers.cancelled().await;
-                }
-                result.map(|_| Phase::ConsumerEnded)
-            })
-        })?;
-        Ok(send)
+        let owner = self.clone();
+        tasks.spawn(async move {
+            let Ok((
+                reservation,
+                Record {
+                    entity: Entity::Task(task),
+                    ..
+                },
+            )) = recv.await
+            else {
+                return Arc::new(Ok(Phase::ConsumerEnded));
+            };
+            let run = reservation.lease.run.clone();
+            let result = owner.consume(&transport, reservation, task, consumer).await;
+            if let Err(error) = &result {
+                // Failed persistence leaves custody held. Let Stop account
+                // for this consumer without taking any further outcomes.
+                tracing::warn!(%run, %error, "Native peer consumer retained custody");
+                owner.stop_consumers.cancelled().await;
+            }
+            Arc::new(result.map(|_| Phase::ConsumerEnded))
+        });
+        send
     }
 
     async fn consume(

@@ -5517,6 +5517,70 @@ mod reconciliation {
         assert!(matches!(phases.as_slice(), [Ok(phase)] if phase.is_ok()));
     }
 
+    #[tokio::test]
+    async fn stop_after_claim_commit_keeps_the_submit_reader() {
+        use crate::peer_facade::runtime::{CLAIM_HANDOFF, ClaimHandoffBarrier, Claimed};
+        use tokio::sync::oneshot;
+
+        let f = Native::new().await;
+        let key = peer_fixture::full("stop-after-commit");
+        let (committed, at_commit) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let (reader_present, reader) = oneshot::channel();
+        let mut dispatch = Box::pin(
+            CLAIM_HANDOFF.scope(
+                std::cell::Cell::new(Some(ClaimHandoffBarrier {
+                    committed,
+                    release: released,
+                    reader_present,
+                })),
+                f.outbound
+                    .dispatch(remote(&key, peer_fixture::REMOTE, false)),
+            ),
+        );
+        within("commit before Submit", async {
+            tokio::select! {
+                result = &mut dispatch => panic!("dispatch ended before handoff: {result:?}"),
+                result = at_commit => result.expect("claim committed"),
+            }
+        })
+        .await;
+        let snapshot = f.durable().await;
+        let [PeerDiscovery::Uncertain(reservation)] = snapshot.discovery.as_slice() else {
+            panic!(
+                "expected one committed reservation: {:?}",
+                snapshot.discovery
+            );
+        };
+        assert_eq!(reservation.lease.run, FIRST_RUN);
+        assert_eq!(f.link.count("submit"), 0);
+
+        let mut stop = Box::pin(f.peer.shutdown());
+        assert!(
+            futures::poll!(stop.as_mut()).is_pending(),
+            "claim is still open"
+        );
+        assert!(matches!(
+            f.peer.bind(reservation.clone()),
+            Err(PeerError::Stopped)
+        ));
+        release.send(()).expect("release the admitted claim");
+        assert!(
+            within("reader at Submit", reader)
+                .await
+                .expect("reader witness")
+        );
+        let phases = within("Stop joins the claim and reader", stop).await;
+        assert!(matches!(
+            phases.as_slice(),
+            [Ok(phase)] if matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::Created(_))))
+        ));
+        assert_eq!(f.link.count("submit"), 1);
+        assert_eq!(f.durable().await, snapshot);
+        drop(dispatch);
+        f.stop().await;
+    }
+
     async fn outbound_unknown_twins() {
         let mut errors = Vec::new();
         for fault in [
