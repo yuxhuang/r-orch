@@ -171,13 +171,14 @@ impl WriteOutcome {
 const QUEUE_REFUSAL: &str = "daemon operation queue is full or admission timed out";
 const STORAGE_REFUSAL: &str = "storage overloaded";
 
-/// Present a joined write failure through the CLI's existing typed error.
+/// Present a joined write failure through the CLI's and the MCP
+/// bridge's existing typed error.
 ///
 /// A refusal that proves the write did not run keeps the daemon's message and
 /// hint, which say why. So does a transport failure, whose own text carries the
 /// inspect-before-retry and agent stop guidance. Fixed text replaces only the
 /// replies that do not tell the user what happened to the change.
-pub(super) fn joined_failure(error: ClientError) -> ClientError {
+pub(crate) fn joined_failure(error: ClientError) -> ClientError {
     let ClientError::Remote(refused) = &error else {
         return error;
     };

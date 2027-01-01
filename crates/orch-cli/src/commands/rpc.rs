@@ -172,7 +172,7 @@ pub(crate) fn recover_client_error(error: &Error) -> Option<&ClientError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use orch_client::protocol3::ordinary::OrdinarySession;
     use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail};
@@ -185,11 +185,13 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::io::BufReader;
 
-    async fn scripted_request<A: Op>(
+    /// One session whose peer reads a single `A`, answers with `reply` and
+    /// then sees the session close without a second request. `None` drops the
+    /// connection instead. Await the script after the session is dropped.
+    pub(crate) async fn scripted_lane<A: Op>(
         protocol: Protocol,
-        args: A,
         reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
-    ) -> Result<A::Output> {
+    ) -> (tempfile::TempDir, Connection, tokio::task::JoinHandle<()>) {
         let root = tempfile::tempdir().expect("an invented project");
         std::fs::create_dir(root.path().join(".orchestry")).expect("the fixture state directory");
         let project =
@@ -262,6 +264,15 @@ mod tests {
                     .expect("connect the joined lane"),
             ),
         };
+        (root, lane, script)
+    }
+
+    async fn scripted_request<A: Op>(
+        protocol: Protocol,
+        args: A,
+        reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
+    ) -> Result<A::Output> {
+        let (_root, lane, script) = scripted_lane::<A>(protocol, reply).await;
         let rpc = Rpc {
             project_root: lane.project().root.clone(),
             agent_id: None,
@@ -278,7 +289,12 @@ mod tests {
             .expect("valid context write")
     }
 
-    fn fixture_error(id: RequestId, code: ErrorCode, execution: Execution, exit: i32) -> Value {
+    pub(crate) fn fixture_error(
+        id: RequestId,
+        code: ErrorCode,
+        execution: Execution,
+        exit: i32,
+    ) -> Value {
         let mut body = ErrorBody::new(code, "fixture-private-message", execution)
             .with_hint("fixture-private-hint");
         body.exit_code = exit;
@@ -293,6 +309,12 @@ mod tests {
                 Execution::NotExecuted,
                 7,
                 "Change was not executed.",
+            ),
+            (
+                ErrorCode::ShuttingDown,
+                Execution::NotExecuted,
+                7,
+                "Change was not executed: the daemon is shutting down.",
             ),
             (
                 ErrorCode::Overloaded,

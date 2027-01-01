@@ -27,8 +27,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use orch_client::{Client, ClientError};
-use orch_proto::ops::Op;
+use orch_client::ClientError;
+use orch_client::lane::{Connection, Protocol};
+use orch_proto::ops::{Op, OpClass};
 use rmcp::ErrorData;
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
@@ -44,6 +45,7 @@ use tokio::sync::{Mutex, OnceCell};
 pub(crate) use super::identity::Identity;
 pub(crate) use super::mode::{Class, Mode};
 use super::server::{Connector, McpServer};
+use crate::commands::rpc::write_reconciliation::joined_failure;
 
 /// Which admission lane a tool runs in (design D8). Every tool is
 /// [`Execution::Store`] except `doctor`, the only [`Execution::Diagnostic`]
@@ -81,6 +83,13 @@ pub(crate) trait ToolArgs {
 pub(crate) struct EmptyArgs {}
 
 impl ToolArgs for EmptyArgs {}
+
+/// The resend predicates of the CLI and MCP clients in the integration
+/// tests, held here against what this build really answers.
+#[cfg(test)]
+#[allow(unreachable_pub, reason = "written for an integration test crate")]
+#[path = "../../tests/common/admission.rs"]
+mod admission;
 
 /// Why a tool call failed.
 #[derive(Debug)]
@@ -155,13 +164,18 @@ pub(crate) fn json<T: serde::Serialize>(value: &T, what: &str) -> ToolResult {
     serde_json::to_value(value).map_err(|_| ToolError::Text(format!("serialize {what}")))
 }
 
+/// Opens one daemon session for a call, on the protocol it speaks: the
+/// connector's 1.0 session in production, a scripted peer in the tests.
+type SessionSource =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Connection, ClientError>> + Send + Sync>;
+
 /// What a handler receives: the server's fixed launch settings and this
 /// call's daemon session, opened by the first request and closed when the
 /// call ends. A session is never shared between calls, so a lost reply
 /// poisons only the call that lost it.
 pub(crate) struct CallContext {
-    connector: Connector,
-    session: OnceCell<Mutex<Client>>,
+    connector: SessionSource,
+    session: OnceCell<Mutex<Connection>>,
     pub(crate) project_root: PathBuf,
     pub(crate) identity: Identity,
     pub(crate) agent_context: bool,
@@ -170,6 +184,25 @@ pub(crate) struct CallContext {
 impl CallContext {
     pub(crate) fn new(
         connector: Connector,
+        project_root: PathBuf,
+        identity: Identity,
+        agent_context: bool,
+    ) -> CallContext {
+        Self::on_session(
+            Arc::new(move || {
+                let client = connector();
+                Box::pin(async move { client.await.map(Connection::from_v2) })
+            }),
+            project_root,
+            identity,
+            agent_context,
+        )
+    }
+
+    /// A call whose sessions `connector` opens as they are: the bridge hands
+    /// in its connector's session, a test a scripted peer.
+    fn on_session(
+        connector: SessionSource,
         project_root: PathBuf,
         identity: Identity,
         agent_context: bool,
@@ -183,7 +216,7 @@ impl CallContext {
         }
     }
 
-    async fn session(&self) -> ToolResult<&Mutex<Client>> {
+    async fn session(&self) -> ToolResult<&Mutex<Connection>> {
         Ok(self
             .session
             .get_or_try_init(|| async { (self.connector)().await.map(Mutex::new) })
@@ -193,20 +226,24 @@ impl CallContext {
     /// One typed request to the daemon. Never retried: an unknown outcome
     /// is reported as such.
     pub(crate) async fn request<A: Op>(&self, args: A) -> ToolResult<A::Output> {
-        Ok(self.session().await?.lock().await.request(args).await?)
+        let mut lane = self.session().await?.lock().await;
+        let protocol = lane.protocol();
+        Ok(lane
+            .request(args)
+            .await
+            .map_err(|error| presented::<A>(protocol, error))?)
     }
 
     /// [`CallContext::request`], keeping the daemon's JSON result as sent.
     /// For results whose typed form cannot say "present and null" (a config
     /// value stored as `null`).
     pub(crate) async fn request_json<A: Op>(&self, args: A) -> ToolResult {
-        Ok(self
-            .session()
-            .await?
-            .lock()
+        let mut lane = self.session().await?.lock().await;
+        let protocol = lane.protocol();
+        Ok(lane
+            .call_json(args)
             .await
-            .call::<Value>(args.into_request())
-            .await?)
+            .map_err(|error| presented::<A>(protocol, error))?)
     }
 
     /// Upload `bytes` as a sealed transfer that a later request of this
@@ -223,6 +260,18 @@ impl CallContext {
             .await
             .upload(purpose, bytes)
             .await?)
+    }
+}
+
+/// A failed `A` as the caller is told it. A joined write says only what is
+/// known about its execution, as the CLI does; every other failure is the
+/// daemon's own.
+fn presented<A: Op>(protocol: Protocol, error: ClientError) -> ClientError {
+    let write = matches!(A::CLASS, OpClass::Mutate | OpClass::Destructive);
+    if protocol == Protocol::V3 && write {
+        joined_failure(error)
+    } else {
+        error
     }
 }
 
@@ -763,5 +812,274 @@ mod tests {
         }
         assert!(failure.render(true).contains("Do not start it"));
         assert!(failure.render(false).contains("orch daemon start"));
+    }
+
+    // ── joined write failures ─────────────────────────────────────────
+
+    use crate::commands::rpc::tests::{fixture_error, scripted_lane};
+    use orch_client::lane::Protocol;
+    use orch_proto::error::{ErrorCode as Code, Execution as Ran};
+    use orch_proto::frame::RequestId;
+    use orch_proto::ops::args;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const REFUSED: &str = "Change was not executed: daemon or storage overloaded.";
+
+    /// Which of the two request paths of a call sends `A`.
+    #[derive(Clone, Copy)]
+    enum Via {
+        Typed,
+        Json,
+    }
+
+    /// The tool result of one `A` that the scripted peer answers with
+    /// `reply`, as the MCP client reads it.
+    async fn answered<A: Op>(
+        protocol: Protocol,
+        args: A,
+        reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
+    ) -> Value
+    where
+        A::Output: serde::Serialize,
+    {
+        answered_as(Via::Typed, false, protocol, args, reply).await
+    }
+
+    async fn answered_as<A: Op>(
+        via: Via,
+        agent_context: bool,
+        protocol: Protocol,
+        args: A,
+        reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
+    ) -> Value
+    where
+        A::Output: serde::Serialize,
+    {
+        let (root, lane, script) = scripted_lane::<A>(protocol, reply).await;
+        let lane = std::sync::Mutex::new(Some(lane));
+        let connector: SessionSource = Arc::new(move || {
+            let lane = lane.lock().expect("the one session").take();
+            Box::pin(async move { Ok(lane.expect("one session per call")) })
+        });
+        let cx = CallContext::on_session(
+            connector,
+            root.path().to_path_buf(),
+            Identity::of(None),
+            agent_context,
+        );
+        let outcome = match via {
+            Via::Typed => match cx.request(args).await {
+                Ok(value) => json(&value, "result"),
+                Err(error) => Err(error),
+            },
+            Via::Json => cx.request_json(args).await,
+        };
+        drop(cx);
+        script.await.expect("the peer saw one request");
+        serde_json::json!({ "result": encode(outcome, agent_context) })
+    }
+
+    fn write() -> args::ContextSetArgs {
+        wire(serde_json::json!({"key": "fixture-key", "value": "fixture-value"}))
+            .expect("valid context write")
+    }
+
+    fn refused(id: RequestId, code: Code, ran: Ran) -> Option<Value> {
+        Some(fixture_error(id, code, ran, code.exit_code()))
+    }
+
+    /// Storage did not admit the write.
+    fn not_admitted(id: RequestId) -> Option<Value> {
+        daemon_refusal(id, Code::Overloaded, "storage overloaded")
+    }
+
+    fn daemon_refusal(id: RequestId, code: Code, message: &str) -> Option<Value> {
+        let body = orch_proto::error::ErrorBody::new(code, message, Ran::NotExecuted);
+        Some(serde_json::json!({"id": id, "err": body}))
+    }
+
+    fn assert_answer(response: &Value, message: &str, exit_code: i32) {
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert_eq!(
+            response["result"]["content"],
+            serde_json::json!([{"type": "text", "text": message}]),
+            "{response}"
+        );
+        let structured = (exit_code == 7).then(|| serde_json::json!({"exit_code": 7}));
+        assert_eq!(
+            response["result"].get("structuredContent"),
+            structured.as_ref(),
+            "{response}"
+        );
+        // The CLI renders the same diagnostic and exits with the same code.
+        let stderr = format!("  ✕ {message}\n");
+        assert_eq!(
+            admission::cli_not_admitted(Some(exit_code), stderr.as_bytes()),
+            admission::is_not_admitted(message),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_joined_write_the_daemon_did_not_admit_may_be_resent() {
+        let response = answered(Protocol::V3, write(), not_admitted).await;
+        assert_answer(&response, REFUSED, 7);
+        assert!(admission::mcp_not_admitted(&response));
+
+        // A full queue keeps the 1.0 line, which callers already send again.
+        let response = answered(Protocol::V3, write(), |id| {
+            daemon_refusal(id, Code::Overloaded, admission::NOT_ADMITTED)
+        })
+        .await;
+        assert_answer(&response, admission::NOT_ADMITTED, 7);
+        assert!(admission::mcp_not_admitted(&response));
+
+        let unknown = "The daemon could not establish whether the change ran.";
+        let committed = "Change committed. Its result is unavailable.";
+        for (code, ran, message) in [
+            // An overload that may have run.
+            (Code::Overloaded, Ran::Unknown, unknown),
+            (Code::Overloaded, Ran::Completed, committed),
+            (Code::StorageUnavailable, Ran::Unknown, unknown),
+            (Code::General, Ran::Completed, committed),
+            // Nothing ran and the exit is 7, but it is not an admission refusal.
+            (
+                Code::ShuttingDown,
+                Ran::NotExecuted,
+                "Change was not executed: the daemon is shutting down.",
+            ),
+            // An overload that is neither admission refusal.
+            (
+                Code::Overloaded,
+                Ran::NotExecuted,
+                "Change was not executed.",
+            ),
+        ] {
+            let response = answered(Protocol::V3, write(), move |id| refused(id, code, ran)).await;
+            assert_answer(&response, message, code.exit_code());
+            assert!(!admission::mcp_not_admitted(&response), "{response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_joined_write_without_a_usable_reply_is_never_resent() {
+        let malformed = |id: RequestId| {
+            // A frame that carries neither a result nor an error.
+            Some(serde_json::json!({"id": id, "fixture-private": "storage overloaded"}))
+        };
+        for (agent_context, stop) in [(false, ""), (true, " Report this to the owner and stop.")] {
+            let ending = format!(
+                " (request outcome unknown)\n    the request may have been applied; inspect state before retrying.{stop}"
+            );
+            let dropped = answered_as(Via::Typed, agent_context, Protocol::V3, write(), |_| None);
+            let garbled = answered_as(Via::Typed, agent_context, Protocol::V3, write(), malformed);
+            for response in [dropped.await, garbled.await] {
+                let text = response["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("a tool error text");
+                assert_eq!(response["result"]["isError"], true, "{response}");
+                assert!(
+                    text.starts_with("  ✕ Cannot confirm the orch request outcome for "),
+                    "{text}"
+                );
+                assert!(text.ends_with(&ending), "{text}");
+                assert_eq!(response["result"]["structuredContent"]["exit_code"], 7);
+                assert!(!admission::mcp_not_admitted(&response), "{response}");
+            }
+        }
+    }
+
+    /// Both request paths of a call keep the reason a joined write was refused,
+    /// and leave a read's failure as the daemon sent it.
+    #[tokio::test]
+    async fn both_joined_request_paths_present_writes_and_leave_reads() {
+        let read = || args::ContextGetArgs {
+            key: "fixture-key".try_into().expect("valid key"),
+        };
+        let reason = "fixture-private-message\nHint: fixture-private-hint";
+        for via in [Via::Typed, Via::Json] {
+            let domain = answered_as(via, false, Protocol::V3, write(), |id| {
+                refused(id, Code::NotFound, Ran::NotExecuted)
+            })
+            .await;
+            assert_eq!(domain["result"]["content"][0]["text"], reason, "{domain}");
+
+            let busy = answered_as(via, false, Protocol::V3, write(), not_admitted).await;
+            assert_answer(&busy, REFUSED, 7);
+
+            let open = answered_as(via, false, Protocol::V3, write(), |id| {
+                refused(id, Code::StorageUnavailable, Ran::Unknown)
+            })
+            .await;
+            assert_answer(
+                &open,
+                "The daemon could not establish whether the change ran.",
+                1,
+            );
+
+            let read = answered_as(via, false, Protocol::V3, read(), |id| {
+                refused(id, Code::Overloaded, Ran::NotExecuted)
+            })
+            .await;
+            assert_eq!(read["result"]["content"][0]["text"], reason, "{read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_writes_and_joined_reads_keep_the_daemon_message() {
+        let refusal = |id| refused(id, Code::Overloaded, Ran::NotExecuted);
+        let legacy = answered(Protocol::V2, write(), refusal).await;
+        let read = args::ContextGetArgs {
+            key: "fixture-key".try_into().expect("valid key"),
+        };
+        let read = answered(Protocol::V3, read, refusal).await;
+        for response in [legacy, read] {
+            assert_eq!(
+                response["result"]["content"][0]["text"],
+                "fixture-private-message\nHint: fixture-private-hint",
+                "{response}"
+            );
+        }
+    }
+
+    /// The `mcp creator` leg of the stress test: a refused write is sent
+    /// again, counted, and the admitted attempt ends it.
+    #[test]
+    fn a_refused_joined_mcp_write_is_resent_counted_until_admitted() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let resends = AtomicU64::new(0);
+        let mut sends = 0;
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let response = admission::until_admitted(
+            until,
+            &resends,
+            &"context_set",
+            admission::mcp_not_admitted,
+            || {
+                sends += 1;
+                let refuse = sends < 3;
+                runtime.block_on(answered(Protocol::V3, write(), move |id| {
+                    if refuse {
+                        return not_admitted(id);
+                    }
+                    Some(serde_json::json!({
+                        "id": id,
+                        "ok": {
+                            "revision": 2,
+                            "key": "fixture-key",
+                            "value": "fixture-value",
+                            "created_at": "2026-01-01T00:00:00Z",
+                            "updated_at": "2026-01-01T00:00:00Z"
+                        },
+                        "commit_seq": 7
+                    }))
+                }))
+            },
+        );
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!((sends, resends.load(Ordering::SeqCst)), (3, 2));
     }
 }
