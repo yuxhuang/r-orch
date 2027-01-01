@@ -2,13 +2,15 @@
 
 use super::super::{BlobDeleteOutcome, submit_blob_delete_for_test};
 use super::*;
-use crate::blob::{BlobAdoption, BlobAdoptionPass, BlobReferences, DiskBlobStore};
-use crate::data_dir::DataDir;
+use crate::blob::{BlobAdoption, BlobAdoptionPass, BlobError, BlobReferences, DiskBlobStore};
+use crate::data_dir::confined::ConfinedError;
+use crate::data_dir::{DataDir, DataDirError, Holder, LockKind};
 use crate::sqlite::intents::Intents;
 use crate::sqlite::test_support::{self, CommitControl, CommitFault};
 use crate::sqlite::{
-    BlobRetirement, ConnectionRole, DeletionExclusion, DueJob, Lane, SqliteStorage, StorageOptions,
-    Synchronous, VerifyOptions, WriteOutcome, migrations::migrate, open_connection, test_data,
+    BlobRetirement, ConnectionRole, DeletionExclusion, DueJob, Lane, SqliteError, SqliteStorage,
+    StorageOptions, Synchronous, VerifyOptions, WriteOutcome, migrations::migrate, open_connection,
+    test_data,
 };
 use orch_core::store::intents::IntentPayload;
 use orch_core::store::{self, Principal};
@@ -26,6 +28,13 @@ const DAY_MS: i64 = 86_400_000;
 const DAY_0_MS: i64 = 1_000_000_000_000;
 const PATIENCE: Duration = Duration::from_secs(20);
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+/// The mount the large fixtures share with every other occupant of the host.
+const TMPFS_ROOT: &str = "/dev/shm";
+/// Free space `Fixture::in_tmpfs` asks of the mount before it trusts it: the
+/// walk's observed 23 MiB peak beside the sibling naming walk's own store,
+/// doubled for every other occupant. A container's 64 MiB share never
+/// qualifies, so the walk runs on disk there instead of failing it.
+const TMPFS_MIN_FREE_BYTES: u64 = 128 * 1024 * 1024;
 
 fn written() -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000)
@@ -57,16 +66,93 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let (temp, data) = test_data();
+        Self::from_data(temp, data)
+    }
+
+    /// `new` in `/dev/shm`: the large adoption walk syncs every object during
+    /// publication and adoption, and tmpfs answers those syncs without disk
+    /// waits. The mount is shared with the sibling naming walk and every other
+    /// occupant, so without provable room for this walk the ordinary disk
+    /// fixture is built instead: when the free space cannot be told or is too
+    /// small, or when a step refuses because the mount cannot hold the fixture
+    /// — the partial fixture is dropped and exactly one disk fixture takes its
+    /// place. A refusal for any other reason is the test's own failure and
+    /// propagates; building the disk fixture would only hide it.
+    fn in_tmpfs() -> Self {
+        Self::tmpfs_or_disk(
+            Path::new(TMPFS_ROOT),
+            tmpfs_free_bytes_at,
+            |path| tempfile::tempdir_in(path),
+            DataDir::acquire,
+            Self::prepare,
+            Self::new,
+        )
+        .expect("set up the tmpfs fixture, or the disk one when the mount cannot hold it")
+    }
+
+    /// The tmpfs fixture of `in_tmpfs` under `tmpfs_root`, or one build of
+    /// `disk` when the mount cannot hold it. Each fallible step is a parameter
+    /// so the fallback branches can be driven without a real full mount. Only
+    /// a capacity refusal falls back; an unrelated one is returned.
+    fn tmpfs_or_disk(
+        tmpfs_root: &Path,
+        free: impl FnOnce(&Path) -> Option<u64>,
+        tempdir: impl FnOnce(&Path) -> std::io::Result<tempfile::TempDir>,
+        acquire: impl FnOnce(&Path, &Holder) -> std::result::Result<DataDir, DataDirError>,
+        prepare: impl FnOnce(tempfile::TempDir, DataDir) -> std::result::Result<Self, PrepareError>,
+        disk: impl FnOnce() -> Self,
+    ) -> std::result::Result<Self, UnrelatedFailure> {
+        let tmpfs = || -> std::result::Result<Self, TmpfsRefusal> {
+            let room = free(tmpfs_root).ok_or(TmpfsRefusal::Capacity)?;
+            if room < TMPFS_MIN_FREE_BYTES {
+                return Err(TmpfsRefusal::Capacity);
+            }
+            let temp = tempdir(tmpfs_root).map_err(|error| {
+                if is_tmpfs_unavailable_or_capacity_io(&error) {
+                    TmpfsRefusal::Capacity
+                } else {
+                    TmpfsRefusal::Unrelated(UnrelatedFailure::Tempdir(error))
+                }
+            })?;
+            let data = acquire(&temp.path().join("data"), &tmpfs_holder()).map_err(|error| {
+                if is_tmpfs_capacity_acquire(&error) {
+                    TmpfsRefusal::Capacity
+                } else {
+                    TmpfsRefusal::Unrelated(UnrelatedFailure::Acquire(error))
+                }
+            })?;
+            prepare(temp, data).map_err(|error| {
+                if is_tmpfs_capacity_prepare(&error) {
+                    TmpfsRefusal::Capacity
+                } else {
+                    TmpfsRefusal::Unrelated(UnrelatedFailure::Prepare(error))
+                }
+            })
+        };
+        match tmpfs() {
+            Ok(fixture) => Ok(fixture),
+            Err(TmpfsRefusal::Capacity) => Ok(disk()),
+            Err(TmpfsRefusal::Unrelated(failure)) => Err(failure),
+        }
+    }
+
+    fn from_data(temp: tempfile::TempDir, data: DataDir) -> Self {
+        Self::prepare(temp, data).expect("prepare the synthetic store")
+    }
+
+    /// The writer connection, the migrations and the object store of one
+    /// fixture, or the step that refused with the refusal itself.
+    fn prepare(temp: tempfile::TempDir, data: DataDir) -> std::result::Result<Self, PrepareError> {
         let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
-            .expect("open synthetic writer connection");
-        migrate(&data, &mut conn).expect("migrate synthetic database");
+            .map_err(PrepareError::Connection)?;
+        migrate(&data, &mut conn).map_err(PrepareError::Migration)?;
         drop(conn);
-        let disk = DiskBlobStore::open(data.root()).expect("open synthetic object store");
-        Self {
+        let disk = DiskBlobStore::open(data.root()).map_err(PrepareError::Store)?;
+        Ok(Self {
             disk,
             data: Arc::new(data),
             temp,
-        }
+        })
     }
 
     fn path(&self, hash: BlobHash) -> PathBuf {
@@ -104,12 +190,824 @@ impl Fixture {
     }
 }
 
+/// The step of `Fixture::prepare` that refused, with the refusal itself.
+#[derive(Debug)]
+enum PrepareError {
+    Connection(SqliteError),
+    Migration(SqliteError),
+    Store(BlobError),
+}
+
+/// A tmpfs refusal that has nothing to do with the mount's room. Falling
+/// back to disk would hide it, so it reaches the test instead.
+#[derive(Debug)]
+enum UnrelatedFailure {
+    Tempdir(std::io::Error),
+    Acquire(DataDirError),
+    Prepare(PrepareError),
+}
+
+/// Why the tmpfs fixture was not built: the mount cannot hold it, or a step
+/// refused for its own reason.
+#[derive(Debug)]
+enum TmpfsRefusal {
+    Capacity,
+    Unrelated(UnrelatedFailure),
+}
+
+/// The errno answers that say the mount cannot hold the fixture once the
+/// fixture's own private directory already exists below it: the mount is
+/// read-only, full or over quota. A missing or unwritable path below that
+/// directory is the fixture's own failure, never the mount's room.
+fn is_tmpfs_capacity_io(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::ReadOnlyFilesystem
+            | std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+    ) {
+        return true;
+    }
+    let Some(errno) = error.raw_os_error().map(nix::errno::Errno::from_raw) else {
+        return false;
+    };
+    matches!(
+        errno,
+        nix::errno::Errno::EROFS | nix::errno::Errno::ENOSPC | nix::errno::Errno::EDQUOT
+    )
+}
+
+/// The errno answers at the mount boundary, before the fixture's own
+/// directory exists: the mount is absent, not a directory or unwritable, or
+/// it cannot hold the fixture.
+fn is_tmpfs_unavailable_or_capacity_io(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    if let Some(errno) = error.raw_os_error().map(nix::errno::Errno::from_raw)
+        && matches!(
+            errno,
+            nix::errno::Errno::ENOENT
+                | nix::errno::Errno::ENOTDIR
+                | nix::errno::Errno::EACCES
+                | nix::errno::Errno::EPERM
+        )
+    {
+        return true;
+    }
+    is_tmpfs_capacity_io(error)
+}
+
+/// `acquire` answers capacity only through its I/O channel: a held dir, a
+/// permission or a filesystem verdict is the test's own failure.
+fn is_tmpfs_capacity_acquire(error: &DataDirError) -> bool {
+    match error {
+        DataDirError::Io(error) | DataDirError::Confined(ConfinedError::Io(error)) => {
+            is_tmpfs_capacity_io(error)
+        }
+        _ => false,
+    }
+}
+
+/// `prepare` answers capacity through the disk floor, an I/O refusal of the
+/// mount, `SQLITE_FULL`, or a WAL index that cannot grow.
+fn is_tmpfs_capacity_prepare(error: &PrepareError) -> bool {
+    let sqlite_capacity = |error: &SqliteError| match error {
+        SqliteError::DiskFloor { .. } => true,
+        SqliteError::Io(error) | SqliteError::Confined(ConfinedError::Io(error)) => {
+            is_tmpfs_capacity_io(error)
+        }
+        SqliteError::Sql(rusqlite::Error::SqliteFailure(failure, _)) => {
+            failure.code == rusqlite::ErrorCode::DiskFull
+                || failure.extended_code == rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+        }
+        _ => false,
+    };
+    match error {
+        PrepareError::Connection(error) | PrepareError::Migration(error) => sqlite_capacity(error),
+        PrepareError::Store(BlobError::Io(error))
+        | PrepareError::Store(BlobError::Confined(ConfinedError::Io(error))) => {
+            is_tmpfs_capacity_io(error)
+        }
+        PrepareError::Store(_) => false,
+    }
+}
+
+/// The synthetic holder a tmpfs fixture locks its store with.
+fn tmpfs_holder() -> Holder {
+    Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "/synthetic/orch".into(),
+    }
+}
+
+/// Free bytes an unprivileged writer can still allocate under `root`, or
+/// `None` when the mount cannot be queried.
+fn tmpfs_free_bytes_at(root: &Path) -> Option<u64> {
+    let stat = nix::sys::statvfs::statvfs(root).ok()?;
+    // nix reports block counts as u64 on Linux, the only supported target.
+    let available: u64 = stat.blocks_available();
+    available.checked_mul(stat.fragment_size())
+}
+
 fn finish(mut check: RegistrationCheck<'_, '_>) -> Vec<BlobHash> {
     loop {
         if let Some(candidates) = check.step().expect("compare registration page") {
             return candidates;
         }
     }
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_its_free_space_cannot_be_told() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let mut tempdir_calls = 0;
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        private.path(),
+        |_| None,
+        |path| {
+            tempdir_calls += 1;
+            assert!(
+                path.starts_with(private.path()),
+                "the fixture root is the invented mount"
+            );
+            panic!("no fixture directory without a space answer");
+        },
+        |_, _| panic!("no data dir without a space answer"),
+        |_, _| panic!("no store without a space answer"),
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a mount that cannot be queried is a capacity answer, not a failure");
+    assert_eq!(
+        tempdir_calls, 0,
+        "no partial fixture without a space answer"
+    );
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(private.path()));
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_without_room_for_the_walk_beside_its_sibling() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let mut tempdir_calls = 0;
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        private.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES - 1),
+        |path| {
+            tempdir_calls += 1;
+            assert!(
+                path.starts_with(private.path()),
+                "the fixture root is the invented mount"
+            );
+            panic!("no fixture directory without the room");
+        },
+        |_, _| panic!("no data dir without the room"),
+        |_, _| panic!("no store without the room"),
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a mount without the room is a capacity answer, not a failure");
+    assert_eq!(tempdir_calls, 0, "no partial fixture without the room");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(private.path()));
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_mount_reports_no_free_space() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let mut tempdir_calls = 0;
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        private.path(),
+        |_| Some(0),
+        |path| {
+            tempdir_calls += 1;
+            assert!(
+                path.starts_with(private.path()),
+                "the fixture root is the invented mount"
+            );
+            panic!("no fixture directory on a full mount");
+        },
+        |_, _| panic!("no data dir on a full mount"),
+        |_, _| panic!("no store on a full mount"),
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a full mount is a capacity answer, not a failure");
+    assert_eq!(tempdir_calls, 0, "no partial fixture on a full mount");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(private.path()));
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_mount_is_absent() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let absent = private.path().join("gone");
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        &absent,
+        tmpfs_free_bytes_at,
+        |path| {
+            assert!(
+                path.starts_with(&absent),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("an absent mount is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(&absent));
+}
+
+#[test]
+fn tmpfs_free_bytes_at_reports_an_absent_mount_as_unknown() {
+    let private = tempfile::tempdir().expect("invented private root");
+    assert_eq!(tmpfs_free_bytes_at(&private.path().join("gone")), None);
+}
+
+#[test]
+fn tmpfs_free_bytes_at_answers_a_writable_directory() {
+    let private = tempfile::tempdir().expect("invented private root");
+    assert!(tmpfs_free_bytes_at(private.path()).expect("a real directory answers") > 0);
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_tempdir_cannot_be_created() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        private.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(private.path()),
+                "the fixture root is the invented mount"
+            );
+            Err(nix::errno::Errno::ENOSPC.into())
+        },
+        |_, _| panic!("no data dir without a fixture directory"),
+        |_, _| panic!("no store without a fixture directory"),
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a full mount is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(private.path()));
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_tempdir_finds_the_mount_gone() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let absent = private.path().join("gone");
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        &absent,
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(&absent),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("an absent mount is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(&absent));
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_data_dir_cannot_be_locked() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            let temp = tempfile::tempdir_in(path)?;
+            partial = Some(temp.path().to_path_buf());
+            Ok(temp)
+        },
+        |_, _| Err(DataDirError::Io(nix::errno::Errno::ENOSPC.into())),
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a full mount is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(mount.path()));
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_store_cannot_be_prepared() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        |temp, _data| {
+            partial = Some(temp.path().to_path_buf());
+            Err(PrepareError::Store(BlobError::Io(
+                nix::errno::Errno::ENOSPC.into(),
+            )))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a full mount is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(mount.path()));
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_connection_finds_no_room() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        |temp, _data| {
+            partial = Some(temp.path().to_path_buf());
+            Err(PrepareError::Connection(SqliteError::DiskFloor {
+                available: 0,
+                required: TMPFS_MIN_FREE_BYTES,
+            }))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("the disk floor is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(mount.path()));
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_sqlite_reports_a_full_filesystem() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        |_temp, _data| {
+            Err(PrepareError::Migration(SqliteError::Sql(
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+                    None,
+                ),
+            )))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("SQLITE_FULL is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(mount.path()));
+}
+
+#[test]
+fn tmpfs_falls_back_to_disk_when_the_wal_index_cannot_grow() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        |_temp, _data| {
+            Err(PrepareError::Connection(SqliteError::Sql(
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_SHMSIZE),
+                    None,
+                ),
+            )))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a WAL index that cannot grow is a capacity answer, not a failure");
+    assert_eq!(disk_builds, 1, "exactly one disk fixture is built");
+    assert!(!f.temp.path().starts_with(mount.path()));
+}
+
+#[test]
+fn tmpfs_propagates_an_unrelated_tempdir_error() {
+    let private = tempfile::tempdir().expect("invented private root");
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        private.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(private.path()),
+                "the fixture root is the invented mount"
+            );
+            Err(std::io::Error::other("invented tempdir refusal"))
+        },
+        |_, _| panic!("no data dir without a fixture directory"),
+        |_, _| panic!("no store without a fixture directory"),
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("an unrelated refusal must not fall back to disk");
+    assert!(
+        matches!(
+            failure,
+            UnrelatedFailure::Tempdir(ref error)
+                if error.to_string().contains("invented tempdir refusal")
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+}
+
+#[test]
+fn tmpfs_propagates_an_unrelated_acquire_error() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            let temp = tempfile::tempdir_in(path)?;
+            partial = Some(temp.path().to_path_buf());
+            Ok(temp)
+        },
+        |_, _| Err(DataDirError::Held("another synthetic holder".into())),
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("a held data dir must not fall back to disk");
+    assert!(
+        matches!(failure, UnrelatedFailure::Acquire(DataDirError::Held(_))),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_propagates_an_unrelated_prepare_error() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        |temp, _data| {
+            partial = Some(temp.path().to_path_buf());
+            Err(PrepareError::Migration(SqliteError::Migration(
+                "invented migration refusal".into(),
+            )))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("a migration refusal must not fall back to disk");
+    assert!(
+        matches!(
+            failure,
+            UnrelatedFailure::Prepare(PrepareError::Migration(_))
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_propagates_an_unrelated_sqlite_error() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            let temp = tempfile::tempdir_in(path)?;
+            partial = Some(temp.path().to_path_buf());
+            Ok(temp)
+        },
+        DataDir::acquire,
+        |_temp, _data| {
+            Err(PrepareError::Connection(SqliteError::Sql(
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR_SEEK),
+                    None,
+                ),
+            )))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("an unrelated SQLite refusal must not fall back to disk");
+    assert!(
+        matches!(
+            failure,
+            UnrelatedFailure::Prepare(PrepareError::Connection(SqliteError::Sql(
+                rusqlite::Error::SqliteFailure(ref inner, _)
+            ))) if inner.extended_code == rusqlite::ffi::SQLITE_IOERR_SEEK
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_propagates_a_nested_missing_error() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            let temp = tempfile::tempdir_in(path)?;
+            partial = Some(temp.path().to_path_buf());
+            Ok(temp)
+        },
+        |_, _| {
+            Err(DataDirError::Confined(ConfinedError::Io(
+                nix::errno::Errno::ENOENT.into(),
+            )))
+        },
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("a nested missing path must not fall back to disk");
+    assert!(
+        matches!(
+            failure,
+            UnrelatedFailure::Acquire(DataDirError::Confined(ConfinedError::Io(
+                ref error
+            ))) if error.kind() == std::io::ErrorKind::NotFound
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_propagates_a_nested_permission_error() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            let temp = tempfile::tempdir_in(path)?;
+            partial = Some(temp.path().to_path_buf());
+            Ok(temp)
+        },
+        DataDir::acquire,
+        |_temp, _data| {
+            Err(PrepareError::Connection(SqliteError::Io(
+                nix::errno::Errno::EACCES.into(),
+            )))
+        },
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("a nested permission refusal must not fall back to disk");
+    assert!(
+        matches!(
+            failure,
+            UnrelatedFailure::Prepare(PrepareError::Connection(SqliteError::Io(
+                ref error
+            ))) if error.kind() == std::io::ErrorKind::PermissionDenied
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_propagates_a_refusal_from_the_real_store_setup() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut partial = None;
+    let mut disk_builds = 0;
+    let failure = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            let temp = tempfile::tempdir_in(path)?;
+            partial = Some(temp.path().to_path_buf());
+            Ok(temp)
+        },
+        |path, holder| {
+            let data = DataDir::acquire(path, holder)?;
+            // A store tree somebody replaced with a link is not a capacity
+            // answer: the real setup must refuse it, and the refusal must
+            // reach the test instead of a disk fixture. acquire made the real
+            // tree, so the swap removes it first.
+            fs::remove_dir_all(path.join("blobs")).expect("clear the acquired store tree");
+            symlink("/invented/target", path.join("blobs")).expect("plant the sabotage link");
+            Ok(data)
+        },
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .err()
+    .expect("a sabotaged store tree must not fall back to disk");
+    assert!(
+        matches!(
+            failure,
+            UnrelatedFailure::Prepare(PrepareError::Store(BlobError::Confined(
+                ConfinedError::Symlink(_)
+            )))
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(disk_builds, 0, "no disk fixture hides the refusal");
+    assert!(
+        !partial.expect("the tmpfs tempdir was created").exists(),
+        "the partial fixture is discarded"
+    );
+}
+
+#[test]
+fn tmpfs_builds_the_fixture_with_headroom() {
+    let mount = tempfile::tempdir().expect("invented tmpfs mount");
+    let mut disk_builds = 0;
+    let f = Fixture::tmpfs_or_disk(
+        mount.path(),
+        |_| Some(TMPFS_MIN_FREE_BYTES),
+        |path| {
+            assert!(
+                path.starts_with(mount.path()),
+                "the fixture root is the invented mount"
+            );
+            tempfile::tempdir_in(path)
+        },
+        DataDir::acquire,
+        Fixture::prepare,
+        || {
+            disk_builds += 1;
+            Fixture::new()
+        },
+    )
+    .expect("a mount with headroom holds the fixture");
+    assert_eq!(disk_builds, 0, "no disk fixture is built");
+    assert!(f.temp.path().starts_with(mount.path()));
 }
 
 #[test]
@@ -744,7 +1642,7 @@ async fn orphan_final_recheck_rejects_stale_candidate() {
 
 #[tokio::test]
 async fn adoption_checks_its_candidates_once() {
-    let f = Rig::new();
+    let f = Rig::over(Fixture::in_tmpfs());
     let now = day(10);
     let count = names::WINDOW + 1;
     let hashes: Vec<_> = (0..count)
@@ -775,7 +1673,7 @@ async fn adoption_checks_its_candidates_once() {
             BlobAdoption::Checking
         );
         f.storage.finish_adoption_observation_for_test().await;
-        for _ in 0..window_size {
+        for settled in 1..=window_size {
             match f
                 .step(&mut pass, now)
                 .await
@@ -784,6 +1682,13 @@ async fn adoption_checks_its_candidates_once() {
                 BlobAdoption::Object(BlobAdoptionOutcome::Adopted) => adopted += 1,
                 BlobAdoption::Object(BlobAdoptionOutcome::Named) => reported_named += 1,
                 other => panic!("the window should act without another walk: {other:?}"),
+            }
+            // Copy settled WAL frames so this fixture fits in a container's /dev/shm.
+            if settled.is_multiple_of(512) {
+                f.storage
+                    .checkpoint()
+                    .await
+                    .expect("checkpoint the synthetic adoption log");
             }
         }
     }
