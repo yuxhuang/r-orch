@@ -344,3 +344,17 @@ fn a_reply_that_is_not_this_commands_result_is_an_error() {
         assert_eq!(error.execution, Execution::Completed);
     }
 }
+
+#[test]
+fn vacuum_parses_offline_and_is_no_daemon_request() {
+    let command = parse(&["vacuum"]).expect("parse db vacuum");
+    assert!(matches!(command, DbSub::Vacuum));
+    let refused = command.request(id()).expect_err("no daemon request");
+    assert_eq!(refused.code, ErrorCode::InvalidArguments);
+    let refused = command
+        .render(&raw("{}"), &Styles::plain(), None)
+        .expect_err("no daemon reply");
+    assert_eq!(refused.code, ErrorCode::InvalidArguments);
+    assert!(parse(&["vacuum", "--yes"]).is_err());
+    assert!(crate::tree::Cli::try_parse_from(["orch", "db", "vacuum"]).is_err());
+}
