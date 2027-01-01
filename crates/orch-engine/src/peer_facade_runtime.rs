@@ -29,6 +29,11 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{sync::oneshot, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+
+#[path = "peer_facade_runtime/consumer.rs"]
+mod consumer;
+pub(crate) use consumer::Consumer;
 
 #[cfg(feature = "r39-test-barrier")]
 tokio::task_local! {
@@ -105,6 +110,7 @@ pub(crate) enum Phase {
     Claimed(Claimed),
     /// A removal gave its own caller a [`RemoveAnswer`].
     RemovalSettled,
+    ConsumerEnded,
 }
 /// The record of a committed remote claim: the task and Run it moved, the
 /// fenced lease, and the original reservation bound to that lease.
@@ -323,6 +329,7 @@ pub(crate) struct PeerRuns {
     streams: Mutex<BTreeMap<(String, String), RetainedStream>>,
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
+    stop_consumers: CancellationToken,
 }
 #[allow(
     dead_code,
@@ -350,6 +357,7 @@ impl PeerRuns {
             aliases: Arc::new(AliasTable::default()),
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
+            stop_consumers: CancellationToken::new(),
             work: Mutex::new(Work {
                 stopped: false,
                 transport: None,
@@ -784,6 +792,30 @@ impl PeerRuns {
         body: ClaimBody,
         gate: Option<Arc<Gate>>,
     ) -> Result<Job> {
+        self.claim_inner(request, number, worker, body, gate, None)
+    }
+
+    pub(crate) fn claim_collected(
+        self: &Arc<Self>,
+        request: RemoteSubmit,
+        number: u64,
+        worker: String,
+        body: ClaimBody,
+        gate: Option<Arc<Gate>>,
+        consumer: Consumer,
+    ) -> Result<Job> {
+        self.claim_inner(request, number, worker, body, gate, Some(consumer))
+    }
+
+    fn claim_inner(
+        self: &Arc<Self>,
+        request: RemoteSubmit,
+        number: u64,
+        worker: String,
+        body: ClaimBody,
+        gate: Option<Arc<Gate>>,
+        consumer: Option<Consumer>,
+    ) -> Result<Job> {
         let key = (request.alias.clone(), request.exec_key.clone());
         if self
             .attempted
@@ -947,6 +979,22 @@ impl PeerRuns {
                 // Under controls the second permission is a book step and the
                 // transport asks its common condition again under the lock
                 // that orders its close. Nothing is awaited between them.
+                let delivery = if let Some(consumer) = consumer {
+                    match owner.attach_consumer(consumer) {
+                        Ok(delivery) => Some(delivery),
+                        Err(error) => {
+                            if let Some((start, _)) = start {
+                                start.end_held();
+                            }
+                            return Err(Error::Unsent {
+                                lease: Box::new(created.lease.clone()),
+                                reason: error.to_string(),
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
                 let sent = match &start {
                     None => transport
                         .authority
@@ -993,6 +1041,11 @@ impl PeerRuns {
                 if !retained {
                     return Err(Error::Association);
                 }
+                if let Some(delivery) = delivery {
+                    // Stop may already have ended the collector. The known
+                    // enqueue still holds the original reservation.
+                    let _ = delivery.send((created.reservation.clone(), created.task.clone()));
+                }
                 Ok(Phase::Claimed(Claimed::Created(created)))
             })
         })
@@ -1000,15 +1053,48 @@ impl PeerRuns {
     /// Original correlation and live custody are separate: observe outside the
     /// writer, then consume the opaque challenge in the exact fenced mutation.
     pub(crate) fn bind(self: &Arc<Self>, reservation: PeerReservation) -> Result<Job> {
-        self.phase(move |owner, transport| Box::pin(async move {
-            owner.authority.sample()?;
-            let evidence=transport.authority.original_binding(&reservation.alias,&reservation.execution_key)?;
-            if !matches!(&evidence,ExecutionIdentity::PeerV2 {controller_id,alias,execution_key,..} if controller_id==&reservation.controller_id && alias==&reservation.alias && execution_key==&reservation.execution_key) {return Err(Error::Association);}
-            let session=owner.authority.session.clone();
-            transport.authority.observe(PeerTransition {project:owner.caller.project.clone(),current:session.clone(),prior:None,lease:reservation.lease.clone(),evidence:evidence.clone(),action:PeerAction::Reserve}).await?;
-            owner.storage.transaction(owner.caller.clone(),Lane::Entities,move |u|u.bind_peer(&session,&reservation,&evidence)).await?;
-            Ok(Phase::Bound)
-        }))
+        self.phase(move |owner, transport| {
+            Box::pin(async move {
+                owner.bind_original(&transport, &reservation).await?;
+                Ok(Phase::Bound)
+            })
+        })
+    }
+
+    async fn bind_original(
+        &self,
+        transport: &Transport,
+        reservation: &PeerReservation,
+    ) -> Result<()> {
+        self.authority.sample()?;
+        let evidence = transport
+            .authority
+            .original_binding(&reservation.alias, &reservation.execution_key)?;
+        if !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
+            if controller_id == &reservation.controller_id && alias == &reservation.alias
+                && execution_key == &reservation.execution_key)
+        {
+            return Err(Error::Association);
+        }
+        let session = self.authority.session.clone();
+        transport
+            .authority
+            .observe(PeerTransition {
+                project: self.caller.project.clone(),
+                current: session.clone(),
+                prior: None,
+                lease: reservation.lease.clone(),
+                evidence: evidence.clone(),
+                action: PeerAction::Reserve,
+            })
+            .await?;
+        let reservation = reservation.clone();
+        self.storage
+            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                unit.bind_peer(&session, &reservation, &evidence)
+            })
+            .await?;
+        Ok(())
     }
     /// Queuing cancellation never releases or settles an execution. Keep the
     /// original stream until the worker supplies an actual terminal outcome.
@@ -1061,16 +1147,28 @@ impl PeerRuns {
         let scheduling = scheduling.clone();
         self.phase(move |owner, transport| {
             Box::pin(async move {
-                let (phase, closure) = owner
-                    .finish_terminal(&transport, &reservation, record, &scheduling)
-                    .await?;
-                owner.evict(closure.reservation());
-                if let Err(error) = transport.authority.acknowledge_closed(&closure) {
-                    tracing::debug!(%error, "Peer closure acknowledgement deferred");
-                }
-                Ok(phase)
+                owner
+                    .settle_stream(&transport, &reservation, record, &scheduling)
+                    .await
             })
         })
+    }
+
+    async fn settle_stream(
+        &self,
+        transport: &Transport,
+        reservation: &PeerReservation,
+        record: FinishRecord,
+        scheduling: &SchedulingConfig,
+    ) -> Result<Phase> {
+        let (phase, closure) = self
+            .finish_terminal(transport, reservation, record, scheduling)
+            .await?;
+        self.evict(closure.reservation());
+        if let Err(error) = transport.authority.acknowledge_closed(&closure) {
+            tracing::debug!(%error, "Peer closure acknowledgement deferred");
+        }
+        Ok(phase)
     }
 
     async fn finish_terminal(
@@ -1174,6 +1272,7 @@ impl PeerRuns {
     pub(crate) async fn shutdown(&self) -> Vec<JoinedPhase> {
         let _shutdown = self.shutdown_gate.lock().await;
         self.work.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+        self.stop_consumers.cancel();
         // Retain under the same lock that removes each task. Neither a dropped
         // drain nor an outer shutdown await may discard the sole typed result.
         // Each caller receives a snapshot; repeated/concurrent drains therefore
@@ -1182,6 +1281,10 @@ impl PeerRuns {
             let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match work.tasks.poll_join_next(cx) {
+                    // Stop joins the consumer. A clean consumer exit adds no
+                    // second dispatch receipt for the already-reported claim.
+                    std::task::Poll::Ready(Some(Ok(result)))
+                        if matches!(result.as_ref(), Ok(Phase::ConsumerEnded)) => {}
                     std::task::Poll::Ready(Some(result)) => {
                         work.completed.push(result.map_err(Arc::new));
                     }

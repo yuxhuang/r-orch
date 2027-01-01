@@ -127,6 +127,16 @@ pub trait PeerLink: Send + Sync {
     }
     /// Capture before sending Attach. Supersedes the same key's old challenge.
     fn challenge(&self, request: PeerTransition) -> super::super::Result<Box<dyn PeerChallenge>>;
+    /// Capture a terminal challenge whose exact identity was recorded by the
+    /// trusted producer from the first reply to its own Submit in this process.
+    /// A rehydrated binding cannot use this entry. The challenge still needs
+    /// the fresh, correlated terminal reply before it can be consumed.
+    fn challenge_original_terminal(
+        &self,
+        request: PeerTransition,
+    ) -> super::super::Result<Box<dyn PeerChallenge>> {
+        self.challenge(request)
+    }
     /// `challenge` for a transition whose authorizing response the producer
     /// already holds. `age` gives the milliseconds since it arrived, by the
     /// producer's own clock. The issuer asks once its own clock has started and

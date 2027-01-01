@@ -148,6 +148,7 @@ pub(crate) struct Link {
     pub(crate) storage: Arc<orch_infra::sqlite::SqliteStorage>,
     issuer: Box<dyn orch_core::store::leases::restart::PeerAuthority>,
     link: Mutex<Option<Box<dyn orch_core::store::leases::restart::PeerLink>>>,
+    pub(crate) controller: Mutex<String>,
     worker: Mutex<String>,
     pinned: Mutex<BTreeMap<String, String>>,
     legacy_pins: Mutex<std::collections::BTreeSet<String>>,
@@ -168,6 +169,8 @@ pub(crate) struct Link {
     /// The outcome a trusted terminal Attach would confirm. None: the worker
     /// has supplied no trusted observation, so a hint stands alone.
     pub(crate) terminal: Mutex<Option<RemoteOutcome>>,
+    pub(crate) submit_events: Mutex<Vec<RemoteRunEvent>>,
+    pub(crate) terminal_at_submit: std::sync::atomic::AtomicBool,
     /// The link's original binding names another controller.
     pub(crate) wrong_controller: std::sync::atomic::AtomicBool,
     /// The terminal challenge is superseded before it is confirmed.
@@ -186,6 +189,7 @@ impl Link {
             storage,
             issuer,
             link: Mutex::default(),
+            controller: Mutex::new(CONTROLLER.into()),
             worker: Mutex::new(INSTANCE.into()),
             pinned: Mutex::default(),
             legacy_pins: Mutex::default(),
@@ -199,6 +203,8 @@ impl Link {
             preflights: Default::default(),
             preflight_gate: Mutex::default(),
             terminal: Mutex::default(),
+            submit_events: Mutex::default(),
+            terminal_at_submit: Default::default(),
             wrong_controller: Default::default(),
             stale_terminal: Default::default(),
             ack_fails: Default::default(),
@@ -340,6 +346,9 @@ impl RemoteExecutionAuthority for Link {
         }
         self.sent.lock().unwrap().push(request);
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        for event in std::mem::take(&mut *self.submit_events.lock().expect("scripted events")) {
+            sender.send(event).expect("scripted receiver exists");
+        }
         self.senders.lock().unwrap().insert(key, sender);
         Ok(RemoteExecuteHandle {
             pid: 0,
@@ -354,12 +363,12 @@ impl RemoteExecutionAuthority for Link {
             .wrong_controller
             .load(std::sync::atomic::Ordering::Acquire)
         {
-            "someone-else"
+            "someone-else".into()
         } else {
-            CONTROLLER
+            self.controller.lock().expect("scripted controller").clone()
         };
         Ok(ExecutionIdentity::PeerV2 {
-            controller_id: controller.into(),
+            controller_id: controller,
             alias: alias.into(),
             execution_key: key.into(),
             worker_task_id: "mirror".into(),
@@ -382,6 +391,15 @@ impl RemoteExecutionAuthority for Link {
         &self,
         request: PeerTransition,
     ) -> orch_core::Result<Arc<RemoteOutcome>> {
+        if self
+            .terminal_at_submit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.calls
+                .lock()
+                .expect("scripted calls")
+                .push("terminal-observation".into());
+        }
         let refused = |e: orch_core::store::StoreError| orch_core::Error::other(e.to_string());
         let outcome = self
             .terminal
@@ -394,7 +412,15 @@ impl RemoteExecutionAuthority for Link {
             *link = Some(self.issuer.link(ALIAS).map_err(refused)?);
         }
         let link = link.as_ref().unwrap();
-        let challenge = link.challenge(request.clone()).map_err(refused)?;
+        let challenge = if self
+            .terminal_at_submit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            link.challenge_original_terminal(request.clone())
+        } else {
+            link.challenge(request.clone())
+        }
+        .map_err(refused)?;
         if self
             .stale_terminal
             .load(std::sync::atomic::Ordering::Acquire)
@@ -405,6 +431,14 @@ impl RemoteExecutionAuthority for Link {
         challenge.confirm_terminal(outcome).map_err(refused)
     }
     async fn observe(&self, request: PeerTransition) -> orch_core::Result<()> {
+        if self
+            .terminal_at_submit
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(orch_core::Error::other(
+                "scripted mirror is already finished",
+            ));
+        }
         let mut link = self.link.lock().unwrap();
         if link.is_none() {
             *link = Some(self.issuer.link(ALIAS).unwrap());

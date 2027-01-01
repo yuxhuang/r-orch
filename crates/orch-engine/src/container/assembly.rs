@@ -9915,6 +9915,13 @@ mod remote_entry {
             engine.storage.clone(),
             engine.peer.take_issuer().expect("the one issuer"),
         );
+        let controller = engine
+            .remote_projection
+            .metadata
+            .peer_id()
+            .await
+            .expect("the native controller identity");
+        *link.controller.lock().expect("scripted controller") = controller;
         engine.peer.prepare().await.expect("no earlier original");
         let paths = Paths::new(path);
         let directory = FileRemoteStore::new(paths.clone());
@@ -10125,6 +10132,232 @@ mod remote_entry {
             .await;
         launch.release();
         result.map(|_| launched)
+    }
+
+    #[tokio::test]
+    async fn automatic_remote_already_finished_closes_the_controller_run_once() {
+        use orch_core::remote::{RemoteOutcome, RemotePhaseUpdate, RemoteRunEvent};
+        use orch_domain::RemotePhase;
+
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        served
+            .runtime
+            .inner
+            .storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                    key: "preapproval".into(),
+                    value: "true".into(),
+                }))?;
+                Ok(())
+            })
+            .await
+            .expect("the synthetic owner enables preapproval");
+        served
+            .link
+            .terminal_at_submit
+            .store(true, Ordering::Release);
+        *served
+            .link
+            .terminal
+            .lock()
+            .expect("scripted terminal outcome") = Some(RemoteOutcome::Succeeded {
+            summary: "synthetic success".into(),
+            files_changed: vec![],
+            branch: None,
+            review_results: None,
+            tokens: None,
+        });
+        // Both hints and the acknowledgement are already enqueued when the
+        // scripted transport hands the event receiver to the controller.
+        *served.link.submit_events.lock().expect("scripted events") = vec![
+            RemoteRunEvent::Phase(RemotePhaseUpdate {
+                phase: RemotePhase::Queued,
+                worker_task_id: Some("mirror".into()),
+                reason: None,
+            }),
+            RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
+            RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
+        ];
+        round(&served, &controls).await;
+        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(served.task().await.entity, Entity::Task(task) if task.status == TaskStatus::Done)
+                || served.link.count("closed-ack:") == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let submits = served.link.count("submit:");
+        let acknowledgements = served.link.count("closed-ack:");
+        served.runtime.shutdown().await;
+        settled.expect("automatic controller settles the already finished mirror");
+        assert_eq!((submits, acknowledgements), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn manual_remote_publishes_running_and_settles_on_the_same_consumer() {
+        use orch_core::remote::{RemoteOutcome, RemotePhaseUpdate, RemoteRunEvent};
+        use orch_domain::{RemotePhase, RunStatus};
+        let served = served().await;
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let answer = served.launched("controller-manual", Origin::Owner).await;
+        let Dispatched::Submitted { run, .. } = answer else {
+            panic!("manual Submit: {answer:?}");
+        };
+        for phase in [RemotePhase::Queued, RemotePhase::Running] {
+            served.link.send(
+                &run,
+                RemoteRunEvent::Phase(RemotePhaseUpdate {
+                    phase,
+                    worker_task_id: Some("mirror".into()),
+                    reason: None,
+                }),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let view = served
+                    .runtime
+                    .inner
+                    .storage
+                    .read(owner())
+                    .await
+                    .expect("snapshot");
+                let row = view
+                    .get(EntityKind::Run, &run)
+                    .await
+                    .expect("read run")
+                    .expect("claimed run");
+                if matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Running) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("controller publishes the worker's running phase");
+        assert_eq!(served.link.count("closed-ack:"), 0);
+        *served.link.terminal.lock().expect("scripted outcome") =
+            Some(RemoteOutcome::ReviewFailed {
+                summary: "needs synthetic review".into(),
+                review_results: vec![],
+            });
+        served.link.send(
+            &run,
+            RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while served.link.count("closed-ack:") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("acknowledgement after settlement");
+        assert!(
+            matches!(served.task().await.entity, Entity::Task(task) if task.status == TaskStatus::Review)
+        );
+        assert_eq!(served.link.count("submit:"), 1);
+        assert_eq!(served.link.count("closed-ack:"), 1);
+        assert_eq!(served.runtime.shutdown().await.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn automatic_remote_failed_terminal_save_keeps_custody_without_acknowledging() {
+        use orch_core::remote::{RemoteOutcome, RemoteRunEvent};
+        use orch_core::store::leases::restart::PeerReservationState;
+        use orch_domain::RunStatus;
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let data = served
+            .runtime
+            .inner
+            .directory
+            .upgrade()
+            .expect("held directory");
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("synthetic writer for the failure trigger");
+        connection
+            .execute(
+                "CREATE TRIGGER refuse_close BEFORE UPDATE OF state ON peer_reservations
+             WHEN NEW.state = 'closed' BEGIN SELECT RAISE(ABORT, 'synthetic close refusal'); END",
+                [],
+            )
+            .expect("inject a close write failure");
+        drop(connection);
+        drop(data);
+        served
+            .link
+            .terminal_at_submit
+            .store(true, Ordering::Release);
+        *served.link.terminal.lock().expect("scripted outcome") = Some(RemoteOutcome::Cancelled {
+            reason: "scripted worker settled".into(),
+        });
+        *served.link.submit_events.lock().expect("scripted events") =
+            vec![RemoteRunEvent::terminal_hint(
+                "2027-01-01T00:00:00.000Z".into(),
+            )];
+        round(&served, &controls).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while served.link.count("terminal-observation") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the controller observes the scripted worker");
+        let phases = served.runtime.inner.peer.shutdown().await;
+        assert!(
+            phases
+                .iter()
+                .any(|result| matches!(result, Ok(phase) if phase.is_err()))
+        );
+        assert_eq!(
+            (
+                served.link.count("submit:"),
+                served.link.count("closed-ack:")
+            ),
+            (1, 0)
+        );
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("snapshot after rollback");
+        let lease = view
+            .read_lease(TASK)
+            .await
+            .expect("lease lookup")
+            .expect("retained lease");
+        let reservation = view
+            .read_peer_reservation(ALIAS, &lease.run)
+            .await
+            .expect("reservation lookup")
+            .expect("retained reservation");
+        assert_eq!(reservation.state, PeerReservationState::Uncertain);
+        let row = view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .expect("run lookup")
+            .expect("retained run");
+        assert!(matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Preparing));
+        assert!(
+            matches!(served.task().await.entity, Entity::Task(task) if task.status == TaskStatus::InProgress)
+        );
+        drop(view);
+        served.runtime.shutdown().await;
     }
 
     #[tokio::test]
