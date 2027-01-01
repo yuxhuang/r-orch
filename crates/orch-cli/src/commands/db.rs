@@ -2,10 +2,10 @@
 //! R79, R130; plan T22 and T23).
 //!
 //! Online commands map invocations to protocol 3 requests and render their
-//! successful replies. Restore uses the offline front end; vacuum is parsed and
-//! has none yet. [`crate::tree::Cli`] has no `db` command and nothing here
-//! connects to a daemon. The transport owns the
-//! frames of the reply, and an `err` frame is reported as every other one is.
+//! successful replies. Restore and vacuum use offline front ends.
+//! [`crate::tree::Cli`] has no `db` command and nothing here connects to a
+//! daemon. The transport owns the frames of the reply, and an `err` frame is
+//! reported as every other one is.
 
 use crate::output::{StructuredFormat, Styles};
 use clap::Subcommand;
@@ -29,6 +29,12 @@ mod diagnostics;
 )]
 mod restore;
 pub use restore::RestoreArgs;
+
+#[allow(
+    dead_code,
+    reason = "T23 vacuum stays offline and unregistered until first use"
+)]
+mod vacuum;
 
 #[cfg(test)]
 mod tests;

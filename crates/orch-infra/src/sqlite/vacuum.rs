@@ -1,5 +1,5 @@
 //! Switched-off T23 `orch db vacuum` (R79): the offline rebuild and its owner
-//! façade. No command is registered and nothing calls the façade yet.
+//! façade. No command is registered.
 //!
 //! The rebuild is `VACUUM INTO` a staged file in the data directory, checked and
 //! then renamed onto `orch.db`. A plain `VACUUM` writes a temporary copy and a
