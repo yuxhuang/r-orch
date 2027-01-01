@@ -9,7 +9,7 @@ use crate::{
     },
     joined_controls::{Acceptance, Accepted, Effect, Launch, Refusal, Start},
     orchestrator::lifecycle_v2::evaluate_finish,
-    peer_facade::alias::{AliasTable, Held},
+    peer_facade::alias::{AliasTable, Held, Removal},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use orch_core::{
@@ -178,9 +178,10 @@ pub type RegistrationNote = Box<dyn FnOnce(&RemoteConfig) + Send>;
 /// deletes only an entry [`StillSelected`] accepts.
 pub type RegistryEdit =
     Box<dyn FnOnce(StillSelected) -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
-/// What became of one `remote.remove`. Only [`Self::Removed`] and an unknown
-/// [`Self::Edit`] may have changed the registry. An unknown one is given only
-/// while the selected registration stays kept for the next removal to settle.
+/// What became of one `remote.remove`. Only [`Self::Removed`],
+/// [`Self::RemovedReplaced`] and an unknown [`Self::Edit`] say that the
+/// registry changed or may have. An unknown one is given only while the
+/// selected registration stays kept for the next removal to settle.
 #[derive(Debug)]
 pub enum RemoveAnswer {
     Removed,
@@ -192,6 +193,9 @@ pub enum RemoveAnswer {
     Removing,
     /// The alias no longer names the selected registration.
     Replaced,
+    /// The selected registration was removed and the alias now names a
+    /// different one, which stays.
+    RemovedReplaced,
     Edit(EditError),
 }
 /// The registration number a reread lists under the alias: `None` if the read
@@ -199,16 +203,21 @@ pub enum RemoveAnswer {
 type Listed = Option<Option<u64>>;
 
 /// The signed removal table. Every answer that depends on an edit comes from
-/// here, and so does what stays kept: see [`keeps`].
+/// here.
 ///
 /// | Edit    | Reread            | Answer                    | Kept       |
 /// |---------|-------------------|---------------------------|------------|
 /// | success | any               | Removed                   | nothing    |
 /// | unknown | alias not listed  | Removed                   | nothing    |
-/// | unknown | other number      | Removed, that one stays   | nothing    |
+/// | unknown | other number      | RemovedReplaced           | nothing    |
 /// | unknown | the same number   | not removed, may repeat   | nothing    |
 /// | unknown | failed            | Unknown                   | the number |
 /// | refused | any               | the refusal               | nothing    |
+///
+/// "Nothing" holds once the answer is handed to the caller. An answer that
+/// reaches nobody keeps the selected number, and the next removal settles it
+/// by this table before anything else (see [`Removal::hand_over`]). That is
+/// in-process only: a restart forgets it.
 ///
 /// An edit with no selected number deletes nothing (see [`StillSelected`]), so
 /// its unknown result is "not removed" and leaves nothing to keep.
@@ -227,12 +236,14 @@ fn decide(
             (Some(selected), Some(Some(listed))) if selected == listed => {
                 RemoveAnswer::Edit(EditError::NotExecuted(error))
             }
-            (Some(_), Some(_)) => RemoveAnswer::Removed,
+            (Some(_), Some(None)) => RemoveAnswer::Removed,
+            (Some(_), Some(Some(_))) => RemoveAnswer::RemovedReplaced,
         },
     }
 }
 
-/// Whether the selected registration stays kept after `answer`.
+/// Whether `answer` leaves the selected registration kept even when it is
+/// handed over.
 fn keeps(answer: &RemoveAnswer) -> bool {
     matches!(answer, RemoveAnswer::Edit(EditError::Unknown(_)))
 }
@@ -475,10 +486,11 @@ impl PeerRuns {
     /// Remove one registry alias, if no run tied to it may still live on the
     /// other machine. This job owns the alias from before the snapshot until
     /// the one edit has settled, so no claim and no second removal runs beside
-    /// it, and a lost caller changes nothing. It needs no transport. `reread`
-    /// reads the registry into the alias table, which is what settles an edit
-    /// whose result is unknown. The returned future answers even if the job
-    /// is lost.
+    /// it. A lost caller changes nothing about the edit, and the selected
+    /// number stays kept until a later removal's answer is handed over. It
+    /// needs no transport. `reread` reads the registry into the alias table,
+    /// which is what settles an edit whose result is unknown. The returned
+    /// future answers even if the job is lost.
     pub(crate) fn remove_remote(
         self: &Arc<Self>,
         alias: String,
@@ -495,14 +507,24 @@ impl PeerRuns {
         let reached = Arc::new(OnceLock::new());
         let at_edit = reached.clone();
         work.tasks.spawn(async move {
-            let answer = owner.removal(alias, associations, reread, edit, &at_edit);
-            let _ = sender.send(answer.await);
+            let (answer, definite) = owner
+                .removal(alias, associations, reread, edit, &at_edit)
+                .await;
+            match definite {
+                Some((removal, removed)) => {
+                    removal.hand_over(removed, || sender.send(answer).is_ok());
+                }
+                // The removal was dropped, which keeps what it selected.
+                None => drop(sender.send(answer)),
+            }
             Arc::new(Ok(Phase::RemovalSettled))
         });
         Ok(Box::pin(async move {
             receiver.await.unwrap_or_else(|_| Ok(lost(reached.get())))
         }))
     }
+    /// One removal's answer. With a definite one comes its owner, still
+    /// holding the alias, and whether the edit is known to have happened.
     async fn removal(
         &self,
         alias: String,
@@ -510,13 +532,13 @@ impl PeerRuns {
         reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
         edit: RegistryEdit,
         reached: &OnceLock<Option<u64>>,
-    ) -> Result<RemoveAnswer> {
+    ) -> (Result<RemoveAnswer>, Option<(Removal, bool)>) {
         // Ownership is asked once. A removal that finds another one never
         // retries: the alias may name a new registration by then.
         let removal = match self.aliases.begin_removal(&alias) {
             Ok(removal) => removal,
-            Err(Held::Claim) => return Ok(RemoveAnswer::Claiming),
-            Err(Held::Removal) => return Ok(RemoveAnswer::Removing),
+            Err(Held::Claim) => return (Ok(RemoveAnswer::Claiming), None),
+            Err(Held::Removal) => return (Ok(RemoveAnswer::Removing), None),
         };
         // The registration is selected from a read made while owning the alias.
         reread().await;
@@ -532,35 +554,31 @@ impl PeerRuns {
                     answer => {
                         // Dropped while it still awaits a read, the removal
                         // keeps the number and the alias held.
-                        if !keeps(&answer) {
-                            removal.released();
+                        if keeps(&answer) {
+                            return (Ok(answer), None);
                         }
-                        return Ok(answer);
+                        return (Ok(answer), Some((removal, false)));
                     }
                 }
             }
             None => match listed {
                 Some(now) => now,
-                None => return Ok(RemoveAnswer::Removing),
+                None => return (Ok(RemoveAnswer::Removing), None),
             },
         };
+        removal.selects(selected.clone());
         let mut runs = match associations
             .runs_of(self.caller.clone(), alias.clone())
             .await
         {
             Ok(runs) => runs,
-            Err(error) => {
-                removal.released();
-                return Err(error.into());
-            }
+            Err(error) => return (Err(error.into()), Some((removal, false))),
         };
         runs.retain(|run| !end_confirmed(run));
         if !runs.is_empty() {
-            removal.released();
-            return Ok(RemoveAnswer::Unconfirmed(runs));
+            return (Ok(RemoveAnswer::Unconfirmed(runs)), Some((removal, false)));
         }
         let number = selected.as_ref().map(|selected| selected.number());
-        removal.editing(selected.clone());
         let _ = reached.set(number);
         let table = self.aliases.clone();
         let still: StillSelected = Box::new(move |listed| {
@@ -582,13 +600,11 @@ impl PeerRuns {
             None
         };
         let answer = decide(number, edited, listed);
-        if succeeded {
-            removal.ended();
-        } else if !keeps(&answer) {
-            removal.released();
+        // A removal not handed back is dropped: the number and the alias stay.
+        if keeps(&answer) {
+            return (Ok(answer), None);
         }
-        // A removal not ended here is dropped: the number and the alias stay.
-        Ok(answer)
+        (Ok(answer), Some((removal, succeeded)))
     }
     /// Forget one admitted key whose claim is decided.
     fn end_claim(&self, key: &(String, String)) {

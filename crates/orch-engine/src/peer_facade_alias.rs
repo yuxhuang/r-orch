@@ -69,8 +69,8 @@ struct Entry {
     registration: u64,
     registered: Option<RemoteConfig>,
     removing: Option<Removing>,
-    /// The registration of an edit whose result is not known, kept until a
-    /// removal has settled it.
+    /// The registration a removal selected, kept until a definite answer about
+    /// it has been handed to a caller.
     unsettled: Option<Registration>,
     /// Claims whose reservation is not yet known. No removal starts beside one.
     claims: usize,
@@ -258,7 +258,7 @@ impl AliasTable {
     }
 
     /// Take sole ownership of removing `alias`. Until it settles no link and no
-    /// claim is given. While a registration is kept from an earlier edit, or a
+    /// claim is given. While a registration is kept from an earlier removal, or a
     /// removal ended without settling, the owner must see a later registry read
     /// first: see [`Removal::awaits_read`].
     pub(crate) fn begin_removal(self: &Arc<Self>, alias: &str) -> Result<Removal, Held> {
@@ -289,8 +289,8 @@ pub(crate) struct Removal {
 }
 
 impl Removal {
-    /// Whether no registry read has yet settled the earlier, unknown edit. Such
-    /// a removal may only be dropped, which leaves that edit unsettled.
+    /// Whether this removal's own registry read is still due. Such a removal
+    /// may only be dropped, which leaves the earlier one unsettled.
     pub(crate) fn awaits_read(&self) -> bool {
         self.table
             .entries()
@@ -298,7 +298,7 @@ impl Removal {
             .is_some_and(|entry| entry.removing == Some(Removing::Reconciling))
     }
 
-    /// The registration an earlier edit left unsettled.
+    /// The registration an earlier removal left unsettled.
     pub(crate) fn kept(&self) -> Option<Registration> {
         self.table
             .entries()
@@ -319,9 +319,9 @@ impl Removal {
         )
     }
 
-    /// The edit of `selected` is about to run. Until its result is known the
-    /// alias keeps that registration, however this removal ends.
-    pub(crate) fn editing(&self, selected: Option<Registration>) {
+    /// The removal selected `selected`. The alias keeps that registration,
+    /// however this removal ends, until [`Self::hand_over`] delivers.
+    pub(crate) fn selects(&self, selected: Option<Registration>) {
         if let Some(entry) = self.table.entries().get_mut(&self.alias) {
             entry.unsettled = selected;
         }
@@ -336,26 +336,38 @@ impl Removal {
         }
     }
 
-    /// The answer is definite without a successful edit: nothing is kept, and
-    /// whatever the alias names now stays as it is.
-    pub(crate) fn released(mut self) {
+    /// Give the definite answer of this removal to its caller with `send`, and
+    /// release the kept registration only if that succeeds. `removed` says the
+    /// edit is known to have happened. The table stays locked from before the
+    /// send until retention is settled, so no other removal selects in
+    /// between; `send` must not use the table.
+    pub(crate) fn hand_over(mut self, removed: bool, send: impl FnOnce() -> bool) {
         self.settle(|entry| {
-            entry.unsettled = None;
+            if removed {
+                // A registration added since the edit stays.
+                if entry.registration() == entry.unsettled {
+                    entry.supersede(None);
+                } else {
+                    entry.invalidate();
+                }
+            }
+            if send() {
+                entry.unsettled = None;
+            }
             entry.removing = None;
         });
     }
 
-    /// The registry edit is known to have happened.
-    pub(crate) fn ended(mut self) {
-        self.settle(|entry| {
-            // A registration added since the edit stays.
-            if entry.registration() == entry.unsettled.take() {
-                entry.supersede(None);
-            } else {
-                entry.invalidate();
-            }
-            entry.removing = None;
-        });
+    /// A delivered answer that removed nothing.
+    #[cfg(test)]
+    pub(crate) fn released(self) {
+        self.hand_over(false, || true);
+    }
+
+    /// A delivered answer for an edit that happened.
+    #[cfg(test)]
+    pub(crate) fn ended(self) {
+        self.hand_over(true, || true);
     }
 
     fn settle(&mut self, change: impl FnOnce(&mut Entry)) {
@@ -534,7 +546,7 @@ mod tests {
             .listed()
             .flatten()
             .expect("a registered alias is selected");
-        removal.editing(Some(original.clone()));
+        removal.selects(Some(original.clone()));
         drop(removal);
 
         // A reconciler that is lost before its read changes nothing.

@@ -104,35 +104,44 @@ impl AdmittedChange {
                     }
                 })
             });
-            let refused = match remove(caller, alias.clone(), edit)
+            let answer = remove(caller, alias.clone(), edit)
                 .await
-                .map_err(association_error)?
-            {
-                RemoveAnswer::Removed => return Ok(Executed::Applied("null".into())),
-                RemoveAnswer::Edit(EditError::NotExecuted(error)) => {
-                    return Err(before_edit(error));
-                }
-                RemoveAnswer::Edit(EditError::Unknown(error)) => return Err(service_error(error)),
-                RemoveAnswer::Unconfirmed(runs) => unconfirmed_refusal(&alias, &runs),
-                RemoveAnswer::Claiming => {
-                    format!("A run is being started on remote {alias}. Try again.")
-                }
-                RemoveAnswer::Removing => {
-                    format!("Remote {alias} is already being removed. Try again.")
-                }
-                RemoveAnswer::Replaced | RemoveAnswer::Edit(EditError::Replaced) => format!(
-                    "Remote {alias} is no longer the registration this removal selected. \
-                     Nothing was removed. Try again."
-                ),
-            };
-            Err(ErrorBody::new(
-                ErrorCode::Conflict,
-                &refused,
-                Execution::NotExecuted,
-            ))
+                .map_err(association_error)?;
+            removal_reply(&alias, answer)
         };
         controls::settle_with_hint("remote.remove", &self.cancelled, write).await
     }
+}
+
+/// What the requesting client is told about the owner's answer.
+fn removal_reply(alias: &str, answer: RemoveAnswer) -> Result<Executed, ErrorBody> {
+    let refused = match answer {
+        RemoveAnswer::Removed => return Ok(Executed::Applied("null".into())),
+        RemoveAnswer::RemovedReplaced => {
+            return Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                "The earlier removal went through. There is now a different registration \
+                 with this name. Repeat to remove that one.",
+                Execution::Completed,
+            ));
+        }
+        RemoveAnswer::Edit(EditError::NotExecuted(error)) => return Err(before_edit(error)),
+        RemoveAnswer::Edit(EditError::Unknown(error)) => return Err(service_error(error)),
+        RemoveAnswer::Unconfirmed(runs) => unconfirmed_refusal(alias, &runs),
+        RemoveAnswer::Claiming => {
+            format!("A run is being started on remote {alias}. Try again.")
+        }
+        RemoveAnswer::Removing => format!("Remote {alias} is already being removed. Try again."),
+        RemoveAnswer::Replaced | RemoveAnswer::Edit(EditError::Replaced) => format!(
+            "Remote {alias} is no longer the registration this removal selected. \
+             Nothing was removed. Try again."
+        ),
+    };
+    Err(ErrorBody::new(
+        ErrorCode::Conflict,
+        &refused,
+        Execution::NotExecuted,
+    ))
 }
 
 /// The refusal that names the runs blocking a removal. The wire cuts an error
@@ -209,6 +218,19 @@ mod tests {
         let body = ErrorBody::new(ErrorCode::Conflict, &refused, Execution::NotExecuted);
         assert_eq!(body.message.as_str(), refused, "the wire cuts nothing");
         refused
+    }
+
+    #[test]
+    fn an_observed_replacement_is_said_and_never_reported_as_a_bare_removal() {
+        let error =
+            removal_reply("w1", RemoveAnswer::RemovedReplaced).expect_err("not a bare removal");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.execution, Execution::Completed);
+        assert_eq!(
+            error.message.as_str(),
+            "The earlier removal went through. There is now a different registration \
+             with this name. Repeat to remove that one."
+        );
     }
 
     #[test]

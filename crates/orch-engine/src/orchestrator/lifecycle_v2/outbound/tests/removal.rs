@@ -697,7 +697,10 @@ async fn a_replacement_of_an_unknown_edit_is_removed_for_and_untouched() {
     let ran = Arc::new(AtomicUsize::new(0));
 
     let answer = settled(&f, registry.reread(), registry.edit(&ran)).await;
-    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
+    assert!(
+        matches!(answer, RemoveAnswer::RemovedReplaced),
+        "{answer:?}"
+    );
     assert_eq!(ran.load(SeqCst), 0);
     assert_eq!(registry.listed().await, [config()], "the replacement stays");
 
@@ -784,6 +787,8 @@ enum Did {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Said {
     Removed,
+    /// Removed, and a different registration now has the name.
+    Another,
     NotRemoved,
     Unknown,
 }
@@ -791,6 +796,7 @@ enum Said {
 fn said(answer: &RemoveAnswer) -> Said {
     match answer {
         RemoveAnswer::Removed => Said::Removed,
+        RemoveAnswer::RemovedReplaced => Said::Another,
         RemoveAnswer::Edit(EditError::NotExecuted(_)) => Said::NotRemoved,
         RemoveAnswer::Edit(EditError::Unknown(_)) => Said::Unknown,
         other => panic!("no table answer: {other:?}"),
@@ -838,17 +844,122 @@ impl Registry {
     }
 }
 
+/// A removal whose caller is gone before its job runs, so the reply cannot be
+/// handed over. Returns once the job ended: it holds `reread` until then.
+async fn abandoned(f: &Fixture, reread: Reread, edit: RegistryEdit) {
+    let held = Arc::new(());
+    let mark = held.clone();
+    let reread: Reread = Arc::new(move || {
+        let _ = &mark;
+        reread()
+    });
+    drop(start_with(f, reread, edit));
+    while Arc::strong_count(&held) > 1 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The rows for a reply that reached nobody. Failures are collected so that one
+/// run names every row.
+async fn undelivered_rows() -> Vec<String> {
+    use Did::*;
+    use Said::*;
+    let mut wrong = Vec::new();
+    // (what the edit of the first removal did, callers gone after it, added
+    // again before the next removal, that removal's answer, its edits, rows
+    // left listed). An unknown first edit is reconciled by a caller that is
+    // gone; a definite one is itself never handed over.
+    for (did, gone, added, answer, edits, left) in [
+        (UnknownDeleted, 1, false, Removed, 0, 0),
+        (UnknownDeleted, 1, true, Another, 0, 1),
+        (UnknownDeleted, 2, false, Removed, 0, 0),
+        (UnknownDeleted, 2, true, Another, 0, 1),
+        (UnknownReplaced, 1, false, Another, 0, 1),
+        (Success, 1, false, Removed, 0, 0),
+        (Success, 1, true, Another, 0, 1),
+        (Refused, 1, false, Removed, 1, 0),
+        (Refused, 2, false, Removed, 1, 0),
+    ] {
+        let row = format!("{did:?}, callers gone {gone}, added again {added}");
+        let f = fixture().await;
+        let registry = Registry::new(&f).await;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut again = gone;
+        if matches!(did, UnknownDeleted | UnknownReplaced) {
+            let first = settled(
+                &f,
+                registry.blind_after_selecting(),
+                registry.edit_doing(did),
+            )
+            .await;
+            assert_eq!(said(&first), Unknown, "{row}");
+        } else {
+            abandoned(&f, registry.reread(), registry.edit_doing(did)).await;
+            again -= 1;
+        }
+        for _ in 0..again {
+            // A refused edit left the row: a gone caller that reaches it again
+            // must not be the one that removes it.
+            let edit = if did == Refused {
+                registry.edit_doing(Refused)
+            } else {
+                registry.edit(&ran)
+            };
+            abandoned(&f, registry.reread(), edit).await;
+        }
+        if added {
+            registry.add().await;
+        }
+
+        // A read that fails keeps the number and edits nothing.
+        let listed = registry.listed().await;
+        let blind = settled(&f, failed_reread(), registry.edit(&ran)).await;
+        if said(&blind) != Unknown || registry.listed().await != listed {
+            wrong.push(format!("{row}: a failed read answered {blind:?}"));
+        }
+
+        let before = ran.load(SeqCst);
+        let next = settled(&f, registry.reread(), registry.edit(&ran)).await;
+        let got = (
+            said(&next),
+            ran.load(SeqCst) - before,
+            registry.listed().await.len(),
+        );
+        if got != (answer, edits, left) {
+            wrong.push(format!(
+                "{row}: got {got:?}, expected {:?}",
+                (answer, edits, left)
+            ));
+            continue;
+        }
+        let removal = f.runs.aliases.begin_removal(ALIAS).expect("free");
+        if removal.kept().is_some() {
+            wrong.push(format!("{row}: kept after the reply was handed over"));
+        }
+        drop(removal);
+        // Only a command asked after that answer takes the replacement.
+        if answer == Another {
+            let last = settled(&f, registry.reread(), registry.edit(&ran)).await;
+            assert_eq!(said(&last), Removed, "{row}");
+            assert!(registry.listed().await.is_empty(), "{row}");
+        }
+    }
+    wrong
+}
+
 /// Every row of the signed removal table, and every retry of a kept number.
 #[tokio::test]
 async fn the_removal_table_answers_and_keeps_by_row() {
     use Did::*;
     use Said::*;
+    let wrong = undelivered_rows().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     // (edit, read after it, answer, rows left listed)
     for (did, read, answer, left) in [
         (Success, true, Removed, 0),
         (Success, false, Removed, 0),
         (UnknownDeleted, true, Removed, 0),
-        (UnknownReplaced, true, Removed, 1),
+        (UnknownReplaced, true, Another, 1),
         (UnknownUntouched, true, NotRemoved, 1),
         (UnknownDeleted, false, Unknown, 0),
         (UnknownReplaced, false, Unknown, 1),
@@ -875,10 +986,10 @@ async fn the_removal_table_answers_and_keeps_by_row() {
     // answer, edits the retry runs, rows left listed).
     for (did, replaced, answer, edits, left) in [
         (UnknownDeleted, false, Removed, 0, 0),
-        (UnknownDeleted, true, Removed, 0, 1),
-        (UnknownReplaced, false, Removed, 0, 1),
+        (UnknownDeleted, true, Another, 0, 1),
+        (UnknownReplaced, false, Another, 0, 1),
         (UnknownUntouched, false, Removed, 1, 0),
-        (UnknownUntouched, true, Removed, 0, 1),
+        (UnknownUntouched, true, Another, 0, 1),
     ] {
         let row = format!("retry after {did:?}, added again {replaced}");
         let f = fixture().await;
@@ -915,6 +1026,28 @@ async fn the_removal_table_answers_and_keeps_by_row() {
     }
 }
 
+/// A refusal before the edit that reaches nobody keeps the selected number and
+/// leaves the link as it is.
+#[tokio::test]
+async fn an_undelivered_refusal_before_the_edit_keeps_the_number_and_the_link() {
+    let f = fixture().await;
+    online(&f.runs);
+    let task = f.seed("tsk_a", |_| {}).await;
+    created(&f.claim(f.input(&task, "run_a", "key-a")).await);
+    let ran = Arc::new(AtomicUsize::new(0));
+
+    abandoned(&f, reread(&f, &Arc::default()), edit(&ran, ok)).await;
+
+    assert!(f.runs.aliases.online(ALIAS), "the link stays up");
+    let removal = f.runs.aliases.begin_removal(ALIAS).expect("free");
+    assert!(removal.kept().is_some(), "kept for the next removal");
+    drop(removal);
+    assert_unconfirmed(&remove(&f, edit(&ran, ok)).await, &["run_a"]);
+    assert_eq!(ran.load(SeqCst), 0);
+    let removal = f.runs.aliases.begin_removal(ALIAS).expect("free");
+    assert_eq!(removal.kept(), None, "released once handed over");
+}
+
 /// A lost job answers Unknown only if its edit was reached, and then the
 /// number is kept.
 #[tokio::test]
@@ -942,7 +1075,7 @@ async fn a_lost_job_answers_by_whether_its_edit_was_reached() {
     assert_eq!(said(&lost), Said::Unknown);
     registry.add().await;
     let retry = settled(&f, registry.reread(), registry.edit(&ran)).await;
-    assert_eq!(said(&retry), Said::Removed);
+    assert_eq!(said(&retry), Said::Another);
     assert_eq!(ran.load(SeqCst), 0);
     assert_eq!(registry.listed().await, [config()]);
 }
