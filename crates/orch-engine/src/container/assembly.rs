@@ -73,7 +73,9 @@ use crate::{
     disk_floor::FilesystemSpace,
     events::{EventBus, EventSubscription},
     joined_controls::{BookLines, SetRefusal, Setting},
-    orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
+    orchestrator::lifecycle_v2::assembly::{
+        Lifecycle, PromptStaging, Receipts, Report, StagedPrompt, TrustedNormalSource,
+    },
     peer_facade::alias::AliasTable,
     scheduler::metrics::TickSample,
 };
@@ -338,6 +340,34 @@ impl RequestOwner {
             };
             begin(&view)
         })
+    }
+}
+
+struct SqlitePromptStaging {
+    storage: Arc<SqliteStorage>,
+    deletion_exclusion: DeletionExclusion,
+}
+
+impl StagedPrompt for orch_infra::sqlite::StagedRunPrompt {
+    fn matches(&self, prompt: &str) -> bool {
+        self.matches(prompt)
+    }
+}
+
+#[async_trait::async_trait]
+impl PromptStaging for SqlitePromptStaging {
+    async fn stage(
+        &self,
+        prompt: String,
+    ) -> orch_core::store::Result<(String, Box<dyn StagedPrompt>)> {
+        let storage = self.storage.clone();
+        let exclusion = self.deletion_exclusion.clone();
+        tokio::task::spawn_blocking(move || {
+            let staged = storage.stage_run_prompt(&prompt, &exclusion)?;
+            Ok((prompt, Box::new(staged) as Box<dyn StagedPrompt>))
+        })
+        .await
+        .map_err(|_| StoreError::Backend(Error::other("run prompt publication lost")))?
     }
 }
 
@@ -3616,6 +3646,7 @@ async fn build_gated(
     #[cfg(not(test))]
     let lifecycle_process = held.clone();
     let earlier_survivors = EarlierSurvivors::register(&authority);
+    let deletion_exclusion = DeletionExclusion::default();
     let lifecycle = Arc::new(
         Lifecycle::assemble(
             storage.clone(),
@@ -3638,6 +3669,10 @@ async fn build_gated(
             spool,
             authority.clone(),
             Some(Arc::downgrade(&inbound)),
+            Some(Arc::new(SqlitePromptStaging {
+                storage: storage.clone(),
+                deletion_exclusion: deletion_exclusion.clone(),
+            })),
         )
         .await?,
     );
@@ -3728,7 +3763,7 @@ async fn build_gated(
         switch: Default::default(),
         outstanding_save: Default::default(),
         switch_book: Default::default(),
-        deletion_exclusion: DeletionExclusion::default(),
+        deletion_exclusion,
         clock,
         ids: seams.ids,
         backup_failure: Default::default(),
@@ -3965,6 +4000,7 @@ pub(crate) async fn build_file_native(
             spool,
             authority.clone(),
             Some(Arc::downgrade(&inbound)),
+            None,
         )
         .await?,
     );
