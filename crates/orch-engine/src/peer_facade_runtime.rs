@@ -1238,7 +1238,11 @@ impl PeerRuns {
             self.caller.clone(),
             reservation.clone(),
             move |unit, reservation| {
-                let finish = evaluate_finish(unit, &record)?;
+                let finish = if record.outcome.status == RunStatus::Succeeded {
+                    record.evaluate_remote(unit, &reservation.alias, &outcome)
+                } else {
+                    evaluate_finish(unit, &record)
+                }?;
                 let close = unit.close_peer_terminal(
                     &current,
                     reservation,
