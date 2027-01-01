@@ -1436,3 +1436,48 @@ async fn sqlite_expired_run_accepts_usage_from_original_claim() {
     .await;
     f.close().await;
 }
+
+/// #1591: expiry closes a marked run that no worker supervises. The run keeps
+/// its warning and the task gets no retry.
+#[tokio::test]
+async fn expiry_closes_a_marked_run_with_its_warning_and_no_retry() {
+    let c = Fixture::new(Identity::Matching).await;
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    let marked = warning.clone();
+    c.store
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let row = unit.get(EntityKind::Run, "r1")?.expect("seeded Run");
+            let Entity::Run(mut run) = row.entity else {
+                unreachable!();
+            };
+            run.error = Some(marked);
+            unit.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("mark the run");
+
+    c.member().await.expect("judge the member");
+
+    c.assert_ended("r1", "t1").await;
+    let view = c.view().await;
+    let Some(Entity::Run(run)) = view
+        .get(EntityKind::Run, "r1")
+        .await
+        .expect("read the ended Run")
+        .map(|record| record.entity)
+    else {
+        panic!("expected the seeded Run");
+    };
+    assert_eq!(run.error.as_deref(), Some(warning.as_str()));
+    let Some(Entity::Task(task)) = view
+        .get(EntityKind::Task, "t1")
+        .await
+        .expect("read the task")
+        .map(|record| record.entity)
+    else {
+        panic!("expected the seeded Task");
+    };
+    assert_eq!(task.status, TaskStatus::Cancelled);
+    assert_eq!(view.read_retry("t1").await.expect("read the retry"), None);
+}

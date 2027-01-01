@@ -7,7 +7,7 @@ use super::{
 use orch_core::{
     store::{
         Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, Revision,
-        StoreError, leases::Lease,
+        StoreError, WriteWork, leases::Lease,
     },
     workspace::LocalWorkspace,
 };
@@ -15,6 +15,27 @@ use orch_domain::TaskStatus;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, Error>;
+/// The synced write that records a warning before Git changes the target. The
+/// frozen port's daemon write does not sync, so composition supplies this.
+#[async_trait::async_trait]
+pub(crate) trait MergeMarkers: Send + Sync {
+    /// `Ok` only when the unit's own COMMIT is proven synced.
+    async fn write_synced(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()>;
+}
+/// What the completion holds for a worktree merge. Without both there is no
+/// marker and no Git call, and the task goes to Review.
+#[derive(Clone, Copy)]
+pub(super) struct MergeCustody<'a> {
+    pub control: &'a super::coordinator::Control,
+    pub markers: Option<&'a dyn MergeMarkers>,
+    /// The completion gate is held, so no cancel can end this run meanwhile.
+    pub gated: bool,
+}
 pub(super) struct Effects {
     pub branch: Option<String>,
     pub approved: bool,
@@ -106,8 +127,9 @@ pub(super) async fn workspace(
     capability: &LocalWorkspace,
     approve: bool,
     criteria: &super::criteria::Report,
-    control: &super::coordinator::Control,
+    custody: MergeCustody<'_>,
 ) -> Result<Effects> {
+    let control = custody.control;
     let cancellation = control.cancellation();
     let before = authorized(deps, run, lease, "workspace", cancellation).await?;
     if control.cancelled() {
@@ -181,13 +203,20 @@ pub(super) async fn workspace(
         }
         // This is the final admission boundary for the irreversible merge.
         // Once admitted, retain its future through settlement even if cancelled.
-        if !control.admit_completion() {
+        if !custody.gated || !control.admit_completion() {
             return Ok(Effects {
                 branch: Some(branch),
                 approved: false,
                 remove: false,
             });
         }
+        let Some(markers) = custody.markers else {
+            return Err(orch_core::Error::other(
+                "workspace merge refused: its warning cannot be stored durably",
+            )
+            .into());
+        };
+        mark_merge(deps, markers, run, lease, &branch).await?;
         let merged = deps
             .workspace
             .merge_back_for_task(&lease.task, &branch)
@@ -205,6 +234,97 @@ pub(super) async fn workspace(
         remove: approve,
     })
 }
+/// The sentence a run carries from before its worktree merge.
+pub(super) fn merge_warning(branch: &str) -> String {
+    format!(
+        "{}branch {branch} may already be merged into the branch checked out in the project root; check before running this task again",
+        orch_domain::Run::MERGE_STARTED_PREFIX
+    )
+}
+
+/// Write the warning on the still-running run, under the checks of
+/// [`update_task`]. It states the daemon's intent and never proves that Git ran.
+pub(super) async fn mark_merge(
+    deps: &Dependencies,
+    markers: &dyn MergeMarkers,
+    run: &Record,
+    lease: &Lease,
+    branch: &str,
+) -> Result<()> {
+    let Entity::Run(observed) = &run.entity else {
+        return Err(StoreError::StaleEpoch.into());
+    };
+    let attempt = observed.attempt;
+    let mut marked = observed.clone();
+    marked.error = Some(merge_warning(branch));
+    let evidence = Arc::new(MarkerEvidence {
+        caller: deps.caller.clone(),
+        before: run.clone(),
+        staged: Mutex::new(None),
+    });
+    let staged = evidence.clone();
+    let run = run.clone();
+    let lease = lease.clone();
+    markers
+        .write_synced(
+            deps.caller.clone(),
+            Box::new(move |unit| {
+                if !matches!(unit.get(EntityKind::Task, &lease.task)?,
+                    Some(Record { entity: Entity::Task(task), .. })
+                        if task.status == TaskStatus::InProgress && task.attempts == attempt)
+                    || unit.get(EntityKind::Run, &lease.run)?.as_ref() != Some(&run)
+                    || unit
+                        .get_lease(&lease.task)?
+                        .as_ref()
+                        .is_none_or(|current| !super::start::same_lease(current, &lease))
+                    || !matches!(unit.get(EntityKind::Agent, &lease.agent)?,
+                        Some(Record { entity: Entity::Agent(agent), .. })
+                            if agent.current_task.as_deref() == Some(lease.task.as_str()))
+                {
+                    return Err(StoreError::StaleEpoch);
+                }
+                let after = unit.update(Entity::Run(marked), run.revision)?;
+                *staged.staged.lock().unwrap_or_else(|e| e.into_inner()) = Some(after);
+                Ok(())
+            }),
+            evidence,
+        )
+        .await?;
+    Ok(())
+}
+
+/// The read-back of an unknown COMMIT. It only settles the writer: a row read
+/// back never admits the merge.
+struct MarkerEvidence {
+    caller: Caller,
+    before: Record,
+    staged: Mutex<Option<Record>>,
+}
+#[async_trait::async_trait]
+impl CommitEvidence for MarkerEvidence {
+    async fn committed(&self, view: &dyn ReadSnapshot) -> orch_core::store::Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
+        let Some(expected) = self
+            .staged
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return Ok(false);
+        };
+        let actual = view.get(EntityKind::Run, expected.entity.id()).await?;
+        if actual.as_ref() == Some(&expected) {
+            Ok(true)
+        } else if actual.as_ref() == Some(&self.before) {
+            Ok(false)
+        } else {
+            Err(StoreError::StaleEpoch)
+        }
+    }
+}
+
 pub(super) async fn cleanup(
     deps: &Dependencies,
     lease: &Lease,

@@ -320,6 +320,11 @@ pub fn entity_value(entity: &Entity) -> Result<Value, ErrorBody> {
         Entity::Goal(v) => serde_json::to_value(v),
         Entity::Agent(v) => serde_json::to_value(v),
         Entity::Team(v) => serde_json::to_value(v),
+        Entity::Run(v) if v.pending_workspace_merge().is_some() => {
+            let mut visible = (**v).clone();
+            visible.error = None;
+            serde_json::to_value(visible)
+        }
         Entity::Run(v) => serde_json::to_value(v),
         Entity::Message(v) => serde_json::to_value(v),
         Entity::Context(v) => serde_json::to_value(v),
@@ -1432,6 +1437,257 @@ mod tests {
             error_kind: None,
             tokens: None,
         }))
+    }
+
+    /// #1591: every way a stored run leaves the daemon, and what keeps a
+    /// Running run's merge warning from it. Backup and `db export` are exempt:
+    /// they copy the stored bytes.
+    ///
+    /// - typed get and list: [`entity_value`], asserted below and by
+    ///   `served_run_get_and_list_hide_the_running_merge_warning`;
+    /// - `db.query`: the `diag_runs` view, guarded for every diagnostic view by
+    ///   `diag_runs_filters_the_running_warning_before_query_operators`;
+    /// - controller sync: `a_controller_is_not_told_the_warning_of_a_running_run`
+    ///   and `a_cancelled_task_without_a_lease_hides_the_running_merge_warning`;
+    /// - subscription frames: [`frame_text`]. A change names a row and never
+    ///   its contents, a resync carries no row, and a bus event is one of
+    ///   those classed here.
+    ///
+    /// A new event variant or field does not compile until it is classed.
+    fn event_text(event: &orch_domain::OrchestratorEvent) -> &'static str {
+        use orch_domain::OrchestratorEvent as Event;
+        match event {
+            // Words of the adapter or the daemon, never read from a stored run.
+            Event::AgentError {
+                run_id: _,
+                agent_id: _,
+                error: _,
+                error_kind: _,
+            }
+            | Event::AgentOutput {
+                run_id: _,
+                agent_id: _,
+                data: _,
+            }
+            | Event::OrchestratorError {
+                error: _,
+                context: _,
+                fatal: _,
+            }
+            | Event::OrchestratorShutdown { reason: _ }
+            | Event::TaskCascadeFailed {
+                task_id: _,
+                failed_dependency_id: _,
+                reason: _,
+            }
+            | Event::WorkspaceMergeConflict {
+                task_id: _,
+                branch: _,
+                conflict_info: _,
+            } => "live text",
+            // A task, its review results or another entity, and no run.
+            Event::TaskCreated { task: _ }
+            | Event::TaskAutoReviewed {
+                task_id: _,
+                passed: _,
+                results: _,
+            }
+            | Event::TaskScopeOverlap {
+                task_id: _,
+                overlapping_task_id: _,
+                patterns: _,
+            }
+            | Event::TeamCreated {
+                team_id: _,
+                name: _,
+                lead_agent_id: _,
+            }
+            | Event::GoalCreated {
+                goal_id: _,
+                title: _,
+            } => "another entity",
+            // Identifiers, statuses and counts.
+            Event::TaskAssigned {
+                task_id: _,
+                agent_id: _,
+            }
+            | Event::TaskStatusChanged {
+                task_id: _,
+                from: _,
+                to: _,
+            }
+            | Event::AgentStarted {
+                agent_id: _,
+                task_id: _,
+                run_id: _,
+            }
+            | Event::AgentFileChanged {
+                run_id: _,
+                agent_id: _,
+                path: _,
+            }
+            | Event::AgentCompleted {
+                run_id: _,
+                agent_id: _,
+                success: _,
+            }
+            | Event::RunRetry {
+                run_id: _,
+                attempt: _,
+                delay_ms: _,
+            }
+            | Event::OrchestratorTick {
+                running: _,
+                queued: _,
+            }
+            | Event::OrchestratorStallDetected { run_id: _ }
+            | Event::WorkspaceMergeSucceeded {
+                task_id: _,
+                branch: _,
+            }
+            | Event::TaskOrphaned { task_id: _ }
+            | Event::MessageSent {
+                message_id: _,
+                from_agent_id: _,
+                to_agent_id: _,
+                channel: _,
+            }
+            | Event::MessageDelivered {
+                message_id: _,
+                to_agent_id: _,
+                task_id: _,
+            }
+            | Event::TeamMemberJoined {
+                team_id: _,
+                agent_id: _,
+            }
+            | Event::TeamMemberLeft {
+                team_id: _,
+                agent_id: _,
+            }
+            | Event::TeamTaskClaimed {
+                team_id: _,
+                task_id: _,
+                agent_id: _,
+            }
+            | Event::TeamDisbanded { team_id: _ }
+            | Event::TeamTaskAdded {
+                team_id: _,
+                task_id: _,
+            }
+            | Event::AgentAutonomousToggled {
+                agent_id: _,
+                autonomous: _,
+            }
+            | Event::GoalStatusChanged {
+                goal_id: _,
+                from: _,
+                to: _,
+            }
+            | Event::GoalUpdated { goal_id: _ }
+            | Event::GoalDeleted { goal_id: _ } => "no text",
+        }
+    }
+
+    /// What a subscription push carries of a stored run. A new frame body or
+    /// field does not compile until it is classed.
+    fn frame_text(frame: &orch_proto::frame::Event) -> &'static str {
+        use orch_proto::frame::EventBody;
+        let orch_proto::frame::Event {
+            subscription: _,
+            instance: _,
+            seq: _,
+            body,
+        } = frame;
+        match body {
+            EventBody::Change {
+                store: _,
+                id: _,
+                kind: _,
+                commit_seq: _,
+            } => "a row's identity",
+            EventBody::Resync { reason: _ } => "no row",
+            EventBody::Bus(event) => event_text(event),
+        }
+    }
+
+    #[tokio::test]
+    async fn served_run_get_and_list_hide_the_running_merge_warning() {
+        let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+        for (status, error, visible) in [
+            (RunStatus::Running, warning.as_str(), None),
+            (RunStatus::Running, "ordinary error", Some("ordinary error")),
+            (
+                RunStatus::Cancelled,
+                warning.as_str(),
+                Some(warning.as_str()),
+            ),
+        ] {
+            let Entity::Run(mut row) = run("run_marked", None) else {
+                panic!("fixture must be a run");
+            };
+            row.status = status;
+            row.error = Some(error.to_owned());
+            let (storage, _root) = sqlite(vec![Entity::Run(row)]).await;
+            let (caller, cli) = (owner(), cli());
+            let get = RequestFrame3::parse(
+                r#"{"id":1,"req":{"op":"run.get","args":{"id":"run_marked"}}}"#,
+            )
+            .expect("a valid frame");
+            let got = dispatch_get(&storage, &list_authority(&caller, &cli), &get)
+                .await
+                .expect("the step succeeds")
+                .expect("the run");
+            let listed = page(&storage, "run.list", "", None, NOW)
+                .await
+                .expect("the served page");
+            let [listed] = listed.items.as_slice() else {
+                panic!("one run: {listed:?}");
+            };
+            for served in [&got.entity, &listed.entity] {
+                assert_eq!(served.get("error").and_then(Value::as_str), visible);
+            }
+        }
+    }
+
+    #[test]
+    fn typed_run_projection_hides_only_the_running_merge_warning() {
+        let Entity::Run(mut row) = run("synthetic-merge-warning", None) else {
+            panic!("fixture must be a run");
+        };
+        let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+        for (status, error, visible) in [
+            (RunStatus::Running, warning.as_str(), None),
+            (RunStatus::Running, "ordinary error", Some("ordinary error")),
+            (
+                RunStatus::Cancelled,
+                warning.as_str(),
+                Some(warning.as_str()),
+            ),
+        ] {
+            row.status = status;
+            row.error = Some(error.to_owned());
+            let raw = Entity::Run(row.clone());
+            let projected = entity_value(&raw).expect("project stored run");
+            assert_eq!(projected.get("error").and_then(Value::as_str), visible);
+            let Entity::Run(raw) = raw else {
+                panic!("projection must leave the original run");
+            };
+            assert_eq!(raw.error.as_deref(), Some(error));
+        }
+        // The bus is the one subscription exit with text of its own.
+        let retry = orch_domain::OrchestratorEvent::RunRetry {
+            run_id: "run_marked".into(),
+            attempt: 1,
+            delay_ms: 0,
+        };
+        let frame = orch_proto::frame::Event {
+            subscription: 1,
+            instance: "synthetic".try_into().expect("a short id"),
+            seq: 1,
+            body: orch_proto::frame::EventBody::Bus(Box::new(retry)),
+        };
+        assert_eq!(frame_text(&frame), "no text");
     }
 
     pub(super) fn context(key: &str, expires_at: Option<String>) -> Entity {

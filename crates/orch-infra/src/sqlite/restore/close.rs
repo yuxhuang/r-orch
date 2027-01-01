@@ -275,6 +275,16 @@ fn close_run(
     if !run.is("status", &RunStatus::Preparing)? && !run.is("status", &RunStatus::Running)? {
         return Ok(());
     }
+    let warning = run
+        .detail
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|error| error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX));
+    let warning = if run.is("status", &RunStatus::Running)? {
+        warning.map(str::to_owned)
+    } else {
+        None
+    };
     let at = iso_from_epoch_ms(now_ms);
     // The task, its retry row and the agent are written only while this attempt
     // owns them. A task that was assigned again keeps its new assignee: it waits
@@ -286,7 +296,9 @@ fn close_run(
         && let Some(original) = owned_agent(tx, project, lease, held)?
     {
         // A transfer needs the original agent's own row to show the pair.
-        let transferred = original.is_some() && proven_transfer(tx, project, lease, &run, &task)?;
+        let transferred = warning.is_none()
+            && original.is_some()
+            && proven_transfer(tx, project, lease, &run, &task)?;
         let status = if transferred {
             TaskStatus::Todo
         } else {
@@ -352,7 +364,9 @@ fn close_run(
             )?;
         }
     }
-    let error = "supervised process ended; finish requires recovery";
+    let error = warning
+        .as_deref()
+        .unwrap_or("supervised process ended; finish requires recovery");
     run.set("status", &RunStatus::Cancelled)?;
     run.set("finished_at", &at)?;
     run.set("error", &error)?;

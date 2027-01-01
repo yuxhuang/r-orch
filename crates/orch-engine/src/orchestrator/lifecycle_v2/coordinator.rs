@@ -587,6 +587,12 @@ pub(super) struct Seams {
     pub(super) criteria_before_run: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     before_completion_criteria: StartBarrier,
     before_completion_workspace: StartBarrier,
+    /// Leaves a test runtime as a composition without the merge warning write.
+    pub(super) merge_markers_absent: AtomicBool,
+    /// Replaces the composed merge warning write, so that a test can park it.
+    pub(super) merge_markers_held: std::sync::OnceLock<Arc<dyn super::completion::MergeMarkers>>,
+    /// Hands the completion's merge no gate, as a Stop armed before it does.
+    pub(super) completion_ungated: AtomicBool,
     before_reaped_confirmation: StartBarrier,
     pub(super) criterion_before_hold: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub(super) criterion_physical_observation:
@@ -652,6 +658,26 @@ type AdvisoryObserver = Box<
         ) + Send,
 >;
 
+/// Test runtimes are built over stores that no composition gave a synced write.
+/// They record the merge warning through the port, which proves no sync.
+#[cfg(test)]
+mod test_markers {
+    use super::*;
+    pub(super) struct Port(pub(super) Arc<dyn Storage>);
+    #[async_trait::async_trait]
+    impl super::super::completion::MergeMarkers for Port {
+        async fn write_synced(
+            &self,
+            caller: Caller,
+            work: orch_core::store::WriteWork,
+            evidence: Arc<dyn orch_core::store::CommitEvidence>,
+        ) -> orch_core::store::Result<()> {
+            self.0
+                .write_daemon_owned(caller, orch_core::store::Lane::Entities, work, evidence)
+                .await
+        }
+    }
+}
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 enum AdvisoryStop {
@@ -1190,6 +1216,8 @@ struct Continuations {
     receipts: std::sync::OnceLock<Arc<dyn start::Receipts>>,
     /// Only the native SQLite composition stages prompt objects.
     prompt_staging: std::sync::OnceLock<Arc<dyn PromptStaging>>,
+    /// The synced write a worktree merge needs. Without it the merge is refused.
+    markers: std::sync::OnceLock<Arc<dyn super::completion::MergeMarkers>>,
     /// The saved dispatch state that a start asks under the claim gate (R44).
     /// A runtime without one asks nothing.
     switch: std::sync::OnceLock<Arc<dyn SavedDispatch>>,
@@ -2108,6 +2136,25 @@ impl Runtime {
         let admitted = self.admit_task_claim_unless(task, unanswered).await?;
         Ok(admitted.map(AtGate::into_gate))
     }
+    /// `admit_transition` for a cancel, which also says in `waited` whether the
+    /// request passed the check before its wait. Only such a request can have
+    /// been refused by what happened while it waited (#1591).
+    pub(super) async fn admit_transition_noting(
+        &self,
+        waited: &mut bool,
+    ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
+        // `admit` asks this only once the gate is held.
+        let held = async {
+            *waited = true;
+            None::<std::convert::Infallible>
+        };
+        Ok(self.admit(false, held).await?.map(AtGate::into_gate))
+    }
+    /// Close admission for good as a lost or failed worker does.
+    #[cfg(test)]
+    pub(super) fn fail_admission(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
     /// Refuse new claims as an unproven child's reap does, for a test that
     /// forces a refusal on a start already waiting at the gate.
     #[cfg(test)]
@@ -2157,6 +2204,11 @@ impl Runtime {
         assert!(installed, "one prompt stager per lifecycle");
     }
 
+    /// Worktree merges record their warning through `markers`. The first call
+    /// decides.
+    pub(super) fn mark_merges(&self, markers: Arc<dyn super::completion::MergeMarkers>) {
+        let _ = self.continuations.markers.set(markers);
+    }
     /// Every start that reaches the claim gate from here on asks `switch`. The
     /// first call decides.
     pub(super) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
@@ -2195,6 +2247,44 @@ impl Runtime {
             Some(authority) => stops.cancel(&self.deps, authority, id, run).await,
             None => false,
         }
+    }
+    /// Sample before waiting for the gate. Reaping has already withdrawn the
+    /// process publication when completion starts workspace work.
+    pub(super) async fn cancel_observed_run(
+        &self,
+        task: &str,
+    ) -> orch_core::store::Result<Option<String>> {
+        let retained = self
+            .retained_runs()
+            .into_iter()
+            .filter(|(lease, _)| lease.task == task)
+            .max_by_key(|(lease, _)| lease.epoch);
+        let Some((lease, _)) = retained else {
+            return Ok(None);
+        };
+        let view = self.deps.storage.read(self.deps.caller.clone()).await?;
+        Ok(view
+            .read_lease(task)
+            .await?
+            .filter(|current| super::start::same_lease(current, &lease))
+            .map(|current| current.run))
+    }
+    /// #1591: a cancel that saw a run before it waited is still owed that run's
+    /// merge warning when the worker's failed Git has since closed admission.
+    /// The fence stays closed to everything else, and Stop keeps its own answer.
+    pub(super) async fn refuse_waiting_cancel(
+        &self,
+        cancellation: &super::cancel::Transaction,
+        order: super::cancel::Order,
+    ) -> orch_core::store::Result<Option<super::cancel::Outcome>> {
+        if !self.admission_failed() || order.seen.waiting_run.get().is_none() {
+            return Ok(None);
+        }
+        let _gate = lock_serial(self.serial.clone()).await;
+        let Ok(_releasing) = self.hold_release().await else {
+            return Ok(None);
+        };
+        cancellation.refuse_waiting(order).await
     }
     /// R37 for a task that this runtime may be running: the run's retained
     /// output is settled before the cancel releases its lease. `gate` is the
@@ -3987,8 +4077,34 @@ async fn execute(
                 #[cfg(test)]
                 Control::start_barrier(&control.seams.before_completion_workspace).await;
                 let workspace = workspace.as_ref().ok_or(StoreError::StaleEpoch)?;
+                let markers = continuations.markers.get().map(Arc::as_ref);
+                #[cfg(test)]
+                let port = test_markers::Port(deps.storage.clone());
+                #[cfg(test)]
+                let markers = markers.or_else(|| {
+                    (!control.seams.merge_markers_absent.load(Ordering::Acquire))
+                        .then_some(&port as &dyn super::completion::MergeMarkers)
+                });
+                #[cfg(test)]
+                let markers = control
+                    .seams
+                    .merge_markers_held
+                    .get()
+                    .map(Arc::as_ref)
+                    .or(markers);
+                let custody = super::completion::MergeCustody {
+                    control: &control,
+                    markers,
+                    gated: completion_gate.is_some(),
+                };
+                #[cfg(test)]
+                let custody = super::completion::MergeCustody {
+                    gated: custody.gated
+                        && !control.seams.completion_ungated.load(Ordering::Acquire),
+                    ..custody
+                };
                 super::completion::workspace(
-                    &deps, &run, &lease, workspace, approve, criteria, &control,
+                    &deps, &run, &lease, workspace, approve, criteria, custody,
                 )
                 .await
             } else {

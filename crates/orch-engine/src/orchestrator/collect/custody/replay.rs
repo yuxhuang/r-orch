@@ -179,7 +179,8 @@ impl Proofs {
                 | Outcome::ActiveExecution
                 | Outcome::NotCancellable
                 | Outcome::Missing
-                | Outcome::RecoveryPending,
+                | Outcome::RecoveryPending
+                | Outcome::MergeConflict(_),
             )) => Reply::NotExecuted,
             Some(Err(_)) | None => Reply::Unknown,
         }

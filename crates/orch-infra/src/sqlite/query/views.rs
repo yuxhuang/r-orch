@@ -3,6 +3,38 @@
 //! or a column that a migration adds is in no view until it is listed here. The
 //! list is kept by hand.
 
+const MERGE_ERROR_SQL_START: &str = "status = 'running' AND error GLOB '";
+const MERGE_ERROR_SQL_END: &str = "*'";
+const MERGE_ERROR_SQL_BYTES: [u8; MERGE_ERROR_SQL_START.len()
+    + orch_domain::Run::MERGE_STARTED_PREFIX.len()
+    + MERGE_ERROR_SQL_END.len()] = {
+    let pieces = [
+        MERGE_ERROR_SQL_START,
+        orch_domain::Run::MERGE_STARTED_PREFIX,
+        MERGE_ERROR_SQL_END,
+    ];
+    let mut expression = [0; MERGE_ERROR_SQL_START.len()
+        + orch_domain::Run::MERGE_STARTED_PREFIX.len()
+        + MERGE_ERROR_SQL_END.len()];
+    let mut piece = 0;
+    let mut position = 0;
+    while piece < pieces.len() {
+        let bytes = pieces[piece].as_bytes();
+        let mut offset = 0;
+        while offset < bytes.len() {
+            expression[position] = bytes[offset];
+            position += 1;
+            offset += 1;
+        }
+        piece += 1;
+    }
+    expression
+};
+const MERGE_ERROR_SQL: &str = match std::str::from_utf8(&MERGE_ERROR_SQL_BYTES) {
+    Ok(expression) => expression,
+    Err(_) => panic!("the merge warning predicate is UTF-8"),
+};
+
 /// Rows of a view whose named columns read as null.
 pub(super) struct Redaction {
     /// The rows, as a condition on the table's columns.
@@ -385,7 +417,12 @@ pub(super) const VIEWS: &[View] = &[
             "local",
             "revision",
         ],
-        redaction: None,
+        redaction: Some(Redaction {
+            rows: MERGE_ERROR_SQL,
+            // The marker is inline: its form is 0 and the other two
+            // metadata values are null, exactly as for an absent error.
+            columns: &["error"],
+        }),
     },
     View {
         table: "task_epochs",
@@ -691,3 +728,141 @@ pub(super) const VIEWS: &[View] = &[
         redaction: None,
     },
 ];
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, Storage, StorageExt};
+    use orch_core::test_support::{make_agent, make_run, make_task};
+    use orch_domain::RunStatus;
+    use rusqlite::{Connection, OpenFlags, types::ValueRef};
+
+    use super::VIEWS;
+    use crate::sqlite::{SqliteStorage, StorageOptions, query::confine};
+
+    #[tokio::test]
+    async fn diag_runs_filters_the_running_warning_before_query_operators() {
+        let (_root, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("open invented storage");
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+        let saved_warning = warning.clone();
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                unit.create(Entity::Task(Box::new(make_task())))?;
+                unit.create(Entity::Agent(Box::new(make_agent())))?;
+                for (id, status, error) in [
+                    (
+                        "run_hidden",
+                        RunStatus::Running,
+                        Some(saved_warning.clone()),
+                    ),
+                    ("run_empty", RunStatus::Running, None),
+                    (
+                        "run_other",
+                        RunStatus::Running,
+                        Some("ordinary warning".into()),
+                    ),
+                    ("run_closed", RunStatus::Cancelled, Some(saved_warning)),
+                ] {
+                    let mut run = make_run();
+                    run.id = id.into();
+                    run.status = status;
+                    run.finished_at =
+                        (status == RunStatus::Cancelled).then(|| run.started_at.clone());
+                    run.error = error;
+                    unit.create(Entity::Run(Box::new(run)))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed invented runs");
+        let reader = storage.read(caller).await.expect("read raw snapshot");
+        let stored = reader
+            .get(EntityKind::Run, "run_hidden")
+            .await
+            .expect("read raw run")
+            .expect("raw run exists");
+        let Entity::Run(stored) = stored.entity else {
+            panic!("expected a run");
+        };
+        assert_eq!(stored.error.as_deref(), Some(warning.as_str()));
+        drop(reader);
+
+        let mut connection =
+            Connection::open_with_flags(data.database_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("open diagnostic reader");
+        let _denial = confine(&mut connection).expect("install diagnostic views");
+        let count: i64 = connection
+            .query_row(
+                "SELECT count(error) FROM diag_runs WHERE status = 'running'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("aggregate only visible errors");
+        assert_eq!(count, 1);
+        let mut visible = connection
+            .prepare("SELECT id, error FROM diag_runs WHERE error IS NOT NULL ORDER BY error")
+            .expect("filter and sort only visible errors");
+        let rows: Vec<(String, String)> = visible
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query visible errors")
+            .collect::<rusqlite::Result<_>>()
+            .expect("read visible errors");
+        assert_eq!(
+            rows,
+            [
+                ("run_closed".into(), warning),
+                ("run_other".into(), "ordinary warning".into()),
+            ]
+        );
+        let metadata: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM diag_runs WHERE id IN ('run_hidden', 'run_empty')
+                 AND error IS NULL AND error_form = 0 AND error_sha256 IS NULL AND error_bytes IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read marker and absent error metadata");
+        assert_eq!(metadata, 2);
+        // A stored run leaves the daemon by typed replies and lists
+        // (`entity_value`, tested beside it), by controller sync, which copies
+        // no error of a Running run, and by these views. Every view is read
+        // whole, so a new one that shows the text turns this red.
+        // `diag_entity_details` and `diag_entity_blob_refs` are knowingly
+        // unchanged (E870): they give the size, digest and blob references of
+        // the whole stored document, which change with every update of a run,
+        // show no text and do not say why they changed.
+        let mut shown = Vec::new();
+        for view in VIEWS {
+            let mut statement = connection
+                .prepare(&format!("SELECT * FROM {}", view.name))
+                .expect("read a whole view");
+            let columns: Vec<String> = statement.column_names().map(str::to_owned).collect();
+            let mut found = statement.query([]).expect("query a whole view");
+            while let Some(row) = found.next().expect("read a view row") {
+                for (at, column) in columns.iter().enumerate() {
+                    let bytes = match row.get_ref(at).expect("read a view cell") {
+                        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes,
+                        _ => continue,
+                    };
+                    let prefix = orch_domain::Run::MERGE_STARTED_PREFIX.as_bytes();
+                    if bytes.windows(prefix.len()).any(|window| window == prefix) {
+                        shown.push((view.name, column.clone()));
+                    }
+                }
+            }
+        }
+        // The closed run's warning, and nothing of the Running one.
+        assert_eq!(shown, [("diag_runs", "error".to_owned())]);
+        storage.close().await.expect("close invented storage");
+    }
+}

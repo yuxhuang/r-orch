@@ -6822,7 +6822,11 @@ mod rq {
                 },
                 false,
                 &crate::orchestrator::lifecycle_v2::criteria::Report::none(),
-                &Control::new(),
+                crate::orchestrator::lifecycle_v2::completion::MergeCustody {
+                    control: &Control::new(),
+                    markers: None,
+                    gated: true,
+                },
             )
             .await;
             assert!(
@@ -11466,9 +11470,23 @@ exit 71"#
                 .push(X5Event::Submitted(record.clone()));
             assert_eq!(*trace.lock().unwrap(), expected, "X5 B3 → B4");
             let view = sql.read(caller()).await.unwrap();
+            // A successful worktree completion warns on the run before Git.
+            let mut expected_run = before_run;
+            if succeeded {
+                let Entity::Task(task) = &before_task.entity else {
+                    unreachable!()
+                };
+                let branch = task.proof.as_ref().unwrap().branch.as_deref().unwrap();
+                let Entity::Run(run) = &mut expected_run.entity else {
+                    unreachable!()
+                };
+                run.error =
+                    Some(crate::orchestrator::lifecycle_v2::completion::merge_warning(branch));
+                expected_run.revision = expected_run.revision.next().unwrap();
+            }
             assert_eq!(
                 view.get(EntityKind::Run, RUN).await.unwrap(),
-                Some(before_run)
+                Some(expected_run)
             );
             assert_eq!(view.read_lease(TASK).await.unwrap(), Some(lease.clone()));
             drop(view);
@@ -13204,4 +13222,101 @@ async fn an_overloaded_tick_cannot_spend_retry_and_only_the_current_plan_can_exh
     assert_eq!(after.5, before.5);
     assert_eq!(runtime.shutdown().await.failed, 0);
     proof.close().await;
+}
+
+/// #1591: the warning is written only while the exact claim still holds. Every
+/// refusal is stale, stores nothing and so admits no Git.
+#[tokio::test]
+async fn the_merge_warning_is_refused_when_the_claim_has_moved() {
+    use crate::orchestrator::lifecycle_v2::completion::{mark_merge, merge_warning};
+    use rq::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Moved {
+        Lineage,
+        Epoch,
+        Attempt,
+        TaskStatus,
+        Agent,
+        Run,
+        Nothing,
+    }
+    for moved in [
+        Moved::Lineage,
+        Moved::Epoch,
+        Moved::Attempt,
+        Moved::TaskStatus,
+        Moved::Agent,
+        Moved::Run,
+        Moved::Nothing,
+    ] {
+        let rig = Rig::new(None).await;
+        let mut lease = rig.lease.clone();
+        match moved {
+            Moved::Lineage => lease.lineage = "synthetic-other-lineage".into(),
+            Moved::Epoch => lease.epoch += 1,
+            _ => {}
+        }
+        rig.sql
+            .transaction(caller(), Lane::Entities, move |unit| {
+                match moved {
+                    Moved::Attempt | Moved::TaskStatus => {
+                        let row = unit.get(EntityKind::Task, TASK)?.unwrap();
+                        let Entity::Task(mut task) = row.entity else {
+                            unreachable!()
+                        };
+                        if moved == Moved::Attempt {
+                            task.attempts += 1;
+                        } else {
+                            task.status = TaskStatus::Review;
+                        }
+                        unit.update(Entity::Task(task), row.revision)?;
+                    }
+                    Moved::Agent => {
+                        let row = unit.get(EntityKind::Agent, "agent")?.unwrap();
+                        let Entity::Agent(mut agent) = row.entity else {
+                            unreachable!()
+                        };
+                        agent.current_task = None;
+                        unit.update(Entity::Agent(agent), row.revision)?;
+                    }
+                    Moved::Run => {
+                        let row = unit.get(EntityKind::Run, RUN)?.unwrap();
+                        unit.update(row.entity, row.revision)?;
+                    }
+                    Moved::Lineage | Moved::Epoch | Moved::Nothing => {}
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let view = rig.sql.read(caller()).await.unwrap();
+        let before = view.get(EntityKind::Run, RUN).await.unwrap().unwrap();
+        drop(view);
+        let observed = rig.run.clone();
+        let written = mark_merge(
+            &rig.runtime.deps,
+            rig.sql.as_ref(),
+            &observed,
+            &lease,
+            "synthetic",
+        )
+        .await;
+        let view = rig.sql.read(caller()).await.unwrap();
+        let after = view.get(EntityKind::Run, RUN).await.unwrap().unwrap();
+        drop(view);
+        if moved == Moved::Nothing {
+            written.expect("the unchanged claim is marked");
+            let Entity::Run(run) = after.entity else {
+                unreachable!()
+            };
+            assert_eq!(run.error, Some(merge_warning("synthetic")));
+        } else {
+            assert!(
+                matches!(written, Err(Error::Store(StoreError::StaleEpoch))),
+                "{moved:?}: {written:?}"
+            );
+            assert_eq!(after, before, "{moved:?}");
+        }
+    }
 }
