@@ -97,6 +97,82 @@ fn completed_manifest_pins_original_bytes_and_repairs_only_missing_pointer() {
     run(root.path(), &["--resume"], 0);
     assert_eq!(fs::read(database(root.path())).unwrap(), database_bytes);
 }
+// T21.R68.b: a data directory that holds a finished project takes no second one,
+// in any mode, and the finished project is left as it was.
+#[test]
+fn refuses_a_second_project() {
+    fn project(root: &Path, task: &str) {
+        source(root);
+        fs::write(
+            root.join(format!("source/.orchestry/tasks/{task}.yml")),
+            format!("id: {task}\ntitle: synthetic\ndescription: invented\nstatus: todo\npriority: 1\ncreated_at: '2025-01-01T00:00:00.000Z'\nupdated_at: '2025-01-01T00:00:00.000Z'\nattempts: 0\nmax_attempts: 3\n"),
+        )
+        .unwrap();
+    }
+    let first = tempfile::tempdir().unwrap();
+    project(first.path(), "kept");
+    run(first.path(), &[], 0);
+    let data_home = first.path().join("data");
+    let database = database(first.path());
+    let destination = database.parent().unwrap();
+
+    let second = tempfile::tempdir().unwrap();
+    project(second.path(), "refused");
+    // The second project shares the data home, as on one machine, and names the
+    // destination of the first.
+    let import_second = |destination: &Path, args: &[&str], exit: i32| -> Value {
+        // The helper clears the environment; the destination is absolute.
+        let output =
+            super::task_staging::command(second.path(), destination.to_str().unwrap(), false)
+                .env("ORCH_DATA_HOME", &data_home)
+                .args(args)
+                .output()
+                .unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{args:?}: {output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let rows = all_rows(&database);
+    assert_eq!(rows["tasks"].as_array().unwrap().len(), 1);
+    // Every entry of the data home: the destination and the project records.
+    let stored = quiescent(&data_home);
+    let first_source = super::source_safety::source_snapshot(first.path());
+    let second_source = super::source_safety::source_snapshot(second.path());
+    for args in [
+        &["--dry-run"][..],
+        &[],
+        &["--resume"],
+        &["--dry-run", "--resume"],
+        &["--yes"],
+        &["--resume", "--yes"],
+    ] {
+        let refused = import_second(destination, args, 2);
+        assert_eq!(refused["imported"], 0, "{args:?}: {refused}");
+        assert_eq!(refused["unfinished"], false, "{args:?}: {refused}");
+        assert!(refused["preflight"].is_null(), "{args:?}: {refused}");
+        assert_eq!(all_rows(&database), rows, "{args:?}");
+        assert_eq!(quiescent(&data_home), stored, "{args:?}");
+        assert_eq!(
+            super::source_safety::source_snapshot(first.path()),
+            first_source,
+            "{args:?}"
+        );
+        assert_eq!(
+            super::source_safety::source_snapshot(second.path()),
+            second_source,
+            "{args:?}"
+        );
+    }
+    // The first import is still a finished one.
+    let replay = run(first.path(), &[], 0);
+    assert_eq!(detail(&replay), "import already complete");
+    assert_eq!(all_rows(&database), rows);
+    // Control: the same second project imports where nothing is finished.
+    let fresh = import_second(&second.path().join("destination"), &[], 0);
+    assert_eq!(detail(&fresh), "import complete");
+    assert_eq!(all_rows(&database), rows);
+}
+
 #[test]
 fn completed_pointer_repair_refuses_a_persistent_btree_fault() {
     let root = tempfile::tempdir().unwrap();
