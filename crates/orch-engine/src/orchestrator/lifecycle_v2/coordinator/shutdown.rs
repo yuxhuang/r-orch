@@ -280,7 +280,11 @@ impl RetryPolicy {
             .attempts
             .checked_add(1)
             .ok_or(StoreError::CounterExhausted)?;
-        let delay = calculate_retry_delay(task.attempts, self.base_delay_ms, self.max_delay_ms);
+        let delay = calculate_retry_delay(
+            task.attempts.saturating_sub(1),
+            self.base_delay_ms,
+            self.max_delay_ms,
+        );
         let due_at = now_ms
             .checked_add(i64::try_from(delay).map_err(|_| StoreError::CounterExhausted)?)
             .ok_or(StoreError::CounterExhausted)?;
