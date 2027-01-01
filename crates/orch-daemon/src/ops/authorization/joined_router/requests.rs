@@ -314,6 +314,61 @@ impl joined::Requests for Requests<'_> {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn production_owner_front_binds_the_kernel_identity_without_a_lease() {
+    use orch_core::store::{Principal, leases::Lease};
+
+    use super::host::{owner_record, tests::front};
+    use super::tests::{Refusing, frame, joined_session};
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let (front, _stall) = front(root.path(), Refusing::default());
+    let daemon = owner_record(&front, 1234);
+    let (base, _channel) = joined_session();
+    let mut requests = bind(&base, &daemon).expect("bind the kernel owner");
+    let record = &requests.connection.authenticated;
+    assert_eq!(record.session_id, base.session_id);
+    assert_eq!(record.caller.project, front.project);
+    assert_eq!(
+        record.caller.principal,
+        Principal::Owner {
+            identity: "uid:1234".into()
+        }
+    );
+    assert!(record.lease.is_none());
+
+    let mut bound = record.clone();
+    bound.lease = Some(Lease {
+        task: "tsk_invented".into(),
+        agent: "agt_invented".into(),
+        run: "run_invented".into(),
+        lineage: "invented".into(),
+        epoch: 1,
+        expires_at: i64::MAX,
+    });
+    let request = frame("task.list", "{}");
+    let context = request_context(&base, request.id, &request.req, None);
+    let refused = (requests.run)(bound, request, context).await;
+    assert!(matches!(
+        refused,
+        Answer::Read(Err(error)) if error.code == ErrorCode::NotPermitted
+            && error.execution == Execution::NotExecuted
+    ));
+    assert!(
+        front.runtime.calls().is_empty(),
+        "bound records cannot reach storage"
+    );
+
+    let accepted = joined::Requests::accept(&mut requests, frame("task.list", "{}")).await;
+    assert!(matches!(accepted, Answer::Read(Err(_))));
+    assert_eq!(
+        front.runtime.calls(),
+        ["read"],
+        "the unleased owner reaches storage"
+    );
+}
+
 /// The caller here was admitted from the connection's own record. The older
 /// reply bindings still provide their closed codecs and limits. Their
 /// synthetic caller is never passed to the joined runtime.
