@@ -42,6 +42,46 @@ const POLL: Duration = Duration::from_millis(40);
 const CLI_WAIT: Duration = Duration::from_secs(15);
 const TICK_MS: u64 = 100;
 
+// At exit the database must be sampled before a successor can recover it.
+// The earlier lease and daemon lineage establish the expected fence without
+// reading the reservation that this witness is meant to check.
+const DETACH_ROWS: &str = r#"import json, pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+db.execute('BEGIN')
+key = tuple(sys.argv[2:4])
+def rows(cursor):
+    return [dict(row) for row in cursor]
+if sys.argv[4] == 'before':
+    ((lineage,),) = db.execute("SELECT value FROM daemon_config WHERE key = 'lineage'").fetchall()
+    leases = db.execute(
+        'SELECT run_id, epoch, lineage FROM leases WHERE project_id = ? AND task_id = ?', key)
+    print(json.dumps({'lineage': lineage, 'leases': rows(leases)}))
+else:
+    print(json.dumps({
+        'tasks': rows(db.execute(
+            'SELECT project_id, id, status FROM tasks WHERE project_id = ? AND id = ?', key)),
+        'runs': rows(db.execute(
+            'SELECT project_id, task_id, id, epoch, status, finished_at, error FROM runs WHERE project_id = ? AND task_id = ?', key)),
+        'reservations': rows(db.execute(
+            "SELECT project_id, task_id, run_id, epoch, lineage, execution_key, alias, state FROM peer_reservations WHERE project_id = ? AND task_id = ? AND state IN ('uncertain', 'bound')", key)),
+    }))
+"#;
+
+struct DetachIdentity {
+    project: String,
+    task: String,
+    run: String,
+    lineage: String,
+    epoch: u64,
+}
+
+fn single_row<'a>(rows: &'a Value, label: &str) -> &'a Value {
+    let rows = rows.as_array().expect("detach rows are an array");
+    assert_eq!(rows.len(), 1, "{label} must have exactly one row");
+    &rows[0]
+}
+
 fn read_json(path: impl AsRef<Path>) -> Value {
     fs::read(path)
         .ok()
@@ -684,6 +724,10 @@ impl Peer {
     }
 
     fn raw_cli(&self, args: &[&str]) -> Output {
+        self.raw_cli_within(args, CLI_WAIT)
+    }
+
+    fn raw_cli_within(&self, args: &[&str], within: Duration) -> Output {
         let copied = self.home.join("orch-copy");
         let executable = if copied.exists() {
             copied.as_path()
@@ -692,7 +736,7 @@ impl Peer {
         };
         let mut command = self.command(executable);
         command.args(args);
-        self.spawn(command, "cli").output(CLI_WAIT)
+        self.spawn(command, "cli").output(within)
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -959,6 +1003,82 @@ impl Peer {
         self.path(".orch-project").is_file()
     }
 
+    fn detach_rows(&self, project: &str, task: &str, stage: &str) -> Value {
+        let data = orch_client::resolve_data_dir(
+            None,
+            &switch_fixture::data_home(self.dir.path()),
+            project,
+        )
+        .expect("fixture data directory");
+        let mut command = self.command("/usr/bin/python3");
+        command
+            .args(["-I", "-c", DETACH_ROWS])
+            .arg(data.join("orch.db"))
+            .args([project, task, stage]);
+        let output = self.spawn(command, "detach-rows").output(CLI_WAIT);
+        assert!(output.status.success(), "read-only detach snapshot failed");
+        serde_json::from_slice(&output.stdout).expect("detach snapshot JSON")
+    }
+
+    fn detach_identity(&self, task: &str, run: &str) -> Option<DetachIdentity> {
+        if !self.joined() {
+            return None;
+        }
+        let pointer =
+            fs::read_to_string(self.path(".orch-project")).expect("fixture project pointer");
+        let project = pointer.trim_end_matches('\n');
+        let snapshot = self.detach_rows(project, task, "before");
+        let lease = single_row(&snapshot["leases"], "live lease");
+        let lineage = snapshot["lineage"].as_str().expect("live daemon lineage");
+        let epoch = lease["epoch"].as_u64().expect("live lease epoch");
+        assert!(epoch > 0 && !lineage.is_empty());
+        assert_eq!(lease["lineage"], lineage);
+        assert_eq!(lease["run_id"], run);
+        Some(DetachIdentity {
+            project: project.into(),
+            task: task.into(),
+            run: run.into(),
+            lineage: lineage.into(),
+            epoch,
+        })
+    }
+
+    fn assert_stopped_detach(&self, expected: &DetachIdentity) {
+        assert!(
+            !self.daemon_running(),
+            "detach snapshot requires a stopped owner"
+        );
+        let rows = self.detach_rows(&expected.project, &expected.task, "after");
+        let task = single_row(&rows["tasks"], "stopped task");
+        assert_eq!(task["project_id"], expected.project);
+        assert_eq!(task["id"], expected.task);
+        assert_eq!(task["status"], "in_progress");
+        let run = single_row(&rows["runs"], "stopped run");
+        let reservation = single_row(&rows["reservations"], "open reservation");
+        for row in [run, reservation] {
+            assert_eq!(row["project_id"], expected.project);
+            assert_eq!(row["task_id"], expected.task);
+            assert_eq!(row["epoch"], expected.epoch);
+        }
+        assert_eq!(run["id"], expected.run);
+        assert_eq!(run["status"], "running");
+        assert_eq!(run.get("finished_at"), Some(&Value::Null));
+        assert_eq!(
+            run.get("error"),
+            Some(&Value::Null),
+            "nothing was cancelled"
+        );
+        assert_eq!(reservation["run_id"], expected.run);
+        assert_eq!(reservation["lineage"], expected.lineage);
+        assert_eq!(reservation["alias"], "w1");
+        // Joined outbound uses the run ID as its submitted execution key.
+        assert_eq!(reservation["execution_key"], expected.run);
+        assert!(matches!(
+            reservation["state"].as_str(),
+            Some("uncertain" | "bound")
+        ));
+    }
+
     // An observation must never start a seed: recovery could change the
     // evidence, and a failed query must be distinguishable from an empty list.
     fn served_list(&self, args: &[&str], phase: &'static str) -> Vec<Value> {
@@ -1054,10 +1174,7 @@ impl Peer {
 
     fn status(&self, alias: &str) -> Value {
         if self.joined() {
-            let output = self.raw_cli(&["remote", "status", "--json"]);
-            assert!(output.status.success(), "remote status read failed");
-            let report: Value =
-                serde_json::from_slice(&output.stdout).expect("remote status read invalid");
+            let report = self.remote_report();
             return report["remotes"]
                 .as_array()
                 .expect("remote status rows")
@@ -1067,6 +1184,55 @@ impl Peer {
                 .unwrap_or(Value::Null);
         }
         self.legacy_status(alias)
+    }
+
+    fn remote_report(&self) -> Value {
+        self.remote_report_within(CLI_WAIT)
+    }
+
+    fn remote_report_within(&self, within: Duration) -> Value {
+        let output = self.raw_cli_within(&["remote", "status", "--json"], within);
+        assert!(output.status.success(), "remote status read failed");
+        serde_json::from_slice(&output.stdout).expect("remote status read invalid")
+    }
+
+    fn listener_address(&self, pid: u32, deadline: Instant) -> Option<SocketAddr> {
+        if self.joined() {
+            assert_eq!(self.foreground_pid(), Some(pid), "listener owner changed");
+            let within = deadline.saturating_duration_since(Instant::now());
+            assert!(!within.is_zero(), "listener readiness deadline");
+            let report = self.remote_report_within(within.min(CLI_WAIT));
+            assert_eq!(self.foreground_pid(), Some(pid), "listener owner changed");
+            return match report.get("listen") {
+                Some(Value::Null) => None,
+                Some(Value::String(address)) => {
+                    let address = address
+                        .parse::<SocketAddr>()
+                        .expect("served listener address");
+                    assert!(
+                        address.ip().is_loopback() && address.port() != 0,
+                        "invalid bound listener"
+                    );
+                    Some(address)
+                }
+                _ => panic!("invalid listener status"),
+            };
+        }
+        let listener = read_phase_json(self.path(".orchestry/remotes/_listener.json"));
+        (listener["pid"] == pid)
+            .then(|| loopback_listener_addr(&listener))
+            .flatten()
+    }
+
+    fn controller_disconnected(&self) -> bool {
+        if self.joined() {
+            return match self.remote_report().get("controller") {
+                Some(Value::Null) => true,
+                Some(Value::String(_)) => false,
+                _ => panic!("invalid controller status"),
+            };
+        }
+        read_json(self.path(".orchestry/remotes/_listener.json"))["controller_name"].is_null()
     }
 
     fn legacy_status(&self, alias: &str) -> Value {
@@ -1548,12 +1714,11 @@ impl ForegroundLink<'_> {
             let Some(pid) = self.worker.foreground_pid() else {
                 self.fail(phase, began, "owner unavailable");
             };
-            let listener = self.listener_record();
+            let address = self.worker.listener_address(pid, deadline);
             if Instant::now() >= deadline {
                 self.fail(phase, began, "phase deadline elapsed");
             }
-            if listener["pid"] == pid
-                && let Some(addr) = loopback_listener_addr(&listener)
+            if let Some(addr) = address
                 && self.worker.foreground_pid() == Some(pid)
                 && Instant::now() < deadline
             {
@@ -2677,7 +2842,12 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
     // Ignore an absent/stale record and retain the address from this owner.
     let owner_pid = controller.owner.borrow().as_ref().unwrap().child.id();
     let mut controller_addr = None;
+    let listener_deadline = Instant::now() + WAIT;
     wait("current owner publishes listener", &[&controller], || {
+        if controller.joined() {
+            controller_addr = controller.listener_address(owner_pid, listener_deadline);
+            return controller_addr.is_some();
+        }
         let status = read_json(controller.path(".orchestry/remotes/_listener.json"));
         controller_addr = status["listen_addr"]
             .as_str()
@@ -2703,6 +2873,9 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
     wait("the worker reported the run running", &peers, || {
         controller.runs(&task)[0]["status"] == "running"
     });
+    let live_runs = controller.runs(&task);
+    let run = live_runs[0]["id"].as_str().expect("running remote run ID");
+    let expected = controller.detach_identity(&task, run);
 
     sigterm_owner(&controller);
     assert!(
@@ -2714,14 +2887,18 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
         "in_progress",
         "no cancel may reach the worker on a graceful exit"
     );
-    assert_eq!(
-        task_by_id(controller.legacy_tasks(), &task)["status"],
-        "in_progress"
-    );
-    let detached = read_json(controller.path(".orchestry/state.json"));
-    let entry = &detached["running"][&task];
-    assert_eq!(entry["remote"]["phase"], "unknown", "{detached}");
-    assert_eq!(controller.legacy_runs(&task)[0]["status"], "running");
+    if let Some(expected) = expected.as_ref() {
+        controller.assert_stopped_detach(expected);
+    } else {
+        assert_eq!(
+            task_by_id(controller.legacy_tasks(), &task)["status"],
+            "in_progress"
+        );
+        let detached = read_json(controller.path(".orchestry/state.json"));
+        let entry = &detached["running"][&task];
+        assert_eq!(entry["remote"]["phase"], "unknown", "{detached}");
+        assert_eq!(controller.legacy_runs(&task)[0]["status"], "running");
+    }
     drop(TcpListener::bind(controller_addr).expect("controller listener released"));
 
     if !watch {
@@ -2799,25 +2976,31 @@ fn offline_shutdown_keeps_the_remote_run(mode: ShutdownMode) {
         controller.runs(&task)[0]["status"] == "running"
     });
     let exec_key = controller.runs(&task)[0]["id"].as_str().unwrap().to_owned();
+    let expected = controller.detach_identity(&task, &exec_key);
     fs::write(controller.path("peer-block"), "blocked").unwrap();
     wait("worker link offline", &peers, || {
         controller.status("w1")["online"] == false
     });
-
     sigterm_owner(&controller);
-    assert_eq!(
-        task_by_id(controller.legacy_tasks(), &task)["status"],
-        "in_progress"
-    );
+    if let Some(expected) = expected.as_ref() {
+        controller.assert_stopped_detach(expected);
+    } else {
+        assert_eq!(
+            task_by_id(controller.legacy_tasks(), &task)["status"],
+            "in_progress"
+        );
+    }
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
         "the worker keeps executing while its controller is away"
     );
-    let detached = read_json(controller.path(".orchestry/state.json"));
-    assert_eq!(detached["running"][&task]["remote"]["phase"], "unknown");
-    let run = &controller.legacy_runs(&task)[0];
-    assert_eq!(run["status"], "running", "{run}");
-    assert_eq!(run["error"], Value::Null, "nothing was cancelled: {run}");
+    if expected.is_none() {
+        let detached = read_json(controller.path(".orchestry/state.json"));
+        assert_eq!(detached["running"][&task]["remote"]["phase"], "unknown");
+        let run = &controller.legacy_runs(&task)[0];
+        assert_eq!(run["status"], "running", "{run}");
+        assert_eq!(run["error"], Value::Null, "nothing was cancelled: {run}");
+    }
     assert!(
         !controller
             .ok(&["logs", &exec_key])
@@ -3359,7 +3542,7 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
     wait(
         "worker sees disconnected controller",
         &[&controller, &worker],
-        || read_json(worker.path(".orchestry/remotes/_listener.json"))["controller_name"].is_null(),
+        || worker.controller_disconnected(),
     );
     assert!(
         controller
@@ -3636,9 +3819,7 @@ fn s16_removing_remote_with_pending_message_preserves_outbox_without_delivering_
     );
     assert!(removed.message(id).is_null());
     assert!(survivor.message(id).is_null());
-    assert!(
-        read_json(removed.path(".orchestry/remotes/_listener.json"))["controller_name"].is_null()
-    );
+    assert!(removed.controller_disconnected());
     assert!(!controller.path(".orchestry/remotes/removed.json").exists());
 }
 
@@ -3734,7 +3915,8 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
     phase('project-init')
     subprocess.run([binary,'init','--name','s2-regression','--adapter','shell'],
         cwd=root, env=env, check=True, capture_output=True, timeout=8)
-    print('owner='+('joined' if (root/'.orch-project').is_file() else 'legacy'), flush=True)
+    joined = (root/'.orch-project').is_file()
+    print('owner='+('joined' if joined else 'legacy'), flush=True)
     # No agents/tasks are created: no adapter or AI CLI can run.
     nofile = 128 if mode == 'flood' else 24
     result['nofile'] = nofile
@@ -3763,11 +3945,37 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     return
         monitor = threading.Thread(target=watchdog)
         monitor.start()
+        status_file = root/'.orchestry/remotes/_listener.json'
+        def served(deadline, *args):
+            left = deadline-time.monotonic()
+            assert left > 0, 'served listener deadline'
+            reply = subprocess.run([binary, *args, '--json'], cwd=root, env=env,
+                check=True, capture_output=True, timeout=left)
+            return json.loads(reply.stdout)
+        def verify_owner(deadline):
+            status = served(deadline, 'daemon', 'status')
+            assert status['pid'] == owner.pid and status['ownership'] == 'held'
+            assert owner.poll() is None, 'listener owner exited'
         try:
             phase('listener-readiness')
-            status = root/'.orchestry/remotes/_listener.json'
-            await_condition('listener readiness', lambda: status.exists())
-            port = int(json.loads(status.read_text())['listen_addr'].rsplit(':',1)[1])
+            if joined:
+                listener_deadline = time.monotonic()+8
+                def current_listener():
+                    verify_owner(listener_deadline)
+                    listener = served(listener_deadline, 'remote', 'status')['listen']
+                    assert owner.poll() is None, 'listener owner exited'
+                    return listener
+                await_condition('owner socket readiness', lambda: Path(env['ORCH_SOCKET']).is_socket(),
+                    listener_deadline-time.monotonic())
+                bound = None
+                while bound is None:
+                    bound = current_listener()
+                    if bound is None:
+                        stop.wait(min(.02, max(0, listener_deadline-time.monotonic())))
+            else:
+                await_condition('listener readiness', status_file.exists)
+                bound = json.loads(status_file.read_text())['listen_addr']
+            port = int(bound.rsplit(':',1)[1])
             phase('baseline')
             controller = Controller(port) if mode == 'flood' else None
             baseline = {'fds':fds(owner.pid),'rss_kib':rss(owner.pid)}
@@ -3839,7 +4047,10 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     return False
             phase('reconnect')
             await_condition('Hello/Sync/Pong after flood', reconnect)
-            assert json.loads(status.read_text())['pid'] == owner.pid, 'listener owner changed'
+            if joined:
+                verify_owner(time.monotonic()+8)
+            else:
+                assert json.loads(status_file.read_text())['pid'] == owner.pid, 'listener owner changed'
             result['reconnected_without_restart'] = True
             if controller:
                 phase('controller-takeover')
@@ -3854,7 +4065,13 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             replacement.close()
             if mode == 'flood':
                 phase('partial-handshake-timeout')
-                await_condition('controller disconnected',lambda: json.loads(status.read_text())['controller_name'] is None)
+                if joined:
+                    disconnected_by = time.monotonic()+8
+                    await_condition('controller disconnected',
+                        lambda: served(disconnected_by, 'remote', 'status')['controller'] is None)
+                else:
+                    await_condition('controller disconnected',
+                        lambda: json.loads(status_file.read_text())['controller_name'] is None)
                 partial = socket.create_connection(('127.0.0.1',port),timeout=2)
                 sockets.append(partial)
                 partial.sendall(b'{"t":')

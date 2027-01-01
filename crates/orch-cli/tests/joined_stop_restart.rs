@@ -38,8 +38,9 @@ const STOP_LIMIT: Duration = Duration::from_secs(20);
 /// The most one hosted case may take, fixtures and cleanup included. The hosted
 /// diagnostic profile ends a test at 60 s.
 const CASE_LIMIT: Duration = Duration::from_secs(55);
-/// When SP-3 gives the write lock back: after the 10 s the stop drains writes.
-const RELEASE_AFTER: Duration = Duration::from_secs(11);
+/// SP-3 releases between the 11 s drain and the 12 s writer wait.
+const RELEASE_AFTER: Duration = Duration::from_millis(11_500);
+const STOP_DRAIN: Duration = Duration::from_secs(11);
 /// Time for the daemon to read lines that the agent has already written. While
 /// another connection holds the write lock nothing outside the daemon shows
 /// that it has read them.
@@ -524,6 +525,9 @@ await_cue() {
 print_group 1
 for next in 2 3; do
     await_cue "$next"
+    if [ -e "$dir/observe-stop-term" ]; then
+        trap ': > "$dir/stop-term"; trap - TERM; kill -TERM "$$"' TERM
+    fi
     print_group "$next"
 done
 exec /bin/sleep 120
@@ -938,15 +942,41 @@ fn a_write_lock_released_after_the_drain_leaves_a_record_or_names_the_run() {
     let printed_through = stored.expect("group 1 is stored") + u64::from(GROUP_LINES);
     assert_eq!(scene.record(), None, "a record is there before the stop");
     let lock = WriteLock::take(&scene);
+    let root = scene.sandbox.short_dir();
+    fs::write(root.join("observe-stop-term"), "").expect("enable the stop signal witness");
+    let term = root.join("stop-term");
     scene.cue(2);
     scene.wait_printed(2);
     std::thread::sleep(PIPE_SETTLE);
 
     let asked = Instant::now();
     scene.daemon.signal(Signal::SIGTERM);
-    // The scenario is timed: the lock must outlast the drain of the stop.
-    std::thread::sleep(RELEASE_AFTER.saturating_sub(asked.elapsed()));
+    // The held process manager sends TERM only after stop admission. Seeing
+    // the agent's TERM receipt puts an upper bound on admission, independent
+    // of how long the daemon took to handle the fixture's signal.
+    let release_at = asked + RELEASE_AFTER;
+    let mut term_seen = None;
+    while Instant::now() < release_at {
+        if term_seen.is_none() && term.try_exists().expect("read the stop signal witness") {
+            term_seen = Some(Instant::now());
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(release_at.saturating_duration_since(Instant::now())),
+        );
+    }
+    let releasing = Instant::now();
+    let seen_after_request = term_seen.map(|seen| seen.duration_since(asked));
+    assert!(
+        term_seen.is_some_and(|seen| releasing > seen + STOP_DRAIN),
+        "invalid SP-3 timing: release at +{:?} did not demonstrably follow the admitted drain; TERM seen at +{seen_after_request:?}",
+        releasing.duration_since(asked)
+    );
     lock.release();
+    println!(
+        "SP-3: lock released between +{:?} and +{:?}; TERM seen at +{seen_after_request:?}",
+        releasing.duration_since(asked),
+        asked.elapsed()
+    );
     let status = exit_of_stop(&mut scene.daemon, asked);
 
     // A record that is there must be this stop's own, whatever stderr says.
