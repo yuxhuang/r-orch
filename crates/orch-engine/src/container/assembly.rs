@@ -17057,11 +17057,9 @@ mod inbound_tests {
     ///
     /// The outcome reports what the checks did. A selected check that fails is
     /// kept as failed, ends the list there, and is told as a review failure.
-    /// What the failing check then does to the mirror is the receiver's rule:
-    /// it waits for the owner's review, unless the project's pre-approval is
-    /// on and the agent is `auto`, in which case the mirror completes as
-    /// approved. (The reference worker never carries a mirror past a failing
-    /// check.)
+    /// Under the 2026-12-12 amendment to E117, a remote-submitted mirror
+    /// with a failing check waits for the owner's review even when the
+    /// agent is `auto` and the project pre-approves.
     #[tokio::test]
     async fn inbound_mirror_reports_a_failed_selected_check_and_runs_no_later_check() {
         let selected = [ReviewCriterion::TestPass, ReviewCriterion::Typecheck];
@@ -17078,7 +17076,7 @@ mod inbound_tests {
         };
         for (policy, preapproval, held, status) in [
             (ApprovalPolicy::Auto, false, false, TaskStatus::Review),
-            (ApprovalPolicy::Auto, true, false, TaskStatus::Done),
+            (ApprovalPolicy::Auto, true, false, TaskStatus::Review),
             (ApprovalPolicy::Suggest, false, true, TaskStatus::Review),
             (ApprovalPolicy::Suggest, true, true, TaskStatus::Review),
             (ApprovalPolicy::Manual, false, true, TaskStatus::Review),
