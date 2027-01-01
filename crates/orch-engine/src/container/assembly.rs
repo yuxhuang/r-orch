@@ -10173,15 +10173,15 @@ mod remote_entry {
             review_results: None,
             tokens: None,
         });
-        // Both hints and the acknowledgement are already enqueued when the
-        // scripted transport hands the event receiver to the controller.
+        // The reader sees a single hint. The first confirmation becomes stale
+        // before the SQLite writer consumes it, so settlement needs fresh proof.
+        served.link.terminal_turnover.store(true, Ordering::Release);
         *served.link.submit_events.lock().expect("scripted events") = vec![
             RemoteRunEvent::Phase(RemotePhaseUpdate {
                 phase: RemotePhase::Queued,
                 worker_task_id: Some("mirror".into()),
                 reason: None,
             }),
-            RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
             RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
         ];
         round(&served, &controls).await;
@@ -10195,9 +10195,35 @@ mod remote_entry {
         .await;
         let submits = served.link.count("submit:");
         let acknowledgements = served.link.count("closed-ack:");
-        served.runtime.shutdown().await;
         settled.expect("automatic controller settles the already finished mirror");
         assert_eq!((submits, acknowledgements), (1, 1));
+        assert_eq!(served.link.count("terminal-observation"), 2);
+        assert_eq!(served.link.count("terminal-link-disconnected"), 1);
+        let storage = &served.runtime.inner.storage;
+        let view = storage.read(owner()).await.expect("settled snapshot");
+        assert!(view.read_lease(TASK).await.expect("lease lookup").is_none());
+        let key = served.link.sent.lock().expect("one original Submit")[0]
+            .exec_key
+            .clone();
+        let row = view
+            .read_peer_reservation(ALIAS, &key)
+            .await
+            .expect("reservation lookup")
+            .expect("closed reservation");
+        assert_eq!(
+            row.state,
+            orch_core::store::leases::restart::PeerReservationState::Closed
+        );
+        drop(view);
+        assert!(
+            storage
+                .transaction(owner(), Lane::Entities, |unit| unit
+                    .get_restart_binding(TASK))
+                .await
+                .expect("binding lookup")
+                .is_none()
+        );
+        assert_eq!(served.runtime.shutdown().await.failed, 0);
     }
 
     #[tokio::test]
@@ -10212,38 +10238,65 @@ mod remote_entry {
         let Dispatched::Submitted { run, .. } = answer else {
             panic!("manual Submit: {answer:?}");
         };
-        for phase in [RemotePhase::Queued, RemotePhase::Running] {
+        for (phase, mirror) in [
+            (RemotePhase::Queued, "mirror"),
+            (RemotePhase::Running, "different-mirror"),
+        ] {
             served.link.send(
                 &run,
                 RemoteRunEvent::Phase(RemotePhaseUpdate {
                     phase,
-                    worker_task_id: Some("mirror".into()),
+                    worker_task_id: Some(mirror.into()),
                     reason: None,
                 }),
             );
         }
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let view = served
-                    .runtime
-                    .inner
-                    .storage
-                    .read(owner())
-                    .await
-                    .expect("snapshot");
-                let row = view
-                    .get(EntityKind::Run, &run)
-                    .await
-                    .expect("read run")
-                    .expect("claimed run");
-                if matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Running) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+        served.link.send(
+            &run,
+            RemoteRunEvent::Event(orch_core::adapter::AgentEvent::new(
+                orch_core::adapter::AgentEventKind::Output,
+                "2027-01-01T00:00:00.000Z",
+                serde_json::json!({"text": "authorized progress"}),
+            )),
+        );
+        let snapshot = |status: RunStatus| {
+            let storage = served.runtime.inner.storage.clone();
+            let run = run.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let view = storage.read(owner()).await.expect("snapshot");
+                        let events = view.read_events_tail(&run, 2).await.expect("read events");
+                        let row = view
+                            .get(EntityKind::Run, &run)
+                            .await
+                            .expect("read run")
+                            .expect("claimed run");
+                        if !events.is_empty()
+                            && matches!(row.entity, Entity::Run(run) if run.status == status)
+                        {
+                            return events;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("event and exact controller run status")
             }
-        })
-        .await
-        .expect("controller publishes the worker's running phase");
+        };
+        let preparing = snapshot(RunStatus::Preparing).await;
+        assert_eq!(preparing.len(), 1);
+        assert_eq!(preparing[0].seq, 1);
+        assert_eq!(preparing[0].event.data["text"], "authorized progress");
+        served.link.send(
+            &run,
+            RemoteRunEvent::Phase(RemotePhaseUpdate {
+                phase: RemotePhase::Running,
+                worker_task_id: Some("mirror".into()),
+                reason: None,
+            }),
+        );
+        assert_eq!(snapshot(RunStatus::Running).await, preparing);
         assert_eq!(served.link.count("closed-ack:"), 0);
         *served.link.terminal.lock().expect("scripted outcome") =
             Some(RemoteOutcome::ReviewFailed {

@@ -161,17 +161,27 @@ impl PeerRuns {
                             Err(error) => return Err(error),
                         }
                     }
-                    if bound
-                        && !running
-                        && phase.phase == RemotePhase::Running
-                        && let Some(mirror) = phase.worker_task_id
-                    {
+                    if bound && !running && phase.phase == RemotePhase::Running {
+                        let Ok(evidence) = progress_origin(transport, &reservation) else {
+                            continue;
+                        };
+                        if !matches!(&evidence, ExecutionIdentity::PeerV2 { worker_task_id, .. }
+                            if phase.worker_task_id.as_ref() == Some(worker_task_id))
+                        {
+                            continue;
+                        }
                         match self
-                            .publish_running(lease.clone(), task.attempts, mirror)
+                            .publish_running(&reservation, task.attempts, evidence)
                             .await
                         {
                             Ok(()) => running = true,
-                            Err(Error::Store(StoreError::StaleEpoch)) => {}
+                            Err(Error::Store(StoreError::StaleEpoch)) => {
+                                if let Some(phase) =
+                                    self.retire_closed(transport, &reservation).await?
+                                {
+                                    return Ok(phase);
+                                }
+                            }
                             Err(error) => return Err(error),
                         }
                     }
@@ -179,67 +189,191 @@ impl PeerRuns {
                 event if event.is_terminal_hint() => {
                     let mut record = consumer.finish_record(&self.caller.project, lease, &task);
                     record.last_event_number = (events.last() != 0).then_some(events.last());
-                    match self
-                        .settle_stream(transport, &reservation, record, &consumer.scheduling)
-                        .await
-                    {
-                        // The link can send the next hint after recovery. A
-                        // rejected observation grants no storage authority.
-                        Err(Error::Transport(_) | Error::Unknown) => {}
-                        result => return result,
+                    // Reprove once after a revoked or expired observation.
+                    // The link bounds readiness and confirmation together.
+                    // A subsequent hint can still start a fresh observation.
+                    for _ in 0..2 {
+                        match self
+                            .settle_stream(
+                                transport,
+                                &reservation,
+                                record.clone(),
+                                &consumer.scheduling,
+                            )
+                            .await
+                        {
+                            Err(Error::Store(StoreError::StaleEpoch)) => {
+                                if let Some(phase) =
+                                    self.retire_closed(transport, &reservation).await?
+                                {
+                                    return Ok(phase);
+                                }
+                            }
+                            Err(Error::Transport(_)) if !self.stop_consumers.is_cancelled() => {}
+                            Err(Error::Transport(_) | Error::Unknown) => break,
+                            result => return result,
+                        }
+                        if self.stop_consumers.is_cancelled() {
+                            break;
+                        }
                     }
                 }
                 RemoteRunEvent::Event(event) => {
-                    let event = events
+                    let Ok(evidence) = progress_origin(transport, &reservation) else {
+                        continue;
+                    };
+                    let mut admitted = RunEventSequence::resume(events.last(), 0, 0);
+                    let event = admitted
                         .handover(RunEvent {
                             timestamp: event.timestamp,
                             event_type: event.kind.to_run_event_type(),
                             data: event.data,
                         })
                         .map_err(|_| StoreError::CounterExhausted)?;
-                    let lease = lease.clone();
-                    self.storage
+                    let original = reservation.clone();
+                    let session = self.authority.session.clone();
+                    let attempt = task.attempts;
+                    let result = self
+                        .storage
                         .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                            progress_run(unit, &session, &original, attempt, &evidence, false)?;
+                            let lease = &original.lease;
                             unit.append_events(&lease.run, &lease.lineage, lease.epoch, &[event])?;
                             Ok(())
                         })
-                        .await?;
+                        .await;
+                    match result {
+                        Ok(()) => events = admitted,
+                        Err(StoreError::StaleEpoch) => {
+                            if let Some(phase) = self.retire_closed(transport, &reservation).await?
+                            {
+                                return Ok(phase);
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    async fn publish_running(&self, lease: Lease, attempt: u32, mirror: String) -> Result<()> {
+    async fn retire_closed(
+        &self,
+        transport: &Transport,
+        reservation: &PeerReservation,
+    ) -> Result<Option<Phase>> {
+        match KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await
+        {
+            Ok(Some(closure)) => {
+                self.acknowledge_closure(transport, &closure);
+                Ok(Some(Phase::AlreadyClosed))
+            }
+            Ok(None) | Err(StoreError::StaleEpoch) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn publish_running(
+        &self,
+        reservation: &PeerReservation,
+        attempt: u32,
+        evidence: ExecutionIdentity,
+    ) -> Result<()> {
         self.authority.sample()?;
         let session = self.authority.session.clone();
-        self.storage.transaction(self.caller.clone(), Lane::Entities, move |unit| {
-            if unit.get_restart_session()?.as_ref() != Some(&session)
-                || unit.get_lease(&lease.task)?.as_ref() != Some(&lease)
-                || !unit.get_restart_binding(&lease.task)?.is_some_and(|binding| {
-                    binding.lease == lease
-                        && matches!(binding.evidence, ExecutionIdentity::PeerV2 { worker_task_id, .. } if worker_task_id == mirror)
-                })
-                || !matches!(unit.get(EntityKind::Task, &lease.task)?, Some(Record {
-                    entity: Entity::Task(task), ..
-                }) if task.status == TaskStatus::InProgress && task.attempts == attempt)
-            {
-                return Err(StoreError::StaleEpoch);
-            }
-            let Some(Record { entity: Entity::Run(mut run), revision, .. }) =
-                unit.get(EntityKind::Run, &lease.run)?
-            else {
-                return Err(StoreError::StaleEpoch);
-            };
-            if run.task_id != lease.task || run.agent_id != lease.agent || run.attempt != attempt
-                || run.status != RunStatus::Preparing
-            {
-                return Err(StoreError::StaleEpoch);
-            }
-            run.status = RunStatus::Running;
-            unit.update(Entity::Run(run), revision)?;
-            Ok(())
-        }).await?;
+        let reservation = reservation.clone();
+        self.storage
+            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                let Record {
+                    entity: Entity::Run(mut run),
+                    revision,
+                    ..
+                } = progress_run(unit, &session, &reservation, attempt, &evidence, true)?
+                else {
+                    return Err(StoreError::StaleEpoch);
+                };
+                run.status = RunStatus::Running;
+                unit.update(Entity::Run(run), revision)?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
+}
+
+fn progress_origin(
+    transport: &Transport,
+    reservation: &PeerReservation,
+) -> Result<ExecutionIdentity> {
+    // The stream only admits native frames from the link that matches this
+    // immutable Submitted identity. Check the entire association at the writer.
+    let evidence = transport
+        .authority
+        .original_binding(&reservation.alias, &reservation.execution_key)?;
+    if matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
+        if controller_id == &reservation.controller_id && alias == &reservation.alias
+            && execution_key == &reservation.execution_key)
+        && evidence.valid_peer_v2()
+    {
+        Ok(evidence)
+    } else {
+        Err(Error::Association)
+    }
+}
+
+fn progress_run(
+    unit: &dyn UnitOfWork,
+    session: &RestartSession,
+    original: &PeerReservation,
+    attempt: u32,
+    evidence: &ExecutionIdentity,
+    running_update: bool,
+) -> orch_core::store::Result<Record> {
+    let lease = &original.lease;
+    if unit.get_restart_session()?.as_ref() != Some(session)
+        || original.session != session.sequence
+        || !unit.get_lease(&lease.task)?.is_some_and(|live| {
+            live == Lease {
+                expires_at: live.expires_at,
+                ..lease.clone()
+            }
+        })
+        || !matches!(unit.get(EntityKind::Task, &lease.task)?, Some(Record {
+            entity: Entity::Task(task), ..
+        }) if task.status == TaskStatus::InProgress && task.attempts == attempt)
+    {
+        return Err(StoreError::StaleEpoch);
+    }
+    let row = unit.get_peer_reservation(&original.alias, &original.execution_key)?;
+    let binding = unit.get_restart_binding(&lease.task)?;
+    let valid = row.as_ref().is_some_and(|row| {
+        row.reservation == *original
+            && match (&row.state, binding) {
+                (PeerReservationState::Uncertain, None) => !running_update,
+                (PeerReservationState::Bound, Some(binding)) => {
+                    binding.session == session.sequence
+                        && binding.evidence == *evidence
+                        && binding.lease
+                            == Lease {
+                                expires_at: binding.lease.expires_at,
+                                ..lease.clone()
+                            }
+                }
+                _ => false,
+            }
+    });
+    if !valid {
+        return Err(StoreError::StaleEpoch);
+    }
+    let record = unit
+        .get(EntityKind::Run, &lease.run)?
+        .ok_or(StoreError::StaleEpoch)?;
+    if !matches!(&record.entity, Entity::Run(run)
+        if run.task_id == lease.task && run.agent_id == lease.agent && run.attempt == attempt
+            && (run.status == RunStatus::Preparing || (!running_update && run.status == RunStatus::Running)))
+    {
+        return Err(StoreError::StaleEpoch);
+    }
+    Ok(record)
 }
