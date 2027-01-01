@@ -57,6 +57,11 @@ use crate::{
     scheduler::stored::{PlanEvidence, RemoteCandidate},
 };
 
+#[cfg(test)]
+tokio::task_local! {
+    static FIXTURE_READS_TERMINAL: ();
+}
+
 /// A native outbound dispatch: stored task, remote agent and request key.
 #[derive(Debug, Clone)]
 pub struct Request {
@@ -352,6 +357,16 @@ impl Outbound {
 
     pub(crate) async fn dispatch(&self, request: Request) -> Result<Dispatched> {
         self.dispatch_controlled(request, None).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn dispatch_with_fixture_terminal_reader(
+        &self,
+        request: Request,
+    ) -> Result<Dispatched> {
+        FIXTURE_READS_TERMINAL
+            .scope((), self.dispatch(request))
+            .await
     }
 
     /// [`Self::dispatch`] under the start controls of one launch request and
@@ -748,17 +763,27 @@ impl Outbound {
         if !self.remote.unchanged(&remote_alias, number) {
             return Ok(stale_agent());
         }
-        let job = self
-            .peer
-            .claim_collected(
+        let reserve: runtime::ClaimBody =
+            Box::new(move |unit, session| reserve_remote_start(unit, session, input));
+        // The contest fixture drives the same retained stream and settlement gates.
+        #[cfg(test)]
+        let fixture_reads_terminal = FIXTURE_READS_TERMINAL.try_with(|_| ()).is_ok();
+        #[cfg(not(test))]
+        let fixture_reads_terminal = false;
+        let job = if fixture_reads_terminal {
+            self.peer
+                .claim_gated(submit, number, instance, reserve, controlled.clone())
+        } else {
+            self.peer.claim_collected(
                 submit,
                 number,
                 instance,
-                Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
+                reserve,
                 controlled.clone(),
                 consumer,
             )
-            .map_err(peer)?;
+        }
+        .map_err(peer)?;
         // The peer phase is already retained. Hand off the gate and the drain
         // place in the same poll so losing the reply cannot interrupt settlement
         // or publication.

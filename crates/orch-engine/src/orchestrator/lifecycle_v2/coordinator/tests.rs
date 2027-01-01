@@ -7717,7 +7717,11 @@ mod peer_contest {
             key: "joined-peer-first".into(),
             explicit: false,
         };
-        let sent = owner.outbound.dispatch(remote.clone()).await.unwrap();
+        let sent = owner
+            .outbound
+            .dispatch_with_fixture_terminal_reader(remote.clone())
+            .await
+            .expect("submit the original for the peer-close contest");
         let Dispatched::Submitted {
             task,
             run,
@@ -8625,7 +8629,11 @@ mod peer_contest {
         };
         let Dispatched::Submitted {
             task, run, epoch, ..
-        } = owner.outbound.dispatch(remote.clone()).await.unwrap()
+        } = owner
+            .outbound
+            .dispatch_with_fixture_terminal_reader(remote.clone())
+            .await
+            .expect("submit the original for the same-attempt contest")
         else {
             panic!("expected the original submission");
         };
