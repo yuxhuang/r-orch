@@ -466,8 +466,8 @@ fn held_finishes_are_listed_with_their_effects_and_counts_in_both_places() {
     let (prompt, report) = prompt_and_report(&several(), None);
     let listing = "5 held finishes, held and not applied: each is a refused finish, one \
                    awaiting its commit, or one already committed\n  \
-                   run \"run_one\" of project \"demo\": unfinished in the backup; task \
-                   \"tsk_one\" will be cancelled, no cascade\n  \
+                   run \"run_one\" of project \"demo\": unfinished in the backup; the run \
+                   is cancelled and its lease ends; task \"tsk_one\" will be cancelled, no cascade\n  \
                    run \"run\\\\u{1b}two\" of project \"demo\": absent in the backup\n  \
                    failed a check: 1\n  could not be read: 2\n";
     assert!(prompt.ends_with(listing), "{prompt}");
@@ -480,6 +480,43 @@ fn held_finishes_are_listed_with_their_effects_and_counts_in_both_places() {
     let listing = "Held finishes could not be listed: \"synthetic reason\"\n";
     assert!(prompt.ends_with(listing), "{prompt}");
     assert!(report.contains(listing), "{report}");
+}
+
+#[test]
+fn an_owned_task_disposition_discloses_the_cancelled_run_and_the_ended_lease() {
+    let finish = |run: &str, effect| HeldFinish {
+        project: "demo".into(),
+        run: run.into(),
+        effect,
+    };
+    let found = held(
+        vec![
+            finish(
+                "run_one",
+                HeldEffect::TaskCancelled {
+                    task: "tsk_one".into(),
+                },
+            ),
+            finish(
+                "run_two",
+                HeldEffect::TaskReturned {
+                    task: "tsk_two".into(),
+                },
+            ),
+        ],
+        0,
+        0,
+    );
+    let (prompt, report) = prompt_and_report(&found, None);
+    let lines = "run \"run_one\" of project \"demo\": unfinished in the backup; the run is \
+                 cancelled and its lease ends; task \"tsk_one\" will be cancelled, no cascade\n  \
+                 run \"run_two\" of project \"demo\": unfinished in the backup; the run is \
+                 cancelled and its lease ends; task \"tsk_two\" returns to todo for its new \
+                 assignee\n";
+    // A string cannot open with the indent through a line continuation.
+    let lines = format!("\n  {lines}");
+    assert!(prompt.ends_with(&lines), "{prompt}");
+    assert!(report.contains(&lines), "{report}");
 }
 
 #[test]

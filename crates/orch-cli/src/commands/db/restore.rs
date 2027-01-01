@@ -379,12 +379,14 @@ fn show_held(output: &mut dyn Write, held: &HeldFinishes) -> io::Result<()> {
             ),
             HeldEffect::TaskCancelled { task } => writeln!(
                 output,
-                "unfinished in the backup; task {:?} will be cancelled, no cascade",
+                "unfinished in the backup; the run is cancelled and its lease ends; \
+                 task {:?} will be cancelled, no cascade",
                 escaped(task)
             ),
             HeldEffect::TaskReturned { task } => writeln!(
                 output,
-                "unfinished in the backup; task {:?} returns to todo for its new assignee",
+                "unfinished in the backup; the run is cancelled and its lease ends; \
+                 task {:?} returns to todo for its new assignee",
                 escaped(task)
             ),
             HeldEffect::NotJudged => {
