@@ -1062,7 +1062,11 @@ impl Lifecycle {
             let _ = order.seen.waiting_run.set(run);
         }
         let mut waited = false;
-        let gate = match self.inner.admit_transition_noting(&mut waited).await {
+        let gate = match self
+            .inner
+            .admit_transition_noting(&order.task, order.caller.as_ref(), &order.seen, &mut waited)
+            .await
+        {
             Ok(Ok(gate)) => gate,
             Ok(Err(_)) => return Ok(cancel::Outcome::RecoveryPending),
             Err(error) => {
@@ -1084,6 +1088,9 @@ impl Lifecycle {
             .inner
             .cancel_retained(gate, self.cancellation.clone(), order)
             .await?)
+    }
+    pub(crate) fn cancel_peers_with(&self, peer: &Arc<crate::peer_facade::runtime::PeerRuns>) {
+        self.inner.cancel_peers_with(peer);
     }
     /// The stored answer for `order`'s key, asked before `cancel_unleased` so
     /// that a replay needs no gate.

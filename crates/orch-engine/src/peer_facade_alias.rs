@@ -135,6 +135,29 @@ impl AliasTable {
             .collect()
     }
 
+    /// Capture a listed registration even when its link is offline.
+    pub(crate) fn registered_number(&self, alias: &str) -> Option<u64> {
+        let entries = self.entries();
+        let entry = entries.get(alias)?;
+        entry.registered.as_ref()?;
+        Some(entry.number)
+    }
+
+    /// Prevent removal from overtaking the enqueue for this registration.
+    /// Unlike a start, this may use a registration with no usable live link.
+    pub(crate) fn hold_registered(&self, alias: &str, number: u64) -> Option<RegistrationHold<'_>> {
+        let mut entries = self.entries();
+        let entry = entries.get_mut(alias)?;
+        if entry.removing.is_some() || entry.number != number || entry.registered.is_none() {
+            return None;
+        }
+        entry.claims += 1;
+        Some(RegistrationHold {
+            table: self,
+            alias: alias.to_owned(),
+        })
+    }
+
     /// The registration number of `alias`, to present to [`Self::enter_claim`].
     /// Product code captures it through [`Self::numbers`], before its registry
     /// read.
@@ -356,6 +379,17 @@ impl AliasTable {
             alias: alias.into(),
             settled: false,
         })
+    }
+}
+
+pub(crate) struct RegistrationHold<'a> {
+    table: &'a AliasTable,
+    alias: String,
+}
+
+impl Drop for RegistrationHold<'_> {
+    fn drop(&mut self) {
+        self.table.leave_claim(&self.alias);
     }
 }
 

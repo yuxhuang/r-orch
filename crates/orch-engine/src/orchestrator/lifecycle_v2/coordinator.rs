@@ -26,7 +26,7 @@ use crate::container::{
 };
 use crate::joined_controls::{self, Launch, Origin};
 use crate::maintenance::dispatch::SavedDispatch;
-use crate::peer_facade::inbound::controller_of;
+use crate::peer_facade::{inbound::controller_of, runtime::PeerRuns};
 use crate::run_cap;
 use crate::run_events::RunEventSequence;
 mod disposal;
@@ -50,7 +50,10 @@ use orch_core::{
     skills::SkillLoader,
     store::{
         Caller, Entity, EntityKind, Filter, PageRequest, Principal, Record, Storage, StoreError,
-        leases::{Lease, restart::ExecutionIdentity},
+        leases::{
+            Lease,
+            restart::{ExecutionIdentity, PeerReservation, PeerReservationState},
+        },
     },
     template::TemplateEngine,
 };
@@ -1252,6 +1255,8 @@ struct Continuations {
     prompt_staging: std::sync::OnceLock<Arc<dyn PromptStaging>>,
     /// The synced write a worktree merge needs. Without it the merge is refused.
     markers: std::sync::OnceLock<Arc<dyn super::completion::MergeMarkers>>,
+    /// The composed outbound owner retires a known controller cancellation.
+    cancel_peers: std::sync::OnceLock<std::sync::Weak<PeerRuns>>,
     /// The saved dispatch state that a start asks under the claim gate (R44).
     /// A runtime without one asks nothing.
     switch: std::sync::OnceLock<Arc<dyn SavedDispatch>>,
@@ -1427,7 +1432,12 @@ impl Continuations {
     /// The earlier leases still in place, read each time so that a removal
     /// counts without a restart. No earlier lease comes back, so a count of
     /// zero ends the reading.
-    async fn earlier_leases(&self, deps: &Dependencies, parked: &[Lease]) -> Result<EarlierLeases> {
+    async fn earlier_leases(
+        &self,
+        deps: &Dependencies,
+        parked: &[Lease],
+        cancelling: Option<&Lease>,
+    ) -> Result<EarlierLeases> {
         let mut found = EarlierLeases::default();
         if self.restart_remaining.load(Ordering::Acquire) == 0 {
             return Ok(found);
@@ -1446,7 +1456,8 @@ impl Continuations {
                 } else if earlier.uncleared.contains(&lease.run) {
                     standing.insert(lease.run.clone());
                     remaining += 1;
-                    found.uncleared |= !parked.iter().any(|held| same_claim(held, &lease));
+                    found.uncleared |= !parked.iter().any(|held| same_claim(held, &lease))
+                        && !cancelling.is_some_and(|selected| same_claim(selected, &lease));
                 }
             }
             earlier.matched.retain(|run| standing.contains(run));
@@ -1781,7 +1792,7 @@ impl Runtime {
         // long as its lease stands.
         let survivors = self
             .continuations
-            .earlier_leases(&self.deps, &[])
+            .earlier_leases(&self.deps, &[], None)
             .await?
             .matched
             .len();
@@ -2079,7 +2090,10 @@ impl Runtime {
         claim: bool,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
         let unanswered = std::future::ready(None::<std::convert::Infallible>);
-        Ok(self.admit(claim, unanswered).await?.map(AtGate::into_gate))
+        Ok(self
+            .admit(claim, unanswered, None)
+            .await?
+            .map(AtGate::into_gate))
     }
     /// `answered` is asked as soon as the gate is held, before any refusal
     /// that follows the wait for it.
@@ -2087,6 +2101,7 @@ impl Runtime {
         &self,
         claim: bool,
         answered: impl std::future::Future<Output = Option<T>>,
+        cancel: Option<(&str, &Caller, &super::cancel::Seen)>,
     ) -> Result<std::result::Result<AtGate<T>, Blocked>> {
         let refused = || {
             self.closed.load(Ordering::Acquire)
@@ -2131,16 +2146,60 @@ impl Runtime {
             return Ok(Err(Blocked::Recovery));
         }
         let (report, FinishGate(gate)) = replay(&self.finish, FinishGate(gate)).await?;
-        if !report.claims_allowed()
-            || self
-                .continuations
-                .earlier_leases(&self.deps, &self.finish.parked_leases().await)
-                .await?
-                .uncleared
+        if !report.claims_allowed() {
+            return Ok(Err(Blocked::Recovery));
+        }
+        let selected = match cancel {
+            Some((task, caller, _)) => self.selected_peer_cancel(task, caller).await?,
+            None => None,
+        };
+        if self
+            .continuations
+            .earlier_leases(
+                &self.deps,
+                &self.finish.parked_leases().await,
+                selected.as_ref().map(|peer| &peer.lease),
+            )
+            .await?
+            .uncleared
         {
             return Ok(Err(Blocked::Recovery));
         }
+        if let Some((_, _, seen)) = cancel {
+            let _ = seen.peer.set(selected);
+        }
         Ok(Ok(AtGate::Held(gate)))
+    }
+
+    /// Only the owner's own target may be exempted from restart admission.
+    /// The selected identity is passed to the closing writer for revalidation.
+    async fn selected_peer_cancel(
+        &self,
+        task: &str,
+        caller: &Caller,
+    ) -> Result<Option<PeerReservation>> {
+        if !matches!(caller.principal, Principal::Owner { .. }) {
+            return Ok(None);
+        }
+        let view = self.deps.storage.read(caller.clone()).await?;
+        let Some(lease) = view.read_lease(task).await? else {
+            return Ok(None);
+        };
+        let Some((alias, key)) = run_cap::peer_key(&lease) else {
+            return Ok(None);
+        };
+        let row = match view.read_peer_reservation(alias, key).await {
+            Err(StoreError::StaleEpoch) => return Ok(None),
+            result => result?,
+        };
+        Ok(row
+            .filter(|row| {
+                row.state != PeerReservationState::Closed
+                    && row.reservation.alias == alias
+                    && row.reservation.execution_key == key
+                    && same_claim(&row.reservation.lease, &lease)
+            })
+            .map(|row| row.reservation))
     }
     /// `admit_claim` for a claim of `task`, which a pending removal of its
     /// workspace also refuses (E451). `answered` looks for what the request
@@ -2151,7 +2210,7 @@ impl Runtime {
         task: &str,
         answered: impl std::future::Future<Output = Option<T>>,
     ) -> Result<std::result::Result<AtGate<T>, Blocked>> {
-        Ok(match self.admit(true, answered).await? {
+        Ok(match self.admit(true, answered, None).await? {
             Ok(AtGate::Held(_))
                 if self.continuations.unproven_holds(task, None).await
                     || self.finish.removal_pending(task).await =>
@@ -2176,6 +2235,9 @@ impl Runtime {
     /// been refused by what happened while it waited (#1591).
     pub(super) async fn admit_transition_noting(
         &self,
+        task: &str,
+        caller: Option<&Caller>,
+        seen: &super::cancel::Seen,
         waited: &mut bool,
     ) -> Result<std::result::Result<tokio::sync::OwnedMutexGuard<()>, Blocked>> {
         // `admit` asks this only once the gate is held.
@@ -2183,7 +2245,11 @@ impl Runtime {
             *waited = true;
             None::<std::convert::Infallible>
         };
-        Ok(self.admit(false, held).await?.map(AtGate::into_gate))
+        let cancel = (task, caller.unwrap_or(&self.deps.caller), seen);
+        Ok(self
+            .admit(false, held, Some(cancel))
+            .await?
+            .map(AtGate::into_gate))
     }
     /// Close admission for good as a lost or failed worker does.
     #[cfg(test)]
@@ -2340,8 +2406,49 @@ impl Runtime {
             .into_iter()
             .filter(|(lease, _)| lease.task == order.task)
             .max_by_key(|(lease, _)| lease.epoch);
+        if let Some(reservation) = order.seen.peer.get().and_then(Option::as_ref).cloned() {
+            if retained.is_some()
+                || self.continuations.unproven_holds(&order.task, None).await
+                || self.finish.removal_pending(&order.task).await
+            {
+                return Ok(super::cancel::Outcome::RecoveryPending);
+            }
+            let finish = self.finish.clone();
+            let peer = self
+                .continuations
+                .cancel_peers
+                .get()
+                .and_then(std::sync::Weak::upgrade);
+            return super::finish::collector::joined(tokio::spawn(async move {
+                let _holds = (gate, releasing);
+                let Some(custody) = finish.custody_free(&reservation.lease.run).await else {
+                    return Ok(super::cancel::Outcome::RecoveryPending);
+                };
+                let number = peer
+                    .as_ref()
+                    .and_then(|peer| peer.aliases.registered_number(&reservation.alias));
+                let outcome = cancellation.apply(order).await;
+                drop(custody);
+                if matches!(outcome, Ok(super::cancel::Outcome::Cancelled))
+                    && let Some(peer) = peer
+                {
+                    peer.finish_owner_cancel(reservation, number).await;
+                }
+                outcome
+            }))
+            .await;
+        }
         self.release_retained((gate, releasing), cancellation, order, retained)
             .await
+    }
+
+    pub(super) fn cancel_peers_with(&self, peer: &Arc<PeerRuns>) {
+        assert!(
+            self.continuations
+                .cancel_peers
+                .set(Arc::downgrade(peer))
+                .is_ok()
+        );
     }
     pub(super) fn live_events(
         &self,
@@ -2379,7 +2486,10 @@ impl Runtime {
             self.joined(&mut workers, result);
         }
         // A failed read leaves the last count standing.
-        let _ = self.continuations.earlier_leases(&self.deps, &[]).await;
+        let _ = self
+            .continuations
+            .earlier_leases(&self.deps, &[], None)
+            .await;
         workers.report.restart_remaining =
             self.continuations.restart_remaining.load(Ordering::Acquire);
         workers.report.pending_disposals = self.continuations.disposals.len();
@@ -2878,7 +2988,7 @@ async fn execute(
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
     let parked = finish.parked_leases().await;
-    let earlier = continuations.earlier_leases(&deps, &parked).await?;
+    let earlier = continuations.earlier_leases(&deps, &parked, None).await?;
     if earlier.uncleared {
         return Ok(Outcome::Blocked(Blocked::Recovery));
     }
