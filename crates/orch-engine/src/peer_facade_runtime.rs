@@ -19,6 +19,7 @@ use orch_core::{
     },
     store::{
         Caller, Lane, Record, Storage, StorageExt, StoreError, UnitOfWork,
+        events::SequencedEvent,
         leases::{Lease, restart::*},
     },
 };
@@ -29,6 +30,24 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 use tokio::{sync::oneshot, task::JoinSet};
+use tokio_util::sync::CancellationToken;
+
+#[path = "peer_facade_runtime/consumer.rs"]
+mod consumer;
+use consumer::Recovered;
+pub(crate) use consumer::{Consumer, RecoveryPolicy};
+
+#[cfg(test)]
+pub(crate) struct ClaimHandoffBarrier {
+    pub(crate) committed: oneshot::Sender<()>,
+    pub(crate) release: oneshot::Receiver<()>,
+    pub(crate) reader_present: oneshot::Sender<bool>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CLAIM_HANDOFF: std::cell::Cell<Option<ClaimHandoffBarrier>>;
+}
 
 #[cfg(feature = "r39-test-barrier")]
 tokio::task_local! {
@@ -83,6 +102,8 @@ pub(crate) enum Error {
     Association,
     #[error("native peer outcome is not settled")]
     Unknown,
+    #[error("could not persist terminal peer replay: {0}")]
+    ReplayAppend(StoreError),
     /// The elapsed observation stopped at the claim's sample: a stop, not a
     /// replaced or missing session. Nothing was pinned, written or sent.
     #[error("elapsed observation stopped")]
@@ -105,6 +126,7 @@ pub(crate) enum Phase {
     Claimed(Claimed),
     /// A removal gave its own caller a [`RemoveAnswer`].
     RemovalSettled,
+    ConsumerEnded,
 }
 /// The record of a committed remote claim: the task and Run it moved, the
 /// fenced lease, and the original reservation bound to that lease.
@@ -184,6 +206,8 @@ pub type RegistrationNote = Box<dyn FnOnce(&RemoteConfig) + Send>;
 /// deletes only an entry [`StillSelected`] accepts.
 pub type RegistryEdit =
     Box<dyn FnOnce(StillSelected) -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
+type RegistryRead =
+    Arc<dyn Fn() -> BoxFuture<'static, orch_core::Result<Vec<RemoteConfig>>> + Send + Sync>;
 /// What became of one `remote.remove`. Only [`Self::Removed`],
 /// [`Self::RemovedReplaced`] and an unknown [`Self::Edit`] say that the
 /// registry changed or may have. An unknown one is given only while the
@@ -296,7 +320,13 @@ struct Transport {
     bridge: Arc<dyn RemoteBridge>,
     authority: Arc<dyn RemoteExecutionAuthority>,
     acceptance: Option<Arc<dyn Acceptance>>,
+    same_event: fn(SequencedEvent, &SequencedEvent) -> bool,
 }
+struct Discovery {
+    row: PeerDiscovery,
+    consumer: Option<Arc<Recovered>>,
+}
+
 struct Work {
     stopped: bool,
     transport: Option<Arc<Transport>>,
@@ -312,7 +342,7 @@ pub(crate) struct PeerRuns {
     caller: Caller,
     authority: Arc<Authority>,
     issuer: Mutex<Option<Box<dyn PeerAuthority>>>,
-    discovery: Mutex<Option<Vec<PeerDiscovery>>>,
+    discovery: Mutex<Option<Vec<Arc<Discovery>>>>,
     prepare_gate: tokio::sync::Mutex<()>,
     attempted: Mutex<BTreeMap<(String, String), PeerReservation>>,
     /// Keys admitted to a claim whose reservation is not yet known.
@@ -320,9 +350,13 @@ pub(crate) struct PeerRuns {
     /// One table: the links write it, outbound selection reads it, and claims
     /// and removals exclude each other on it.
     pub(crate) aliases: Arc<AliasTable>,
+    registry: Option<RegistryRead>,
     streams: Mutex<BTreeMap<(String, String), RetainedStream>>,
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
+    stop_consumers: CancellationToken,
+    #[cfg(test)]
+    pub(crate) consumer_failed: tokio::sync::Notify,
 }
 #[allow(
     dead_code,
@@ -348,8 +382,12 @@ impl PeerRuns {
             attempted: Mutex::new(BTreeMap::new()),
             claiming: Mutex::new(BTreeSet::new()),
             aliases: Arc::new(AliasTable::default()),
+            registry: None,
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
+            stop_consumers: CancellationToken::new(),
+            #[cfg(test)]
+            consumer_failed: Default::default(),
             work: Mutex::new(Work {
                 stopped: false,
                 transport: None,
@@ -358,6 +396,11 @@ impl PeerRuns {
             }),
         })
     }
+    pub(crate) fn with_registry(mut self, registry: RegistryRead) -> Self {
+        self.registry = Some(registry);
+        self
+    }
+
     pub(crate) fn take_issuer(&self) -> Result<Box<dyn PeerAuthority>> {
         let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         if work.stopped {
@@ -383,20 +426,31 @@ impl PeerRuns {
         let discovery = match existing {
             Some(discovery) => discovery,
             None => {
-                let discovery = self
-                    .storage
-                    .read(self.caller.clone())
-                    .await?
-                    .read_peer_discovery()
-                    .await?;
+                let view = self.storage.read(self.caller.clone()).await?;
+                let mut discovery = Vec::new();
+                for row in view.read_peer_discovery().await? {
+                    let consumer = match &row {
+                        PeerDiscovery::Bound(binding) => {
+                            Recovered::read(view.as_ref(), binding).await?.map(Arc::new)
+                        }
+                        PeerDiscovery::Uncertain(_) => None,
+                    };
+                    discovery.push(Arc::new(Discovery { row, consumer }));
+                }
                 *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(discovery.clone());
                 discovery
             }
         };
         Ok(discovery
             .iter()
-            .map(|row| match row {
-                PeerDiscovery::Bound(binding) => RemoteRecovery::Bound(binding.evidence.clone()),
+            .map(|entry| match &entry.row {
+                PeerDiscovery::Bound(binding) => RemoteRecovery::Bound(
+                    binding.evidence.clone(),
+                    entry
+                        .consumer
+                        .as_ref()
+                        .map_or(0, |consumer| consumer.cursor),
+                ),
                 PeerDiscovery::Uncertain(r) => RemoteRecovery::Uncertain {
                     alias: r.alias.clone(),
                     exec_key: r.execution_key.clone(),
@@ -406,21 +460,26 @@ impl PeerRuns {
     }
     /// Install once before transport starts; every recovered stream is retained
     /// in the complete discovery order. Failure leaves admission closed.
+    #[cfg(test)]
     pub(crate) fn install(
-        &self,
+        self: &Arc<Self>,
         bridge: Arc<dyn RemoteBridge>,
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
     ) -> Result<()> {
-        self.install_with_acceptance(bridge, authority, recovered, None)
+        self.install_with_acceptance(bridge, authority, recovered, None, None, |event, stored| {
+            &event == stored
+        })
     }
 
     pub(crate) fn install_with_acceptance(
-        &self,
+        self: &Arc<Self>,
         bridge: Arc<dyn RemoteBridge>,
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
         acceptance: Option<Arc<dyn Acceptance>>,
+        policy: Option<RecoveryPolicy>,
+        same_event: fn(SequencedEvent, &SequencedEvent) -> bool,
     ) -> Result<()> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         let discovery = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
@@ -429,11 +488,12 @@ impl PeerRuns {
             return Err(Error::Association);
         }
         let mut streams = BTreeMap::new();
-        for (row, handle) in discovery.iter().zip(recovered) {
+        let mut consumers = Vec::new();
+        for (entry, handle) in discovery.iter().zip(recovered) {
             if handle.pid != 0 {
                 return Err(Error::Association);
             }
-            let key = match row {
+            let key = match &entry.row {
                 PeerDiscovery::Bound(RestartBinding {
                     evidence:
                         ExecutionIdentity::PeerV2 {
@@ -446,6 +506,13 @@ impl PeerRuns {
                 PeerDiscovery::Uncertain(r) => (r.alias.clone(), r.execution_key.clone()),
                 _ => return Err(Error::Association),
             };
+            if let Some(consumer) = &entry.consumer {
+                let policy = policy.as_ref().ok_or(Error::Stopped)?;
+                if authority.original_binding(&key.0, &key.1)? != consumer.binding.evidence {
+                    return Err(Error::Association);
+                }
+                consumers.push((consumer.clone(), policy.clone()));
+            }
             if streams
                 .insert(
                     key,
@@ -459,12 +526,22 @@ impl PeerRuns {
                 return Err(Error::Association);
             }
         }
-        *self.streams.lock().unwrap_or_else(|e| e.into_inner()) = streams;
-        work.transport = Some(Arc::new(Transport {
+        if !consumers.is_empty() && tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::Stopped);
+        }
+        let transport = Arc::new(Transport {
             bridge,
             authority,
             acceptance,
-        }));
+            same_event,
+        });
+        *self.streams.lock().unwrap_or_else(|e| e.into_inner()) = streams;
+        // Install all handles first, then attach their readers under the same
+        // admission as transport publication. There is no partial install.
+        for (consumer, policy) in consumers {
+            self.attach_recovered(transport.clone(), &mut work.tasks, consumer, policy);
+        }
+        work.transport = Some(transport);
         Ok(())
     }
     pub(crate) fn acceptance(&self) -> Option<Arc<dyn Acceptance>> {
@@ -500,12 +577,23 @@ impl PeerRuns {
             Arc<Transport>,
         ) -> futures::future::BoxFuture<'static, Result<Phase>>,
     ) -> Result<Job> {
+        self.admit_phase(move |owner, transport, _| run(owner, transport))
+    }
+
+    fn admit_phase(
+        self: &Arc<Self>,
+        run: impl FnOnce(
+            Arc<Self>,
+            Arc<Transport>,
+            &mut JoinSet<PhaseCompletion>,
+        ) -> BoxFuture<'static, Result<Phase>>,
+    ) -> Result<Job> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         if work.stopped {
             return Err(Error::Stopped);
         }
         let transport = work.transport.clone().ok_or(Error::Stopped)?;
-        let future = run(self.clone(), transport);
+        let future = run(self.clone(), transport, &mut work.tasks);
         let (sender, receiver) = oneshot::channel();
         work.tasks.spawn(async move {
             let result = Arc::new(future.await);
@@ -784,6 +872,30 @@ impl PeerRuns {
         body: ClaimBody,
         gate: Option<Arc<Gate>>,
     ) -> Result<Job> {
+        self.claim_inner(request, number, worker, body, gate, None)
+    }
+
+    pub(crate) fn claim_collected(
+        self: &Arc<Self>,
+        request: RemoteSubmit,
+        number: u64,
+        worker: String,
+        body: ClaimBody,
+        gate: Option<Arc<Gate>>,
+        consumer: Consumer,
+    ) -> Result<Job> {
+        self.claim_inner(request, number, worker, body, gate, Some(consumer))
+    }
+
+    fn claim_inner(
+        self: &Arc<Self>,
+        request: RemoteSubmit,
+        number: u64,
+        worker: String,
+        body: ClaimBody,
+        gate: Option<Arc<Gate>>,
+        consumer: Option<Consumer>,
+    ) -> Result<Job> {
         let key = (request.alias.clone(), request.exec_key.clone());
         if self
             .attempted
@@ -795,7 +907,11 @@ impl PeerRuns {
         }
         #[cfg(feature = "r39-test-barrier")]
         let barrier = R39_CLAIM.try_with(std::cell::Cell::take).ok().flatten();
-        self.phase(move |owner, transport| {
+        #[cfg(test)]
+        let handoff_barrier = CLAIM_HANDOFF.try_with(std::cell::Cell::take).ok().flatten();
+        self.admit_phase(move |owner, transport, tasks| {
+            let delivery =
+                consumer.map(|consumer| owner.attach_consumer(transport.clone(), tasks, consumer));
             Box::pin(async move {
                 #[cfg(feature = "r39-test-barrier")]
                 let barrier = barrier.map(|barrier| {
@@ -941,6 +1057,18 @@ impl PeerRuns {
                     )
                     .await;
                 }
+                #[cfg(test)]
+                if let Some(barrier) = handoff_barrier {
+                    barrier
+                        .committed
+                        .send(())
+                        .expect("fixture observes the committed claim");
+                    barrier.release.await.expect("fixture releases the claim");
+                    barrier
+                        .reader_present
+                        .send(delivery.as_ref().is_some_and(|send| !send.is_closed()))
+                        .expect("fixture observes the reader before Submit");
+                }
                 // Success is a positive enqueue on the pinned link. A refusal
                 // after the commit keeps the fenced reservation held and is
                 // reported as such; it is never resent or reclaimed here.
@@ -993,6 +1121,11 @@ impl PeerRuns {
                 if !retained {
                     return Err(Error::Association);
                 }
+                if let Some(delivery) = delivery {
+                    // The reader waits for this handoff even during Stop.
+                    // Cancellation of stream reads leaves the reservation held.
+                    let _ = delivery.send((created.reservation.clone(), created.task.clone()));
+                }
                 Ok(Phase::Claimed(Claimed::Created(created)))
             })
         })
@@ -1000,18 +1133,51 @@ impl PeerRuns {
     /// Original correlation and live custody are separate: observe outside the
     /// writer, then consume the opaque challenge in the exact fenced mutation.
     pub(crate) fn bind(self: &Arc<Self>, reservation: PeerReservation) -> Result<Job> {
-        self.phase(move |owner, transport| Box::pin(async move {
-            owner.authority.sample()?;
-            let evidence=transport.authority.original_binding(&reservation.alias,&reservation.execution_key)?;
-            if !matches!(&evidence,ExecutionIdentity::PeerV2 {controller_id,alias,execution_key,..} if controller_id==&reservation.controller_id && alias==&reservation.alias && execution_key==&reservation.execution_key) {return Err(Error::Association);}
-            let session=owner.authority.session.clone();
-            transport.authority.observe(PeerTransition {project:owner.caller.project.clone(),current:session.clone(),prior:None,lease:reservation.lease.clone(),evidence:evidence.clone(),action:PeerAction::Reserve}).await?;
-            owner.storage.transaction(owner.caller.clone(),Lane::Entities,move |u|u.bind_peer(&session,&reservation,&evidence)).await?;
-            Ok(Phase::Bound)
-        }))
+        self.phase(move |owner, transport| {
+            Box::pin(async move {
+                owner.bind_original(&transport, &reservation).await?;
+                Ok(Phase::Bound)
+            })
+        })
     }
-    /// Queuing cancellation never releases or settles an execution. Keep the
-    /// original stream until the worker supplies an actual terminal outcome.
+
+    async fn bind_original(
+        &self,
+        transport: &Transport,
+        reservation: &PeerReservation,
+    ) -> Result<()> {
+        self.authority.sample()?;
+        let evidence = transport
+            .authority
+            .original_binding(&reservation.alias, &reservation.execution_key)?;
+        if !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
+            if controller_id == &reservation.controller_id && alias == &reservation.alias
+                && execution_key == &reservation.execution_key)
+        {
+            return Err(Error::Association);
+        }
+        let session = self.authority.session.clone();
+        transport
+            .authority
+            .observe(PeerTransition {
+                project: self.caller.project.clone(),
+                current: session.clone(),
+                prior: None,
+                lease: reservation.lease.clone(),
+                evidence: evidence.clone(),
+                action: PeerAction::Reserve,
+            })
+            .await?;
+        let reservation = reservation.clone();
+        self.storage
+            .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                unit.bind_peer(&session, &reservation, &evidence)
+            })
+            .await?;
+        Ok(())
+    }
+    /// Enqueue for an execution that still has an engine stream. This does
+    /// not settle its durable reservation.
     pub(crate) fn cancel(self: &Arc<Self>, alias: String, key: String) -> Result<Job> {
         self.stream(&alias, &key)?;
         self.phase(move |_owner, transport| {
@@ -1021,6 +1187,63 @@ impl PeerRuns {
             })
         })
     }
+
+    /// After the owner's known commit, retire the exact closure, then enqueue
+    /// one best-effort Cancel without looking for the retired stream.
+    pub(crate) async fn finish_owner_cancel(
+        &self,
+        reservation: PeerReservation,
+        number: Option<u64>,
+    ) {
+        if let Err(error) = self.retire_and_cancel(&reservation, number).await {
+            tracing::debug!(%error, "Could not enqueue the owner cancellation");
+        }
+    }
+
+    async fn retire_and_cancel(
+        &self,
+        reservation: &PeerReservation,
+        number: Option<u64>,
+    ) -> Result<()> {
+        let Some(closure) =
+            KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await?
+        else {
+            return Err(Error::Association);
+        };
+        // Local custody ends at the known close, even if removal prevents a send.
+        self.evict(closure.reservation());
+        let transport = {
+            let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+            if work.stopped {
+                return Err(Error::Stopped);
+            }
+            work.transport.clone().ok_or(Error::Stopped)?
+        };
+        if number.is_none()
+            && let Some(registry) = &self.registry
+        {
+            // On startup the recovered transport can precede the first link
+            // poll. A registry read must still respect the captured generation.
+            let captured = self.aliases.numbers();
+            if captured.get(&reservation.alias).copied().unwrap_or(0) == 0 {
+                self.aliases.observe(&captured, &registry().await?);
+            }
+        }
+        let registration = tokio::select! {
+            biased;
+            () = self.stop_consumers.cancelled() => return Err(Error::Stopped),
+            hold = self.aliases.hold_registered(&reservation.alias, number.unwrap_or(0)) => hold,
+        };
+        let Some(_registration) = registration else {
+            return Ok(());
+        };
+        transport.authority.acknowledge_closed(&closure)?;
+        transport
+            .bridge
+            .cancel(&reservation.alias, &reservation.execution_key)
+            .await?;
+        Ok(())
+    }
     fn stream(&self, alias: &str, key: &str) -> Result<Arc<tokio::sync::Mutex<Stream>>> {
         self.streams
             .lock()
@@ -1028,6 +1251,10 @@ impl PeerRuns {
             .get(&(alias.into(), key.into()))
             .cloned()
             .ok_or(Error::Association)
+    }
+    #[cfg(test)]
+    pub(crate) fn retains_stream(&self, alias: &str, key: &str) -> bool {
+        self.stream(alias, key).is_ok()
     }
     pub(crate) async fn next(&self, alias: &str, key: &str) -> Result<Option<RemoteRunEvent>> {
         let stream = self.stream(alias, key)?;
@@ -1061,31 +1288,32 @@ impl PeerRuns {
         let scheduling = scheduling.clone();
         self.phase(move |owner, transport| {
             Box::pin(async move {
-                let (phase, closure) = owner
-                    .finish_terminal(&transport, &reservation, record, &scheduling)
-                    .await?;
-                owner.evict(closure.reservation());
-                if let Err(error) = transport.authority.acknowledge_closed(&closure) {
-                    tracing::debug!(%error, "Peer closure acknowledgement deferred");
-                }
-                Ok(phase)
+                owner
+                    .settle_stream(&transport, &reservation, record, &scheduling, None)
+                    .await
             })
         })
     }
 
-    async fn finish_terminal(
+    async fn settle_stream(
         &self,
         transport: &Transport,
         reservation: &PeerReservation,
         mut record: FinishRecord,
         scheduling: &SchedulingConfig,
-    ) -> Result<(Phase, KnownPeerClosure)> {
+        replay: Option<&mut consumer::EventCursor<'_>>,
+    ) -> Result<Phase> {
         self.authority.sample()?;
         let current = self.authority.session.clone();
+        let attempt = record.policy.attempt;
         if let Some(closure) =
             KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await?
         {
-            return Ok((Phase::AlreadyClosed, closure));
+            // A second acknowledgement could discard the owner's Cancel.
+            if !self.owner_cancelled(reservation, attempt).await? {
+                self.acknowledge_closure(transport, &closure);
+            }
+            return Ok(Phase::AlreadyClosed);
         }
         let stream = self.stream(&reservation.alias, &reservation.execution_key)?;
         if !stream.lock().await.terminal_hint {
@@ -1094,9 +1322,13 @@ impl PeerRuns {
         let evidence = transport
             .authority
             .original_binding(&reservation.alias, &reservation.execution_key)?;
-        if !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
-            if controller_id == &reservation.controller_id && alias == &reservation.alias
-                && execution_key == &reservation.execution_key)
+        if replay
+            .as_ref()
+            .and_then(|cursor| cursor.recovered_evidence())
+            .is_some_and(|expected| expected != &evidence)
+            || !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
+                if controller_id == &reservation.controller_id && alias == &reservation.alias
+                    && execution_key == &reservation.execution_key)
         {
             return Err(Error::Association);
         }
@@ -1110,14 +1342,35 @@ impl PeerRuns {
                 evidence: evidence.clone(),
                 action: PeerAction::Terminal,
             })
-            .await?;
+            .await;
+        if let Some(replay) = replay {
+            // Drain even when the challenge was refused. Its offered events
+            // remain progress, and make room for the next bounded challenge.
+            let mut reader = stream.lock().await;
+            record.last_event_number = match replay
+                .drain(self, &mut reader, reservation, &evidence)
+                .await
+            {
+                Err(Error::ReplayAppend(StoreError::StaleEpoch))
+                    if self.owner_cancelled(reservation, attempt).await? =>
+                {
+                    return Ok(Phase::AlreadyClosed);
+                }
+                result => result?,
+            };
+        }
+        let outcome = outcome?;
         apply_terminal_outcome(&reservation.alias, &mut record, &outcome, scheduling)?;
-        let (closure, close) = KnownPeerClosure::commit(
+        let committed = KnownPeerClosure::commit(
             self.storage.as_ref(),
             self.caller.clone(),
             reservation.clone(),
             move |unit, reservation| {
-                let finish = evaluate_finish(unit, &record)?;
+                let finish = if record.outcome.status == RunStatus::Succeeded {
+                    record.evaluate_remote(unit, &reservation.alias, &outcome)
+                } else {
+                    evaluate_finish(unit, &record)
+                }?;
                 let close = unit.close_peer_terminal(
                     &current,
                     reservation,
@@ -1134,12 +1387,26 @@ impl PeerRuns {
                 Ok(close)
             },
         )
-        .await?;
+        .await;
+        let (closure, close) = match committed {
+            Err(StoreError::StaleEpoch) if self.owner_cancelled(reservation, attempt).await? => {
+                return Ok(Phase::AlreadyClosed);
+            }
+            result => result?,
+        };
         let phase = match close {
             ReservationClose::Settled(_) => Phase::Settled,
             ReservationClose::AlreadyClosed => Phase::AlreadyClosed,
         };
-        Ok((phase, closure))
+        self.acknowledge_closure(transport, &closure);
+        Ok(phase)
+    }
+
+    fn acknowledge_closure(&self, transport: &Transport, closure: &KnownPeerClosure) {
+        self.evict(closure.reservation());
+        if let Err(error) = transport.authority.acknowledge_closed(closure) {
+            tracing::debug!(%error, "Peer closure acknowledgement deferred");
+        }
     }
 
     pub(crate) fn evict(&self, reservation: &PeerReservation) {
@@ -1158,7 +1425,7 @@ impl PeerRuns {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            discovery.retain(|row| match row {
+            discovery.retain(|entry| match &entry.row {
                 PeerDiscovery::Bound(binding) => !matches!(&binding.evidence,
                     ExecutionIdentity::PeerV2 { alias, execution_key, .. } if alias == &key.0 && execution_key == &key.1),
                 PeerDiscovery::Uncertain(held) => held.alias != key.0 || held.execution_key != key.1,
@@ -1174,6 +1441,7 @@ impl PeerRuns {
     pub(crate) async fn shutdown(&self) -> Vec<JoinedPhase> {
         let _shutdown = self.shutdown_gate.lock().await;
         self.work.lock().unwrap_or_else(|e| e.into_inner()).stopped = true;
+        self.stop_consumers.cancel();
         // Retain under the same lock that removes each task. Neither a dropped
         // drain nor an outer shutdown await may discard the sole typed result.
         // Each caller receives a snapshot; repeated/concurrent drains therefore
@@ -1182,6 +1450,10 @@ impl PeerRuns {
             let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match work.tasks.poll_join_next(cx) {
+                    // Stop joins the consumer. A clean consumer exit adds no
+                    // second dispatch receipt for the already-reported claim.
+                    std::task::Poll::Ready(Some(Ok(result)))
+                        if matches!(result.as_ref(), Ok(Phase::ConsumerEnded)) => {}
                     std::task::Poll::Ready(Some(result)) => {
                         work.completed.push(result.map_err(Arc::new));
                     }
@@ -1315,7 +1587,7 @@ fn apply_terminal_outcome(
     } else if changed_status || policy.retry.is_none() {
         let base = scheduling.retry_base_delay_ms;
         let max = scheduling.retry_max_delay_ms;
-        let delay = orch_domain::calculate_retry_delay(policy.attempt, base, max);
+        let delay = orch_domain::calculate_retry_delay(policy.attempt.saturating_sub(1), base, max);
         let next_attempt = policy
             .attempt
             .checked_add(1)

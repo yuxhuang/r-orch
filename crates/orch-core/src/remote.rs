@@ -136,6 +136,11 @@ impl RemotePhaseUpdate {
 pub enum RemoteRunEvent {
     /// An event from the worker's own run. Proof the agent is executing.
     Event(AgentEvent),
+    /// Native peer progress carrying the sequence assigned by the worker.
+    Numbered {
+        seq: u64,
+        event: AgentEvent,
+    },
     /// Progress the *controller* synthesized about the link itself, such as
     /// "queued on 2com". It is logged like any other progress and must never
     /// be read as evidence that the worker started anything: taking it as
@@ -260,7 +265,7 @@ pub trait RunEventTap: Send + Sync {
 /// Complete startup discovery supplied before any outbound Sync. Uncertain
 /// attempts keep their key active without granting an original binding.
 pub enum RemoteRecovery {
-    Bound(crate::store::leases::restart::ExecutionIdentity),
+    Bound(crate::store::leases::restart::ExecutionIdentity, u64),
     Uncertain { alias: String, exec_key: String },
 }
 

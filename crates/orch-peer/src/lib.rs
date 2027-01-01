@@ -438,9 +438,11 @@ impl PeerRuntime {
         engine.orchestrator.rehydrate_remote_runs().await?;
         let mut recovery_streams = Vec::with_capacity(recovered.len());
         for recovery in recovered {
-            use orch_core::remote::{RemoteBridge, RemoteExecutionAuthority, RemoteRecovery};
+            use orch_core::remote::{RemoteBridge, RemoteRecovery};
             let stream = match recovery {
-                RemoteRecovery::Bound(binding) => hub.rehydrate_original(binding)?,
+                RemoteRecovery::Bound(binding, after_seq) => {
+                    hub.rehydrate_numbered(binding, after_seq)?
+                }
                 RemoteRecovery::Uncertain { alias, exec_key } => {
                     orch_infra::storage::remote::validate_alias(&alias)?;
                     if exec_key.is_empty()
@@ -1178,7 +1180,7 @@ mod tests {
             ctx.engine.clone(),
             Box::new(RefusingIssuer),
             vec![
-                RemoteRecovery::Bound(bound),
+                RemoteRecovery::Bound(bound, 0),
                 RemoteRecovery::Uncertain {
                     alias: "w1".into(),
                     exec_key: "uncertain".into(),

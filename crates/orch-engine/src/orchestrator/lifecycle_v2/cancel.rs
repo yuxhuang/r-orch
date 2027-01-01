@@ -10,10 +10,17 @@ use std::{
 use orch_core::{
     clock::{Clock, iso_from_epoch_ms},
     store::{
-        Caller, Entity, EntityKind, Lane, Record, Revision, Storage, StorageExt, StoreError,
-        UnitOfWork, WriteWork,
+        Caller, Entity, EntityKind, Lane, Principal, Record, Revision, Storage, StorageExt,
+        StoreError, UnitOfWork, WriteWork,
+        finish::{FinishOutcome, RunFinish, RunOutcome, TaskFinish},
         intents::IntentPayload,
-        leases::Lease,
+        leases::{
+            Lease,
+            restart::{
+                PeerReservation, PeerReservationRecord, PeerReservationState, ReservationClose,
+                RestartSession,
+            },
+        },
         request_keys::{KeyCheck, MAX_RESULT_BYTES, RequestScope},
     },
 };
@@ -88,6 +95,8 @@ pub(crate) struct Seen {
     pub(crate) stop: OnceLock<(u64, String)>,
     /// Exact in-flight run observed before waiting for the transition gate.
     pub(super) waiting_run: OnceLock<String>,
+    /// The original peer association selected under the transition gate.
+    pub(super) peer: OnceLock<Option<PeerReservation>>,
 }
 
 #[cfg(test)]
@@ -575,6 +584,15 @@ impl Transaction {
             // that recovery or the run's supervisor settles.
             let running = task.status == TaskStatus::InProgress;
             let current = unit.get_lease(&id)?;
+            let selection = seen.peer.get();
+            let selected_peer = selection.and_then(Option::as_ref);
+            if selected_peer.is_some_and(|expected| {
+                current
+                    .as_ref()
+                    .is_none_or(|lease| !same_lease(lease, &expected.lease))
+            }) {
+                return Err(StoreError::StaleEpoch);
+            }
             if let Some((expected, collector)) = &retained
                 && (current
                     .as_ref()
@@ -583,12 +601,25 @@ impl Transaction {
             {
                 return Err(StoreError::StaleEpoch);
             }
-            let execution = match current {
-                Some(lease) if running => match Execution::of(unit, lease)? {
-                    Some(execution) => Some(execution),
-                    None => return Ok(Outcome::ActiveExecution),
+            let (local, peer) = match current {
+                Some(lease) if running => match peer_reservation(unit, &lease)? {
+                    Some(reservation)
+                        if retained.is_none()
+                            && selection.is_none_or(|expected| {
+                                expected.as_ref() == Some(&reservation.reservation)
+                            })
+                            && peer_custody(unit, &session, &task, &lease, &reservation)? =>
+                    {
+                        (None, Some(reservation))
+                    }
+                    Some(_) => return Ok(Outcome::ActiveExecution),
+                    None if selected_peer.is_some() => return Err(StoreError::StaleEpoch),
+                    None => match Execution::of(unit, lease)? {
+                        Some(execution) => (Some(execution), None),
+                        None => return Ok(Outcome::ActiveExecution),
+                    },
                 },
-                None if !running => None,
+                None if !running => (None, None),
                 _ => return Ok(Outcome::ActiveExecution),
             };
             if !can_transition(task.status, TaskStatus::Cancelled) {
@@ -597,19 +628,29 @@ impl Transaction {
             }
 
             if key.is_some()
-                && let Some(execution) = &execution
+                && let Some(execution) = &local
             {
                 execution.check_stop_receipt()?;
             }
-            if let (Some(execution), Some((_, collector))) = (&execution, retained) {
+            if let (Some(execution), Some((_, collector))) = (&local, retained) {
                 let collector = collector.ok_or(StoreError::StaleEpoch)?;
                 collector.sample_release(unit, &execution.lease.run)?;
             }
             task.status = TaskStatus::Cancelled;
             task.updated_at = iso_from_epoch_ms(now);
-            let written = unit.update(Entity::Task(task), row.revision)?;
+            let written = match peer {
+                Some(record) => end_peer(
+                    unit,
+                    &session,
+                    &record.reservation,
+                    *task,
+                    row.revision,
+                    now,
+                )?,
+                None => unit.update(Entity::Task(task), row.revision)?,
+            };
             unit.delete_retry(&id)?;
-            let stop = match execution {
+            let stop = match local {
                 Some(execution) => execution.end(unit, now)?,
                 None => None,
             };
@@ -868,6 +909,91 @@ impl StopExecution {
 fn hash_of(task: &str, revision: Option<Revision>) -> Result<String, StoreError> {
     let body = serde_json::to_vec(&(task, revision)).map_err(|_| StoreError::Unrepresentable)?;
     Ok(request_hash(&body))
+}
+
+fn peer_reservation(
+    unit: &dyn UnitOfWork,
+    lease: &Lease,
+) -> Result<Option<PeerReservationRecord>, StoreError> {
+    let Some((alias, key)) = crate::run_cap::peer_key(lease) else {
+        return Ok(None);
+    };
+    match unit.get_peer_reservation(alias, key) {
+        // The file reference has no peer reservations.
+        Err(StoreError::StaleEpoch) => Ok(None),
+        result => result,
+    }
+}
+
+fn peer_custody(
+    unit: &dyn UnitOfWork,
+    session: &RestartSession,
+    task: &Task,
+    lease: &Lease,
+    record: &PeerReservationRecord,
+) -> Result<bool, StoreError> {
+    if !matches!(unit.caller().principal, Principal::Owner { .. })
+        || record.state == PeerReservationState::Closed
+        || !same_lease(lease, &record.reservation.lease)
+        || lease.lineage != session.lineage
+        || task.assignee.as_deref() != Some(lease.agent.as_str())
+        || unit.get(EntityKind::Agent, &lease.agent)?.is_some()
+    {
+        return Ok(false);
+    }
+    Ok(matches!(
+        unit.get(EntityKind::Run, &lease.run)?,
+        Some(Record { entity: Entity::Run(run), .. })
+            if run.task_id == lease.task
+                && run.agent_id == lease.agent
+                && run.attempt == task.attempts
+                && matches!(run.status, RunStatus::Preparing | RunStatus::Running)
+                && run.pid.is_none()
+                && run.process_start.is_none()
+                && run.pending_workspace_merge().is_none()
+    ))
+}
+
+/// The owner ends the controller's claim. The close port arbitrates against
+/// challenged worker finishes in this same writer and verifies the binding.
+fn end_peer(
+    unit: &mut dyn UnitOfWork,
+    session: &RestartSession,
+    reservation: &PeerReservation,
+    task: Task,
+    revision: Revision,
+    now: i64,
+) -> Result<Record, StoreError> {
+    let lease = &reservation.lease;
+    let finish = RunFinish {
+        run: lease.run.clone(),
+        lineage: lease.lineage.clone(),
+        epoch: lease.epoch,
+        outcome: RunOutcome {
+            status: RunStatus::Cancelled,
+            finished_at: iso_from_epoch_ms(now),
+            error: Some("Remote run cancelled by owner; outcome unknown".into()),
+            error_kind: None,
+            tokens: None,
+        },
+        usage: Default::default(),
+        result: None,
+        task: Some(TaskFinish {
+            next: task,
+            expected: revision,
+        }),
+        agent: None,
+        retry: None,
+        totals: Default::default(),
+        remove_workspace: false,
+    };
+    match unit.close_peer(session, reservation, &finish, now)? {
+        ReservationClose::Settled(settled) => match *settled {
+            FinishOutcome::Finished(written) => written.task.ok_or(StoreError::Unrepresentable),
+            _ => Err(StoreError::StaleEpoch),
+        },
+        ReservationClose::AlreadyClosed => Err(StoreError::StaleEpoch),
+    }
 }
 
 /// The one execution a task's lease stands for, as its run and its agent agree.

@@ -538,6 +538,30 @@ impl ExportFailureCode {
 }
 
 impl Inactive {
+    pub(crate) fn install_peer_transport(
+        &self,
+        bridge: Arc<dyn RemoteBridge>,
+        authority: Arc<dyn RemoteExecutionAuthority>,
+        recovered: Vec<RemoteExecuteHandle>,
+        acceptance: Option<Arc<dyn crate::joined_controls::Acceptance>>,
+    ) -> Result<()> {
+        let policy = crate::peer_facade::runtime::RecoveryPolicy::new(
+            self.clock.clone(),
+            self.config.scheduling.clone(),
+            self.remote_projection.clone(),
+        );
+        self.peer
+            .install_with_acceptance(
+                bridge,
+                authority,
+                recovered,
+                acceptance,
+                Some(policy),
+                same_peer_event,
+            )
+            .map_err(|e| Error::other(e.to_string()))
+    }
+
     #[allow(dead_code, reason = "the blob sweep has no active driver")]
     fn blob_sweeper(&self) -> sweep::SqliteBlobSweeper {
         sweep::SqliteBlobSweeper {
@@ -1687,6 +1711,13 @@ pub struct NativeRuntime {
     retained_drain: tokio::sync::Mutex<Option<JoinHandle<Report>>>,
 }
 
+fn same_peer_event(
+    incoming: orch_core::store::events::SequencedEvent,
+    stored: &orch_core::store::events::SequencedEvent,
+) -> bool {
+    &*orch_infra::sqlite::MaskedEvent::mask(incoming) == stored
+}
+
 impl NativeRuntime {
     /// Start this recovered runtime's single maintenance owner. The composer
     /// supplies the disk probe and calls this before publishing READY.
@@ -2685,9 +2716,7 @@ impl NativeRuntime {
         recovered: Vec<RemoteExecuteHandle>,
     ) -> Result<()> {
         self.inner
-            .peer
-            .install(bridge, authority, recovered)
-            .map_err(|e| Error::other(e.to_string()))
+            .install_peer_transport(bridge, authority, recovered, None)
     }
 
     /// Install the prepared transport and its ordered acceptance together,
@@ -2700,9 +2729,7 @@ impl NativeRuntime {
         acceptance: Arc<dyn crate::joined_controls::Acceptance>,
     ) -> Result<()> {
         self.inner
-            .peer
-            .install_with_acceptance(bridge, authority, recovered, Some(acceptance))
-            .map_err(|e| Error::other(e.to_string()))
+            .install_peer_transport(bridge, authority, recovered, Some(acceptance))
     }
 
     /// Dispatch through the same stored-entity selection, claim, held launch
@@ -3852,6 +3879,7 @@ async fn build_gated(
     lifecycle.receipts_from(storage.clone());
     lifecycle.mark_merges(storage.clone());
     inbound.bind(lifecycle.clone());
+    let registry = orch_infra::storage::remote::FileRemoteStore::new(paths.clone());
     let peer = Arc::new(
         crate::peer_facade::runtime::PeerRuns::new(
             caller.clone(),
@@ -3859,11 +3887,19 @@ async fn build_gated(
             storage.install_peer_authority(&data).map_err(store_error)?,
         )
         .await
-        .map_err(|e| Error::other(e.to_string()))?,
+        .map_err(|e| Error::other(e.to_string()))?
+        .with_registry(Arc::new({
+            let registry = registry.clone();
+            move || {
+                let registry = registry.clone();
+                Box::pin(async move { registry.list().await })
+            }
+        })),
     );
     let aliases = peer.aliases.clone();
+    lifecycle.cancel_peers_with(&peer);
     let remote_projection = Arc::new(PersistedRemote {
-        metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
+        metadata: registry,
         aliases: aliases.clone(),
     });
     let outbound = Arc::new(
@@ -9915,6 +9951,13 @@ mod remote_entry {
             engine.storage.clone(),
             engine.peer.take_issuer().expect("the one issuer"),
         );
+        let controller = engine
+            .remote_projection
+            .metadata
+            .peer_id()
+            .await
+            .expect("the native controller identity");
+        *link.controller.lock().expect("scripted controller") = controller;
         engine.peer.prepare().await.expect("no earlier original");
         let paths = Paths::new(path);
         let directory = FileRemoteStore::new(paths.clone());
@@ -10125,6 +10168,288 @@ mod remote_entry {
             .await;
         launch.release();
         result.map(|_| launched)
+    }
+
+    #[tokio::test]
+    async fn automatic_remote_already_finished_closes_the_controller_run_once() {
+        use orch_core::remote::{RemoteOutcome, RemotePhaseUpdate, RemoteRunEvent};
+        use orch_domain::RemotePhase;
+
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        served
+            .runtime
+            .inner
+            .storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                    key: "preapproval".into(),
+                    value: "true".into(),
+                }))?;
+                Ok(())
+            })
+            .await
+            .expect("the synthetic owner enables preapproval");
+        served
+            .link
+            .terminal_at_submit
+            .store(true, Ordering::Release);
+        *served
+            .link
+            .terminal
+            .lock()
+            .expect("scripted terminal outcome") = Some(RemoteOutcome::Succeeded {
+            summary: "synthetic success".into(),
+            files_changed: vec![],
+            branch: None,
+            review_results: None,
+            tokens: None,
+        });
+        // The reader sees a single hint. The first confirmation becomes stale
+        // before the SQLite writer consumes it, so settlement needs fresh proof.
+        served.link.terminal_turnover.store(true, Ordering::Release);
+        *served.link.submit_events.lock().expect("scripted events") = vec![
+            RemoteRunEvent::Phase(RemotePhaseUpdate {
+                phase: RemotePhase::Queued,
+                worker_task_id: Some("mirror".into()),
+                reason: None,
+            }),
+            RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
+        ];
+        round(&served, &controls).await;
+        let settled = tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(served.task().await.entity, Entity::Task(task) if task.status == TaskStatus::Done)
+                || served.link.count("closed-ack:") == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let submits = served.link.count("submit:");
+        let acknowledgements = served.link.count("closed-ack:");
+        settled.expect("automatic controller settles the already finished mirror");
+        assert_eq!((submits, acknowledgements), (1, 1));
+        assert_eq!(served.link.count("terminal-observation"), 2);
+        assert_eq!(served.link.count("terminal-link-disconnected"), 1);
+        let storage = &served.runtime.inner.storage;
+        let view = storage.read(owner()).await.expect("settled snapshot");
+        assert!(view.read_lease(TASK).await.expect("lease lookup").is_none());
+        let key = served.link.sent.lock().expect("one original Submit")[0]
+            .exec_key
+            .clone();
+        let row = view
+            .read_peer_reservation(ALIAS, &key)
+            .await
+            .expect("reservation lookup")
+            .expect("closed reservation");
+        assert_eq!(
+            row.state,
+            orch_core::store::leases::restart::PeerReservationState::Closed
+        );
+        drop(view);
+        assert!(
+            storage
+                .transaction(owner(), Lane::Entities, |unit| unit
+                    .get_restart_binding(TASK))
+                .await
+                .expect("binding lookup")
+                .is_none()
+        );
+        assert_eq!(served.runtime.shutdown().await.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn manual_remote_publishes_running_and_settles_on_the_same_consumer() {
+        use orch_core::remote::{RemoteOutcome, RemotePhaseUpdate, RemoteRunEvent};
+        use orch_domain::{RemotePhase, RunStatus};
+        let served = served().await;
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let answer = served.launched("controller-manual", Origin::Owner).await;
+        let Dispatched::Submitted { run, .. } = answer else {
+            panic!("manual Submit: {answer:?}");
+        };
+        for (phase, mirror) in [
+            (RemotePhase::Queued, "mirror"),
+            (RemotePhase::Running, "different-mirror"),
+        ] {
+            served.link.send(
+                &run,
+                RemoteRunEvent::Phase(RemotePhaseUpdate {
+                    phase,
+                    worker_task_id: Some(mirror.into()),
+                    reason: None,
+                }),
+            );
+        }
+        served.link.send(
+            &run,
+            RemoteRunEvent::Numbered {
+                seq: 1,
+                event: orch_core::adapter::AgentEvent::new(
+                    orch_core::adapter::AgentEventKind::Output,
+                    "2027-01-01T00:00:00.000Z",
+                    serde_json::json!({"text": "authorized progress"}),
+                ),
+            },
+        );
+        let snapshot = |status: RunStatus| {
+            let storage = served.runtime.inner.storage.clone();
+            let run = run.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let view = storage.read(owner()).await.expect("snapshot");
+                        let events = view.read_events_tail(&run, 2).await.expect("read events");
+                        let row = view
+                            .get(EntityKind::Run, &run)
+                            .await
+                            .expect("read run")
+                            .expect("claimed run");
+                        if !events.is_empty()
+                            && matches!(row.entity, Entity::Run(run) if run.status == status)
+                        {
+                            return events;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("event and exact controller run status")
+            }
+        };
+        let preparing = snapshot(RunStatus::Preparing).await;
+        assert_eq!(preparing.len(), 1);
+        assert_eq!(preparing[0].seq, 1);
+        assert_eq!(preparing[0].event.data["text"], "authorized progress");
+        served.link.send(
+            &run,
+            RemoteRunEvent::Phase(RemotePhaseUpdate {
+                phase: RemotePhase::Running,
+                worker_task_id: Some("mirror".into()),
+                reason: None,
+            }),
+        );
+        assert_eq!(snapshot(RunStatus::Running).await, preparing);
+        assert_eq!(served.link.count("closed-ack:"), 0);
+        *served.link.terminal.lock().expect("scripted outcome") =
+            Some(RemoteOutcome::ReviewFailed {
+                summary: "needs synthetic review".into(),
+                review_results: vec![],
+            });
+        served.link.send(
+            &run,
+            RemoteRunEvent::terminal_hint("2027-01-01T00:00:00.000Z".into()),
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while served.link.count("closed-ack:") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("acknowledgement after settlement");
+        assert!(
+            matches!(served.task().await.entity, Entity::Task(task) if task.status == TaskStatus::Review)
+        );
+        assert_eq!(served.link.count("submit:"), 1);
+        assert_eq!(served.link.count("closed-ack:"), 1);
+        assert_eq!(served.runtime.shutdown().await.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn automatic_remote_failed_terminal_save_keeps_custody_without_acknowledging() {
+        use orch_core::remote::{RemoteOutcome, RemoteRunEvent};
+        use orch_core::store::leases::restart::PeerReservationState;
+        use orch_domain::RunStatus;
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let data = served
+            .runtime
+            .inner
+            .directory
+            .upgrade()
+            .expect("held directory");
+        let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("synthetic writer for the failure trigger");
+        connection
+            .execute(
+                "CREATE TRIGGER refuse_close BEFORE UPDATE OF state ON peer_reservations
+             WHEN NEW.state = 'closed' BEGIN SELECT RAISE(ABORT, 'synthetic close refusal'); END",
+                [],
+            )
+            .expect("inject a close write failure");
+        drop(connection);
+        drop(data);
+        served
+            .link
+            .terminal_at_submit
+            .store(true, Ordering::Release);
+        *served.link.terminal.lock().expect("scripted outcome") = Some(RemoteOutcome::Cancelled {
+            reason: "scripted worker settled".into(),
+        });
+        *served.link.submit_events.lock().expect("scripted events") =
+            vec![RemoteRunEvent::terminal_hint(
+                "2027-01-01T00:00:00.000Z".into(),
+            )];
+        round(&served, &controls).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while served.link.count("terminal-observation") == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the controller observes the scripted worker");
+        let phases = served.runtime.inner.peer.shutdown().await;
+        assert!(
+            phases
+                .iter()
+                .any(|result| matches!(result, Ok(phase) if phase.is_err()))
+        );
+        assert_eq!(
+            (
+                served.link.count("submit:"),
+                served.link.count("closed-ack:")
+            ),
+            (1, 0)
+        );
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("snapshot after rollback");
+        let lease = view
+            .read_lease(TASK)
+            .await
+            .expect("lease lookup")
+            .expect("retained lease");
+        let reservation = view
+            .read_peer_reservation(ALIAS, &lease.run)
+            .await
+            .expect("reservation lookup")
+            .expect("retained reservation");
+        assert_eq!(reservation.state, PeerReservationState::Uncertain);
+        let row = view
+            .get(EntityKind::Run, &lease.run)
+            .await
+            .expect("run lookup")
+            .expect("retained run");
+        assert!(matches!(row.entity, Entity::Run(run) if run.status == RunStatus::Preparing));
+        assert!(
+            matches!(served.task().await.entity, Entity::Task(task) if task.status == TaskStatus::InProgress)
+        );
+        drop(view);
+        served.runtime.shutdown().await;
     }
 
     #[tokio::test]
@@ -11160,9 +11485,16 @@ mod peer_runtime_tests {
     struct Transport {
         terminal: Mutex<RemoteOutcome>,
         missing_original: std::sync::atomic::AtomicBool,
+        /// Lose the original once a refused challenge offers a terminal hint.
+        lose_original_on_hint: std::sync::atomic::AtomicBool,
+        lost_lookups: std::sync::atomic::AtomicUsize,
         ack_unavailable: std::sync::atomic::AtomicBool,
         calls: Mutex<Vec<&'static str>>,
         events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<RemoteRunEvent>>>,
+        replay: Mutex<Vec<RemoteRunEvent>>,
+        /// Terminal challenges refused in order, each after offering its chunk.
+        refused: Mutex<std::collections::VecDeque<Vec<RemoteRunEvent>>>,
+        challenges: std::sync::atomic::AtomicUsize,
         storage: Arc<orch_infra::sqlite::SqliteStorage>,
         issuer: Box<dyn PeerAuthority>,
         link: Mutex<Option<Box<dyn PeerLink>>>,
@@ -11197,6 +11529,8 @@ mod peer_runtime_tests {
                 .missing_original
                 .load(std::sync::atomic::Ordering::Acquire)
             {
+                self.lost_lookups
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return Err(orch_core::Error::other("synthetic missing original"));
             }
             Ok(ExecutionIdentity::PeerV2 {
@@ -11224,6 +11558,37 @@ mod peer_runtime_tests {
             &self,
             request: PeerTransition,
         ) -> orch_core::Result<Arc<RemoteOutcome>> {
+            self.challenges
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let refused = self.refused.lock().expect("refusal script").pop_front();
+            if let Some(chunk) = refused {
+                if self.gate.load(std::sync::atomic::Ordering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                let sender = self.events.lock().expect("stream sender");
+                let sender = sender.as_ref().expect("the recovered stream");
+                for event in chunk {
+                    if event.is_terminal_hint()
+                        && self
+                            .lose_original_on_hint
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        self.missing_original
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    sender.send(event).expect("offer the refused chunk");
+                }
+                return Err(orch_core::Error::other("synthetic output remains queued"));
+            }
+            let replay = std::mem::take(&mut *self.replay.lock().expect("replay script"));
+            if !replay.is_empty() {
+                let sender = self.events.lock().expect("stream sender");
+                let sender = sender.as_ref().expect("the recovered stream");
+                for event in replay {
+                    sender.send(event).expect("offer replay before proof");
+                }
+            }
             let outcome = self.terminal.lock().unwrap().clone();
             let mut link = self.link.lock().unwrap();
             if link.is_none() {
@@ -11288,6 +11653,33 @@ mod peer_runtime_tests {
             goal_id: None,
         }
     }
+    fn scripted_transport(
+        storage: Arc<orch_infra::sqlite::SqliteStorage>,
+        issuer: Box<dyn PeerAuthority>,
+    ) -> Arc<Transport> {
+        Arc::new(Transport {
+            terminal: Mutex::new(RemoteOutcome::Cancelled {
+                reason: "challenged response".into(),
+            }),
+            missing_original: Default::default(),
+            lose_original_on_hint: Default::default(),
+            lost_lookups: Default::default(),
+            ack_unavailable: Default::default(),
+            calls: Mutex::new(vec![]),
+            events: Mutex::new(None),
+            replay: Mutex::new(vec![]),
+            refused: Default::default(),
+            challenges: Default::default(),
+            storage: storage.clone(),
+            issuer,
+            link: Mutex::new(None),
+            gate: Default::default(),
+            entered: Default::default(),
+            release: Default::default(),
+            refuse_pin: Default::default(),
+        })
+    }
+
     async fn fixture() -> (
         tempfile::TempDir,
         Arc<PeerRuns>,
@@ -11328,22 +11720,7 @@ mod peer_runtime_tests {
         );
         let issuer = runs.take_issuer().unwrap();
         assert!(runs.take_issuer().is_err());
-        let transport = Arc::new(Transport {
-            terminal: Mutex::new(RemoteOutcome::Cancelled {
-                reason: "challenged response".into(),
-            }),
-            missing_original: Default::default(),
-            ack_unavailable: Default::default(),
-            calls: Mutex::new(vec![]),
-            events: Mutex::new(None),
-            storage: storage.clone(),
-            issuer,
-            link: Mutex::new(None),
-            gate: Default::default(),
-            entered: Default::default(),
-            release: Default::default(),
-            refuse_pin: Default::default(),
-        });
+        let transport = scripted_transport(storage.clone(), issuer);
         runs.prepare().await.unwrap();
         runs.install(transport.clone(), transport.clone(), vec![])
             .unwrap();
@@ -11801,7 +12178,7 @@ mod peer_runtime_tests {
             record.policy.max_attempts = 3;
             assert!(record.valid_decision());
             let mut scheduling = orch_domain::OrchestratorConfig::default().scheduling;
-            scheduling.retry_base_delay_ms = 57;
+            scheduling.retry_base_delay_ms = 114;
             scheduling.retry_max_delay_ms = 123;
             let now = record.policy.now_ms;
             let settled = runs
@@ -11995,6 +12372,651 @@ mod peer_runtime_tests {
     }
 
     #[tokio::test]
+    async fn recovered_bound_reader_keeps_the_original_claim_and_settles_once() {
+        recovered_bound_replay(ReplayCase::Restart).await;
+    }
+
+    #[tokio::test]
+    async fn remote_equal_content_at_distinct_worker_numbers_is_kept() {
+        recovered_bound_replay(ReplayCase::EqualContent).await;
+    }
+
+    #[tokio::test]
+    async fn remote_overflow_records_one_gap_and_keeps_the_next_worker_number() {
+        recovered_bound_replay(ReplayCase::Overflow).await;
+    }
+
+    #[tokio::test]
+    async fn remote_replay_at_or_below_the_restart_boundary_stores_nothing() {
+        recovered_bound_replay(ReplayCase::OldReplay).await;
+    }
+
+    #[tokio::test]
+    async fn remote_conflicting_repeat_keeps_the_original_event() {
+        let warnings = PeerUsageWarnings::default();
+        let _subscriber = tracing::subscriber::set_default(warnings.clone());
+        recovered_bound_replay(ReplayCase::Conflict).await;
+        let conflicts: Vec<_> = warnings
+            .taken()
+            .into_iter()
+            .filter(|warning| warning.contains_key("conflicts"))
+            .collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0]["seq"], "2");
+        assert_eq!(conflicts[0]["conflicts"], "1");
+    }
+
+    #[tokio::test]
+    async fn recovered_bound_replay_append_failure_keeps_the_claim_unacknowledged() {
+        recovered_bound_replay(ReplayCase::AppendFailure).await;
+    }
+
+    #[tokio::test]
+    async fn remote_replay_over_several_refusals_settles_once_in_sequence() {
+        recovered_bound_replay(ReplayCase::Chunks).await;
+    }
+
+    #[tokio::test]
+    async fn remote_refusals_without_progress_are_bounded_and_keep_the_claim() {
+        recovered_bound_replay(ReplayCase::Stalled).await;
+    }
+
+    #[tokio::test]
+    async fn remote_replay_refusals_end_at_stop_and_keep_the_claim() {
+        recovered_bound_replay(ReplayCase::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn remote_hint_during_the_last_stalled_refusal_settles_once() {
+        recovered_bound_replay(ReplayCase::FreshHint).await;
+    }
+
+    #[tokio::test]
+    async fn remote_hint_during_a_stalled_refusal_grants_one_more_bounded_budget() {
+        recovered_bound_replay(ReplayCase::FreshHintStalled).await;
+    }
+
+    #[tokio::test]
+    async fn remote_hint_during_the_first_stalled_refusal_keeps_its_full_budget() {
+        recovered_bound_replay(ReplayCase::EarlyFreshHint).await;
+    }
+
+    #[tokio::test]
+    async fn drained_remote_hint_does_not_outlive_a_failure_before_the_next_drain() {
+        recovered_bound_replay(ReplayCase::FreshHintLostOriginal).await;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ReplayCase {
+        Restart,
+        EqualContent,
+        Overflow,
+        OldReplay,
+        Conflict,
+        AppendFailure,
+        Chunks,
+        Stalled,
+        Stopped,
+        FreshHint,
+        FreshHintStalled,
+        EarlyFreshHint,
+        FreshHintLostOriginal,
+    }
+
+    async fn recovered_bound_replay(case: ReplayCase) {
+        use orch_core::{
+            adapter::{AgentEvent, AgentEventKind},
+            store::events::{EventGap, SequencedEvent},
+            test_support::FixedClock,
+        };
+        use orch_domain::RunEvent;
+        use orch_domain::{RemotePhase, RunStatus};
+        use std::time::Duration;
+
+        let (temp, first, transport, faults, original) = fixture().await;
+        first
+            .submit(original.clone(), 0, request())
+            .expect("admit original claim")
+            .wait()
+            .await
+            .expect("join original claim")
+            .as_ref()
+            .as_ref()
+            .expect("submit the original");
+        let bound = first
+            .bind(original.clone())
+            .expect("admit binding")
+            .wait()
+            .await
+            .expect("join binding");
+        assert!(matches!(bound.as_ref(), Ok(Phase::Bound)), "{bound:?}");
+        let output = |text| {
+            AgentEvent::new(
+                AgentEventKind::Output,
+                "2027-01-01T00:00:00.000Z",
+                serde_json::json!({"text": text}),
+            )
+        };
+        let saved = output("identical worker output");
+        let row = RunEvent {
+            timestamp: saved.timestamp.clone(),
+            event_type: saved.kind.to_run_event_type(),
+            data: saved.data.clone(),
+        };
+        let lease = original.lease.clone();
+        transport
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.append_events(
+                    &lease.run,
+                    &lease.lineage,
+                    lease.epoch,
+                    &[
+                        SequencedEvent {
+                            seq: 1,
+                            event: row.clone(),
+                        },
+                        SequencedEvent { seq: 2, event: row },
+                    ],
+                )?;
+                unit.record_event_gap(&lease.run, 2, 2)?;
+                Ok(())
+            })
+            .await
+            .expect("persist identical pre-restart events and a gap");
+        first.shutdown().await;
+        transport
+            .storage
+            .close()
+            .await
+            .expect("close before restart");
+        drop(first);
+        drop(transport);
+        drop(faults);
+
+        let data = Arc::new(
+            DataDir::acquire(
+                &temp.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic restart".into(),
+                    binary_version: "test".into(),
+                    executable: "synthetic".into(),
+                },
+            )
+            .expect("reacquire the invented data directory"),
+        );
+        let (storage, faults) =
+            test_support::open(data.clone(), StorageOptions::default()).expect("reopen storage");
+        let storage = Arc::new(storage);
+        orch_infra::data_dir::stop_record::publish(
+            data.root(),
+            &original.lease.lineage,
+            vec![orch_infra::data_dir::stop_record::StopRange {
+                project: caller().project,
+                run: original.lease.run.clone(),
+                first: 5,
+                last: 6,
+            }],
+        )
+        .expect("publish a Stop record above the stored event and gap");
+        orch_infra::sqlite::SqliteStorage::recover_startup_event_gaps(data.clone())
+            .await
+            .expect("recover Stop record before discovery");
+        let authority = Arc::new(
+            crate::container::restart_authority::Authority::begin(storage.clone(), caller())
+                .await
+                .expect("start replacement session"),
+        );
+        assert_ne!(authority.session.sequence, original.session);
+        let owner = Arc::new(
+            PeerRuns::new(
+                caller(),
+                authority,
+                storage
+                    .install_peer_authority(&data)
+                    .expect("install replacement issuer"),
+            )
+            .await
+            .expect("assemble replacement peer owner"),
+        );
+        let transport = scripted_transport(storage.clone(), owner.take_issuer().expect("issuer"));
+        let policy = RecoveryPolicy::new(
+            Arc::new(FixedClock::at(1_700_000_000_000)),
+            orch_domain::OrchestratorConfig::default().scheduling,
+            Arc::new(super::PersistedRemote {
+                metadata: orch_infra::storage::remote::FileRemoteStore::new(
+                    orch_infra::storage::Paths::new(temp.path()),
+                ),
+                aliases: owner.aliases.clone(),
+            }),
+        );
+        let inventory = owner.prepare().await.expect("discover original binding");
+        assert!(matches!(
+            inventory.as_slice(),
+            [orch_core::remote::RemoteRecovery::Bound(_, 6)]
+        ));
+        assert!(
+            owner
+                .install_with_acceptance(
+                    transport.clone(),
+                    transport.clone(),
+                    vec![],
+                    None,
+                    Some(policy.clone()),
+                    super::same_peer_event,
+                )
+                .is_err()
+        );
+
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        *transport.events.lock().expect("stream sender") = Some(send.clone());
+        let handle = RemoteExecuteHandle {
+            pid: 0,
+            events: Box::pin(futures::stream::unfold(receive, |mut receive| async move {
+                receive.recv().await.map(|event| (event, receive))
+            })),
+        };
+        owner
+            .install_with_acceptance(
+                transport.clone(),
+                transport.clone(),
+                vec![handle],
+                None,
+                Some(policy.clone()),
+                super::same_peer_event,
+            )
+            .expect("install one recovered reader");
+        let duplicate = RemoteExecuteHandle {
+            pid: 0,
+            events: Box::pin(futures::stream::iter([RemoteRunEvent::terminal_hint(
+                "duplicate".into(),
+            )])),
+        };
+        assert!(
+            owner
+                .install_with_acceptance(
+                    transport.clone(),
+                    transport.clone(),
+                    vec![duplicate],
+                    None,
+                    Some(policy),
+                    super::same_peer_event,
+                )
+                .is_err()
+        );
+
+        send.send(RemoteRunEvent::Phase(
+            orch_core::remote::RemotePhaseUpdate {
+                phase: RemotePhase::Running,
+                worker_task_id: Some("mirror".into()),
+                reason: None,
+            },
+        ))
+        .expect("send matching restarted phase");
+        let (replay, afterwards, new_gap) = match case {
+            ReplayCase::Restart => (
+                vec![(7, saved.clone()), (8, saved.clone())],
+                &[7, 8][..],
+                None,
+            ),
+            ReplayCase::EqualContent => (vec![(7, saved.clone())], &[7][..], None),
+            ReplayCase::Overflow | ReplayCase::AppendFailure => (
+                vec![(9, saved.clone())],
+                &[9][..],
+                Some(EventGap {
+                    after_seq: 6,
+                    dropped: 2,
+                }),
+            ),
+            ReplayCase::OldReplay => (vec![(2, saved.clone()), (5, saved.clone())], &[][..], None),
+            ReplayCase::Conflict => (vec![(2, output("conflicting content"))], &[][..], None),
+            ReplayCase::Chunks => (vec![], &[7, 8, 9][..], None),
+            ReplayCase::Stalled | ReplayCase::Stopped => (vec![], &[7][..], None),
+            ReplayCase::FreshHint
+            | ReplayCase::FreshHintStalled
+            | ReplayCase::EarlyFreshHint
+            | ReplayCase::FreshHintLostOriginal => (vec![], &[][..], None),
+        };
+        let numbered = |seqs: &[u64]| {
+            seqs.iter()
+                .map(|&seq| RemoteRunEvent::Numbered {
+                    seq,
+                    event: saved.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let chunks: Vec<&[u64]> = match case {
+            // Three refusals carry new events. A repeated chunk and an empty
+            // one between them each use the single retry without progress.
+            ReplayCase::Chunks => vec![&[7], &[7], &[8], &[], &[9]],
+            ReplayCase::Stalled => [&[7][..]].into_iter().chain([&[][..]; 8]).collect(),
+            ReplayCase::Stopped => vec![&[7], &[8], &[9]],
+            ReplayCase::FreshHint | ReplayCase::FreshHintLostOriginal => vec![&[], &[]],
+            ReplayCase::FreshHintStalled | ReplayCase::EarlyFreshHint => vec![&[]; 8],
+            _ => vec![],
+        };
+        let mut script = chunks.into_iter().map(numbered).collect::<Vec<_>>();
+        // The worker reconnects while a refusal without progress is still in
+        // flight, the first or the second, and offers its only further hint there.
+        let reconnect = match case {
+            ReplayCase::EarlyFreshHint => Some(0),
+            ReplayCase::FreshHint
+            | ReplayCase::FreshHintStalled
+            | ReplayCase::FreshHintLostOriginal => Some(1),
+            _ => None,
+        };
+        if let Some(refusal) = reconnect {
+            script[refusal].push(RemoteRunEvent::terminal_hint("reconnected".into()));
+        }
+        transport.lose_original_on_hint.store(
+            case == ReplayCase::FreshHintLostOriginal,
+            std::sync::atomic::Ordering::Release,
+        );
+        *transport.refused.lock().expect("refusal script") = script.into();
+        transport.gate.store(
+            case == ReplayCase::Stopped,
+            std::sync::atomic::Ordering::Release,
+        );
+        *transport.replay.lock().expect("terminal replay") = replay
+            .into_iter()
+            .map(|(seq, event)| RemoteRunEvent::Numbered { seq, event })
+            .collect();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let view = storage.read(caller()).await.expect("running snapshot");
+                if matches!(view.get(EntityKind::Run, "run").await.expect("read run"),
+                    Some(orch_core::store::Record { entity: Entity::Run(run), .. })
+                    if run.status == RunStatus::Running)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recover and publish the original run as running");
+        if case == ReplayCase::AppendFailure {
+            faults.fail_next_sync();
+        }
+        // One hint for the refusal cases: a second would start a fresh budget.
+        let hints = match case {
+            ReplayCase::Chunks
+            | ReplayCase::Stalled
+            | ReplayCase::Stopped
+            | ReplayCase::FreshHint
+            | ReplayCase::FreshHintStalled
+            | ReplayCase::EarlyFreshHint
+            | ReplayCase::FreshHintLostOriginal => 1,
+            _ => 2,
+        };
+        for _ in 0..hints {
+            send.send(RemoteRunEvent::terminal_hint("finished".into()))
+                .expect("send terminal hint");
+        }
+        let challenges = || {
+            transport
+                .challenges
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        if matches!(
+            case,
+            ReplayCase::Stalled
+                | ReplayCase::Stopped
+                | ReplayCase::FreshHintStalled
+                | ReplayCase::EarlyFreshHint
+                | ReplayCase::FreshHintLostOriginal
+        ) {
+            if case == ReplayCase::Stopped {
+                tokio::time::timeout(Duration::from_secs(5), transport.entered.notified())
+                    .await
+                    .expect("the first challenge is in flight");
+                // Stop cancels the reader on its first poll, before release.
+                let (joined, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(owner.shutdown(), async { transport.release.notify_one() })
+                })
+                .await
+                .expect("stop ends the replay loop");
+                assert!(joined.is_empty(), "{joined:?}");
+                assert_eq!(challenges(), 1);
+            } else if case == ReplayCase::FreshHintLostOriginal {
+                let lost = || {
+                    transport
+                        .lost_lookups
+                        .load(std::sync::atomic::Ordering::Acquire)
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while lost() < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the allowed attempts");
+                // A hint that stayed noted would retry for as long as this waits.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert_eq!(lost(), 2);
+                assert_eq!(challenges(), 2);
+                assert!(owner.shutdown().await.is_empty());
+            } else {
+                // The second hint buys two more challenges and no others.
+                let allowed = match case {
+                    ReplayCase::FreshHintStalled => 4,
+                    _ => 3,
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while challenges() < allowed {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the allowed challenges");
+                // An unbounded loop would use up the script in this window.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert_eq!(challenges(), allowed);
+                assert!(owner.shutdown().await.is_empty());
+            }
+            let view = storage.read(caller()).await.expect("held attempt snapshot");
+            let held = view
+                .read_peer_reservation("worker", "original")
+                .await
+                .expect("read held reservation")
+                .expect("original remains");
+            assert_eq!(held.state, PeerReservationState::Bound);
+            assert!(view.read_lease("task").await.expect("read lease").is_some());
+            assert!(
+                transport
+                    .calls
+                    .lock()
+                    .expect("no acknowledgement")
+                    .is_empty()
+            );
+            return;
+        }
+        if case == ReplayCase::AppendFailure {
+            tokio::time::timeout(Duration::from_secs(5), owner.consumer_failed.notified())
+                .await
+                .expect("the replay append reports the writer fault");
+            let joined = owner.shutdown().await;
+            assert!(
+                joined.iter().any(|result| matches!(result,
+                Ok(phase) if matches!(phase.as_ref(), Err(Error::ReplayAppend(_))))),
+                "{joined:?}"
+            );
+            let view = storage.read(caller()).await.expect("held attempt snapshot");
+            let held = view
+                .read_peer_reservation("worker", "original")
+                .await
+                .expect("read held reservation")
+                .expect("original remains");
+            assert_eq!(held.state, PeerReservationState::Bound);
+            assert_eq!(held.reservation, original);
+            assert!(view.read_lease("task").await.expect("read lease").is_some());
+            assert_eq!(
+                view.read_event_gaps("run").await.expect("durable gaps"),
+                [
+                    EventGap {
+                        after_seq: 2,
+                        dropped: 2
+                    },
+                    EventGap {
+                        after_seq: 4,
+                        dropped: 2
+                    },
+                ]
+            );
+            assert_eq!(
+                view.read_events("run", 0, 10)
+                    .await
+                    .expect("original events")
+                    .len(),
+                2
+            );
+            assert!(
+                transport
+                    .calls
+                    .lock()
+                    .expect("no acknowledgement")
+                    .is_empty()
+            );
+            return;
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if transport.calls.lock().expect("call log").as_slice() == ["ack"] {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("recovered reader settled without reserving or submitting");
+        assert!(owner.shutdown().await.is_empty());
+        if case == ReplayCase::Chunks {
+            assert_eq!(challenges(), 6);
+        }
+        if case == ReplayCase::FreshHint {
+            assert_eq!(challenges(), 3);
+            assert_eq!(*transport.calls.lock().expect("one close"), ["ack"]);
+        }
+
+        let view = storage
+            .read(caller())
+            .await
+            .expect("read the closed attempt");
+        let closed = view
+            .read_peer_reservation("worker", "original")
+            .await
+            .expect("read original reservation")
+            .expect("retain close record");
+        assert_eq!(closed.reservation, original);
+        assert_eq!(closed.state, PeerReservationState::Closed);
+        assert!(view.read_lease("task").await.expect("read lease").is_none());
+        let run = view
+            .get(EntityKind::Run, "run")
+            .await
+            .expect("read run")
+            .expect("original run");
+        assert!(matches!(run.entity, Entity::Run(run) if run.status == RunStatus::Cancelled));
+        let events = view
+            .read_events("run", 0, 10)
+            .await
+            .expect("read restarted progress");
+        let expected = [1, 2]
+            .into_iter()
+            .chain(afterwards.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            events.iter().map(|row| row.seq).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(events.iter().all(|row| row.event.data == saved.data));
+        let expected = [
+            EventGap {
+                after_seq: 2,
+                dropped: 2,
+            },
+            EventGap {
+                after_seq: 4,
+                dropped: 2,
+            },
+        ]
+        .into_iter()
+        .chain(new_gap)
+        .collect::<Vec<_>>();
+        assert_eq!(
+            view.read_event_gaps("run").await.expect("durable gaps"),
+            expected
+        );
+        assert_eq!(
+            *transport.calls.lock().expect("call log after Stop"),
+            ["ack"]
+        );
+    }
+
+    #[test]
+    fn remote_retry_delays_use_the_failed_attempt_at_the_default_base() {
+        let scheduling = orch_domain::OrchestratorConfig::default().scheduling;
+        assert_eq!(scheduling.retry_base_delay_ms, 10_000);
+        for (attempt, delay, next_attempt) in [(1, 10_000, 2), (2, 20_000, 3)] {
+            let mut record = FinishRecord {
+                project: "synthetic".into(),
+                run: "run".into(),
+                task: "task".into(),
+                agent: "agent".into(),
+                lineage: "lineage".into(),
+                epoch: 1,
+                outcome: orch_core::store::finish::RunOutcome {
+                    status: orch_domain::RunStatus::Succeeded,
+                    finished_at: "2027-01-01T00:00:00Z".into(),
+                    error: None,
+                    error_kind: None,
+                    tokens: None,
+                },
+                result: None,
+                usage: Default::default(),
+                last_event_number: None,
+                event_gaps: vec![],
+                policy: FinishPolicy {
+                    decision: Some(DecisionContext::Ordinary),
+                    attempt,
+                    max_attempts: 3,
+                    task_autonomous: false,
+                    remote_controlled: false,
+                    approval_policy: None,
+                    completion_override: None,
+                    local_accounting: false,
+                    runtime_ms: 0,
+                    remove_workspace: false,
+                    now_ms: 123_456,
+                    retry: None,
+                },
+            };
+            crate::peer_facade::runtime::test_support::apply_terminal_outcome(
+                "worker",
+                &mut record,
+                &RemoteOutcome::Failed {
+                    error: "failure".into(),
+                    error_kind: None,
+                },
+                &scheduling,
+            )
+            .expect("project the failed remote attempt");
+            assert_eq!(record.policy.attempt, attempt);
+            let retry = record
+                .policy
+                .retry
+                .expect("retry below the attempt ceiling");
+            assert_eq!(retry.next_attempt, next_attempt);
+            assert_eq!(retry.sampled_delay_ms, delay);
+            assert_eq!(
+                retry.due_at_ms,
+                123_456 + i64::try_from(delay).expect("delay in range")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn dropped_shutdown_keeps_admitted_binding_work_joinable() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
         runs.submit(r.clone(), 0, request())
@@ -12128,22 +13150,7 @@ mod peer_runtime_tests {
         .await
         .unwrap();
         let issuer = engine.peer.take_issuer().unwrap();
-        let transport = Arc::new(Transport {
-            terminal: Mutex::new(RemoteOutcome::Cancelled {
-                reason: "challenged response".into(),
-            }),
-            missing_original: Default::default(),
-            ack_unavailable: Default::default(),
-            calls: Mutex::new(vec![]),
-            events: Mutex::new(None),
-            storage: engine.storage.clone(),
-            issuer,
-            link: Mutex::new(None),
-            gate: Default::default(),
-            entered: Default::default(),
-            release: Default::default(),
-            refuse_pin: Default::default(),
-        });
+        let transport = scripted_transport(engine.storage.clone(), issuer);
         engine.peer.prepare().await.unwrap();
         engine
             .peer

@@ -774,7 +774,7 @@ async fn bound_and_uncertain_streams_are_retained_until_taken_after_start() {
         session: format!("worker:{}", "a".repeat(32)),
     };
     let (listener, owner) = fixture(vec![
-        RemoteRecovery::Bound(binding.clone()),
+        RemoteRecovery::Bound(binding.clone(), 0),
         RemoteRecovery::Uncertain {
             alias: "w1".into(),
             exec_key: "uncertain".into(),
@@ -896,11 +896,14 @@ async fn malformed_later_discovery_refuses_without_partial_network_or_stream_han
             alias: "w1".into(),
             exec_key: "x".repeat(257),
         },
-        RemoteRecovery::Bound(orch_core::store::leases::restart::ExecutionIdentity::Peer {
-            alias: "w1".into(),
-            execution_key: "legacy".into(),
-            session: "discovery".into(),
-        }),
+        RemoteRecovery::Bound(
+            orch_core::store::leases::restart::ExecutionIdentity::Peer {
+                alias: "w1".into(),
+                execution_key: "legacy".into(),
+                session: "discovery".into(),
+            },
+            0,
+        ),
     ] {
         let (listener, owner) = fixture(vec![
             RemoteRecovery::Uncertain {
@@ -1414,6 +1417,7 @@ async fn replacement_between_enqueue_and_write_never_receives_the_original_submi
 /// sent, whole, so a count is a count of frames that crossed the socket.
 mod owner {
     use super::*;
+    use orch_core::store::leases::restart::PeerReservationState;
     use orch_engine::{
         EngineSeams, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
     };
@@ -1549,7 +1553,24 @@ mod owner {
         data: Arc<DataDir>,
         listener: &tokio::net::TcpListener,
     ) -> Owner {
-        let dir = root.path();
+        let (runtime, transport, io) = open_socket(root.path(), data, listener).await;
+        Owner {
+            root,
+            runtime,
+            transport,
+            worker: Worker::spawn(io),
+        }
+    }
+
+    async fn open_socket(
+        dir: &std::path::Path,
+        data: Arc<DataDir>,
+        listener: &tokio::net::TcpListener,
+    ) -> (
+        NativeRuntime,
+        NativePeerRuntime,
+        BufReader<tokio::net::TcpStream>,
+    ) {
         let image = dir.join("held-image");
         if !image.exists() {
             std::fs::copy(std::env::current_exe().unwrap(), &image).unwrap();
@@ -1604,12 +1625,248 @@ mod owner {
         )
         .await
         .unwrap();
-        Owner {
-            root,
-            runtime,
-            transport,
-            worker: Worker::spawn(io),
+        (runtime, transport, io)
+    }
+
+    async fn progress_snapshot(
+        runtime: &NativeRuntime,
+        run: &str,
+    ) -> (
+        orch_domain::RunStatus,
+        Vec<orch_core::store::events::SequencedEvent>,
+        PeerReservationState,
+    ) {
+        let run = run.to_owned();
+        runtime
+            .read(caller(), move |view| {
+                Box::pin(async move {
+                    let row = view
+                        .get(EntityKind::Run, &run)
+                        .await
+                        .expect("read the durable run")
+                        .expect("the original run exists");
+                    let Entity::Run(entity) = row.entity else {
+                        panic!("the durable record is a run");
+                    };
+                    let events = view
+                        .read_events(&run, 0, 10)
+                        .await
+                        .expect("read durable events");
+                    let reservation = view
+                        .read_peer_reservation("w1", &run)
+                        .await
+                        .expect("read the durable reservation")
+                        .expect("the original reservation exists");
+                    (entity.status, events, reservation.state)
+                })
+            })
+            .await
+            .expect("read from the controller's SQLite writer")
+    }
+
+    async fn next_protocol_frame(io: &mut BufReader<tokio::net::TcpStream>) -> Frame {
+        tokio::time::timeout(HANG_LIMIT, async {
+            loop {
+                match read_frame(io)
+                    .await
+                    .expect("read controller frame")
+                    .expect("live socket")
+                {
+                    Frame::Ping => write_frame(io.get_mut(), &Frame::Pong)
+                        .await
+                        .expect("heartbeat"),
+                    frame => return frame,
+                }
+            }
+        })
+        .await
+        .expect("controller protocol progress")
+    }
+
+    async fn socket_fence(io: &mut BufReader<tokio::net::TcpStream>, run: &str) {
+        write_frame(io.get_mut(), &Frame::Ping)
+            .await
+            .expect("enqueue the fence");
+        loop {
+            match next_protocol_frame(io).await {
+                Frame::Pong => return,
+                Frame::Attach {
+                    exec_key,
+                    authority_challenge: None,
+                    ..
+                } => assert_eq!(exec_key, run),
+                frame => panic!("unexpected frame before the fence: {frame:?}"),
+            }
         }
+    }
+
+    // Hosted only: the real joined controller admits one remote dispatch.
+    #[tokio::test]
+    async fn replacement_worker_cannot_change_progress_and_original_replay_is_durable_before_ack() {
+        use orch_core::adapter::{AgentEvent, AgentEventKind};
+        use orch_domain::RunStatus;
+
+        let (root, data) = root();
+        let task = "tsk_replay_custody";
+        seed(
+            root.path(),
+            data.clone(),
+            vec![self::task(task, "original".into())],
+        )
+        .await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("synthetic listener");
+        let (runtime, transport, mut io) = open_socket(root.path(), data, &listener).await;
+        socket_fence(&mut io, "").await;
+
+        let outcome = runtime
+            .dispatch_remote(NativeRemoteDispatch {
+                task: task.into(),
+                agent: "w-agent@w1".into(),
+                key: "replacement-custody-0123456789".into(),
+                explicit: false,
+            })
+            .await
+            .expect("admit the original remote claim");
+        let NativeRemoteOutcome::Submitted { run, .. } = outcome else {
+            panic!("the original claim enqueues one Submit: {outcome:?}");
+        };
+        assert!(matches!(next_protocol_frame(&mut io).await,
+            Frame::Submit { exec_key, execution_authority: Some(1), .. } if exec_key == run));
+        let session = format!("{WORKER}:{}", "a".repeat(32));
+        let mirror = "tsk_original_mirror";
+        write_frame(
+            io.get_mut(),
+            &Frame::Submitted {
+                exec_key: run.clone(),
+                worker_task_id: mirror.into(),
+                execution_session: Some(session.clone()),
+            },
+        )
+        .await
+        .expect("the original worker acknowledges");
+        let running = Frame::State {
+            exec_key: run.clone(),
+            state: "running".into(),
+            reason: None,
+            worker_task_id: Some(mirror.into()),
+        };
+        let event = |seq, text| Frame::Event {
+            exec_key: run.clone(),
+            seq,
+            event: AgentEvent::new(
+                AgentEventKind::Output,
+                "2027-01-01T00:00:00Z",
+                serde_json::json!({"text": text}),
+            ),
+        };
+        write_frame(io.get_mut(), &event(1, "first"))
+            .await
+            .expect("first event");
+        let initial = tokio::time::timeout(HANG_LIMIT, async {
+            loop {
+                let snapshot = progress_snapshot(&runtime, &run).await;
+                if snapshot.0 == RunStatus::Preparing
+                    && snapshot.1.len() == 1
+                    && snapshot.2 == PeerReservationState::Bound
+                {
+                    break snapshot;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the real writer stores original progress");
+        assert_eq!(initial.1[0].seq, 1);
+        drop(io);
+
+        let active = [run.as_str()];
+        let (mut replacement, _) = tokio::time::timeout(
+            HANG_LIMIT,
+            handshake_as(&listener, Some(1), "replacement-worker", Some(&active)),
+        )
+        .await
+        .expect("another worker occupies the same alias");
+        write_frame(replacement.get_mut(), &running)
+            .await
+            .expect("synthetic replacement phase");
+        write_frame(replacement.get_mut(), &event(2, "replacement"))
+            .await
+            .expect("synthetic replacement progress");
+        socket_fence(&mut replacement, &run).await;
+        assert_eq!(progress_snapshot(&runtime, &run).await, initial);
+        drop(replacement);
+
+        let (mut original, _) = tokio::time::timeout(
+            HANG_LIMIT,
+            handshake_as(&listener, Some(1), WORKER, Some(&active)),
+        )
+        .await
+        .expect("the original worker reconnects");
+        write_frame(original.get_mut(), &running)
+            .await
+            .expect("the original worker reports Running");
+        tokio::time::timeout(HANG_LIMIT, async {
+            while progress_snapshot(&runtime, &run).await.0 != RunStatus::Running {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("only the original worker advances the durable run status");
+        let outcome = RemoteOutcome::Cancelled {
+            reason: "original finished".into(),
+        };
+        write_frame(
+            original.get_mut(),
+            &Frame::Finished {
+                exec_key: run.clone(),
+                outcome: outcome.clone(),
+            },
+        )
+        .await
+        .expect("single terminal hint after reconnect");
+        let challenge = loop {
+            match next_protocol_frame(&mut original).await {
+                Frame::Attach {
+                    exec_key,
+                    after_seq: 1,
+                    authority_challenge,
+                } => {
+                    assert_eq!(exec_key, run);
+                    if let Some(challenge) = authority_challenge {
+                        break challenge;
+                    }
+                }
+                frame => {
+                    panic!("the original must resume after its durable first event: {frame:?}")
+                }
+            }
+        };
+        assert_eq!(challenge.session, session);
+        write_frame(original.get_mut(), &event(2, "original replay"))
+            .await
+            .expect("the original replays its event before terminal proof");
+        let mut item = orch_peer::protocol::SyncItem::new(&run, "finished");
+        item.worker_task_id = Some(mirror.into());
+        item.execution_observation = Some(challenge);
+        item.outcome = Some(outcome);
+        write_frame(original.get_mut(), &Frame::SyncState { items: vec![item] })
+            .await
+            .expect("deliver exact terminal proof");
+        assert!(matches!(next_protocol_frame(&mut original).await,
+            Frame::FinishedAck { exec_key } if exec_key == run));
+        let settled = progress_snapshot(&runtime, &run).await;
+        assert_eq!(settled.0, RunStatus::Cancelled);
+        assert_eq!(settled.2, PeerReservationState::Closed);
+        assert_eq!(settled.1.len(), 2);
+        assert_eq!(settled.1[0], initial.1[0]);
+        assert_eq!(settled.1[1].seq, 2);
+        assert_eq!(settled.1[1].event.data["text"], "original replay");
+        socket_fence(&mut original, &run).await;
+        assert_eq!(progress_snapshot(&runtime, &run).await, settled);
+        transport.shutdown().await;
+        assert_eq!(runtime.shutdown().await.failed, 0);
     }
 
     impl Owner {

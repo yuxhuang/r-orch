@@ -7128,7 +7128,10 @@ mod disk_floor_route {
 mod peer_contest {
     use super::*;
     use crate::{
-        orchestrator::lifecycle_v2::outbound::{Dispatched, Request},
+        orchestrator::lifecycle_v2::{
+            assembly,
+            outbound::{Dispatched, Request},
+        },
         peer_facade::runtime::{Error as PeerError, Phase},
     };
     use futures::FutureExt;
@@ -7156,6 +7159,7 @@ mod peer_contest {
         pin: StdMutex<Option<String>>,
         submitted: StdMutex<Vec<RemoteSubmit>>,
         events: StdMutex<Option<mpsc::UnboundedSender<RemoteRunEvent>>>,
+        event_binding: StdMutex<Option<Arc<Notify>>>,
         crossed: AtomicBool,
         attached: Notify,
         attach_release: Semaphore,
@@ -7165,7 +7169,48 @@ mod peer_contest {
         ack_failed: AtomicUsize,
         fail_attachments: AtomicBool,
         cancellations: StdMutex<Vec<(String, String)>>,
+        // The native close discards queued commands for this reservation.
+        // The E903 tests arm the corresponding queue on the scripted bridge.
+        cancel_queue: StdMutex<Option<Vec<String>>>,
         terminal_outcome: StdMutex<Option<RemoteOutcome>>,
+    }
+
+    impl Transport {
+        fn open_stream(&self) -> RemoteExecuteHandle {
+            let (sender, events) = mpsc::unbounded_channel();
+            assert!(
+                self.events
+                    .lock()
+                    .expect("stream slot")
+                    .replace(sender)
+                    .is_none()
+            );
+            RemoteExecuteHandle {
+                pid: 0,
+                events: Box::pin(futures::stream::unfold(events, |mut events| async move {
+                    events.recv().await.map(|event| (event, events))
+                })),
+            }
+        }
+
+        fn buffer_event(&self) {
+            use orch_core::adapter::{AgentEvent, AgentEventKind};
+
+            self.events
+                .lock()
+                .expect("stream sender")
+                .as_ref()
+                .expect("live event sender")
+                .send(RemoteRunEvent::Numbered {
+                    seq: 1,
+                    event: AgentEvent::new(
+                        AgentEventKind::Output,
+                        "2027-01-01T00:00:00.000Z",
+                        serde_json::json!({"text": "buffered output"}),
+                    ),
+                })
+                .expect("buffer one event");
+        }
     }
 
     #[async_trait::async_trait]
@@ -7181,6 +7226,9 @@ mod peer_contest {
                 .lock()
                 .unwrap()
                 .push((alias.into(), key.into()));
+            if let Some(queue) = self.cancel_queue.lock().expect("cancel queue").as_mut() {
+                queue.push(key.into());
+            }
             Ok(())
         }
 
@@ -7211,20 +7259,21 @@ mod peer_contest {
                 self.pin.lock().unwrap().as_deref(),
                 Some(request.exec_key.as_str())
             );
-            let (sender, events) = mpsc::unbounded_channel();
-            assert!(self.events.lock().unwrap().replace(sender).is_none());
             self.submitted.lock().unwrap().push(request);
-            Ok(RemoteExecuteHandle {
-                pid: 0,
-                events: Box::pin(futures::stream::unfold(events, |mut events| async move {
-                    events.recv().await.map(|event| (event, events))
-                })),
-            })
+            Ok(self.open_stream())
         }
 
         fn original_binding(&self, alias: &str, key: &str) -> orch_core::Result<ExecutionIdentity> {
             assert_eq!(alias, ALIAS);
             assert_eq!(self.pin.lock().unwrap().as_deref(), Some(key));
+            if let Some(binding) = self
+                .event_binding
+                .lock()
+                .expect("event binding witness")
+                .take()
+            {
+                binding.notify_one();
+            }
             Ok(ExecutionIdentity::PeerV2 {
                 controller_id: self.controller.clone(),
                 alias: alias.into(),
@@ -7303,21 +7352,22 @@ mod peer_contest {
                 ));
             }
             self.events.lock().unwrap().take();
+            if let Some(queue) = self.cancel_queue.lock().expect("cancel queue").as_mut() {
+                queue.retain(|key| key != &closure.reservation().execution_key);
+            }
             Ok(())
         }
     }
 
-    async fn install_transport(
-        owner: &crate::container::assembly::Inactive,
-        controller: String,
-    ) -> Arc<Transport> {
-        let transport = Arc::new(Transport {
+    fn scripted_transport(controller: String, issuer: Box<dyn PeerAuthority>) -> Arc<Transport> {
+        Arc::new(Transport {
             controller,
-            issuer: owner.peer.take_issuer().unwrap(),
+            issuer,
             link: Default::default(),
             pin: Default::default(),
             submitted: Default::default(),
             events: Default::default(),
+            event_binding: Default::default(),
             crossed: Default::default(),
             attached: Default::default(),
             attach_release: Semaphore::new(0),
@@ -7327,8 +7377,16 @@ mod peer_contest {
             ack_failed: Default::default(),
             fail_attachments: Default::default(),
             cancellations: Default::default(),
+            cancel_queue: Default::default(),
             terminal_outcome: Default::default(),
-        });
+        })
+    }
+
+    async fn install_transport(
+        owner: &crate::container::assembly::Inactive,
+        controller: String,
+    ) -> Arc<Transport> {
+        let transport = scripted_transport(controller, owner.peer.take_issuer().expect("issuer"));
         assert!(owner.peer.prepare().await.unwrap().is_empty());
         owner
             .peer
@@ -7365,6 +7423,905 @@ mod peer_contest {
         fn discard_unsent(&self, _: &str, _: &str) -> bool {
             false
         }
+    }
+
+    struct OwnerCancel {
+        fixture: BoundFixture,
+        directory: regressions::BoundPeerDirectory,
+        owner: crate::container::assembly::Inactive,
+        transport: Arc<Transport>,
+        reservation: PeerReservation,
+    }
+
+    impl OwnerCancel {
+        async fn open() -> Self {
+            let fixture = BoundFixture::new();
+            let directory =
+                regressions::BoundPeerDirectory::publish(fixture.root.path(), ALIAS, WORKER, AGENT)
+                    .await;
+            let (owner, _) = fixture.build(None).await;
+            seed_bound_children(owner.storage.as_ref()).await;
+            let transport = install_transport(&owner, directory.peer_id().await).await;
+            *transport.cancel_queue.lock().expect("arm queue") = Some(vec![]);
+            let sent = owner
+                .outbound
+                .dispatch(Request {
+                    task: ORIGINAL_TASK.into(),
+                    agent: format!("{AGENT}@{ALIAS}"),
+                    key: "e903-original-peer-claim".into(),
+                    explicit: false,
+                })
+                .await
+                .expect("one original dispatch");
+            let Dispatched::Submitted { run, .. } = sent else {
+                panic!("expected submitted, got {sent:?}");
+            };
+            let view = owner.storage.read(caller()).await.expect("original read");
+            let reservation = view
+                .read_peer_reservation(ALIAS, &run)
+                .await
+                .expect("reservation read")
+                .expect("original reservation")
+                .reservation;
+            drop(view);
+            let bound = owner
+                .peer
+                .bind(reservation.clone())
+                .expect("bound operation")
+                .wait()
+                .await
+                .expect("bound answer");
+            assert!(matches!(bound.as_ref(), Ok(Phase::Bound)));
+            Self {
+                fixture,
+                directory,
+                owner,
+                transport,
+                reservation,
+            }
+        }
+
+        fn order() -> super::super::super::cancel::Order {
+            use super::super::super::cancel::Order;
+            Order {
+                task: ORIGINAL_TASK.into(),
+                revision: None,
+                key: Some("e903-original-owner-cancel".into()),
+                hash: None,
+                caller: Some(caller()),
+                result: Box::new(|_, _| Ok("cancelled".into())),
+                writer: None,
+                seen: Arc::default(),
+            }
+        }
+
+        async fn cancel(
+            &self,
+            order: super::super::super::cancel::Order,
+        ) -> std::result::Result<
+            super::super::super::cancel::Outcome,
+            super::super::super::cancel::Error,
+        > {
+            tokio::time::timeout(HANG_GUARD, self.owner.lifecycle.cancel_unleased(order))
+                .await
+                .expect("owner cancel watchdog")
+        }
+
+        fn assert_queue(&self, expected: &[String]) {
+            assert_eq!(
+                self.transport
+                    .cancel_queue
+                    .lock()
+                    .expect("queued frames")
+                    .as_deref(),
+                Some(expected),
+            );
+            assert_eq!(
+                self.transport
+                    .submitted
+                    .lock()
+                    .expect("original submits")
+                    .len(),
+                1
+            );
+        }
+
+        async fn assert_held(&self) {
+            let view = self
+                .owner
+                .storage
+                .read(caller())
+                .await
+                .expect("held snapshot");
+            assert_eq!(
+                view.read_lease(ORIGINAL_TASK).await.expect("lease"),
+                Some(self.reservation.lease.clone())
+            );
+            let row = view
+                .read_peer_reservation(ALIAS, &self.reservation.execution_key)
+                .await
+                .expect("reservation read")
+                .expect("retained reservation");
+            assert_eq!(row.state, PeerReservationState::Bound);
+            assert_eq!(row.reservation, self.reservation);
+            self.assert_queue(&[]);
+            assert!(
+                self.transport
+                    .acknowledgements
+                    .lock()
+                    .expect("retire witness")
+                    .is_empty()
+            );
+            assert!(
+                self.owner
+                    .peer
+                    .retains_stream(ALIAS, &self.reservation.execution_key)
+            );
+            assert!(
+                !self
+                    .transport
+                    .events
+                    .lock()
+                    .expect("stream sender")
+                    .as_ref()
+                    .expect("stream is live")
+                    .is_closed()
+            );
+        }
+
+        async fn close(self) {
+            let report = self.close_with_report().await;
+            assert_eq!(report.failed(), 0, "{report:?}");
+        }
+
+        async fn close_with_report(self) -> assembly::Report {
+            let peer = self.owner.peer.shutdown().await;
+            let mut report = self.owner.lifecycle.shutdown().await;
+            report.include_peer(peer);
+            drop(self.transport);
+            self.directory.close().await;
+            self.fixture.close(self.owner).await;
+            report
+        }
+    }
+
+    async fn e903_closed(
+        owner: &crate::container::assembly::Inactive,
+        reservation: &PeerReservation,
+    ) -> (Record, Record, u64) {
+        let view = owner.storage.read(caller()).await.expect("closed snapshot");
+        let row = view
+            .read_peer_reservation(ALIAS, &reservation.execution_key)
+            .await
+            .expect("closed read")
+            .expect("kept tombstone");
+        assert_eq!(row.state, PeerReservationState::Closed);
+        assert_eq!(&row.reservation, reservation);
+        assert!(
+            view.read_lease(ORIGINAL_TASK)
+                .await
+                .expect("released lease")
+                .is_none()
+        );
+        assert!(
+            view.read_retry(ORIGINAL_TASK)
+                .await
+                .expect("retry read")
+                .is_none()
+        );
+        let run = view
+            .get(EntityKind::Run, &reservation.lease.run)
+            .await
+            .expect("run read")
+            .expect("one recorded run");
+        assert_eq!(
+            rows(
+                view.as_ref(),
+                Filter::Runs {
+                    task: Some(ORIGINAL_TASK.into()),
+                    agent: None,
+                    finished_since: None,
+                }
+            )
+            .await
+            .expect("list recorded attempts")
+            .as_slice(),
+            std::slice::from_ref(&run)
+        );
+        assert!(
+            matches!(&run.entity, Entity::Run(row) if row.status == RunStatus::Cancelled
+            && row.error.as_deref() == Some("Remote run cancelled by owner; outcome unknown")
+            && row.attempt == 1)
+        );
+        let task = view
+            .get(EntityKind::Task, ORIGINAL_TASK)
+            .await
+            .expect("task read")
+            .expect("cancelled task");
+        assert!(
+            matches!(&task.entity, Entity::Task(row) if row.status == TaskStatus::Cancelled
+            && row.attempts == 1)
+        );
+        (task, run, view.read_totals().await.expect("totals").runs)
+    }
+
+    #[tokio::test]
+    async fn e903_buffered_event_after_owner_close_shuts_down_cleanly() {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let transport = case.transport.clone();
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, transport) = (store.clone(), transport.clone());
+            Box::pin(async move {
+                store.transaction(caller, Lane::Entities, work).await?;
+                // Deliver between the durable close and eviction. The binding
+                // lookup proves the reader took the frame and entered append
+                // before the writer returns and Stop can cut off the read.
+                let reached = Arc::new(Notify::new());
+                *transport.event_binding.lock().expect("arm event witness") = Some(reached.clone());
+                transport.buffer_event();
+                tokio::time::timeout(HANG_GUARD, reached.notified())
+                    .await
+                    .expect("reader takes buffered event");
+                Ok(())
+            })
+        }));
+        assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
+        e903_closed(&case.owner, &case.reservation).await;
+        let expected = case.reservation.clone();
+        let transport = case.transport.clone();
+        case.close().await;
+        assert_eq!(
+            transport
+                .acknowledgements
+                .lock()
+                .expect("acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&expected),
+        );
+        assert_eq!(
+            transport
+                .cancel_queue
+                .lock()
+                .expect("surviving Cancel")
+                .as_deref(),
+            Some(std::slice::from_ref(&expected.execution_key)),
+        );
+    }
+
+    #[tokio::test]
+    async fn e903_buffered_event_with_wrong_run_attempt_stays_failed() {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let transport = case.transport.clone();
+        let peer = case.owner.peer.clone();
+        let run = case.reservation.lease.run.clone();
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, transport, peer, run) =
+                (store.clone(), transport.clone(), peer.clone(), run.clone());
+            Box::pin(async move {
+                store
+                    .transaction(caller.clone(), Lane::Entities, work)
+                    .await?;
+                store
+                    .transaction(caller, Lane::Entities, move |unit| {
+                        let record = unit.get(EntityKind::Run, &run)?.expect("closed run");
+                        let Entity::Run(mut changed) = record.entity else {
+                            panic!("run row");
+                        };
+                        changed.attempt += 1;
+                        unit.update(Entity::Run(changed), record.revision)?;
+                        Ok(())
+                    })
+                    .await?;
+                transport.buffer_event();
+                tokio::time::timeout(HANG_GUARD, peer.consumer_failed.notified())
+                    .await
+                    .expect("wrong run attempt fails the consumer");
+                Ok(())
+            })
+        }));
+        assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
+        assert!(case.owner.peer.shutdown().await.iter().any(|joined| {
+            matches!(
+                joined,
+                Ok(phase) if matches!(phase.as_ref(), Err(PeerError::Store(StoreError::StaleEpoch)))
+            )
+        }));
+        let report = case.close_with_report().await;
+        assert_eq!(report.failed(), 1, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn e903_owner_cancel_leaves_one_frame_and_late_terminal_changes_nothing() {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        assert!(matches!(
+            case.cancel(OwnerCancel::order()).await,
+            Ok(Outcome::Cancelled)
+        ));
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
+        assert_eq!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("retirement before send")
+                .as_slice(),
+            std::slice::from_ref(&case.reservation),
+        );
+        assert!(
+            !case
+                .owner
+                .peer
+                .retains_stream(ALIAS, &case.reservation.execution_key)
+        );
+        assert!(matches!(
+            case.cancel(OwnerCancel::order()).await,
+            Ok(Outcome::Replay)
+        ));
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
+        let before = e903_closed(&case.owner, &case.reservation).await;
+        let late = case
+            .owner
+            .peer
+            .settle(
+                case.reservation.clone(),
+                bound_finish_record(&case.reservation.lease),
+                &orch_domain::default_config().scheduling,
+            )
+            .expect("late terminal operation")
+            .wait()
+            .await
+            .expect("late terminal answer");
+        assert!(matches!(late.as_ref(), Ok(Phase::AlreadyClosed)));
+        assert_eq!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("late acknowledgement")
+                .len(),
+            1
+        );
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
+        assert!(
+            case.transport
+                .terminal_queries
+                .lock()
+                .expect("terminal queries")
+                .is_empty()
+        );
+        assert_eq!(e903_closed(&case.owner, &case.reservation).await, before);
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_refused_close_keeps_the_stream_and_queues_nothing() {
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        // The encoder runs after the unit has staged the peer close.
+        order.result = Box::new(|_, _| Err(StoreError::Unrepresentable));
+        assert!(matches!(
+            case.cancel(order).await,
+            Err(super::super::super::cancel::Error::Store(
+                StoreError::Unrepresentable
+            ))
+        ));
+        case.assert_held().await;
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_stale_run_attempt_refuses_without_transport_effects() {
+        use super::super::super::cancel::Outcome;
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let run = case.reservation.lease.run.clone();
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, run) = (store.clone(), run.clone());
+            Box::pin(async move {
+                store
+                    .transaction(caller.clone(), Lane::Entities, move |unit| {
+                        let record = unit.get(EntityKind::Run, &run)?.expect("original run");
+                        let Entity::Run(mut changed) = record.entity else {
+                            panic!("run row")
+                        };
+                        changed.attempt += 1;
+                        unit.update(Entity::Run(changed), record.revision)?;
+                        Ok(())
+                    })
+                    .await?;
+                store.transaction(caller, Lane::Entities, work).await
+            })
+        }));
+        assert!(matches!(
+            case.cancel(order).await,
+            Ok(Outcome::ActiveExecution)
+        ));
+        case.assert_held().await;
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_removed_registration_receives_no_cancel() {
+        use super::super::super::cancel::Outcome;
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let aliases = case.owner.peer.aliases.clone();
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, aliases) = (store.clone(), aliases.clone());
+            Box::pin(async move {
+                store.transaction(caller, Lane::Entities, work).await?;
+                // Settle the removal after durable closure, before the bridge
+                // can use its earlier registration sample.
+                let removal = aliases.begin_removal(ALIAS).expect("removal owns alias");
+                removal.selects(removal.listed().expect("listed registration"));
+                removal.ended();
+                Ok(())
+            })
+        }));
+        assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
+        assert!(case.owner.peer.aliases.registered_number(ALIAS).is_none());
+        case.assert_queue(&[]);
+        assert!(
+            !case
+                .owner
+                .peer
+                .retains_stream(ALIAS, &case.reservation.execution_key)
+        );
+        assert!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .is_empty()
+        );
+        assert!(
+            case.transport
+                .cancellations
+                .lock()
+                .expect("cancel attempts")
+                .is_empty()
+        );
+        e903_closed(&case.owner, &case.reservation).await;
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_terminal_observation_after_owner_close_keeps_the_cancel() {
+        e903_terminal_owner_close(false).await;
+    }
+
+    #[tokio::test]
+    async fn e903_terminal_observation_without_owner_outcome_keeps_the_stale_error() {
+        e903_terminal_owner_close(true).await;
+    }
+
+    async fn e903_terminal_owner_close(unrelated_close: bool) {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        let transport = case.transport.clone();
+        transport
+            .events
+            .lock()
+            .expect("stream slot")
+            .as_ref()
+            .expect("live sender")
+            .send(RemoteRunEvent::terminal_hint(
+                "2027-01-01T00:00:00.000Z".into(),
+            ))
+            .expect("terminal hint delivered");
+        tokio::time::timeout(HANG_GUARD, transport.attached.notified())
+            .await
+            .expect("consumer enters terminal observation before close");
+        assert!(matches!(
+            case.cancel(OwnerCancel::order()).await,
+            Ok(Outcome::Cancelled)
+        ));
+        let expected = case.reservation.clone();
+        if unrelated_close {
+            let run = expected.lease.run.clone();
+            case.owner
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let entry = unit.get(EntityKind::Run, &run)?.expect("closed run");
+                    let Entity::Run(mut changed) = entry.entity else {
+                        panic!("run row")
+                    };
+                    changed.error = Some("synthetic unrelated cancellation".into());
+                    unit.update(Entity::Run(changed), entry.revision)?;
+                    Ok(())
+                })
+                .await
+                .expect("store the unrelated cancellation outcome");
+        }
+        transport.attach_release.add_permits(1);
+        if unrelated_close {
+            tokio::time::timeout(HANG_GUARD, case.owner.peer.consumer_failed.notified())
+                .await
+                .expect("the unrelated stale error reaches the shutdown report");
+            assert!(case.owner.peer.shutdown().await.iter().any(|result| {
+                matches!(result, Ok(phase) if matches!(phase.as_ref(), Err(PeerError::Store(StoreError::StaleEpoch))))
+            }));
+        } else {
+            e903_closed(&case.owner, &expected).await;
+        }
+        assert_eq!(
+            case.close_with_report().await.failed(),
+            usize::from(unrelated_close)
+        );
+        assert_eq!(
+            transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(
+            transport
+                .cancel_queue
+                .lock()
+                .expect("retained Cancel")
+                .as_deref(),
+            Some(std::slice::from_ref(&expected.execution_key))
+        );
+    }
+
+    #[tokio::test]
+    async fn e903_cancel_before_first_restart_registry_observation_retires_and_enqueues() {
+        use super::super::super::cancel::Outcome;
+
+        let OwnerCancel {
+            fixture,
+            directory,
+            owner,
+            transport,
+            reservation,
+        } = OwnerCancel::open().await;
+        let peer_report = owner.peer.shutdown().await;
+        let mut report = owner.lifecycle.shutdown().await;
+        report.include_peer(peer_report);
+        assert_eq!(report.failed(), 0, "{report:?}");
+        let storage = owner.storage.clone();
+        drop(owner);
+        storage.close().await.expect("close original storage");
+        drop(storage);
+        drop(transport);
+
+        let fixture = fixture.reacquire_for_restart();
+        let (owner, _) = fixture.build(None).await;
+        assert_eq!(
+            owner
+                .peer
+                .prepare()
+                .await
+                .expect("recover the original stream")
+                .len(),
+            1
+        );
+        let transport = scripted_transport(
+            reservation.controller_id.clone(),
+            owner.peer.take_issuer().expect("issuer"),
+        );
+        *transport.pin.lock().expect("recovered binding") = Some(reservation.execution_key.clone());
+        *transport.cancel_queue.lock().expect("arm queue") = Some(vec![]);
+        owner
+            .install_peer_transport(
+                transport.clone(),
+                transport.clone(),
+                vec![transport.open_stream()],
+                None,
+            )
+            .expect("install the recovered stream");
+        assert!(owner.peer.aliases.registered_number(ALIAS).is_none());
+        assert!(owner.peer.retains_stream(ALIAS, &reservation.execution_key));
+        assert!(matches!(
+            tokio::time::timeout(
+                HANG_GUARD,
+                owner.lifecycle.cancel_unleased(OwnerCancel::order())
+            )
+            .await
+            .expect("cancel watchdog"),
+            Ok(Outcome::Cancelled)
+        ));
+        e903_closed(&owner, &reservation).await;
+        assert!(!owner.peer.retains_stream(ALIAS, &reservation.execution_key));
+        assert_eq!(
+            transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&reservation)
+        );
+        assert_eq!(
+            transport
+                .cancel_queue
+                .lock()
+                .expect("retained Cancel")
+                .as_deref(),
+            Some(std::slice::from_ref(&reservation.execution_key))
+        );
+        assert!(transport.submitted.lock().expect("submits").is_empty());
+        assert!(owner.peer.shutdown().await.is_empty());
+        assert_eq!(owner.lifecycle.shutdown().await.failed(), 0);
+        drop(transport);
+        directory.close().await;
+        fixture.close(owner).await;
+    }
+
+    #[tokio::test]
+    async fn e903_cancel_during_refused_removal_retires_and_enqueues_once() {
+        use super::super::super::cancel::Outcome;
+        use crate::peer_facade::runtime::RemoveAnswer;
+
+        let case = OwnerCancel::open().await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let removal = case
+            .owner
+            .peer
+            .remove_remote(
+                ALIAS.into(),
+                false,
+                case.owner.storage.clone(),
+                Arc::new({
+                    let (entered, release) = (entered.clone(), release.clone());
+                    move || {
+                        let (entered, release) = (entered.clone(), release.clone());
+                        Box::pin(async move {
+                            entered.notify_one();
+                            release.notified().await;
+                        })
+                    }
+                }),
+                Box::new(|_| {
+                    Box::pin(async { panic!("a refused removal must never edit the registry") })
+                }),
+            )
+            .expect("removal admitted");
+        tokio::time::timeout(HANG_GUARD, entered.notified())
+            .await
+            .expect("removal owns the alias");
+        let mut cancel = Box::pin(case.cancel(OwnerCancel::order()));
+        let retired = async {
+            while case
+                .owner
+                .peer
+                .retains_stream(ALIAS, &case.reservation.execution_key)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(HANG_GUARD, retired) => {
+                result.expect("local custody retired while removal owns the alias");
+            }
+            result = &mut cancel => panic!("cancel returned before removal settled: {result:?}"),
+        }
+        case.assert_queue(&[]);
+        assert!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .is_empty()
+        );
+        assert!(
+            case.transport
+                .cancellations
+                .lock()
+                .expect("cancel attempts")
+                .is_empty()
+        );
+        release.notify_one();
+        assert!(matches!(removal.await, Ok(RemoveAnswer::Unconfirmed(_))));
+        assert!(matches!(cancel.await, Ok(Outcome::Cancelled)));
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
+        assert_eq!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&case.reservation)
+        );
+        assert_eq!(
+            case.transport
+                .cancellations
+                .lock()
+                .expect("cancel attempts")
+                .as_slice(),
+            &[(ALIAS.into(), case.reservation.execution_key.clone())]
+        );
+        e903_closed(&case.owner, &case.reservation).await;
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_dropped_waiter_keeps_the_writers_close_and_enqueue() {
+        use super::super::super::cancel::Outcome;
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let (reached, release) = (entered.clone(), proceed.clone());
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, reached, release) = (store.clone(), reached.clone(), release.clone());
+            Box::pin(async move {
+                reached.notify_one();
+                release.notified().await;
+                store.transaction(caller, Lane::Entities, work).await
+            })
+        }));
+        let mut waiter = Box::pin(case.cancel(order));
+        tokio::select! {
+            _ = entered.notified() => {},
+            result = &mut waiter => panic!("cancel answered before its writer: {result:?}"),
+        }
+        drop(waiter);
+        proceed.notify_one();
+        assert!(matches!(
+            case.cancel(OwnerCancel::order()).await,
+            Ok(Outcome::Replay)
+        ));
+        case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
+        e903_closed(&case.owner, &case.reservation).await;
+        case.close().await;
+    }
+
+    #[tokio::test]
+    async fn e903_restart_admits_only_the_selected_peer_after_link_loss() {
+        use super::super::super::cancel::{Outcome, Transaction};
+        use crate::orchestrator::claim_v2::{ClaimResult, RemoteClaimRequest, reserve_remote};
+        use orch_core::store::leases::restart::ReservationOutcome;
+        let OwnerCancel {
+            fixture,
+            directory,
+            owner,
+            transport,
+            reservation,
+        } = OwnerCancel::open().await;
+        let controller = reservation.controller_id.clone();
+        owner
+            .storage
+            .transaction(caller(), Lane::Claims, move |unit| {
+                let session = unit.get_restart_session()?.expect("current session");
+                let task = unit
+                    .get(EntityKind::Task, COMPETING_TASK)?
+                    .expect("other task");
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = format!("other-agent@{ALIAS}");
+                agent.adapter = "remote".into();
+                agent.remote = Some(orch_domain::RemoteRef {
+                    alias: ALIAS.into(),
+                    online: true,
+                });
+                let ClaimResult::Reserved { lease, .. } = reserve_remote(
+                    unit,
+                    RemoteClaimRequest {
+                        task_id: COMPETING_TASK.into(),
+                        task_revision: task.revision,
+                        agent_id: agent.id.clone(),
+                        run_id: "other-synthetic-run".into(),
+                        now_ms: 1000,
+                        prompt: "other synthetic prompt".into(),
+                        workspace_path: "remote:fixture".into(),
+                    },
+                    &agent,
+                    false,
+                )?
+                else {
+                    panic!("second reservation must be allocatable");
+                };
+                let other = PeerReservation {
+                    execution_key: lease.run.clone(),
+                    lease,
+                    session: session.sequence,
+                    controller_id: controller,
+                    alias: ALIAS.into(),
+                };
+                assert_eq!(
+                    unit.reserve_peer(&session, &other)?,
+                    ReservationOutcome::Created
+                );
+                Ok(())
+            })
+            .await
+            .expect("store unrelated unknown custody");
+        owner.peer.shutdown().await;
+        owner.lifecycle.shutdown().await;
+        let store = owner.storage.clone();
+        drop(owner);
+        store.close().await.expect("close old storage");
+        drop(store);
+        let fixture = fixture.reacquire_for_restart();
+        let (owner, _) = fixture.build(None).await;
+        assert_eq!(
+            owner
+                .lifecycle
+                .runtime()
+                .continuations
+                .restart_remaining
+                .load(Ordering::Acquire),
+            2
+        );
+        assert!(matches!(
+            owner.lifecycle.cancel_unleased(OwnerCancel::order()).await,
+            Ok(Outcome::RecoveryPending)
+        ));
+        let held = owner
+            .storage
+            .read(caller())
+            .await
+            .expect("refused snapshot");
+        assert_eq!(
+            held.read_lease(ORIGINAL_TASK).await.expect("peer lease"),
+            Some(reservation.lease.clone())
+        );
+        drop(held);
+        assert!(matches!(
+            owner.lifecycle.runtime().admit_transition().await,
+            Ok(Err(Blocked::Recovery))
+        ));
+        let mut wrong = OwnerCancel::order();
+        wrong.task = COMPETING_TASK.into();
+        wrong.key = Some("e903-other-owner-cancel".into());
+        let resolution = Transaction::new(
+            owner
+                .lifecycle
+                .runtime()
+                .authority
+                .clone()
+                .expect("current authority"),
+            caller(),
+            Arc::new(FixedClock::new()),
+        );
+        assert!(matches!(
+            resolution.apply(wrong).await,
+            Ok(Outcome::Cancelled)
+        ));
+        assert!(matches!(
+            owner.lifecycle.runtime().admit_transition().await,
+            Ok(Err(Blocked::Recovery))
+        ));
+        let mut wrong = OwnerCancel::order();
+        wrong.task = COMPETING_TASK.into();
+        wrong.key = Some("e903-other-owner-cancel".into());
+        assert!(matches!(
+            owner.lifecycle.cancel_unleased(wrong).await,
+            Ok(Outcome::RecoveryPending)
+        ));
+        let cancelled = owner.lifecycle.cancel_unleased(OwnerCancel::order()).await;
+        assert!(matches!(cancelled, Ok(Outcome::Cancelled)), "{cancelled:?}");
+        e903_closed(&owner, &reservation).await;
+        assert_eq!(
+            transport.submitted.lock().expect("original submits").len(),
+            1
+        );
+        assert!(
+            transport
+                .cancellations
+                .lock()
+                .expect("cancel attempts")
+                .is_empty()
+        );
+        owner.peer.shutdown().await;
+        owner.lifecycle.shutdown().await;
+        drop(transport);
+        directory.close().await;
+        fixture.close(owner).await;
     }
 
     #[tokio::test]
@@ -7975,7 +8932,11 @@ mod peer_contest {
             key: "joined-peer-first".into(),
             explicit: false,
         };
-        let sent = owner.outbound.dispatch(remote.clone()).await.unwrap();
+        let sent = owner
+            .outbound
+            .dispatch_with_fixture_terminal_reader(remote.clone())
+            .await
+            .expect("submit the original for the peer-close contest");
         let Dispatched::Submitted {
             task,
             run,
@@ -8883,7 +9844,11 @@ mod peer_contest {
         };
         let Dispatched::Submitted {
             task, run, epoch, ..
-        } = owner.outbound.dispatch(remote.clone()).await.unwrap()
+        } = owner
+            .outbound
+            .dispatch_with_fixture_terminal_reader(remote.clone())
+            .await
+            .expect("submit the original for the same-attempt contest")
         else {
             panic!("expected the original submission");
         };
