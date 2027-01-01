@@ -4363,6 +4363,7 @@ fn mirror_observation(mirror: &Value) -> String {
 #[test]
 fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dependent() {
     let worker = Peer::new("worker-one");
+    *worker.owner_rust_log.borrow_mut() = Some("trial40_s08b=warn".into());
     let controller = Peer::new("controller");
     worker.config("worktree", 30_000);
     fs::write(worker.path("conflict.txt"), "base\n").unwrap();
@@ -4429,9 +4430,22 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
         mirror["proof"]["agent_summary"]
             .as_str()
             .is_some_and(|summary| summary.contains("MERGE CONFLICT")),
-        "{}",
-        mirror_observation(&mirror)
+        "{}, merge stage {}",
+        mirror_observation(&mirror),
+        s08b_merge_stage(&worker)
     );
+}
+
+fn s08b_merge_stage(worker: &Peer) -> &'static str {
+    let owner = worker.owner.borrow();
+    let Some(owner) = owner.as_ref() else {
+        return "unknown";
+    };
+    let logs = format!("{}\n{}", text(&owner.stdout), text(&owner.stderr));
+    ["preflight", "merge code", "not confirmed", "abort"]
+        .into_iter()
+        .find(|stage| logs.contains(&format!("s08b merge stage: {stage}")))
+        .unwrap_or("unknown")
 }
 
 #[test]
