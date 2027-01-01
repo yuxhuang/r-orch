@@ -3991,6 +3991,7 @@ async fn execute(
         let mut terminal = None;
         let mut configuration = None;
         let mut criteria = None;
+        let mut merge_diagnostic = None;
         let terminal_status = |withdrawn: bool| {
             let interrupted_by_shutdown = !completed_by_provider
                 && !token.is_cancelled()
@@ -4248,17 +4249,31 @@ async fn execute(
                         && !control.seams.completion_ungated.load(Ordering::Acquire),
                     ..custody
                 };
-                super::completion::workspace(
+                match super::completion::workspace(
                     &deps, &run, &lease, workspace, approve, criteria, custody,
                 )
-                .await
-            } else {
-                Ok(super::completion::Effects {
-                    branch: None,
-                    approved: false,
-                    remove: false,
-                })
+                .await?
+                {
+                    super::completion::WorkspaceOutcome::Completed(effects) => return Ok(effects),
+                    super::completion::WorkspaceOutcome::AbortedConflict(info) => {
+                        merge_diagnostic =
+                            Some(format!("{}{info}", super::completion::MERGE_CONFLICT));
+                    }
+                    super::completion::WorkspaceOutcome::MergeError(source) => {
+                        merge_diagnostic = Some(format!(
+                            "{}{}",
+                            super::completion::MERGE_ERROR,
+                            bounded(&source)
+                        ));
+                        return Err(source.into());
+                    }
+                }
             }
+            Ok(super::completion::Effects {
+                branch: None,
+                approved: false,
+                remove: false,
+            })
         }
         .await;
         let effects = reaped_finish_handoff(&control, &finish, terminal.is_some(), effects)?;
@@ -4292,6 +4307,11 @@ async fn execute(
                 super::criteria::Report::none()
             }
         });
+        // Carry the integration diagnostic in the existing finish outcome so
+        // recovery can settle it atomically with the task and the marker.
+        if merge_diagnostic.is_some() {
+            error = merge_diagnostic;
+        }
         let complete_approved = effects.as_ref().is_ok_and(|e| e.approved);
         let remove_workspace = effects.as_ref().is_ok_and(|e| e.remove);
         let completion_cancelled = !control.admit_completion();

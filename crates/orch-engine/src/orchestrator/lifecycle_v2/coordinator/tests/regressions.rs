@@ -6835,7 +6835,7 @@ mod rq {
                 "effects must fail at the real workspace authorization: {:?}",
                 effects.err()
             );
-            effects
+            effects.map(|_| unreachable!("the workspace authorization was refused"))
         }
 
         /// A completed record that removes the workspace: Done by explicit
