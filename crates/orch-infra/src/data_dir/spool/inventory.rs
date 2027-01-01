@@ -4,7 +4,11 @@ use super::{
     BlobHash, ConfinedDir, FileAccess, MAX_FINISH_BYTES, SpoolError,
     checked::{ErrorBlob, StoredFinish, decode, oversized_version_for, verify_text},
 };
-use std::io::Read;
+use sha2::{Digest, Sha256};
+use std::{
+    io::{self, Read},
+    os::unix::ffi::OsStrExt,
+};
 
 /// What `spool/finish/` holds, by what R129's check says of each entry.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -45,6 +49,42 @@ pub fn inventory(root: &ConfinedDir) -> Result<SpoolInventory, SpoolError> {
         }
     }
     Ok(found)
+}
+
+/// A digest of the name and bytes of every entry of `spool/finish/`, so that two
+/// looks can be held against each other. An entry that cannot be read counts by
+/// its name alone.
+pub fn fingerprint(root: &ConfinedDir) -> Result<[u8; 32], SpoolError> {
+    let mut digest = Sha256::new();
+    let finish = match root.open_dir_if_present("spool")? {
+        Some(spool) => spool.open_dir_if_present("finish")?,
+        None => None,
+    };
+    if let Some(finish) = finish {
+        let mut names = finish.list()?;
+        names.sort();
+        for name in names {
+            digest.update((name.len() as u64).to_be_bytes());
+            digest.update(name.as_bytes());
+            let read = finish
+                .open_file(&name, FileAccess::Untrusted)
+                .ok()
+                .and_then(|mut file| {
+                    // Streamed: an entry that fails its check may be any size.
+                    let mut bytes = Sha256::new();
+                    io::copy(&mut file, &mut bytes).ok()?;
+                    Some(bytes.finalize())
+                });
+            match read {
+                Some(bytes) => {
+                    digest.update([1]);
+                    digest.update(bytes);
+                }
+                None => digest.update([0]),
+            }
+        }
+    }
+    Ok(digest.finalize().into())
 }
 
 /// The project and run of the record `name`, or `None` where it fails its check.

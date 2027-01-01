@@ -80,6 +80,12 @@ pub(super) fn inventory(root: &ConfinedDir) -> HeldFinishes {
     }
 }
 
+/// [`spool::fingerprint`] of the finishes below `root`. `None` where they
+/// cannot be listed, which [`inventory`] then says.
+pub(super) fn fingerprint(root: &ConfinedDir) -> Option<[u8; 32]> {
+    spool::fingerprint(root).ok()
+}
+
 /// Fill in each effect from the backup that `tx` reads. A record that cannot be
 /// judged says so and hides none of the others.
 pub(super) fn judge(held: &mut HeldFinishes, tx: &Transaction<'_>) {

@@ -1,0 +1,216 @@
+//! D-1: held finishes through consent, every forward cut, a lost reply and the
+//! two manual whole-state choices. Invented data, in one process.
+use super::*;
+use std::collections::BTreeMap;
+
+const DEPENDENT: &str = "SELECT status || '/' || revision FROM tasks WHERE id='tsk_dependent'";
+
+/// The fixture with a task that waits for the claimed one, and one held finish.
+async fn held() -> Fixture {
+    let fixture = Fixture::with(Some(Box::new(|u| {
+        let mut task = make_task();
+        task.id = "tsk_dependent".into();
+        task.depends_on = vec!["tsk_test1".into()];
+        u.create(Entity::Task(Box::new(task)))?;
+        Ok(())
+    })))
+    .await;
+    hold(&fixture, "run_test1");
+    fixture
+}
+
+/// [`tree`] below `root`, by relative name.
+fn below(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    tree(root)
+        .into_iter()
+        .map(|(path, bytes)| (path.strip_prefix(root).expect("below").to_owned(), bytes))
+        .collect()
+}
+
+/// Each member of the state that stands below `dir`.
+fn members(dir: &Path) -> BTreeMap<&'static str, BTreeMap<PathBuf, Vec<u8>>> {
+    marker::MEMBERS
+        .iter()
+        .filter(|member| fs::symlink_metadata(dir.join(member.name)).is_ok())
+        .map(|member| (member.name, below(&dir.join(member.name))))
+        .collect()
+}
+
+fn pre_restore(fixture: &Fixture, name: &str) -> PathBuf {
+    fixture.data_dir.join("backups").join(name)
+}
+
+fn listed(run: &str, effect: held::HeldEffect) -> HeldFinishes {
+    HeldFinishes::Listed {
+        finishes: vec![held::HeldFinish {
+            project: "p".into(),
+            run: run.into(),
+            effect,
+        }],
+        failed_check: 0,
+        unreadable: 0,
+    }
+}
+
+fn cancelled() -> HeldFinishes {
+    listed(
+        "run_test1",
+        held::HeldEffect::TaskCancelled {
+            task: "tsk_test1".into(),
+        },
+    )
+}
+
+fn read(database: &Path, sql: &str) -> String {
+    let conn = Connection::open(database).expect("a synthetic database");
+    conn.query_row(sql, [], |r| r.get(0)).expect("one text")
+}
+
+/// What a forward disposition leaves on both sides.
+#[track_caller]
+fn assert_disposed(fixture: &Fixture, pre: &str, spool: &BTreeMap<PathBuf, Vec<u8>>) {
+    let archive = pre_restore(fixture, pre);
+    assert_eq!(&below(&archive.join("spool")), spool, "the archived spool");
+    assert_eq!(
+        below(&fixture.data_dir.join("spool")),
+        BTreeMap::from([(PathBuf::new(), Vec::new())]),
+        "the live spool"
+    );
+    assert_eq!(
+        fixture.read(
+            "SELECT (SELECT status FROM tasks WHERE id='tsk_test1') || '/' ||
+                (SELECT group_concat(status) FROM runs) || '/' ||
+                (SELECT group_concat(status) FROM agents) || '/' ||
+                (SELECT count(*) FROM leases) || '/' ||
+                (SELECT count(*) FROM retry_queue) || '/' ||
+                (SELECT count(*) FROM results)"
+        ),
+        "cancelled/cancelled/idle/0/0/0"
+    );
+    assert_eq!(
+        fixture.read(DEPENDENT),
+        read(&fixture.backup.join("orch.db"), DEPENDENT),
+        "no cascade"
+    );
+    // The replaced side is as it was: claimed, leased and unfinished.
+    assert_eq!(
+        read(
+            &archive.join("orch.db"),
+            "SELECT (SELECT status FROM tasks WHERE id='tsk_test1') || '/' ||
+                (SELECT group_concat(status) FROM runs) || '/' ||
+                (SELECT count(*) FROM leases)"
+        ),
+        "in_progress/running/1"
+    );
+}
+
+#[tokio::test]
+async fn consent_moves_each_held_finish_aside_with_the_replaced_state() {
+    for yes in [false, true] {
+        let fixture = held().await;
+        hold(&fixture, "run_unknown");
+        write_file(&spool_directory(&fixture.data_dir).join("stray"), b"{}");
+        let spool = below(&fixture.data_dir.join("spool"));
+
+        let (disclosed, result, asked) = disclose(&fixture, yes);
+
+        let done = result.expect("a restore");
+        assert_eq!(asked, !yes);
+        assert_eq!(done.held_finishes.as_ref(), disclosed.first());
+        let [
+            HeldFinishes::Listed {
+                finishes,
+                failed_check: 1,
+                unreadable: 0,
+            },
+        ] = disclosed.as_slice()
+        else {
+            panic!("{disclosed:?}");
+        };
+        assert_eq!(finishes.len(), 2);
+        assert_disposed(&fixture, &done.pre_restore, &spool);
+    }
+}
+
+#[tokio::test]
+async fn a_declined_restore_leaves_every_held_finish_in_custody() {
+    let fixture = held().await;
+    let before = (tree(&fixture.data_dir), tree(&fixture.backup));
+    let mut declined = || -> io::Result<bool> { Ok(false) };
+    let (result, _) = fixture.restore(Consent::Typed(&mut declined));
+    result.expect_err("declined");
+    assert_eq!((tree(&fixture.data_dir), tree(&fixture.backup)), before);
+}
+
+/// The same names and counts, and other bytes.
+#[tokio::test]
+async fn held_bytes_that_change_while_the_question_stands_refuse() {
+    for name in ["stray", "record"] {
+        let fixture = held().await;
+        let finish = spool_directory(&fixture.data_dir);
+        write_file(&finish.join("stray"), b"{}");
+        let path = match name {
+            "stray" => finish.join("stray"),
+            _ => finish.join(crate::data_dir::spool::finish_file_name("p", "run_test1")),
+        };
+        let database = fs::read(fixture.live()).expect("the live database");
+        let mut changed = Vec::new();
+        let mut changes = || -> io::Result<bool> {
+            let mut bytes = fs::read(&path)?;
+            match name {
+                "stray" => bytes = b"[]".to_vec(),
+                // Trailing space: the record still passes its check.
+                _ => bytes.push(b' '),
+            }
+            write_file(&path, &bytes);
+            changed = bytes;
+            Ok(true)
+        };
+        let (result, _) = fixture.restore(Consent::Typed(&mut changes));
+        fixture.assert_refused(&database, result, "changed after it was confirmed");
+        assert_eq!(fs::read(&path).expect("kept"), changed, "{name}");
+    }
+}
+
+/// D-1: an inventory that cannot be listed is part of what is agreed to.
+#[tokio::test]
+async fn a_spool_that_cannot_be_listed_goes_aside_only_on_consent() {
+    for agrees in [false, true] {
+        let fixture = Fixture::new().await;
+        let finish = spool_directory(&fixture.data_dir);
+        let holder = holder();
+        let place = fixture.place(&holder);
+        let session = Session::open(&place).expect("both locks");
+        fs::remove_dir(&finish).expect("removed");
+        write_file(&finish, b"not a directory");
+        let before = tree(&fixture.data_dir);
+        let mut disclosed = Vec::new();
+
+        let result = session.restore(
+            &place,
+            &fixture.backup,
+            false,
+            &mut |preview| {
+                if let RestorePreview::HeldFinishes(held) = preview {
+                    disclosed.push(held.clone());
+                    return Ok(true);
+                }
+                Ok(agrees || !matches!(preview, RestorePreview::Question))
+            },
+            &mut |_, _| Ok(true),
+        );
+
+        assert!(
+            matches!(disclosed.as_slice(), [HeldFinishes::NotListed { .. }]),
+            "{disclosed:?}"
+        );
+        if agrees {
+            let done = result.expect("a restore");
+            let archived = pre_restore(&fixture, &done.pre_restore).join("spool/finish");
+            assert_eq!(fs::read(archived).expect("kept"), b"not a directory");
+        } else {
+            result.expect_err("declined");
+            assert_eq!(tree(&fixture.data_dir), before);
+        }
+    }
+}

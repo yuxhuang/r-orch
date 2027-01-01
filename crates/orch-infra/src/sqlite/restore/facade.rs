@@ -417,8 +417,6 @@ impl Session {
         };
 
         let show = RefCell::new(show);
-        let unheld = held_refusal(&checked.held);
-        let mut stopped = false;
         let confirmed = confirm::confirm_bound(
             &self.data,
             &pre,
@@ -436,28 +434,15 @@ impl Session {
                     show(RestorePreview::UncheckedRuns(checked.unchecked_runs))?;
                 }
                 show(RestorePreview::HeldFinishes(&checked.held))?;
-                show(RestorePreview::Shown)?;
-                // After the whole disclosure and before the question.
-                stopped = unheld.is_some();
-                if stopped {
-                    return Err(io::Error::other("a finish is held"));
-                }
-                Ok(())
+                show(RestorePreview::Shown)
             },
             consent,
-        );
-        if let (true, Some(refusal)) = (stopped, unheld) {
-            return Err(refusal);
-        }
-        let confirmed = confirmed?;
+        )?;
         let confirmation = confirmed.confirmation();
         pre.confirmed = true;
 
         // Everything again, the processes included, and compared once.
         let again = self.check(place, &backup, room)?;
-        if let Some(refusal) = held_refusal(&again.held) {
-            return Err(refusal);
-        }
         self.legacy.verify()?;
         sweep::sweep(&self.data)?;
         let disclosed = Disclosed {
@@ -617,6 +602,8 @@ impl Session {
         note(&mut evidence, (restored_preapproval, replaced_preapproval));
         note(&mut evidence, &workspaces);
         note(&mut evidence, &held);
+        // D-1: consent holds for the held bytes, not for their names alone.
+        note(&mut evidence, held::fingerprint(root));
         Ok(Checked {
             held,
             directory: directory.to_owned(),
@@ -989,20 +976,6 @@ fn adopted_workspaces(connection: &Connection, project: &Path) -> Result<Vec<Str
         workspaces::Source::Backup,
         &ids,
     )?)
-}
-
-/// D-1: until a held finish can be compared and kept in custody, a restore goes
-/// on only where it is known that none is held.
-fn held_refusal(held: &HeldFinishes) -> Option<Refusal> {
-    match held {
-        _ if held.is_clear() => None,
-        HeldFinishes::Listed { .. } => Some(refused(
-            "finishes are held in spool/finish, which this restore cannot set aside yet",
-        )),
-        HeldFinishes::NotListed { .. } => Some(refused(
-            "what spool/finish holds could not be listed, so this restore cannot go on yet",
-        )),
-    }
 }
 
 /// The database holds exactly this project, at this directory.
@@ -1385,96 +1358,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn held_finishes_are_listed_and_the_restore_refuses_with_nothing_changed() {
-        for yes in [false, true] {
-            let fixture = Fixture::new().await;
-            hold(&fixture, "run_test1");
-            hold(&fixture, "run_unknown");
-            write_file(&spool_directory(&fixture.data_dir).join("stray"), b"{}");
-            let before = (tree(&fixture.data_dir), tree(&fixture.backup));
-
-            let (disclosed, result, asked) = disclose(&fixture, yes);
-
-            let message = result.expect_err("held finishes").to_string();
-            assert!(message.contains("held in spool/finish"), "{message}");
-            assert!(!asked, "the question was asked");
-            let [
-                HeldFinishes::Listed {
-                    finishes,
-                    failed_check: 1,
-                    unreadable: 0,
-                },
-            ] = disclosed.as_slice()
-            else {
-                panic!("{disclosed:?}");
-            };
-            let mut effects: Vec<_> = finishes
-                .iter()
-                .map(|held| (held.project.as_str(), held.run.as_str(), &held.effect))
-                .collect();
-            effects.sort_by(|a, b| a.1.cmp(b.1));
-            assert_eq!(
-                effects,
-                [
-                    (
-                        "p",
-                        "run_test1",
-                        &held::HeldEffect::TaskCancelled {
-                            task: "tsk_test1".into()
-                        }
-                    ),
-                    ("p", "run_unknown", &held::HeldEffect::Absent),
-                ]
-            );
-            assert_eq!((tree(&fixture.data_dir), tree(&fixture.backup)), before);
-        }
-    }
-
-    /// Admission refuses such a directory before step 1, so the listing can
-    /// fail only once the locks are held.
-    #[tokio::test]
-    async fn a_spool_that_cannot_be_listed_is_disclosed_as_unknown_and_refuses() {
-        let fixture = Fixture::new().await;
-        let finish = spool_directory(&fixture.data_dir);
-        let holder = holder();
-        let place = fixture.place(&holder);
-        let session = Session::open(&place).expect("both locks");
-        fs::remove_dir(&finish).expect("removed");
-        write_file(&finish, b"not a directory");
-        let before = tree(&fixture.data_dir);
-        let (mut disclosed, mut asked) = (Vec::new(), false);
-
-        let result = session.restore(
-            &place,
-            &fixture.backup,
-            false,
-            &mut |preview| {
-                match preview {
-                    RestorePreview::HeldFinishes(held) => disclosed.push(held.clone()),
-                    RestorePreview::Question => asked = true,
-                    _ => {}
-                }
-                Ok(true)
-            },
-            &mut |_, _| Ok(true),
-        );
-
-        assert!(
-            matches!(disclosed.as_slice(), [HeldFinishes::NotListed { .. }]),
-            "{disclosed:?} {result:?}"
-        );
-        let message = result.expect_err("an unknown inventory").to_string();
-        assert!(message.contains("could not be listed"), "{message}");
-        assert!(!asked);
-        assert_eq!(tree(&fixture.data_dir), before);
-        drop(session);
-        Session::open(&place)
-            .err()
-            .expect("admission refuses it too");
-        assert_eq!(tree(&fixture.data_dir), before);
-    }
-
-    #[tokio::test]
     async fn a_finish_that_appears_while_the_question_stands_refuses() {
         let fixture = Fixture::new().await;
         let before = fs::read(fixture.live()).expect("the live database");
@@ -1483,13 +1366,12 @@ mod tests {
             Ok(true)
         };
         let (result, _) = fixture.restore(Consent::Typed(&mut appears));
-        fixture.assert_refused(&before, result, "held in spool/finish");
+        fixture.assert_refused(&before, result, "changed after it was confirmed");
         assert!(fixture.data_dir.join("spool/finish").exists());
     }
 
     /// The effect disclosed for the held finish of `run_test1` over a backup and
-    /// live state that `arrange` made, and what the restore itself then does
-    /// once that finish is gone.
+    /// live state that `arrange` made, and what the restore itself then does.
     async fn predicted_and_done(
         arrange: Option<Work>,
         unleased: bool,
@@ -1500,15 +1382,11 @@ mod tests {
         }
         hold(&fixture, "run_test1");
         let (disclosed, result, _) = disclose(&fixture, true);
-        result.expect_err("a held finish");
+        result.expect("a restore");
         let [HeldFinishes::Listed { finishes, .. }] = disclosed.as_slice() else {
             panic!("{disclosed:?}");
         };
-        let effect = finishes[0].effect.clone();
-        fs::remove_dir_all(fixture.data_dir.join("spool/finish")).expect("removed");
-        spool_directory(&fixture.data_dir);
-        fixture.restore(Consent::Flag).0.expect("a restore");
-        (effect, fixture.read(STATES))
+        (finishes[0].effect.clone(), fixture.read(STATES))
     }
 
     /// Change the claimed task before the backup is taken.
@@ -1567,6 +1445,8 @@ mod tests {
         assert_eq!(effect, Effect::Unleased);
         assert!(done.starts_with("in_progress/running/"), "{done}");
     }
+
+    mod custody;
 
     fn abandon(place: &Place<'_>) -> Result<bool> {
         Recovery::open(place)?.abandon(place)
@@ -1915,16 +1795,8 @@ mod tests {
     #[tokio::test]
     async fn what_cannot_be_judged_is_refused_with_nothing_changed() {
         type Arrange = fn(&Fixture);
-        let cases: [(&str, Arrange); 5] = [
+        let cases: [(&str, Arrange); 4] = [
             ("workspace_alias", |f| f.workspace("tsk_TEST1")),
-            ("held in spool/finish", |f| {
-                let held = f.data_dir.join("spool/finish");
-                fs::create_dir_all(&held).expect("the spool");
-                for dir in [&f.data_dir.join("spool"), &held] {
-                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("its mode");
-                }
-                write_file(&held.join("synthetic"), b"{}");
-            }),
             ("is not of this project", |f| {
                 write_file(&f.project.join(POINTER), b"q\n");
             }),

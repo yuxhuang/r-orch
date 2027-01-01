@@ -29,7 +29,7 @@ pub use checked::{
     ErrorBlob, FinishPolicy, FinishRecordV2, FinishRecordV3, FinishTraversal, RetryObservation,
     SelectedFinish, StoredFinish, TraversalStep,
 };
-pub use inventory::{SpoolInventory, inventory};
+pub use inventory::{SpoolInventory, fingerprint, inventory};
 
 pub const MAX_FINISH_BYTES: usize = 128 * 1024;
 
