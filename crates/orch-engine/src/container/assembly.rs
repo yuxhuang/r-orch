@@ -10621,6 +10621,92 @@ mod remote_entry {
         assert_eq!(served.runtime.shutdown().await.failed, 0);
     }
 
+    /// The automatic round, not an owner's request: one owner holds an admitted
+    /// inbound controller while it plans for a remote worker. That controller's
+    /// mirror ranks first and names the same agent; only the ordinary task is
+    /// claimed and submitted. A revoked or departed session cannot come back
+    /// without a new `connected`, so admission seen on both sides of the round
+    /// held through the start.
+    #[tokio::test]
+    async fn automatic_round_submits_only_ordinary_work_while_an_inbound_controller_stays_admitted()
+    {
+        use crate::peer_facade::{PeerController, PeerWorker, PeerWorkerAdmission};
+
+        const MIRROR: &str = "tsk_inbound_mirror";
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        served
+            .runtime
+            .inner
+            .storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = MIRROR.into();
+                task.workspace_mode = Some(WorkspaceMode::Shared);
+                task.assignee = Some(REMOTE.into());
+                task.priority = 1;
+                task.labels.push("remote-ctl:inbound-controller".into());
+                unit.create(Entity::Task(Box::new(task))).map(|_| ())
+            })
+            .await
+            .expect("the inbound mirror is seeded");
+        let facade = &served.runtime.inner.facade;
+        PeerWorker::prepare(facade.as_ref())
+            .await
+            .expect("prepare the inbound owner");
+        let controller = PeerController {
+            instance_id: "inbound-controller".into(),
+            name: "controller".into(),
+            admission: PeerWorkerAdmission::default(),
+        };
+        facade
+            .connected(&controller)
+            .await
+            .expect("admit the inbound controller");
+        assert!(facade.inbound().dispatchable(&controller.instance_id));
+
+        round(&served, &controls).await;
+
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("read claims");
+        assert!(
+            view.read_lease(MIRROR)
+                .await
+                .expect("read the mirror's lease")
+                .is_none(),
+            "the inbound mirror is never relayed"
+        );
+        let lease = view
+            .read_lease(TASK)
+            .await
+            .expect("read the lease")
+            .expect("the ordinary task is claimed");
+        assert_eq!(lease.agent, REMOTE);
+        let submitted: Vec<String> = served
+            .link
+            .sent
+            .lock()
+            .expect("the scripted send log")
+            .iter()
+            .map(|request| request.exec_key.clone())
+            .collect();
+        assert_eq!(submitted, [lease.run]);
+        assert!(facade.inbound().dispatchable(&controller.instance_id));
+        drop(view);
+        let shutdown = served.runtime.shutdown().await;
+        assert_eq!((shutdown.failed, shutdown.restart_remaining), (0, 0));
+        assert_eq!(shutdown.workspace_outstanding, Vec::<String>::new());
+    }
+
     #[tokio::test]
     async fn a_damaged_state_refuses_every_origin_and_a_missing_one_is_off() {
         let served = served().await;
