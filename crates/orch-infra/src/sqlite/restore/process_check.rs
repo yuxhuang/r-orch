@@ -87,6 +87,8 @@ pub(super) struct Scan {
     recorded: BTreeSet<String>,
     /// Live identities seen on the replaced side, for comparison with backup.
     replaced: HashSet<ProcessIdentity>,
+    /// Live replaced identities whose records cannot authorize a stop.
+    blocked: HashSet<ProcessIdentity>,
     /// All live replaced records under `--stop-runs`. Each is subject to the
     /// provenance check before the caller deduplicates the actual stops.
     stops: Vec<(String, ProcessIdentity)>,
@@ -105,6 +107,19 @@ impl Scan {
     /// it, so nothing is ever signalled because a backup records it.
     pub(super) fn stops(&self) -> &[(String, ProcessIdentity)] {
         &self.stops
+    }
+
+    /// Check each live replaced record before classifying the backup records.
+    pub(super) fn check_stops(
+        &mut self,
+        mut authorized: impl FnMut(&str, &ProcessIdentity) -> bool,
+    ) {
+        for (run, identity) in &self.stops {
+            if !authorized(run, identity) {
+                self.blocked.insert(identity.clone());
+                self.alive = true;
+            }
+        }
     }
 
     /// A named run that no record of either state holds.
@@ -143,7 +158,7 @@ impl Scan {
             let also_replaced = self.replaced.contains(&identity);
             // Overlapping records wait for the replaced state's stop. A named
             // run covers only a live identity that the backup alone records.
-            if (also_replaced && self.stop_runs)
+            if (also_replaced && self.stop_runs && !self.blocked.contains(&identity))
                 || (!also_replaced && self.assumed.contains(record.run))
             {
                 return Ok(None);

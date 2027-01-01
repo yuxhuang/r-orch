@@ -212,19 +212,14 @@ fn stage_at(
 /// the stamp binds the selected one afterwards.
 type Third<'a> = &'a dyn Fn(&Path) -> Result<()>;
 
-/// [`confirm::stage`] for [`facade`]: `evidence` is bound into the plan, and the
-/// staged copy has to pass `third`.
-fn stage_bound(
+/// Stage a confirmed restore, checking the disclosures against the copied bytes.
+fn stage_disclosed(
     data: &DataDir,
     pre: &Preconditions<'_>,
-    backup: &Path,
-    confirmed: confirm::Confirmed,
-    evidence: [u8; 32],
     third: Third<'_>,
     now_ms: i64,
-) -> std::result::Result<Staged, confirm::Refusal> {
-    confirm::held_to(data, pre, backup, confirmed, evidence)?;
-    Ok(stage_checked(
+) -> Result<Staged> {
+    stage_checked(
         data,
         pre,
         now_ms,
@@ -233,7 +228,7 @@ fn stage_bound(
         &mut |fd| nix::unistd::fsync(fd).map_err(io::Error::from),
         #[cfg(test)]
         &mut |_, _| Ok(()),
-    )?)
+    )
 }
 
 fn stage_checked(

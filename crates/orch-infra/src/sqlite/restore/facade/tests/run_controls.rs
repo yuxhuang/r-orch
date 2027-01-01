@@ -7,6 +7,7 @@ use std::sync::Mutex;
 const REPLACED_PID: u32 = 4_000_001;
 const BACKUP_PID: u32 = 4_000_002;
 const THIRD_PID: u32 = 4_000_003;
+const UNREADABLE_PID: u32 = 4_000_004;
 const START: &str = "linux:synthetic:10";
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -25,8 +26,10 @@ struct Table {
     observed: Mutex<Vec<u32>>,
     signalled: Mutex<Vec<(u32, String)>>,
     stops: Mutex<Stops>,
+    fail_observe: Option<u32>,
     fail_prepare: Option<u32>,
     fail_stop: Option<u32>,
+    after_stop: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl Table {
@@ -66,6 +69,9 @@ impl Table {
 impl Processes for Arc<Table> {
     fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
         self.observed.lock().expect("the table").push(pid);
+        if self.fail_observe == Some(pid) {
+            return Err(orch_core::Error::other("synthetic: observation failed"));
+        }
         self.live
             .lock()
             .expect("the table")
@@ -95,6 +101,9 @@ impl Processes for Arc<Table> {
             match *self.stops.lock().expect("the table") {
                 Stops::End => {
                     self.live.lock().expect("the table").remove(&identity.pid);
+                    if let Some(after_stop) = &self.after_stop {
+                        after_stop();
+                    }
                     Ok(IdentifiedStop::Stopped)
                 }
                 Stops::Fail => Err(orch_core::Error::other("synthetic: exit unconfirmed")),
@@ -408,6 +417,121 @@ async fn nothing_is_signalled_when_the_checked_state_changes_under_the_question(
 }
 
 #[tokio::test]
+async fn a_changed_backup_blob_after_consent_refuses_before_any_signal() {
+    let fixture = Fixture::with(Some(Box::new(|u| {
+        let mut task = make_task();
+        task.id = "tsk_blob".into();
+        task.description = "z".repeat(70_000);
+        u.create(Entity::Task(Box::new(task)))?;
+        Ok(())
+    })))
+    .await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let (name, _, _) = fixture
+        .files
+        .iter()
+        .find(|(name, _, _)| name.starts_with("blobs/"))
+        .expect("a listed blob from storage");
+    let blob = fixture.backup.join(name);
+    let before = fs::read(fixture.live()).expect("the live database");
+    let mut bytes = fs::read(&blob).expect("the listed blob");
+    bytes[0] ^= 1;
+    let table = Table::with(&[REPLACED_PID]);
+    let result = restore(
+        &fixture,
+        &table,
+        true,
+        &[],
+        Consent::Typed(&mut || {
+            write_file(&blob, &bytes);
+            Ok(true)
+        }),
+    );
+    unchanged(&fixture, &before, result, name);
+    assert!(table.signalled().is_empty());
+    assert_eq!(table.alive(), [REPLACED_PID]);
+}
+
+#[tokio::test]
+async fn an_invalid_backup_folder_after_consent_refuses_before_any_signal() {
+    let mut fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let invalid = fixture.backup.with_file_name("backup\ninvalid");
+    fs::rename(&fixture.backup, &invalid).expect("the invented backup can be renamed");
+    fixture.backup = invalid;
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID]);
+    let mut answered = false;
+    let result = restore(
+        &fixture,
+        &table,
+        true,
+        &[],
+        Consent::Typed(&mut || {
+            answered = true;
+            Ok(true)
+        }),
+    );
+    assert!(answered);
+    unchanged(&fixture, &before, result, "the backup directory's name");
+    assert!(table.signalled().is_empty());
+    assert_eq!(table.alive(), [REPLACED_PID]);
+}
+
+#[tokio::test]
+async fn consent_to_a_valid_backup_stops_the_local_group_and_installs() {
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let table = Table::with(&[REPLACED_PID]);
+    let done = restore(
+        &fixture,
+        &table,
+        true,
+        &[],
+        Consent::Typed(&mut || {
+            assert!(table.signalled().is_empty());
+            Ok(true)
+        }),
+    )
+    .expect("the confirmed restore");
+    assert_eq!(table.signalled(), [REPLACED_PID]);
+    assert!(table.alive().is_empty());
+    assert_eq!(done.ended_leases, Some(1));
+}
+
+#[tokio::test]
+async fn stop_refusal_names_every_live_blocker_across_both_states() {
+    let fixture = Fixture::with(Some(Box::new(|u| {
+        another("run_backup", BACKUP_PID)(u)?;
+        recording("run_test1", Some(REPLACED_PID))(u)
+    })))
+    .await;
+    change_replaced(&fixture, recording("run_backup", None)).await;
+    change_replaced(&fixture, another("run_no_lease", THIRD_PID)).await;
+    change_replaced(&fixture, another("run_observation_failed", UNREADABLE_PID)).await;
+    change_replaced(&fixture, recording("run_test1", Some(BACKUP_PID))).await;
+    fixture.change_live(&records_run("run_test1", REPLACED_PID));
+    let before = fs::read(fixture.live()).expect("the live database");
+    let mut table = Table::with(&[REPLACED_PID, BACKUP_PID, THIRD_PID]);
+    Arc::get_mut(&mut table)
+        .expect("the only owner")
+        .fail_observe = Some(UNREADABLE_PID);
+    let result = restore(&fixture, &table, true, &[], Consent::Flag);
+    let message = result.as_ref().expect_err("the live blockers").to_string();
+    for blocker in [
+        "process 4000001 of run \"run_test1\" is alive, but the database to be replaced has inline run detail that disagrees",
+        "process 4000001 of run \"run_test1\", recorded in the backup, is alive",
+        "process 4000002 of run \"run_backup\", recorded in the backup, is alive",
+        "process 4000003 of run \"run_no_lease\" is alive, but the database to be replaced has no active local lease",
+        "the process of run \"run_observation_failed\" cannot be checked (PID 4000004, recorded in the database to be replaced)",
+    ] {
+        assert!(message.contains(blocker), "{blocker}: {message}");
+    }
+    unchanged(&fixture, &before, result, "cannot be signalled");
+    assert!(table.signalled().is_empty());
+}
+
+#[tokio::test]
 async fn a_stop_that_is_not_confirmed_refuses_the_restore() {
     for (stops, reason) in [
         (
@@ -450,7 +574,7 @@ async fn a_record_whose_detail_does_not_agree_is_never_signalled() {
         &fixture,
         &before,
         refused,
-        "the records of run \"run_test1\" do not agree on its process",
+        "process 4000001 of run \"run_test1\" is alive, but the database to be replaced has inline run detail that disagrees",
     );
     assert_eq!(table.signalled(), [0_u32; 0]);
 }
@@ -491,7 +615,7 @@ async fn an_out_of_line_detail_refusal_names_the_run() {
         &fixture,
         &before,
         restore(&fixture, &table, true, &[], Consent::Flag),
-        "process 4000001 of run \"run_test1\" cannot be stopped without verified inline run detail",
+        "process 4000001 of run \"run_test1\" is alive, but the database to be replaced cannot authorize a stop without verified inline run detail",
     );
     assert!(table.signalled().is_empty());
 }
@@ -608,6 +732,79 @@ async fn a_stopped_run_continues_into_the_custody_of_its_held_finish() {
         })
         .expect("the replaced task");
     assert_eq!(task_status, TaskStatus::InProgress.to_string());
+}
+
+#[tokio::test]
+async fn an_error_object_that_changes_during_stop_refuses_and_names_the_stopped_group() {
+    use crate::data_dir::spool::{FinishPolicy, FinishRecordV2, FinishSpool};
+
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    spool_directory(&fixture.data_dir);
+    let root = ConfinedDir::open(&fixture.data_dir).expect("the data directory");
+    let spool = FinishSpool::open(&root).expect("the spool");
+    let error = spool
+        .write_error("synthetic failure")
+        .expect("an error object");
+    let object = fixture
+        .data_dir
+        .join("spool/error-blobs/objects")
+        .join(&error.hash);
+    spool
+        .write_checked(&FinishRecordV2 {
+            project: "p".into(),
+            run: "run_test1".into(),
+            task: "tsk_test1".into(),
+            agent: "agt_test1".into(),
+            lineage: "synthetic".into(),
+            epoch: 1,
+            status: RunStatus::Failed,
+            finished_at: "2026-11-28T00:00:00Z".into(),
+            result: None,
+            error: Some(error),
+            error_kind: None,
+            tokens: None,
+            usage: Default::default(),
+            last_event_number: None,
+            event_gaps: Vec::new(),
+            policy: FinishPolicy {
+                attempt: 1,
+                max_attempts: 1,
+                task_autonomous: false,
+                remote_controlled: false,
+                approval_policy: None,
+                completion_override: None,
+                local_accounting: true,
+                runtime_ms: 0,
+                remove_workspace: false,
+                now_ms: 0,
+                retry: None,
+            },
+        })
+        .expect("a held finish with an error object");
+    assert!(matches!(
+        held::inventory(&root),
+        HeldFinishes::Listed { finishes, .. } if finishes.len() == 1
+    ));
+    let fingerprint = held::fingerprint(&root).expect("the finish fingerprint");
+    let before = fs::read(fixture.live()).expect("the live database");
+    let mut table = Table::with(&[REPLACED_PID]);
+    Arc::get_mut(&mut table).expect("the only owner").after_stop = Some(Box::new(move || {
+        write_file(&object, b"synthetic corrupt");
+    }));
+    let result = restore(&fixture, &table, true, &[], Consent::Flag);
+    unchanged(
+        &fixture,
+        &before,
+        result,
+        "already stopped: process group 4000001 of run \"run_test1\"",
+    );
+    assert_eq!(table.signalled(), [REPLACED_PID]);
+    assert_eq!(held::fingerprint(&root), Some(fingerprint));
+    assert!(matches!(
+        held::inventory(&root),
+        HeldFinishes::Listed { finishes, failed_check: 1, .. } if finishes.is_empty()
+    ));
 }
 
 /// The `local` column of `run` records the process `pid`.
