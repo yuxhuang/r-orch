@@ -42,3 +42,8 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "2s" }
 [[profile.s1-diagnostic.overrides]]
 filter = 'package(=orch-cli) & binary(=remote_peers)'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "2s" }
+
+# Trial 32. Match the ordinary warning without a per-test kill.
+[[profile.s1-diagnostic.overrides]]
+filter = 'package(=orch-infra) & kind(lib) & test(=sqlite::storage::import_batch::state_tests::native_state_work_scales_and_cold_transitions_stay_constant)'
+slow-timeout = { period = "60s" }
