@@ -258,6 +258,125 @@ async fn a_continuation_from_every_cut_disposes_and_discloses_the_same() {
     .await;
 }
 
+/// TV-12: the marker is damaged, and the owner puts the whole old state back.
+#[tokio::test]
+async fn an_invalid_marker_keeps_both_states_and_the_whole_old_one_can_come_back() {
+    let mut marked = 0;
+    for cut in 0.. {
+        let fixture = held().await;
+        let before = members(&fixture.data_dir);
+        if !fixture.stop_restore(&mut step_limit(cut)) {
+            break;
+        }
+        let Some(marker) = damage_marker(&fixture) else {
+            continue;
+        };
+        marked += 1;
+        assert_refused_as_invalid(&fixture);
+
+        let staging = fixture.data_dir.join(marker.staging_directory());
+        let replaced = pre_restore(&fixture, &marker.pre_restore_directory());
+        for (member, (was_replaced, was_staged)) in marker::MEMBERS
+            .iter()
+            .zip(marker.replaced.into_iter().zip(marker.staged))
+            .rev()
+        {
+            let live = fixture.data_dir.join(member.name);
+            let aside = replaced.join(member.name);
+            if aside.exists() {
+                remove(&live);
+                fs::rename(aside, live).expect("back");
+            } else if !was_replaced && was_staged {
+                remove(&live);
+            }
+        }
+        remove(&staging);
+        remove(&fixture.data_dir.join(marker::NAME));
+
+        assert_eq!(members(&fixture.data_dir), before, "cut {cut}");
+        let holder = holder();
+        Session::open(&fixture.place(&holder)).expect("it is admitted again");
+        // Custody is back and nothing was settled.
+        assert_eq!(
+            fixture.read(
+                "SELECT (SELECT count(*) FROM leases) || '/' ||
+                    (SELECT group_concat(status) FROM runs) || '/' ||
+                    (SELECT count(*) FROM results)"
+            ),
+            "1/running/0",
+            "cut {cut}"
+        );
+        let root = ConfinedDir::open(&fixture.data_dir).expect("the data directory");
+        assert_eq!(
+            held::inventory(&root),
+            listed("run_test1", held::HeldEffect::NotJudged),
+            "cut {cut}"
+        );
+    }
+    assert!(marked > 10, "only {marked} cuts leave a marker");
+}
+
+/// TV-13: the marker is damaged, and the owner takes the whole new state.
+#[tokio::test]
+async fn an_invalid_marker_can_be_taken_forward_whole_with_the_old_spool_aside() {
+    for_each_cut(|fixture, spool| {
+        let Some(marker) = damage_marker(&fixture) else {
+            return;
+        };
+        assert_refused_as_invalid(&fixture);
+
+        let staging = fixture.data_dir.join(marker.staging_directory());
+        let replaced = pre_restore(&fixture, &marker.pre_restore_directory());
+        for (member, was_replaced) in marker::MEMBERS.iter().zip(marker.replaced) {
+            let live = fixture.data_dir.join(member.name);
+            let aside = replaced.join(member.name);
+            if was_replaced && !aside.exists() && live.exists() {
+                fs::rename(live, aside).expect("aside");
+            }
+        }
+        for member in &marker::MEMBERS {
+            let staged = staging.join(member.name);
+            if staged.exists() {
+                fs::rename(staged, fixture.data_dir.join(member.name)).expect("in");
+            }
+        }
+        remove(&staging);
+        remove(&fixture.data_dir.join(marker::NAME));
+
+        let holder = holder();
+        Session::open(&fixture.place(&holder)).expect("it is admitted");
+        assert_disposed(&fixture, &marker.pre_restore_directory(), &spool);
+    })
+    .await;
+}
+
+fn remove(path: &Path) {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path).expect("removed"),
+        Ok(_) => fs::remove_file(path).expect("removed"),
+        Err(_) => {}
+    }
+}
+
+/// The marker that stood, now one byte that no command reads.
+fn damage_marker(fixture: &Fixture) -> Option<Marker> {
+    let path = fixture.data_dir.join(marker::NAME);
+    let marker = Marker::decode(&fs::read(&path).ok()?).expect("a marker");
+    write_file(&path, b"{");
+    Some(marker)
+}
+
+#[track_caller]
+fn assert_refused_as_invalid(fixture: &Fixture) {
+    let holder = holder();
+    let place = fixture.place(&holder);
+    let before = tree(&fixture.data_dir);
+    resume(&place).expect_err("continue");
+    abandon(&place).expect_err("abandon");
+    Session::open(&place).err().expect("a fresh restore");
+    assert_eq!(tree(&fixture.data_dir), before);
+}
+
 /// After the marker is gone there is no record of what was shown; the same
 /// inputs give the same listing, and other inputs say what they cannot tell.
 #[tokio::test]
