@@ -549,6 +549,10 @@ impl NativePeerRuntime {
     pub fn execution_authority(&self) -> Arc<dyn RemoteExecutionAuthority> {
         self.hub.clone()
     }
+    pub fn acceptance(&self) -> Arc<dyn orch_engine::joined_controls::Acceptance> {
+        self.hub.clone()
+    }
+
     pub fn bridge(&self) -> Arc<dyn RemoteBridge> {
         self.hub.clone()
     }

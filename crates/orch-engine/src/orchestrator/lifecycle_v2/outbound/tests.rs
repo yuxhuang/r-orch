@@ -93,6 +93,7 @@ fn reservation_input(task: &Record, run: &str, key: &str) -> ClaimInput {
         hash: crate::container::held_launch::request_hash(b"body"),
         controller: CONTROLLER.into(),
         alias: ALIAS.into(),
+        plan: None,
     }
 }
 

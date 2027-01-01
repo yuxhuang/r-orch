@@ -54,6 +54,7 @@ use crate::{
     joined_controls::{self, Acceptance, Effect, Launch, Origin},
     orchestrator::claim_v2::{self, ClaimResult, Mode, Refusal, RemoteClaimRequest},
     peer_facade::runtime::{self, Claimed, Created, PeerRuns, Phase},
+    scheduler::stored::{PlanEvidence, RemoteCandidate},
 };
 
 /// A native outbound dispatch: stored task, remote agent and request key.
@@ -167,6 +168,14 @@ pub(crate) trait RemoteReads: Send + Sync {
     fn unchanged(&self, _alias: &str, _number: u64) -> bool {
         true
     }
+}
+
+type RemoteEvidence = PlanEvidence<RemoteCandidate>;
+type CurrentPlan = dyn Fn(&RemoteEvidence, &Task) -> bool + Send + Sync;
+
+struct PlanFence {
+    evidence: Box<RemoteEvidence>,
+    current: Box<CurrentPlan>,
 }
 
 /// The native outbound entry. Constructed beside the lifecycle it shares its
@@ -339,6 +348,35 @@ impl Outbound {
         request: Request,
         controls: Option<(Arc<Launch>, Arc<dyn Acceptance>)>,
     ) -> Result<Dispatched> {
+        self.dispatch_inner(request, controls, None).await
+    }
+
+    pub(crate) fn acceptance(&self) -> Option<Arc<dyn Acceptance>> {
+        self.peer.acceptance()
+    }
+
+    pub(crate) async fn dispatch_planned(
+        &self,
+        request: Request,
+        launch: Arc<Launch>,
+        acceptance: Arc<dyn Acceptance>,
+        evidence: Box<RemoteEvidence>,
+        current: impl Fn(&RemoteEvidence, &Task) -> bool + Send + Sync + 'static,
+    ) -> Result<Dispatched> {
+        let plan = PlanFence {
+            evidence,
+            current: Box::new(current),
+        };
+        self.dispatch_inner(request, Some((launch, acceptance)), Some(plan))
+            .await
+    }
+
+    async fn dispatch_inner(
+        &self,
+        request: Request,
+        controls: Option<(Arc<Launch>, Arc<dyn Acceptance>)>,
+        plan: Option<PlanFence>,
+    ) -> Result<Dispatched> {
         start::dispatcher(&self.caller)?;
         let hash = request_hash(&request)?;
         // SR-1: looked up as soon as the gate is held, so that no refusal that
@@ -428,6 +466,21 @@ impl Outbound {
         if !mode.accepts(task.status) {
             return blocked(Blocked::Unavailable);
         }
+        if let Some(plan) = &plan {
+            let evidence = &plan.evidence;
+            if origin != Origin::Automatic
+                || evidence.origin != origin
+                || evidence.request != orch_core::scheduler::Request::Tick
+                || request.explicit
+                || evidence.exhausted
+                || evidence.controller.is_some()
+                || evidence.pair.task_id != request.task
+                || evidence.pair.agent_id != request.agent
+                || evidence.task != (task_row.revision, task_row.position)
+            {
+                return blocked(Blocked::Unavailable);
+            }
+        }
         // A remote-controlled task is an inbound mirror; it is never relayed.
         if crate::peer_facade::inbound::controller_of(task).is_some() {
             return blocked(Blocked::Remote);
@@ -444,6 +497,14 @@ impl Outbound {
             Ok(selected) => selected,
             Err(reason) => return blocked(reason),
         };
+        if let Some(plan) = &plan
+            && (instance != plan.evidence.agent.instance
+                || projection.id != plan.evidence.agent.agent.id
+                || projection.remote != plan.evidence.agent.agent.remote
+                || !(plan.current)(&plan.evidence, task))
+        {
+            return blocked(Blocked::Remote);
+        }
         // A stored Agent with the projected ID is a collision, never a target.
         if view.get(EntityKind::Agent, &projection.id).await?.is_some() {
             return blocked(Blocked::Unavailable);
@@ -539,6 +600,7 @@ impl Outbound {
             hash,
             controller,
             alias: remote_alias.clone(),
+            plan,
         };
         let controlled = controls.map(|(launch, acceptance)| {
             Arc::new(runtime::Gate {
@@ -934,6 +996,7 @@ pub(crate) struct ClaimInput {
     hash: String,
     controller: String,
     alias: String,
+    plan: Option<PlanFence>,
 }
 
 /// The one claims transaction of a remote dispatch. A refusal returns before
@@ -953,12 +1016,22 @@ fn reserve_remote_start(
         KeyCheck::Mismatch => return Ok(Claimed::KeyConflict),
         KeyCheck::New => {}
     }
-    let row = claim_v2::selected(
-        unit,
-        EntityKind::Task,
-        &input.selection.task_id,
-        input.selection.task_revision,
-    )?;
+    let row = if let Some(plan) = &input.plan {
+        let Some(row) = unit.get(EntityKind::Task, &input.selection.task_id)? else {
+            return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+        };
+        if plan.evidence.task != (row.revision, row.position) {
+            return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+        }
+        row
+    } else {
+        claim_v2::selected(
+            unit,
+            EntityKind::Task,
+            &input.selection.task_id,
+            input.selection.task_revision,
+        )?
+    };
     let Entity::Task(task) = &row.entity else {
         return Ok(Claimed::Refused(Refusal::TaskUnavailable));
     };
@@ -970,6 +1043,22 @@ fn reserve_remote_start(
     if !mode.accepts(task.status) || task.awaits_approval() || !start::dispatch_policy(unit, task)?
     {
         return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+    }
+    if let Some(plan) = &input.plan {
+        if unit.caller() != &plan.evidence.admitted.caller || !planned_scope_admits(unit, task)? {
+            return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+        }
+        if plan.evidence.goal_seen
+            && let Some(goal) = &task.goal_id
+            && unit.get(EntityKind::Goal, goal)?.is_none()
+        {
+            return Ok(Claimed::Refused(Refusal::TaskUnavailable));
+        }
+        // Last observation, inside this write and after its stored policy
+        // checks. The existing pin still orders the one post-commit enqueue.
+        if !(plan.current)(&plan.evidence, task) {
+            return Ok(Claimed::Refused(Refusal::AgentUnavailable));
+        }
     }
     if task.status == TaskStatus::Retrying && task.attempts >= task.max_attempts {
         // Exhaustion bypasses the grant fence, but must leave a held task
@@ -1006,6 +1095,27 @@ fn reserve_remote_start(
         lease,
         reservation,
     })))
+}
+
+/// Leases hold their scopes through settlement even if their tasks have
+/// already left InProgress.
+fn planned_scope_admits(unit: &dyn UnitOfWork, task: &Task) -> orch_core::store::Result<bool> {
+    if task.scope.as_ref().is_none_or(Vec::is_empty) {
+        return Ok(true);
+    }
+    for lease in unit.list_leases()? {
+        let Some(orch_core::store::Record {
+            entity: Entity::Task(other),
+            ..
+        }) = unit.get(EntityKind::Task, &lease.task)?
+        else {
+            return Ok(false);
+        };
+        if orch_domain::scopes_overlap(task.scope.as_deref(), other.scope.as_deref()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
