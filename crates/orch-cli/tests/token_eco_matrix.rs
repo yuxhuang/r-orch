@@ -265,14 +265,17 @@ fn agent_json(out: &Out, id: &str) -> Option<serde_json::Value> {
 }
 
 fn finish(column: &str, reader: &str, total: usize, failures: Vec<String>) {
-    println!(
-        "MATRIX column={column} reader={reader} cells={total} pass={} fail={}",
-        total - failures.len(),
-        failures.len()
-    );
+    if failures.is_empty() {
+        println!("MATRIX column={column} reader={reader} cells={total} pass={total} fail=0");
+    } else {
+        println!(
+            "MATRIX column={column} reader={reader} cells={total} diagnostics={}",
+            failures.len()
+        );
+    }
     assert!(
         failures.is_empty(),
-        "{} of {total} {column}/{reader} cells failed:\n{}",
+        "{} diagnostics across {total} {column}/{reader} cells:\n{}",
         failures.len(),
         failures.join("\n")
     );
