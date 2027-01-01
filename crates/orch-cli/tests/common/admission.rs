@@ -2,7 +2,7 @@
 //! call waited out `ADMISSION_TIMEOUT`). Nothing ran, so a test client sends
 //! the same call again.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -33,16 +33,36 @@ pub fn cli_not_admitted(code: Option<i32>, stderr: &[u8]) -> bool {
 }
 
 /// Whether an `orch mcp` tool call was refused at admission: a tool error with
-/// exit 7 whose only content is one of those messages.
+/// exit 7 whose only content is one text block with one of those messages. A
+/// reply with any member `orch mcp` does not write for that refusal is not one,
+/// so a call that may have run is never sent again.
 #[allow(dead_code, reason = "not every including test drives `orch mcp`")]
 pub fn mcp_not_admitted(response: &Value) -> bool {
     let result = &response["result"];
-    result["isError"] == true
-        && result["structuredContent"]["exit_code"] == 7
-        && matches!(
-            result["content"].as_array().map(Vec::as_slice),
-            Some([only]) if only["text"].as_str().is_some_and(is_not_admitted)
+    let Some(text) = result["content"][0]["text"].as_str() else {
+        return false;
+    };
+    // No `error`, not even a null one, beside or inside the result.
+    has_no_member_beyond(response, &["jsonrpc", "id", "result"])
+        && has_no_member_beyond(
+            result,
+            &["content", "structuredContent", "isError", "resultType"],
         )
+        && result
+            .get("resultType")
+            .is_none_or(|kind| *kind == "complete")
+        && result["isError"] == true
+        && result["structuredContent"] == json!({"exit_code": 7})
+        && result["content"] == json!([{"type": "text", "text": text}])
+        && is_not_admitted(text)
+}
+
+/// Whether `value` is an object whose members are all among `members`.
+#[allow(dead_code, reason = "not every including test drives `orch mcp`")]
+fn has_no_member_beyond(value: &Value, members: &[&str]) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| object.keys().all(|name| members.contains(&name.as_str())))
 }
 
 /// `send()`, sent again while `refused` accepts the answer and `until` is not
