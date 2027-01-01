@@ -19,7 +19,7 @@ use orch_proto::error::exit;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub use orch_infra::sqlite::RestorePreview;
+pub use orch_infra::sqlite::{HeldEffect, HeldFinish, HeldFinishes, RestorePreview};
 
 /// Environment choices are captured by the CLI before entering the operation.
 pub struct OfflinePlace {
@@ -55,6 +55,8 @@ pub struct RestoreOutcome {
     pub pre_restore: Option<String>,
     /// `None` after a continuation too, which does not count them again.
     pub ended_leases: Option<usize>,
+    /// D-1: set by a fresh restore that is in place.
+    pub held_finishes: Option<HeldFinishes>,
 }
 
 /// R138 in one process, with no daemon. The caller has refused an agent context.
@@ -201,6 +203,7 @@ fn ended(exit_code: i32, detail: String) -> RestoreOutcome {
         generation: None,
         pre_restore: None,
         ended_leases: None,
+        held_finishes: None,
     }
 }
 
@@ -214,6 +217,7 @@ fn in_place(done: RestoreDone) -> RestoreOutcome {
         generation: Some(done.generation),
         pre_restore: Some(done.pre_restore),
         ended_leases: done.ended_leases,
+        held_finishes: done.held_finishes,
         ..ended(0, "the restore is in place".into())
     }
 }

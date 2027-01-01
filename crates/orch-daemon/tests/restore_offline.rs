@@ -178,6 +178,7 @@ fn name(preview: &RestorePreview<'_>) -> &'static str {
     match preview {
         RestorePreview::Workspaces(_) => "workspaces",
         RestorePreview::Preapproval { .. } => "preapproval",
+        RestorePreview::HeldFinishes(held) if held.is_clear() => "no held finish",
         RestorePreview::Shown => "shown",
         RestorePreview::Question => "question",
         _ => "account",
@@ -219,9 +220,16 @@ async fn a_project_made_by_1_1_is_restored_after_one_answer() {
     assert!(project.data().join("backups").join(replaced).is_dir());
     assert!(!project.has_later_row());
     assert_eq!(
-        shown[shown.len() - 4..],
-        ["workspaces", "preapproval", "shown", "question"]
+        shown[shown.len() - 5..],
+        [
+            "workspaces",
+            "preapproval",
+            "no held finish",
+            "shown",
+            "question"
+        ]
     );
+    assert!(outcome.held_finishes.is_some_and(|held| held.is_clear()));
     assert_eq!(shown.iter().filter(|name| **name == "question").count(), 1);
     assert!(!project.legacy_lock().exists(), "no 1.0 file is made");
 }

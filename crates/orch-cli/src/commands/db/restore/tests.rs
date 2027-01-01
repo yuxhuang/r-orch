@@ -370,3 +370,112 @@ fn answer_read_is_bounded_and_errors_are_refused() {
         Err(Refusal::Terminal)
     ));
 }
+
+fn held(finishes: Vec<HeldFinish>, failed_check: u64, unreadable: u64) -> HeldFinishes {
+    HeldFinishes::Listed {
+        finishes,
+        failed_check,
+        unreadable,
+    }
+}
+
+fn several() -> HeldFinishes {
+    let finish = |run: &str, effect| HeldFinish {
+        project: "demo".into(),
+        run: run.into(),
+        effect,
+    };
+    held(
+        vec![
+            finish(
+                "run_one",
+                HeldEffect::TaskCancelled {
+                    task: "tsk_one".into(),
+                },
+            ),
+            finish("run\u{1b}two", HeldEffect::Absent),
+        ],
+        1,
+        2,
+    )
+}
+
+/// The disclosure's held finishes and the report's, each as its text.
+fn prompt_and_report(found: &HeldFinishes, format: Option<StructuredFormat>) -> (String, String) {
+    let mut prompt = Vec::new();
+    let mut writer = PreviewWriter::new(&mut prompt, format);
+    writer.show(state(ReplacedState::Read)).unwrap();
+    writer
+        .show(Preview::Workspaces {
+            names: &[],
+            trust: TRUST,
+            risk: RISK,
+        })
+        .unwrap();
+    writer
+        .show(row(RestorePreview::HeldFinishes(found)).unwrap())
+        .unwrap();
+    writer.finish().unwrap();
+    let mut written = Vec::new();
+    let outcome = RestoreOutcome {
+        exit_code: 0,
+        detail: "the restore is in place".into(),
+        lineage: None,
+        generation: None,
+        pre_restore: Some("pre-restore-synthetic".into()),
+        ended_leases: None,
+        held_finishes: Some(found.clone()),
+    };
+    report(&outcome, &mut written).unwrap();
+    (
+        String::from_utf8(prompt).unwrap(),
+        String::from_utf8(written).unwrap(),
+    )
+}
+
+#[test]
+fn no_held_finish_reads_the_same_before_consent_and_in_the_report() {
+    let (prompt, report) = prompt_and_report(&held(Vec::new(), 0, 0), None);
+    assert!(prompt.ends_with("\n0 held finishes\n"), "{prompt}");
+    assert!(report.contains("\n0 held finishes\n"), "{report}");
+}
+
+#[test]
+fn held_finishes_are_listed_with_their_effects_and_counts_in_both_places() {
+    let (prompt, report) = prompt_and_report(&several(), None);
+    let listing = "5 held finishes, held and not applied: each is a refused finish, one \
+                   awaiting its commit, or one already committed\n  \
+                   run \"run_one\" of project \"demo\": unfinished in the backup; task \
+                   \"tsk_one\" will be cancelled, no cascade\n  \
+                   run \"run\\\\u{1b}two\" of project \"demo\": absent in the backup\n  \
+                   failed a check: 1\n  could not be read: 2\n";
+    assert!(prompt.ends_with(listing), "{prompt}");
+    assert!(report.contains(listing), "{report}");
+
+    let unknown = HeldFinishes::NotListed {
+        reason: "synthetic reason".into(),
+    };
+    let (prompt, report) = prompt_and_report(&unknown, None);
+    let listing = "Held finishes could not be listed: \"synthetic reason\"\n";
+    assert!(prompt.ends_with(listing), "{prompt}");
+    assert!(report.contains(listing), "{report}");
+}
+
+#[test]
+fn a_structured_disclosure_keeps_every_held_finish_and_count() {
+    let (prompt, _) = prompt_and_report(&several(), Some(StructuredFormat::Json));
+    assert!(!prompt.contains('\u{1b}'));
+    let rows: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+    let row = rows.as_array().unwrap().last().unwrap();
+    assert_eq!(row["type"], "held_finishes");
+    assert_eq!(row["held_finishes"]["listing"], "listed");
+    assert_eq!(row["held_finishes"]["failed_check"], 1);
+    assert_eq!(row["held_finishes"]["unreadable"], 2);
+    assert_eq!(row["held_finishes"]["finishes"][0]["run"], "run_one");
+    assert_eq!(
+        row["held_finishes"]["finishes"][0]["effect"],
+        "task_cancelled"
+    );
+    assert_eq!(row["held_finishes"]["finishes"][0]["task"], "tsk_one");
+    assert_eq!(row["held_finishes"]["finishes"][1]["run"], "run\u{1b}two");
+}

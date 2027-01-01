@@ -52,7 +52,10 @@ mod listener;
 pub mod ops;
 mod peer;
 mod restore;
-pub use restore::{OfflinePlace, RestoreOutcome, RestorePreview, RestoreRequest, restore_offline};
+pub use restore::{
+    HeldEffect, HeldFinish, HeldFinishes, OfflinePlace, RestoreOutcome, RestorePreview,
+    RestoreRequest, restore_offline,
+};
 #[allow(
     dead_code,
     reason = "inactive until T23 wires the restore preconditions"
