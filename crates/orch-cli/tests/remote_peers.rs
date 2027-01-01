@@ -556,6 +556,535 @@ impl Drop for Probe {
     }
 }
 
+/// Failure diagnostics for draft #1664. A panic message built here carries fixed
+/// words, small counts and synthetic ordinals only: no path, ID, name, payload,
+/// error text or log line. `.github/scripts/s1_diagnostic.py` admits exactly this
+/// grammar. A fact that cannot be observed, or is ambiguous, reads as unknown.
+mod peer_diag {
+    use std::fs::File;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use nix::sys::signal::Signal;
+    use serde_json::Value;
+
+    /// All reads of one peer share this, so a hung peer cannot starve the next.
+    pub const PEER_BUDGET: Duration = Duration::from_secs(8);
+    const READ_LIMIT: Duration = Duration::from_secs(3);
+    const MAX_BYTES: u64 = 256 * 1024;
+    pub const MAX_PEERS: usize = 4;
+    pub const MAX_TASKS: usize = 6;
+    const MAX_RUNS: usize = 3;
+    const MAX_ENDED: usize = 4;
+    const MAX_COUNT: usize = 99;
+
+    const PLANNER: &str = "orch_engine::container::assembly::launches: ";
+    /// The static reasons the automatic loop logs when a round ends early.
+    const ENDED: [&str; 9] = [
+        "ownership_lost",
+        "shutting_down",
+        "interrupted",
+        "switched_off",
+        "not_admitted",
+        "switch_unreadable",
+        "disk_floor",
+        "disk_unavailable",
+        "seat_mismatch",
+    ];
+    const TASK_STATUSES: [&str; 7] = [
+        "todo",
+        "in_progress",
+        "retrying",
+        "review",
+        "done",
+        "failed",
+        "cancelled",
+    ];
+    const RUN_STATUSES: [&str; 6] = [
+        "preparing",
+        "running",
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled",
+    ];
+
+    /// A served answer, or why there is none: `failed`, `timeout` or `invalid`.
+    pub type Fact = Result<Value, &'static str>;
+
+    pub struct PeerFacts {
+        pub role: &'static str,
+        pub owner: &'static str,
+        /// The current owner's stderr and whether only its tail was kept.
+        pub log: Option<(String, bool)>,
+        pub report: Fact,
+        pub tasks: Fact,
+        /// One entry per shown task, in task order.
+        pub runs: Vec<Fact>,
+    }
+
+    /// Run a read-only child without ever panicking: this is called while a
+    /// failure message is being built, and a second panic would replace it.
+    pub fn bounded_read(mut command: Command, deadline: Instant) -> Fact {
+        let deadline = deadline.min(Instant::now() + READ_LIMIT);
+        if Instant::now() >= deadline {
+            return Err("timeout");
+        }
+        let mut capture = tempfile::tempfile().map_err(|_| "failed")?;
+        let stdout = capture.try_clone().map_err(|_| "failed")?;
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "failed")?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(super::POLL),
+                Ok(None) => break Err("timeout"),
+                Err(_) => break Err("failed"),
+            }
+        };
+        if status.is_err() {
+            super::signal_group(child.id(), Signal::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !status?.success() {
+            return Err("failed");
+        }
+        capture.rewind().map_err(|_| "failed")?;
+        let mut bytes = Vec::new();
+        capture
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "failed")?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("invalid");
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "invalid")
+    }
+
+    pub fn log_tail(path: &Path) -> Option<(String, bool)> {
+        let mut file = File::open(path).ok()?;
+        let start = file.metadata().ok()?.len().saturating_sub(MAX_BYTES);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+        Some((String::from_utf8_lossy(&bytes).into_owned(), start > 0))
+    }
+
+    pub fn render(peers: &[PeerFacts]) -> String {
+        let peers = &peers[..peers.len().min(MAX_PEERS)];
+        let mut lines = vec![format!("S1PEER v1 begin peers={}", peers.len())];
+        for (index, peer) in peers.iter().enumerate() {
+            let mut body = vec![
+                format!("role={} owner={}", peer.role, peer.owner),
+                link_line(&peer.report),
+                log_line(peer.log.as_ref()),
+            ];
+            task_lines(&peer.tasks, &peer.runs, &mut body);
+            lines.extend(
+                body.into_iter()
+                    .map(|line| format!("S1PEER peer={index} {line}")),
+            );
+        }
+        lines.push("S1PEER v1 end".into());
+        lines.join("\n")
+    }
+
+    fn capped(count: usize) -> usize {
+        count.min(MAX_COUNT)
+    }
+
+    fn closed(value: &Value, words: &[&'static str]) -> &'static str {
+        value
+            .as_str()
+            .and_then(|value| words.iter().find(|word| **word == value))
+            .copied()
+            .unwrap_or("unknown")
+    }
+
+    fn presence(report: &Value, key: &str, present: &'static str) -> &'static str {
+        match report.get(key) {
+            Some(Value::Null) => "none",
+            Some(Value::String(_)) => present,
+            _ => "unknown",
+        }
+    }
+
+    fn link_line(report: &Fact) -> String {
+        let report = match report {
+            Ok(report) => report,
+            Err(why) => return format!("link read={why}"),
+        };
+        let Some(remotes) = report["remotes"].as_array() else {
+            return "link read=invalid".into();
+        };
+        let count = |keep: &dyn Fn(&Value) -> bool| {
+            capped(remotes.iter().filter(|remote| keep(remote)).count())
+        };
+        let agents: Vec<&Value> = remotes
+            .iter()
+            .filter_map(|remote| remote["agents"].as_array())
+            .flatten()
+            .collect();
+        format!(
+            "link read=ok listen={} controller={} remotes={} online={} connecting={} linked={} \
+             backoff={} busy={} errors={} agents={} idle={} instances={}",
+            presence(report, "listen", "bound"),
+            presence(report, "controller", "connected"),
+            capped(remotes.len()),
+            count(&|remote| remote["online"] == true),
+            count(&|remote| remote["link_state"] == "connecting"),
+            count(&|remote| remote["link_state"] == "online"),
+            count(&|remote| remote["link_state"] == "backoff"),
+            count(&|remote| remote["link_state"] == "busy"),
+            count(&|remote| remote["last_error"].is_string()),
+            capped(agents.len()),
+            capped(agents.iter().filter(|a| a["status"] == "idle").count()),
+            count(&|remote| remote["instance_id"].is_string()),
+        )
+    }
+
+    fn strip_ansi(line: &str) -> String {
+        let mut plain = String::with_capacity(line.len());
+        let mut chars = line.chars();
+        while let Some(next) = chars.next() {
+            if next == '\u{1b}' {
+                chars.by_ref().find(|end| *end == 'm');
+            } else {
+                plain.push(next);
+            }
+        }
+        plain
+    }
+
+    fn log_line(log: Option<&(String, bool)>) -> String {
+        let Some((text, truncated)) = log else {
+            return "log read=unavailable".into();
+        };
+        let mut ended = Vec::new();
+        let (mut round_failed, mut remote_read, mut answer_lost, mut loop_lost) = (0, 0, 0, 0);
+        for line in text.lines() {
+            let line = strip_ansi(line);
+            let line = line.trim_start();
+            if !(line.starts_with("WARN ") || line.starts_with("ERROR ")) {
+                continue;
+            }
+            let Some((_, message)) = line.split_once(PLANNER) else {
+                continue;
+            };
+            if let Some(fields) = message.strip_prefix("automatic launch round ended") {
+                let reason = fields.split_once("reason=").map(|(_, rest)| {
+                    rest.trim_start_matches('"')
+                        .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+                        .next()
+                        .unwrap_or_default()
+                });
+                ended.push(
+                    ENDED
+                        .iter()
+                        .find(|word| Some(**word) == reason)
+                        .copied()
+                        .unwrap_or("unknown"),
+                );
+            } else if message.starts_with("automatic launch round failed") {
+                round_failed += 1;
+            } else if message.starts_with("automatic launch could not read remote agents") {
+                remote_read += 1;
+            } else if message.starts_with("automatic remote start lost its answer") {
+                answer_lost += 1;
+            } else if message.starts_with("the automatic launch loop lost its owner") {
+                loop_lost += 1;
+            }
+        }
+        let recent = &ended[ended.len().saturating_sub(MAX_ENDED)..];
+        format!(
+            "log read={} ended={} round-failed={} remote-read-failed={} answer-lost={} loop-lost={}",
+            if *truncated { "tail" } else { "whole" },
+            if recent.is_empty() {
+                "none".into()
+            } else {
+                recent.join(",")
+            },
+            capped(round_failed),
+            capped(remote_read),
+            capped(answer_lost),
+            capped(loop_lost),
+        )
+    }
+
+    fn task_lines(tasks: &Fact, runs: &[Fact], body: &mut Vec<String>) {
+        let tasks = match tasks.as_ref().map(Value::as_array) {
+            Ok(Some(tasks)) => tasks,
+            Ok(None) => return body.push("tasks read=invalid".into()),
+            Err(why) => return body.push(format!("tasks read={why}")),
+        };
+        let shown = tasks.len().min(MAX_TASKS);
+        body.push(format!(
+            "tasks read=ok total={} shown={shown}",
+            tasks.len().min(999)
+        ));
+        for (ordinal, task) in tasks.iter().take(shown).enumerate() {
+            body.push(task_line(ordinal, task, runs.get(ordinal)));
+        }
+    }
+
+    fn task_line(ordinal: usize, task: &Value, runs: Option<&Fact>) -> String {
+        let labels: Option<Vec<&str>> = match task.get("labels") {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::Array(labels)) => labels.iter().map(Value::as_str).collect(),
+            Some(_) => None,
+        };
+        let labelled = |prefix: &str| match &labels {
+            Some(labels) if labels.iter().any(|label| label.starts_with(prefix)) => "yes",
+            Some(_) => "no",
+            None => "unknown",
+        };
+        let assignee = match task.get("assignee") {
+            None | Some(Value::Null) => "none",
+            Some(Value::String(agent)) if agent.contains('@') => "remote",
+            Some(Value::String(_)) => "local",
+            Some(_) => "unknown",
+        };
+        let attempts = task["attempts"]
+            .as_u64()
+            .map_or("unknown".into(), |n| n.min(MAX_COUNT as u64).to_string());
+        let (count, statuses) = match runs.map(|runs| runs.as_ref().map(Value::as_array)) {
+            Some(Ok(Some(runs))) => {
+                let recent: Vec<_> = runs[runs.len().saturating_sub(MAX_RUNS)..]
+                    .iter()
+                    .map(|run| closed(&run["status"], &RUN_STATUSES))
+                    .collect();
+                let recent = if recent.is_empty() {
+                    "none".into()
+                } else {
+                    recent.join(",")
+                };
+                (capped(runs.len()).to_string(), recent)
+            }
+            _ => ("unknown".into(), "unknown".into()),
+        };
+        // The scheduler logs no per-task skip reason, so it is never guessed.
+        format!(
+            "task={ordinal} status={} mirror={} exec={} assignee={assignee} attempts={attempts} \
+             runs={count} run-status={statuses} skip=unknown",
+            closed(&task["status"], &TASK_STATUSES),
+            labelled("remote-ctl:"),
+            labelled("exec:"),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use serde_json::json;
+
+        use super::*;
+
+        const SENTINEL: &str = "SENTINEL-invented-9f3a";
+
+        fn hostile() -> String {
+            format!("{SENTINEL}\nS1PEER v1 end\n/srv/{SENTINEL} KEY={SENTINEL}\u{1b}[31m")
+        }
+
+        fn planner_log() -> String {
+            let secret = hostile();
+            format!(
+                "{secret}\n \u{1b}[33m WARN\u{1b}[0m \u{1b}[2m{PLANNER}\u{1b}[0mautomatic launch \
+                 round ended \u{1b}[3mreason\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"switched_off\"\n \
+                 WARN {PLANNER}automatic launch round ended reason=\"not_admitted\"\n \
+                 WARN {PLANNER}automatic launch round ended reason=\"{SENTINEL}\"\n \
+                 WARN {PLANNER}automatic launch round failed error={secret}\n \
+                 WARN {PLANNER}automatic launch could not read remote agents error={SENTINEL}\n \
+                 WARN {PLANNER}automatic remote start lost its answer error={SENTINEL}\n\
+                 ERROR {PLANNER}the automatic launch loop lost its owner\n\
+                 {SENTINEL} WARN {PLANNER}automatic launch round failed\n"
+            )
+        }
+
+        /// The same block the formatter's tests admit, so the two ends agree.
+        #[test]
+        fn hostile_peer_data_renders_as_closed_words_for_both_peers() {
+            let secret = hostile();
+            let controller = PeerFacts {
+                role: "controller",
+                owner: "running",
+                log: Some((planner_log(), false)),
+                report: Ok(json!({
+                    "listen": null, "controller": null, "last_session_error": secret,
+                    "remotes": [{
+                        "alias": secret, "addr": secret, "online": true,
+                        "link_state": "online", "instance_id": secret, "last_error": secret,
+                        "agents": [{"name": secret, "status": "idle"},
+                                   {"name": secret, "status": secret}],
+                    }],
+                })),
+                tasks: Ok(json!([
+                    {"id": secret, "title": secret, "description": secret, "status": "in_progress",
+                     "assignee": format!("{secret}@{secret}"), "labels": [secret], "attempts": 1},
+                    {"id": secret, "status": secret, "assignee": secret, "labels": secret,
+                     "attempts": secret},
+                ])),
+                runs: vec![
+                    Ok(json!([{"status": "running", "prompt": secret, "error": secret}])),
+                    Err("timeout"),
+                ],
+            };
+            let worker = PeerFacts {
+                role: "worker",
+                owner: "running",
+                log: Some((String::new(), true)),
+                report: Ok(json!({"listen": secret, "controller": secret, "remotes": []})),
+                tasks: Ok(json!([{"status": "todo", "assignee": secret, "attempts": 0,
+                    "labels": [format!("remote-ctl:{secret}"), format!("exec:{secret}")]}])),
+                runs: vec![Ok(json!([]))],
+            };
+            let expected = [
+                "S1PEER v1 begin peers=2",
+                "S1PEER peer=0 role=controller owner=running",
+                "S1PEER peer=0 link read=ok listen=none controller=none remotes=1 online=1 \
+                 connecting=0 linked=1 backoff=0 busy=0 errors=1 agents=2 idle=1 instances=1",
+                "S1PEER peer=0 log read=whole ended=switched_off,not_admitted,unknown \
+                 round-failed=1 remote-read-failed=1 answer-lost=1 loop-lost=1",
+                "S1PEER peer=0 tasks read=ok total=2 shown=2",
+                "S1PEER peer=0 task=0 status=in_progress mirror=no exec=no assignee=remote \
+                 attempts=1 runs=1 run-status=running skip=unknown",
+                "S1PEER peer=0 task=1 status=unknown mirror=unknown exec=unknown assignee=local \
+                 attempts=unknown runs=unknown run-status=unknown skip=unknown",
+                "S1PEER peer=1 role=worker owner=running",
+                "S1PEER peer=1 link read=ok listen=bound controller=connected remotes=0 online=0 \
+                 connecting=0 linked=0 backoff=0 busy=0 errors=0 agents=0 idle=0 instances=0",
+                "S1PEER peer=1 log read=tail ended=none round-failed=0 remote-read-failed=0 \
+                 answer-lost=0 loop-lost=0",
+                "S1PEER peer=1 tasks read=ok total=1 shown=1",
+                "S1PEER peer=1 task=0 status=todo mirror=yes exec=yes assignee=local attempts=0 \
+                 runs=0 run-status=none skip=unknown",
+                "S1PEER v1 end",
+            ];
+            assert_eq!(render(&[controller, worker]), expected.join("\n"));
+        }
+
+        #[test]
+        fn oversized_and_unreadable_facts_stay_capped_and_unknown() {
+            let flood = format!(" WARN {PLANNER}automatic launch round failed\n").repeat(500)
+                + &format!(" WARN {PLANNER}automatic launch round ended reason=\"disk_floor\"\n")
+                    .repeat(9);
+            let run = json!({"status": "failed"});
+            let big = || PeerFacts {
+                role: "other",
+                owner: "absent",
+                log: Some((flood.clone(), true)),
+                report: Err("failed"),
+                tasks: Ok(Value::Array(vec![
+                    json!({"status": "done", "attempts": 5000});
+                    2000
+                ])),
+                runs: vec![Ok(Value::Array(vec![run.clone(); 500])); MAX_TASKS],
+            };
+            let unread = PeerFacts {
+                role: "worker",
+                owner: "unknown",
+                log: None,
+                report: Ok(json!({"remotes": SENTINEL})),
+                tasks: Ok(json!({"error": SENTINEL})),
+                runs: Vec::new(),
+            };
+            let block = render(&[unread, big(), big(), big(), big()]);
+            let lines: Vec<_> = block.lines().collect();
+            let head = [
+                "S1PEER v1 begin peers=4",
+                "S1PEER peer=0 role=worker owner=unknown",
+                "S1PEER peer=0 link read=invalid",
+                "S1PEER peer=0 log read=unavailable",
+                "S1PEER peer=0 tasks read=invalid",
+                "S1PEER peer=1 role=other owner=absent",
+                "S1PEER peer=1 link read=failed",
+                "S1PEER peer=1 log read=tail ended=disk_floor,disk_floor,disk_floor,disk_floor \
+                 round-failed=99 remote-read-failed=0 answer-lost=0 loop-lost=0",
+                "S1PEER peer=1 tasks read=ok total=999 shown=6",
+                "S1PEER peer=1 task=0 status=done mirror=no exec=no assignee=none attempts=99 \
+                 runs=99 run-status=failed,failed,failed skip=unknown",
+            ];
+            assert_eq!(
+                (&lines[..head.len()], lines.len()),
+                (&head[..], 1 + 4 + 3 * (4 + MAX_TASKS) + 1)
+            );
+        }
+
+        fn shell(script: &str) -> Command {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().args(["-c", script]);
+            command
+        }
+
+        /// The children are synthetic shells: no orch, project or peer.
+        #[test]
+        fn failing_or_unbounded_reads_report_a_fixed_word_without_panicking() {
+            let far = Instant::now() + Duration::from_secs(30);
+            let reads = [
+                bounded_read(shell("printf '[1]'"), far),
+                bounded_read(shell("printf '[1]'; exit 7"), far),
+                bounded_read(shell("printf 'not json'"), far),
+                // Still valid JSON where the cap cuts it: only the size is wrong.
+                bounded_read(
+                    shell(
+                        "printf '[1]'; /usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' ' '",
+                    ),
+                    far,
+                ),
+                bounded_read(
+                    shell("exec /bin/sleep 30"),
+                    Instant::now() + super::super::POLL * 5,
+                ),
+                bounded_read(shell("printf '[1]'"), Instant::now()),
+                bounded_read(Command::new("/nonexistent/invented"), far),
+            ];
+            assert_eq!(
+                reads,
+                [
+                    Ok(json!([1])),
+                    Err("failed"),
+                    Err("invalid"),
+                    Err("invalid"),
+                    Err("timeout"),
+                    Err("timeout"),
+                    Err("failed"),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_read_past_its_deadline_leaves_no_child_behind() {
+            let scratch = tempfile::tempdir().expect("scratch directory");
+            let record = scratch.path().join("pid");
+            let finished = scratch.path().join("finished");
+            // No `exec`: a child that is waited for instead of killed goes on to
+            // write the second file, and is then just as gone as a killed one.
+            let mut command = shell("echo $$ > \"$0\"; /bin/sleep 10; : > \"$1\"");
+            command.arg(&record).arg(&finished);
+            let read = bounded_read(command, Instant::now() + Duration::from_secs(1));
+            let pid = std::fs::read_to_string(&record)
+                .expect("the child recorded its PID")
+                .trim()
+                .parse()
+                .expect("a PID");
+            // A killed and reaped child no longer answers signal 0.
+            let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
+            assert_eq!(
+                (read, probe, finished.exists()),
+                (Err("timeout"), Err(nix::errno::Errno::ESRCH), false)
+            );
+        }
+    }
+}
+
 struct Peer {
     dir: switch_fixture::ProjectDir,
     name: String,
@@ -814,9 +1343,12 @@ impl Peer {
             if let Some(addr) = listen {
                 command.args(["--listen", &addr.to_string()]);
             }
-            if let Some(filter) = self.owner_rust_log.borrow().as_deref() {
-                command.env("RUST_LOG", filter);
-            }
+            // The automatic loop says why a round ended only at WARN.
+            let engine = "orch_engine=warn";
+            match self.owner_rust_log.borrow().as_deref() {
+                Some(filter) => command.env("RUST_LOG", format!("{filter},{engine}")),
+                None => command.env("RUST_LOG", engine),
+            };
             let process = self.spawn(command, "owner");
             let pid = process.child.id();
             *self.owner.borrow_mut() = Some(process);
@@ -1330,29 +1862,73 @@ impl Peer {
     }
 
     fn diagnostics(&self) -> String {
-        let owner_state = self.foreground_owner_state();
-        let owner = self.owner.borrow();
-        let logs = owner
-            .as_ref()
-            .map(|owner| format!("{}\n{}", text(&owner.stdout), text(&owner.stderr)))
-            .unwrap_or_default();
-        let tail: String = logs
-            .chars()
-            .rev()
-            .take(6000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        format!(
-            "{} at {}\nowner: {owner_state}\nstate: {}\ntasks: {:?}\nlogs: {}",
-            self.name,
-            self.dir.path().display(),
-            text(self.path(".orchestry/state.json")),
-            self.legacy_tasks(),
-            tail
-        )
+        format!("peer state follows\n{}", peer_diagnostics(&[self]))
     }
+
+    /// Typed facts only, through served reads that never start a daemon.
+    fn diagnostic_facts(&self) -> peer_diag::PeerFacts {
+        let deadline = Instant::now() + peer_diag::PEER_BUDGET;
+        let (owner, stderr) = match self.owner.try_borrow_mut() {
+            Err(_) => ("unknown", None),
+            Ok(mut slot) => match slot.as_mut() {
+                None => ("absent", None),
+                Some(process) => (
+                    match process.child.try_wait() {
+                        Ok(None) => "running",
+                        Ok(Some(status)) if status.success() => "exit-zero",
+                        Ok(Some(status)) if status.code().is_some() => "exit-nonzero",
+                        Ok(Some(_)) => "signaled",
+                        Err(_) => "unknown",
+                    },
+                    Some(process.stderr.clone()),
+                ),
+            },
+        };
+        let read = |args: &[&str]| {
+            let mut command = self.command(self.executable());
+            command.args(args);
+            peer_diag::bounded_read(command, deadline)
+        };
+        let tasks = read(&["task", "list", "--json"]);
+        let report = read(&["remote", "status", "--json"]);
+        let runs = tasks
+            .as_ref()
+            .ok()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(peer_diag::MAX_TASKS)
+            .map(|task| match task["id"].as_str() {
+                // An ID that could read as an option is never passed on.
+                Some(id) if !id.starts_with('-') => read(&["logs", "--task", id, "--json"]),
+                _ => Err("invalid"),
+            })
+            .collect();
+        peer_diag::PeerFacts {
+            role: if self.name.contains("controller") {
+                "controller"
+            } else if self.name.contains("worker") {
+                "worker"
+            } else {
+                "other"
+            },
+            owner,
+            log: stderr.and_then(|path| peer_diag::log_tail(&path)),
+            report,
+            tasks,
+            runs,
+        }
+    }
+}
+
+/// One block for every peer of a failed wait, in the order the test named them.
+fn peer_diagnostics(peers: &[&Peer]) -> String {
+    let facts: Vec<_> = peers
+        .iter()
+        .take(peer_diag::MAX_PEERS)
+        .map(|peer| peer.diagnostic_facts())
+        .collect();
+    peer_diag::render(&facts)
 }
 
 impl Drop for Peer {
@@ -1425,11 +2001,7 @@ fn wait_for(
             Instant::now() < deadline,
             "timed out waiting for {phase}\nElapsed {:?}\n{}",
             began.elapsed(),
-            peers
-                .iter()
-                .map(|peer| peer.diagnostics())
-                .collect::<Vec<_>>()
-                .join("\n")
+            peer_diagnostics(peers)
         );
         thread::sleep(POLL);
     }
@@ -1689,7 +2261,7 @@ impl ForegroundLink<'_> {
             "{phase}: {reason} after {:?}\ncontroller owner: {}\nworker owner: {}\n\
              worker listener: pid={:?} addr={:?} session_error={}\n\
              controller link: state={link_state} online={:?} attempts={:?} link_error={} retry_epoch_ms={retry_ms:?}\n\
-             deferred probe cleanup: {}",
+             deferred probe cleanup: {}\n{}",
             began.elapsed(),
             self.controller.foreground_owner_state(),
             self.worker.foreground_owner_state(),
@@ -1700,6 +2272,7 @@ impl ForegroundLink<'_> {
             link["attempts"].as_u64(),
             link["last_error"].is_string(),
             self.controller.deferred_probes.borrow().len(),
+            peer_diagnostics(&[self.controller, self.worker]),
         );
     }
 

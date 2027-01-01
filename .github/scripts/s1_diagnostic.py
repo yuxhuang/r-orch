@@ -377,6 +377,103 @@ def cutoff_detail(output):
     return "".join(result)
 
 
+# The closed grammar of the remote_peers fixture's peer block. Only fixed words,
+# small counts and synthetic ordinals match, so no line can carry project,
+# daemon or environment text.
+PEER_MARK = "S1PEER"
+PEER_BEGIN = re.compile(r"S1PEER v1 begin peers=([1-4])")
+PEER_END = "S1PEER v1 end"
+_COUNT = r"[0-9]{1,2}"
+_WHY = r"(?:failed|timeout|invalid)"
+_PRESENCE = r"(?:none|unknown|%s)"
+_ENDED = (
+    r"(?:ownership_lost|shutting_down|interrupted|switched_off|not_admitted|"
+    r"switch_unreadable|disk_floor|disk_unavailable|seat_mismatch|unknown)"
+)
+_TASK_STATUS = r"(?:todo|in_progress|retrying|review|done|failed|cancelled|unknown)"
+_RUN_STATUS = r"(?:preparing|running|succeeded|failed|timed_out|cancelled|unknown)"
+_TRI = r"(?:yes|no|unknown)"
+PEER_HEAD = re.compile(
+    r"role=(?:controller|worker|other) "
+    r"owner=(?:running|exit-zero|exit-nonzero|signaled|absent|unknown)"
+)
+PEER_LINK = re.compile(
+    rf"link read=(?:{_WHY}|ok listen={_PRESENCE % 'bound'} "
+    rf"controller={_PRESENCE % 'connected'} "
+    + " ".join(
+        f"{field}={_COUNT}" for field in (
+            "remotes", "online", "connecting", "linked", "backoff", "busy",
+            "errors", "agents", "idle", "instances",
+        )
+    )
+    + ")"
+)
+PEER_LOG = re.compile(
+    rf"log read=(?:unavailable|(?:whole|tail) ended=(?:none|{_ENDED}(?:,{_ENDED}){{0,3}}) "
+    rf"round-failed={_COUNT} remote-read-failed={_COUNT} answer-lost={_COUNT} "
+    rf"loop-lost={_COUNT})"
+)
+PEER_TASKS = re.compile(
+    rf"tasks read=(?:{_WHY}|ok total=[0-9]{{1,3}} shown=([0-6]))"
+)
+PEER_TASK = re.compile(
+    rf"task=([0-5]) status={_TASK_STATUS} mirror={_TRI} exec={_TRI} "
+    rf"assignee=(?:none|local|remote|unknown) attempts=(?:{_COUNT}|unknown) "
+    rf"runs=(?:{_COUNT}|unknown) "
+    rf"run-status=(?:none|{_RUN_STATUS}(?:,{_RUN_STATUS}){{0,2}}) skip=unknown"
+)
+
+
+def parse_peer_block(lines, start):
+    """Return the admitted bodies and the index of the end line, or None."""
+    begin = PEER_BEGIN.fullmatch(lines[start])
+    if begin is None:
+        return None
+    peers = int(begin[1])
+    bodies = [f"peers={peers}"]
+    position = start + 1
+
+    def take(peer, grammar):
+        nonlocal position
+        prefix = f"{PEER_MARK} peer={peer} "
+        if position >= len(lines) or not lines[position].startswith(prefix):
+            return None
+        match = grammar.fullmatch(lines[position][len(prefix):])
+        if match is not None:
+            bodies.append(f"peer={peer} {match[0]}")
+            position += 1
+        return match
+
+    for peer in range(peers):
+        if not all(take(peer, grammar) for grammar in (PEER_HEAD, PEER_LINK, PEER_LOG)):
+            return None
+        tasks = take(peer, PEER_TASKS)
+        if tasks is None:
+            return None
+        for ordinal in range(int(tasks[1] or 0)):
+            task = take(peer, PEER_TASK)
+            if task is None or int(task[1]) != ordinal:
+                return None
+    if position >= len(lines) or lines[position] != PEER_END:
+        return None
+    return bodies, position
+
+
+def peer_report(output):
+    # Exactly one complete, contiguous block, and no other line naming the mark.
+    # Anything else is ambiguous and nothing from it is printed.
+    if not isinstance(output, str):
+        return ["block=absent"]
+    lines = output.split("\n")
+    marked = [index for index, line in enumerate(lines) if PEER_MARK in line]
+    if not marked:
+        return ["block=absent"]
+    parsed = parse_peer_block(lines, marked[0])
+    if parsed is None or marked != list(range(marked[0], parsed[1] + 1)):
+        return ["block=rejected"]
+    return parsed[0]
+
+
 def show(event, repo, vocabulary, seen, counts, oversized=False):
     kind, outcome = event.get("type"), event.get("event")
     if kind == "suite" and outcome == "started":
@@ -444,6 +541,10 @@ def show(event, repo, vocabulary, seen, counts, oversized=False):
     print(
         f"{status}{timing} {label} | exit=unavailable | category={category} | site={location}{detail}"
     )
+    if status == "FAIL" and (package, binary) == ("orch-cli", "remote_peers"):
+        report = ["block=oversized"] if oversized else peer_report(event.get("stdout"))
+        for body in report:
+            print(f"PEERS {label} | {body}")
 
 
 def main():
