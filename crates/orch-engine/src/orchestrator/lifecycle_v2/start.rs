@@ -103,6 +103,12 @@ pub(super) enum StartPhase {
     RunningConfirmed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CleanupOutcome {
+    Reaped,
+    Identified(orch_core::process::IdentifiedStop),
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{phase:?}: {cause}; cleanup failure: {cleanup:?}; delivery cleanup failure: {delivery_cleanup:?}"
@@ -114,6 +120,7 @@ pub(super) struct ClaimFailure {
     pub(super) cause: Box<StartError>,
     pub(super) cleanup: Option<orch_core::Error>,
     pub(super) delivery_cleanup: Option<orch_core::Error>,
+    pub(super) cleanup_outcome: Option<CleanupOutcome>,
 }
 
 /// Keeps the original launch's evidence available after preparation drops.
@@ -204,12 +211,23 @@ impl StartError {
         phase: StartPhase,
         cleanup: Option<orch_core::Error>,
     ) -> Self {
+        self.after_child_cleanup(claim, phase, None, cleanup)
+    }
+
+    fn after_child_cleanup(
+        self,
+        claim: &ClaimedStart,
+        phase: StartPhase,
+        outcome: Option<CleanupOutcome>,
+        cleanup: Option<orch_core::Error>,
+    ) -> Self {
         Self::AfterClaim(Box::new(ClaimFailure {
             claim: claim.clone(),
             phase,
             cause: Box::new(self),
             cleanup,
             delivery_cleanup: None,
+            cleanup_outcome: outcome,
         }))
     }
 }
@@ -220,8 +238,11 @@ async fn abort_held(
     phase: StartPhase,
     cause: StartError,
 ) -> StartError {
-    let cleanup = child.abort().await.err();
-    cause.after_claim(claim, phase, cleanup)
+    let (outcome, cleanup) = match child.abort().await {
+        Ok(()) => (Some(CleanupOutcome::Reaped), None),
+        Err(error) => (None, Some(error)),
+    };
+    cause.after_child_cleanup(claim, phase, outcome, cleanup)
 }
 
 /// Trusted dispatcher inputs. The hash is of its canonical request body, as
@@ -1357,18 +1378,22 @@ pub(super) async fn commit_held_start_mode(
         Err(error) => {
             // The adapter continuation already owns the original child.
             // Return the release failure so it can drive definitive cleanup.
-            let cleanup = if prepared.delivery_owns_cleanup {
-                None
+            let (outcome, cleanup) = if prepared.delivery_owns_cleanup {
+                (None, None)
             } else {
                 const FAILED_RELEASE_GRACE: Duration = Duration::from_secs(3);
-                process
+                match process
                     .stop_identified(&identity, FAILED_RELEASE_GRACE)
                     .await
-                    .err()
+                {
+                    Ok(outcome) => (Some(CleanupOutcome::Identified(outcome)), None),
+                    Err(error) => (None, Some(error)),
+                }
             };
-            return Err(StartError::Process(error).after_claim(
+            return Err(StartError::Process(error).after_child_cleanup(
                 &claim,
                 StartPhase::RunningConfirmed,
+                outcome,
                 cleanup,
             ));
         }
@@ -1482,19 +1507,22 @@ where
     match result {
         Err(mut error) => {
             if let Some((delivery, _)) = continuation {
-                let cleanup = delivery.abort().await.err();
+                let cleanup = delivery.abort().await;
                 // The start entry has already retained the original primary
                 // and held-child cleanup. Keep delivery cleanup separately.
                 if let StartError::AfterClaim(failure) = &mut error {
-                    if cleanup.is_none()
-                        && failure.cleanup.as_ref().is_some_and(|error| {
-                            crate::container::held_launch::ReapUnresolved::of(error).is_some()
-                        })
-                    {
-                        // The continuation has now proved the original reap.
-                        failure.cleanup = None;
+                    match cleanup {
+                        Ok(()) => {
+                            failure.cleanup_outcome = Some(CleanupOutcome::Reaped);
+                            if failure.cleanup.as_ref().is_some_and(|error| {
+                                crate::container::held_launch::ReapUnresolved::of(error).is_some()
+                            }) {
+                                // The continuation has now proved the original reap.
+                                failure.cleanup = None;
+                            }
+                        }
+                        Err(error) => failure.delivery_cleanup = Some(error),
                     }
-                    failure.delivery_cleanup = cleanup;
                 }
             }
             Err(error)
@@ -1515,7 +1543,10 @@ where
                     None,
                 );
                 if let StartError::AfterClaim(claim) = &mut failure {
-                    claim.delivery_cleanup = error.cleanup;
+                    match error.cleanup {
+                        None => claim.cleanup_outcome = Some(CleanupOutcome::Reaped),
+                        Some(error) => claim.delivery_cleanup = Some(error),
+                    }
                 }
                 failure
             })?;
