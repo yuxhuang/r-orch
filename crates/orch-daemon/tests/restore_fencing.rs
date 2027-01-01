@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Twenty-one characters, as a stored generation is.
 const GENERATION: &str = "synthetic-generation1";
@@ -458,6 +459,8 @@ impl Sleeper {
     fn new() -> Self {
         Self(
             Command::new("sleep")
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
                 .arg("600")
                 .process_group(0)
                 .spawn()
@@ -480,6 +483,18 @@ impl Sleeper {
 
     fn running(&mut self) -> bool {
         self.0.try_wait().expect("its state").is_none()
+    }
+
+    /// The group existence probe includes zombies, so reap the owned leader
+    /// concurrently with restore. Keep a deadline even if the test fails.
+    fn reap_during_restore(mut self) -> tokio::task::JoinHandle<bool> {
+        tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(25);
+            while self.running() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            !self.running()
+        })
     }
 }
 
@@ -547,9 +562,13 @@ async fn stop_runs_stops_only_what_the_replaced_state_records() {
     assert_eq!(questions, 1, "{}", declined.detail);
     assert!(replaced.running(), "nothing is stopped without consent");
 
+    let reaped = replaced.reap_during_restore();
     let (restored, _) = project.restore_with(&backup, true, true, &[FREE_RUN]).await;
+    assert!(
+        reaped.await.expect("the synthetic reaper"),
+        "the recorded leader exited"
+    );
     assert_eq!(restored.exit_code, 0, "{}", restored.detail);
-    assert!(!replaced.running(), "the recorded group is stopped");
     assert!(of_backup.running(), "only the backup records it");
     assert!(bystander.running(), "no state records it");
     assert_eq!(restored.ended_leases, Some(1));
@@ -591,6 +610,8 @@ async fn assume_stopped_lets_the_restore_proceed_for_the_named_run() {
     let open = project.open();
     let backup = project.backup(&open).await;
     open.close().await;
+    project.record(RUN, None).await;
+    project.record(FREE_RUN, None).await;
 
     let (refused, _) = project.restore_with(&backup, true, false, &[RUN]).await;
     assert_eq!(refused.exit_code, 1, "{}", refused.detail);
@@ -605,6 +626,85 @@ async fn assume_stopped_lets_the_restore_proceed_for_the_named_run() {
         .await;
     assert_eq!(restored.exit_code, 0, "{}", restored.detail);
     assert!(first.running() && second.running(), "nothing is signalled");
+}
+
+#[tokio::test]
+async fn stop_runs_refuses_when_a_group_member_survives_its_leader() {
+    let project = Project::new().await;
+    let leader = Sleeper::new();
+    let group = i32::try_from(leader.0.id()).expect("a process group id");
+    let ready = project.base.join("member-ready");
+    let mut member = Sleeper(
+        Command::new("sh")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .arg("-c")
+            .arg("trap '' TERM; printf ready > \"$1\"; exec sleep 600")
+            .arg("synthetic-member")
+            .arg(&ready)
+            .process_group(group)
+            .spawn()
+            .expect("a synthetic member of the leader's group"),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() && member.running() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        ready.exists() && member.running(),
+        "the member ignores TERM"
+    );
+
+    let open = project.open();
+    open.claim_run().await;
+    let backup = project.backup(&open).await;
+    open.close().await;
+    project.record(RUN, Some(&leader)).await;
+    let before = project.rows();
+    let reaped = leader.reap_during_restore();
+
+    let (refused, questions) = project.restore_with(&backup, true, true, &[]).await;
+
+    assert!(
+        reaped.await.expect("the synthetic reaper"),
+        "the leader exited"
+    );
+    assert_eq!(questions, 1);
+    assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+    assert!(
+        refused
+            .detail
+            .contains(&format!("process group {group} of run {RUN:?}"))
+            && refused
+                .detail
+                .contains("group exit unconfirmed; members remain"),
+        "{}",
+        refused.detail
+    );
+    assert!(
+        member.running(),
+        "no escalation could use the departed leader"
+    );
+    assert_eq!(
+        project.rows(),
+        before,
+        "the refused restore keeps the replaced rows"
+    );
+    let (retry, questions) = project.restore_with(&backup, true, true, &[RUN]).await;
+    assert_eq!(questions, 0);
+    assert_eq!(retry.exit_code, 1, "{}", retry.detail);
+    assert!(
+        retry
+            .detail
+            .contains(&format!("process group {group} of run {RUN:?}"))
+            && retry
+                .detail
+                .contains("still has members without its verified leader"),
+        "{}",
+        retry.detail
+    );
+    assert!(member.running(), "the retry has no signal authority");
+    assert_eq!(project.rows(), before);
 }
 
 #[tokio::test]

@@ -22,16 +22,21 @@
 //! processes.
 
 use orch_core::process::{IdentifiedStop, ProcessIdentity, ProcessStart};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
+
+pub(super) type PreparedStop<'a> = Box<dyn FnOnce() -> orch_core::Result<IdentifiedStop> + 'a>;
 
 /// The process table that a restore observes and, on `--stop-runs`, stops.
 pub(super) trait Processes: Send + Sync {
     /// Look at `pid` without signalling it.
     fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>>;
 
-    /// Stop each process group by its pid and start identity together, all
-    /// under one grace. One answer for each identity, in their order.
-    fn stop_all(&self, identities: &[ProcessIdentity]) -> Vec<orch_core::Result<IdentifiedStop>>;
+    /// Check for members of a locally leased group whose leader is gone.
+    fn group_remains(&self, pid: u32, start: &str) -> orch_core::Result<bool>;
+
+    /// Prepare a group stop without signalling. The returned action must
+    /// recheck the identity at signal time and prove group exit.
+    fn prepare_stop(&self, identity: &ProcessIdentity) -> orch_core::Result<PreparedStop<'_>>;
 }
 
 /// Which of the two states holds a record.
@@ -80,8 +85,10 @@ pub(super) struct Scan {
     assumed: BTreeSet<String>,
     /// Those of them that a record of either state holds.
     recorded: BTreeSet<String>,
-    /// Each live process of the replaced state under `--stop-runs`, once, with
-    /// the first run that records it.
+    /// Live identities seen on the replaced side, for comparison with backup.
+    replaced: HashSet<ProcessIdentity>,
+    /// All live replaced records under `--stop-runs`. Each is subject to the
+    /// provenance check before the caller deduplicates the actual stops.
     stops: Vec<(String, ProcessIdentity)>,
 }
 
@@ -126,17 +133,21 @@ impl Scan {
             pid: alive.pid,
             start,
         };
-        let stopped = self.stops.iter().any(|(_, held)| *held == identity);
-        if self.stop_runs && record.source == RecordedBy::Replaced {
-            if !stopped {
+        if record.source == RecordedBy::Replaced {
+            self.replaced.insert(identity.clone());
+            if self.stop_runs {
                 self.stops.push((record.run.to_owned(), identity));
+                return Ok(None);
             }
-            return Ok(None);
-        }
-        // A backup's record of a process that is to be stopped anyway waits
-        // for that stop; the owner's word covers a named run.
-        if stopped || self.assumed.contains(record.run) {
-            return Ok(None);
+        } else {
+            let also_replaced = self.replaced.contains(&identity);
+            // Overlapping records wait for the replaced state's stop. A named
+            // run covers only a live identity that the backup alone records.
+            if (also_replaced && self.stop_runs)
+                || (!also_replaced && self.assumed.contains(record.run))
+            {
+                return Ok(None);
+            }
         }
         self.alive = true;
         Ok(Some(alive))

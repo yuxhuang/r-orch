@@ -21,9 +21,12 @@ enum Stops {
 #[derive(Default)]
 struct Table {
     live: Mutex<BTreeMap<u32, String>>,
+    surviving_groups: BTreeSet<u32>,
     observed: Mutex<Vec<u32>>,
     signalled: Mutex<Vec<(u32, String)>>,
     stops: Mutex<Stops>,
+    fail_prepare: Option<u32>,
+    fail_stop: Option<u32>,
 }
 
 impl Table {
@@ -71,25 +74,33 @@ impl Processes for Arc<Table> {
             .transpose()
     }
 
-    fn stop_all(&self, identities: &[ProcessIdentity]) -> Vec<orch_core::Result<IdentifiedStop>> {
-        let stops = *self.stops.lock().expect("the table");
-        identities
-            .iter()
-            .map(|identity| {
-                self.signalled
-                    .lock()
-                    .expect("the table")
-                    .push((identity.pid, identity.start.as_str().into()));
-                match stops {
-                    Stops::End => {
-                        self.live.lock().expect("the table").remove(&identity.pid);
-                        Ok(IdentifiedStop::Stopped)
-                    }
-                    Stops::Fail => Err(orch_core::Error::other("synthetic: exit unconfirmed")),
-                    Stops::Survive => Ok(IdentifiedStop::Stopped),
+    fn group_remains(&self, pid: u32, start: &str) -> orch_core::Result<bool> {
+        assert_eq!(start, START);
+        Ok(self.surviving_groups.contains(&pid))
+    }
+
+    fn prepare_stop(&self, identity: &ProcessIdentity) -> orch_core::Result<PreparedStop<'_>> {
+        if self.fail_prepare == Some(identity.pid) {
+            return Err(orch_core::Error::other("synthetic: preparation failed"));
+        }
+        let identity = identity.clone();
+        Ok(Box::new(move || {
+            self.signalled
+                .lock()
+                .expect("the table")
+                .push((identity.pid, identity.start.as_str().into()));
+            if self.fail_stop == Some(identity.pid) {
+                return Err(orch_core::Error::other("synthetic: exit unconfirmed"));
+            }
+            match *self.stops.lock().expect("the table") {
+                Stops::End => {
+                    self.live.lock().expect("the table").remove(&identity.pid);
+                    Ok(IdentifiedStop::Stopped)
                 }
-            })
-            .collect()
+                Stops::Fail => Err(orch_core::Error::other("synthetic: exit unconfirmed")),
+                Stops::Survive => Ok(IdentifiedStop::Stopped),
+            }
+        }))
     }
 }
 
@@ -233,6 +244,97 @@ async fn assume_stopped_lets_only_the_named_run_pass() {
 }
 
 #[tokio::test]
+async fn assume_stopped_refuses_a_named_replaced_only_run() {
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID]);
+    unchanged(
+        &fixture,
+        &before,
+        restore(&fixture, &table, false, &["run_test1"], Consent::Flag),
+        "process 4000001 of run \"run_test1\", recorded in the database to be replaced, is alive; use --stop-runs",
+    );
+    assert!(table.signalled().is_empty());
+}
+
+#[tokio::test]
+async fn combined_flags_stop_the_shared_identity_and_waive_the_backup_remainder() {
+    let fixture = Fixture::with(Some(Box::new(|unit| {
+        recording("run_test1", Some(REPLACED_PID))(unit)?;
+        another("run_backup", BACKUP_PID)(unit)
+    })))
+    .await;
+    change_replaced(&fixture, recording("run_backup", None)).await;
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID, BACKUP_PID]);
+    let names = ["run_test1", "run_backup"];
+    let refusal = restore(&fixture, &table, false, &names, Consent::Flag);
+    let message = refusal
+        .expect_err("a shared identity still refuses")
+        .to_string();
+    assert!(message.contains("run_test1"), "{message}");
+    assert!(message.contains("--stop-runs"), "{message}");
+    assert!(!message.contains("run_backup"), "{message}");
+    assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+    assert!(table.signalled().is_empty());
+
+    restore(&fixture, &table, true, &names, Consent::Flag).expect("both controls apply");
+    assert_eq!(table.signalled(), [REPLACED_PID]);
+    assert_eq!(table.alive(), [BACKUP_PID]);
+}
+
+#[tokio::test]
+async fn the_same_run_name_with_distinct_identities_only_waives_the_backup_identity() {
+    let fixture = Fixture::with(Some(recording("run_test1", Some(BACKUP_PID)))).await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID, BACKUP_PID]);
+    let names = ["run_test1"];
+    unchanged(
+        &fixture,
+        &before,
+        restore(&fixture, &table, false, &names, Consent::Flag),
+        "process 4000001 of run \"run_test1\", recorded in the database to be replaced",
+    );
+    assert!(table.signalled().is_empty());
+    restore(&fixture, &table, true, &names, Consent::Flag).expect("the backup identity is waived");
+    assert_eq!(table.signalled(), [REPLACED_PID]);
+    assert_eq!(table.alive(), [BACKUP_PID]);
+}
+
+#[tokio::test]
+async fn restored_history_never_gains_signal_authority_across_two_restores() {
+    let fixture = Fixture::with(Some(recording("run_test1", Some(BACKUP_PID)))).await;
+    change_replaced(&fixture, recording("run_test1", None)).await;
+    let table = Table::with(&[BACKUP_PID]);
+    let names = ["run_test1"];
+    let first = restore(&fixture, &table, false, &names, Consent::Flag)
+        .expect("a named backup-only process can remain alive");
+    assert!(table.signalled().is_empty());
+
+    let without_process = Table::with(&[]);
+    for first_pass in [true, false] {
+        let before = fs::read(fixture.live()).expect("the restored database");
+        unchanged(
+            &fixture,
+            &before,
+            restore(&fixture, &table, true, &names, Consent::Flag),
+            "process 4000002 of run \"run_test1\" is alive, but the database to be replaced has no active local lease",
+        );
+        assert!(table.signalled().is_empty());
+        if first_pass {
+            // A second restore while no process matches also preserves the
+            // original history and ends the backup's lease.
+            let second = restore(&fixture, &without_process, true, &names, Consent::Flag)
+                .expect("restore when the recorded process is absent");
+            assert_ne!(first.lineage, second.lineage);
+        }
+    }
+    assert!(without_process.signalled().is_empty());
+}
+
+#[tokio::test]
 async fn every_live_process_is_named_with_the_state_that_records_it() {
     let fixture = Fixture::with(Some(another("run_backup", BACKUP_PID))).await;
     let table = Table::with(&[BACKUP_PID]);
@@ -262,7 +364,7 @@ async fn a_name_that_no_run_record_holds_is_refused() {
 
 #[tokio::test]
 async fn a_process_that_both_states_record_is_stopped_once() {
-    let fixture = Fixture::with(Some(another("run_both", REPLACED_PID))).await;
+    let fixture = Fixture::with(Some(recording("run_test1", Some(REPLACED_PID)))).await;
     let table = Table::with(&[REPLACED_PID]);
     restore(&fixture, &table, true, &[], Consent::Flag).expect("the restore");
     assert_eq!(table.signalled(), [REPLACED_PID]);
@@ -270,7 +372,7 @@ async fn a_process_that_both_states_record_is_stopped_once() {
 
 #[tokio::test]
 async fn a_declined_restore_signals_nothing() {
-    let fixture = Fixture::with(Some(another("run_both", REPLACED_PID))).await;
+    let fixture = Fixture::with(Some(recording("run_test1", Some(REPLACED_PID)))).await;
     let before = fs::read(fixture.live()).expect("the live database");
     let table = Table::with(&[REPLACED_PID]);
     let refused = restore(
@@ -286,7 +388,7 @@ async fn a_declined_restore_signals_nothing() {
 
 #[tokio::test]
 async fn nothing_is_signalled_when_the_checked_state_changes_under_the_question() {
-    let fixture = Fixture::with(Some(another("run_both", REPLACED_PID))).await;
+    let fixture = Fixture::with(Some(recording("run_test1", Some(REPLACED_PID)))).await;
     let table = Table::with(&[REPLACED_PID, THIRD_PID]);
     let refused = restore(
         &fixture,
@@ -314,7 +416,7 @@ async fn a_stop_that_is_not_confirmed_refuses_the_restore() {
         ),
         (Stops::Survive, "is still alive after the stop"),
     ] {
-        let fixture = Fixture::with(Some(another("run_both", REPLACED_PID))).await;
+        let fixture = Fixture::with(Some(recording("run_test1", Some(REPLACED_PID)))).await;
         let before = fs::read(fixture.live()).expect("the live database");
         let table = Table::with(&[REPLACED_PID]);
         *table.stops.lock().expect("the table") = stops;
@@ -338,9 +440,9 @@ async fn a_reused_pid_is_neither_refused_nor_signalled() {
 
 #[tokio::test]
 async fn a_record_whose_detail_does_not_agree_is_never_signalled() {
-    let fixture = Fixture::with(Some(another("run_both", BACKUP_PID))).await;
+    let fixture = Fixture::with(Some(recording("run_test1", Some(BACKUP_PID)))).await;
     // The column alone names another process than the record's document does.
-    fixture.change_live(&records_run("run_both", REPLACED_PID));
+    fixture.change_live(&records_run("run_test1", REPLACED_PID));
     let before = fs::read(fixture.live()).expect("the live database");
     let table = Table::with(&[REPLACED_PID]);
     let refused = restore(&fixture, &table, true, &[], Consent::Flag);
@@ -348,9 +450,120 @@ async fn a_record_whose_detail_does_not_agree_is_never_signalled() {
         &fixture,
         &before,
         refused,
-        "the records of run \"run_both\" do not agree on its process",
+        "the records of run \"run_test1\" do not agree on its process",
     );
     assert_eq!(table.signalled(), [0_u32; 0]);
+}
+
+#[tokio::test]
+async fn an_offered_or_foreign_lease_never_authorizes_a_stop() {
+    for sql in [
+        "UPDATE leases SET state='offered' WHERE run_id='run_test1'",
+        "UPDATE leases SET lineage='synthetic-old' WHERE run_id='run_test1'",
+        "UPDATE leases SET worker_id='synthetic-remote' WHERE run_id='run_test1'",
+    ] {
+        let fixture = Fixture::new().await;
+        change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+        fixture.change_live(sql);
+        let before = fs::read(fixture.live()).expect("the live database");
+        let table = Table::with(&[REPLACED_PID]);
+        unchanged(
+            &fixture,
+            &before,
+            restore(&fixture, &table, true, &["run_test1"], Consent::Flag),
+            "process 4000001 of run \"run_test1\" is alive, but the database to be replaced has no active local lease",
+        );
+        assert!(table.signalled().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_out_of_line_detail_refusal_names_the_run() {
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    fixture.change_live(
+        "UPDATE entity_details SET detail=NULL, detail_bytes=65537
+         WHERE project_id='p' AND family='run' AND entity_key='run_test1'",
+    );
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID]);
+    unchanged(
+        &fixture,
+        &before,
+        restore(&fixture, &table, true, &[], Consent::Flag),
+        "process 4000001 of run \"run_test1\" cannot be stopped without verified inline run detail",
+    );
+    assert!(table.signalled().is_empty());
+}
+
+#[tokio::test]
+async fn a_retry_cannot_waive_remaining_members_of_a_current_local_group() {
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Arc::new(Table {
+        surviving_groups: BTreeSet::from([REPLACED_PID]),
+        ..Table::default()
+    });
+    for stop_runs in [false, true] {
+        unchanged(
+            &fixture,
+            &before,
+            restore(&fixture, &table, stop_runs, &["run_test1"], Consent::Flag),
+            "process group 4000001 of run \"run_test1\" still has members without its verified leader",
+        );
+        assert!(table.signalled().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn preparation_precedes_signals_and_partial_stops_are_named() {
+    let fixture = Fixture::new().await;
+    let holder = holder();
+    let place = fixture.place(&holder);
+    let targets = [("run_first", REPLACED_PID), ("run_second", BACKUP_PID)].map(|(run, pid)| {
+        (
+            run.to_owned(),
+            ProcessIdentity {
+                pid,
+                start: ProcessStart::from_recorded(START).expect("a synthetic process start"),
+            },
+        )
+    });
+    let mut session = Session::open(&place).expect("the restore locks");
+
+    let mut table = Table::with(&[REPLACED_PID, BACKUP_PID]);
+    Arc::get_mut(&mut table)
+        .expect("the only owner")
+        .fail_prepare = Some(BACKUP_PID);
+    session.processes = Box::new(table.clone());
+    let error = session
+        .stop(&targets)
+        .expect_err("preparation fails")
+        .to_string();
+    assert!(
+        error.contains("group 4000002 of run \"run_second\""),
+        "{error}"
+    );
+    assert!(table.signalled().is_empty());
+
+    let mut table = Table::with(&[REPLACED_PID, BACKUP_PID]);
+    Arc::get_mut(&mut table).expect("the only owner").fail_stop = Some(BACKUP_PID);
+    session.processes = Box::new(table.clone());
+    let error = session
+        .stop(&targets)
+        .expect_err("second stop fails")
+        .to_string();
+    assert!(
+        error.contains("group 4000002 of run \"run_second\""),
+        "{error}"
+    );
+    assert!(
+        error.contains("already stopped: process group 4000001 of run \"run_first\""),
+        "{error}"
+    );
+    assert_eq!(table.signalled(), [REPLACED_PID, BACKUP_PID]);
+    assert_eq!(table.alive(), [BACKUP_PID]);
 }
 
 /// TV-3 with D-1: the group is stopped and the restore goes on to set the held
@@ -360,6 +573,8 @@ async fn a_stopped_run_continues_into_the_custody_of_its_held_finish() {
     let fixture = Fixture::new().await;
     change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
     hold(&fixture, "run_test1");
+    let live_spool = fixture.data_dir.join("spool/finish");
+    let held_bytes: Vec<_> = tree(&live_spool).into_values().collect();
     let table = Table::with(&[REPLACED_PID]);
 
     let done = restore(&fixture, &table, true, &[], Consent::Flag).expect("the restore");
@@ -373,7 +588,26 @@ async fn a_stopped_run_continues_into_the_custody_of_its_held_finish() {
         "{:?}",
         done.held_finishes
     );
-    assert!(!fixture.data_dir.join("spool/finish").exists());
+    assert!(!live_spool.exists());
+    let archived = fixture.data_dir.join("backups").join(&done.pre_restore);
+    let archived_bytes: Vec<_> = tree(&archived.join("spool/finish")).into_values().collect();
+    assert_eq!(archived_bytes, held_bytes);
+    let saved = Connection::open(archived.join("orch.db")).expect("the replaced database");
+    assert!(
+        saved
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM leases WHERE run_id='run_test1' AND state='active')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("the replaced lease")
+    );
+    let task_status: String = saved
+        .query_row("SELECT status FROM tasks WHERE id='tsk_test1'", [], |row| {
+            row.get(0)
+        })
+        .expect("the replaced task");
+    assert_eq!(task_status, TaskStatus::InProgress.to_string());
 }
 
 /// The `local` column of `run` records the process `pid`.

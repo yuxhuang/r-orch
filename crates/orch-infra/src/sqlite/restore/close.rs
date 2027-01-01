@@ -426,6 +426,19 @@ pub(super) fn effect_of(tx: &Transaction<'_>, project: &str, run: &str) -> Resul
     })
 }
 
+/// Restores end all leases and stamp a new lineage. Historical process fields
+/// alone therefore never establish authority to signal.
+pub(super) fn stop_authority(connection: &Connection, project: &str) -> Result<BTreeSet<String>> {
+    let mut statement = connection.prepare(
+        "SELECT run_id FROM leases
+         JOIN daemon_config ON daemon_config.key='lineage' AND daemon_config.value=leases.lineage
+         WHERE project_id=?1 AND state='active' AND worker_id='local_worker'",
+    )?;
+    Ok(statement
+        .query_map([project], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// Whether the run's document records the same process as `identity`, which was
 /// read from its row. A process is signalled only when both do.
 pub(super) fn records_process(
