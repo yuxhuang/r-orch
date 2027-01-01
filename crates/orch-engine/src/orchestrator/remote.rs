@@ -548,7 +548,7 @@ impl Orchestrator {
                         self.emit_error(err, format!("record remote progress {run_id}"));
                     }
                 }
-                Some(RemoteRunEvent::Event(event)) => {
+                Some(RemoteRunEvent::Event(event) | RemoteRunEvent::Numbered { event, .. }) => {
                     // An agent emitting progress *is* the worker's run, so it
                     // promotes the phase whatever frame the worker's
                     // one-second tick has got round to sending.

@@ -4,10 +4,12 @@ pub(super) mod collector;
 mod evidence;
 pub(super) mod owner;
 mod replay;
+use super::super::MAX_AGENT_SUMMARY_LEN;
 use super::permanent_failure;
 use crate::container::finish_spool::port::{DecisionContext, FinishRecord};
 use crate::orchestrator::retry_deletion;
 use evidence::{Evidence, Staged};
+use orch_core::remote::RemoteOutcome;
 use orch_core::store::{
     Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage, StoreError,
     UnitOfWork,
@@ -356,6 +358,27 @@ fn base_finish(r: &FinishRecord) -> RunFinish {
     }
 }
 pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFinish> {
+    evaluate_with_peer(unit, r, None)
+}
+
+impl FinishRecord {
+    /// The terminal challenge carries task evidence that is not in the spool
+    /// record. Project it in the same fenced write as the run finish.
+    pub(crate) fn evaluate_remote(
+        &self,
+        unit: &dyn UnitOfWork,
+        alias: &str,
+        outcome: &RemoteOutcome,
+    ) -> Result<RunFinish> {
+        evaluate_with_peer(unit, self, Some((alias, outcome)))
+    }
+}
+
+fn evaluate_with_peer(
+    unit: &dyn UnitOfWork,
+    r: &FinishRecord,
+    peer: Option<(&str, &RemoteOutcome)>,
+) -> Result<RunFinish> {
     if !r.valid_decision() {
         return Err(invalid());
     }
@@ -471,12 +494,16 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
             criteria_may_remove = task.status == TaskStatus::Done;
             task.updated_at = r.outcome.finished_at.clone();
             if r.outcome.status == RunStatus::Succeeded {
-                let old = task.proof.take().unwrap_or_default();
-                task.proof = Some(TaskProof {
-                    agent_summary: r.result.clone().or(old.agent_summary.clone()),
-                    ..old
-                });
-                task.feedback = None;
+                if let Some((alias, outcome)) = peer {
+                    project_remote_proof(&mut task, alias, outcome);
+                } else {
+                    let old = task.proof.take().unwrap_or_default();
+                    task.proof = Some(TaskProof {
+                        agent_summary: r.result.clone().or(old.agent_summary.clone()),
+                        ..old
+                    });
+                    task.feedback = None;
+                }
             }
         }
         if task.status == TaskStatus::Retrying {
@@ -585,8 +612,186 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
             .is_none_or(|decision| decision.criteria().is_none() || criteria_may_remove);
     Ok(finish)
 }
+
+fn project_remote_proof(task: &mut orch_domain::Task, alias: &str, outcome: &RemoteOutcome) {
+    let summary = match outcome {
+        RemoteOutcome::Succeeded {
+            summary,
+            files_changed,
+            branch,
+            review_results,
+            ..
+        } => {
+            let proof = task.proof.get_or_insert_with(TaskProof::default);
+            proof.files_changed.clone_from(files_changed);
+            proof.branch = branch.as_ref().map(|branch| format!("{alias}:{branch}"));
+            task.review_results.clone_from(review_results);
+            task.feedback = None;
+            summary.clone()
+        }
+        RemoteOutcome::ReviewFailed {
+            summary,
+            review_results,
+        } => {
+            task.review_results = Some(review_results.clone());
+            format!("REMOTE REVIEW FAILED on {alias}\n\n{summary}")
+        }
+        RemoteOutcome::IntegrationFailed { summary, info } => {
+            format!("REMOTE MERGE CONFLICT on {alias}: {info}\n\n{summary}")
+        }
+        RemoteOutcome::Failed { .. } | RemoteOutcome::Cancelled { .. } => return,
+    };
+    let proof = task.proof.get_or_insert_with(TaskProof::default);
+    proof.agent_summary = Some(summary.chars().take(MAX_AGENT_SUMMARY_LEN).collect());
+    proof.remote = Some(alias.to_owned());
+}
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(all(test, target_os = "linux"))]
+mod remote_proof_tests {
+    use super::*;
+    use crate::container::finish_spool::port::{CriteriaObservation, CriteriaState};
+    use orch_core::store::{ConfigEntry, StorageExt, fake::FakeStorage};
+    use orch_domain::{ApprovalPolicy, ReviewCriterion, ReviewResult};
+
+    async fn settle(outcome: RemoteOutcome, preapproval: bool) -> orch_domain::Task {
+        let storage = FakeStorage::default();
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        };
+        let mut record = tests::seed(&storage).await;
+        record.outcome.status = RunStatus::Succeeded;
+        record.usage = Default::default();
+        record.policy.approval_policy = Some(ApprovalPolicy::Auto);
+        record.policy.decision = Some(DecisionContext::Auto {
+            configuration: vec![],
+            observation: CriteriaObservation {
+                state: CriteriaState::Observed,
+                results: vec![],
+            },
+        });
+        crate::peer_facade::runtime::test_support::apply_terminal_outcome(
+            "worker",
+            &mut record,
+            &outcome,
+            &orch_domain::default_config().scheduling,
+        )
+        .expect("project terminal run fields");
+        storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                unit.create(Entity::Config(ConfigEntry {
+                    key: "preapproval".into(),
+                    value: preapproval.to_string(),
+                }))?;
+                let finish = record.evaluate_remote(unit, "worker", &outcome)?;
+                assert_eq!(
+                    finish.result.as_ref().map(|r| &r.summary),
+                    record.result.as_ref()
+                );
+                assert!(!finish.remove_workspace);
+                assert!(matches!(
+                    unit.finish_run(&finish, record.policy.now_ms)?,
+                    FinishOutcome::Finished(_)
+                ));
+                Ok(())
+            })
+            .await
+            .expect("settle the challenged terminal outcome");
+        let view = storage.read(caller).await.expect("read the finished task");
+        assert!(view.read_lease("task").await.expect("read lease").is_none());
+        let Entity::Task(task) = view
+            .get(EntityKind::Task, "task")
+            .await
+            .expect("read task")
+            .expect("task remains")
+            .entity
+        else {
+            panic!("expected task row");
+        };
+        *task
+    }
+
+    #[tokio::test]
+    async fn remote_success_persists_proof_with_preapproval_on_or_off() {
+        let results = vec![ReviewResult {
+            criterion: ReviewCriterion::TestPass,
+            passed: true,
+            output: "passed".into(),
+        }];
+        for preapproval in [false, true] {
+            let task = settle(
+                RemoteOutcome::Succeeded {
+                    summary: "é".repeat(MAX_AGENT_SUMMARY_LEN + 1),
+                    files_changed: vec!["src/lib.rs".into()],
+                    branch: Some("work".into()),
+                    review_results: Some(results.clone()),
+                    tokens: None,
+                },
+                preapproval,
+            )
+            .await;
+            let proof = task.proof.expect("remote proof");
+            assert_eq!(proof.remote.as_deref(), Some("worker"));
+            assert_eq!(proof.branch.as_deref(), Some("worker:work"));
+            assert_eq!(proof.files_changed, ["src/lib.rs"]);
+            assert_eq!(
+                proof
+                    .agent_summary
+                    .expect("bounded summary")
+                    .chars()
+                    .count(),
+                MAX_AGENT_SUMMARY_LEN
+            );
+            assert_eq!(task.review_results.as_ref(), Some(&results));
+            assert_eq!(
+                task.status,
+                if preapproval {
+                    TaskStatus::Done
+                } else {
+                    TaskStatus::Review
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_review_and_integration_failures_retain_evidence_and_require_review() {
+        let results = vec![ReviewResult {
+            criterion: ReviewCriterion::TestPass,
+            passed: false,
+            output: "failing test".into(),
+        }];
+        for (outcome, expected_summary, expected_results) in [
+            (
+                RemoteOutcome::ReviewFailed {
+                    summary: "worker output".into(),
+                    review_results: results.clone(),
+                },
+                "REMOTE REVIEW FAILED on worker\n\nworker output",
+                Some(results.clone()),
+            ),
+            (
+                RemoteOutcome::IntegrationFailed {
+                    summary: "worker output".into(),
+                    info: "CONFLICT in src/lib.rs".into(),
+                },
+                "REMOTE MERGE CONFLICT on worker: CONFLICT in src/lib.rs\n\nworker output",
+                None,
+            ),
+        ] {
+            let task = settle(outcome, true).await;
+            assert_eq!(task.status, TaskStatus::Review);
+            assert_eq!(task.review_results, expected_results);
+            let proof = task.proof.expect("remote proof");
+            assert_eq!(proof.remote.as_deref(), Some("worker"));
+            assert_eq!(proof.agent_summary.as_deref(), Some(expected_summary));
+        }
+    }
+}
 
 /// Shared R41 judgement for a process confirmed ended by its supervisor or
 /// startup recovery. Never call for EarlierLineage or an unreaped process.
