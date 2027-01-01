@@ -4,6 +4,7 @@ use super::{
     coordinator::{Dependencies, Error},
     read_open::{self, Window},
 };
+use crate::peer_facade::inbound::controller_of;
 use orch_core::{
     store::{
         Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, Revision,
@@ -155,11 +156,15 @@ pub(super) async fn workspace(
             remove: false,
         }));
     }
-    let criteria_passed = criteria.passed;
-    let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     let Entity::Task(task) = &before.entity else {
         unreachable!()
     };
+    let criteria_passed = criteria.passed;
+    // A delegated task must keep a failed criterion for the controller to review.
+    let can_force_approve =
+        |task: &orch_domain::Task| !criteria.configured || controller_of(task).is_none();
+    let approve = criteria_passed
+        || (approve && can_force_approve(task) && preapproval(deps, cancellation).await?);
     let branch = match capability {
         LocalWorkspace::SharedRoot { .. } => None,
         LocalWorkspace::TaskDirectory {
@@ -200,8 +205,10 @@ pub(super) async fn workspace(
     let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     if approve {
         let current = authorized(deps, run, lease, "merge", cancellation).await?;
-        if !matches!(&current.entity,Entity::Task(task) if super::criteria::matches(task,criteria))
-        {
+        let Entity::Task(task) = &current.entity else {
+            unreachable!()
+        };
+        if !super::criteria::matches(task, criteria) {
             super::criteria::invalidate(deps, run, lease, current).await?;
             return Ok(WorkspaceOutcome::Completed(Effects {
                 branch: Some(branch),
@@ -211,7 +218,10 @@ pub(super) async fn workspace(
         }
         // This is the final admission boundary for the irreversible merge.
         // Once admitted, retain its future through settlement even if cancelled.
-        if !custody.gated || !control.admit_completion() {
+        if (!criteria_passed && !can_force_approve(task))
+            || !custody.gated
+            || !control.admit_completion()
+        {
             return Ok(WorkspaceOutcome::Completed(Effects {
                 branch: Some(branch),
                 approved: false,

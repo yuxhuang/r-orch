@@ -477,9 +477,11 @@ fn evaluate_with_peer(
                 } else if !same {
                     task.status = TaskStatus::Review;
                 } else if matches!(decision, DecisionContext::Auto { .. }) {
-                    // Not read after a reassignment, so a bad setting cannot
-                    // keep that finish from settling.
+                    // A spooled auto decision can predate the live mirror check.
+                    // Read preapproval only when the task is eligible.
                     let enabled = !reassigned
+                        && (controller_of(&task).is_none()
+                            || observation.fully_passed(configuration))
                         && match unit.get(EntityKind::Config, "preapproval")? {
                             Some(orch_core::store::Record {
                                 entity: Entity::Config(entry),
