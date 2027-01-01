@@ -150,6 +150,11 @@ fn refuses_a_second_project() {
         assert_eq!(refused["imported"], 0, "{args:?}: {refused}");
         assert_eq!(refused["unfinished"], false, "{args:?}: {refused}");
         assert!(refused["preflight"].is_null(), "{args:?}: {refused}");
+        assert_eq!(
+            detail(&refused),
+            "destination contains another completed import",
+            "{args:?}"
+        );
         assert_eq!(all_rows(&database), rows, "{args:?}");
         assert_eq!(quiescent(&data_home), stored, "{args:?}");
         assert_eq!(

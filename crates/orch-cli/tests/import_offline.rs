@@ -2604,6 +2604,24 @@ fn dry_run_report_lists_every_problem_class() {
             none.clone(),
             json!("0"),
         ),
+        (
+            "field_over_64_kib",
+            ".orchestry/tasks/alpha.yml",
+            json!(65_536),
+            json!("70000"),
+        ),
+        (
+            "field_over_64_kib",
+            ".orchestry/messages/msg_one.json",
+            json!(65_536),
+            json!("70000"),
+        ),
+        (
+            "field_over_64_kib",
+            ".orchestry/context/notes.json",
+            json!(65_536),
+            json!("70000"),
+        ),
     ];
     assert_eq!(findings(&report, "notes"), expected(&notes));
 
@@ -2668,44 +2686,97 @@ fn dry_run_report_lists_every_problem_class() {
 
 // R65 and R97: a text over 64 KiB goes on, and the dry run lists it.
 #[test]
-#[ignore = "T21.R65 gap: the dry run lists no field over 64 KiB; run explicitly"]
 fn dry_run_report_lists_every_field_over_64_kib() {
+    use serde_json::json;
     let root = tempfile::tempdir().unwrap();
     let long = "x".repeat(OVER_64_KIB);
-    let task = synthetic_task("long", "todo", &long);
+    let mut task = synthetic_task("long", "todo", &long);
+    task["title"] = "t".repeat(OVER_64_KIB).into();
     put(root.path(), "tasks/long.yml", task.to_string());
+    // The limit is in bytes, and a text of exactly that length stays in the row.
+    let above = synthetic_task("above", "todo", &"x".repeat(65_537));
+    put(root.path(), "tasks/above.yml", above.to_string());
+    let at_limit = synthetic_task("at_limit", "todo", &"x".repeat(65_536));
+    put(root.path(), "tasks/at_limit.yml", at_limit.to_string());
     let message = synthetic_message("msg_long", &long);
     put(root.path(), "messages/msg_long.json", message.to_string());
     let context = synthetic_context("long", &long);
     put(root.path(), "context/long.json", context.to_string());
+    let state = json!({
+        "version": 1, "running": {}, "claimed": [],
+        "retry_queue": [{"task_id": "long", "attempt": 1, "due_at": STAMP, "error": long}],
+    });
+    put(root.path(), "state.json", state.to_string());
     let report = dry_run(root.path(), 0);
-    let notes = findings(&report, "notes");
-    for path in [
-        ".orchestry/tasks/long.yml",
-        ".orchestry/messages/msg_long.json",
-        ".orchestry/context/long.json",
-    ] {
-        assert!(
-            notes.iter().any(|note| note.1 == path),
-            "{path} is not listed: {notes:?}"
-        );
-    }
+    let over = |path: &'static str| {
+        let observed = json!(OVER_64_KIB.to_string());
+        ("field_over_64_kib", path, json!(65_536), observed)
+    };
+    assert_eq!(
+        findings(&report, "notes")
+            .into_iter()
+            .filter(|note| note.0 == "field_over_64_kib")
+            .collect::<Vec<_>>(),
+        expected(&[
+            (
+                "field_over_64_kib",
+                ".orchestry/tasks/above.yml",
+                json!(65_536),
+                json!("65537"),
+            ),
+            over(".orchestry/state.json"),
+            over(".orchestry/tasks/long.yml"),
+            over(".orchestry/tasks/long.yml"),
+            over(".orchestry/messages/msg_long.json"),
+            over(".orchestry/context/long.json"),
+        ])
+    );
+    let listed = report["preflight"]["notes"]["listed"].as_array().unwrap();
+    let mut details: Vec<&str> = listed
+        .iter()
+        .filter(|f| f["rule"] == "field_over_64_kib")
+        .map(|f| f["detail"].as_str().unwrap())
+        .collect();
+    details.sort();
+    // The report names the field and never carries its text.
+    assert!(!report.to_string().contains(&"x".repeat(100)));
+    assert_eq!(
+        details,
+        [
+            "field /body is stored as a blob",
+            "field /description is stored as a blob",
+            "field /description is stored as a blob",
+            "field /retry_queue/0/error is stored as a blob",
+            "field /title is stored as a blob",
+            "field /value is stored as a blob",
+        ]
+    );
 }
 
 // R65: "every dangling reference", not only an attachment's.
 #[test]
-#[ignore = "T21.R65 gap: the dry run lists no missing task dependency; run explicitly"]
 fn dry_run_report_lists_a_dangling_task_dependency() {
     let root = tempfile::tempdir().unwrap();
     let mut task = synthetic_task("waiting", "todo", "invented");
-    task["depends_on"] = serde_json::json!(["task_missing"]);
+    // `zz_later` is listed after `waiting`: a forward reference is not dangling.
+    task["depends_on"] = serde_json::json!(["task_missing", "zz_later", "a-b", "a"]);
     put(root.path(), "tasks/waiting.yml", task.to_string());
+    for id in ["zz_later", "a-b", "a"] {
+        let other = synthetic_task(id, "todo", "invented");
+        put(root.path(), &format!("tasks/{id}.yml"), other.to_string());
+    }
     let report = dry_run(root.path(), 0);
-    let notes = findings(&report, "notes");
-    assert!(
-        notes
-            .iter()
-            .any(|note| note.0 == "dangling_reference" && note.1 == ".orchestry/tasks/waiting.yml"),
-        "the missing dependency is not listed: {notes:?}"
+    let dangling: Vec<Row> = findings(&report, "notes")
+        .into_iter()
+        .filter(|note| note.0 == "dangling_reference")
+        .collect();
+    assert_eq!(
+        dangling,
+        expected(&[(
+            "dangling_reference",
+            ".orchestry/tasks/waiting.yml",
+            Value::Null,
+            serde_json::json!("task_missing"),
+        )])
     );
 }

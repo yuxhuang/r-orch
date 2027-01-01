@@ -202,6 +202,7 @@ impl LegacyPin {
 /// Fixed, content-free refusal texts shared by every completion reader.
 pub const INCOMPATIBLE_SCHEMA: &str = "incompatible destination schema";
 pub const INTEGRITY_FAILED: &str = "destination failed its integrity check";
+const OTHER_COMPLETED_IMPORT: &str = "destination contains another completed import";
 const MISSING_PROJECT_DIRECTORY: &str =
     "completed import has no project directory record; import again into a new data directory";
 
@@ -210,6 +211,7 @@ enum Refusal {
     Schema,
     Integrity,
     MissingProjectDirectory,
+    OtherCompletedImport,
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -217,6 +219,7 @@ impl std::fmt::Display for Refusal {
             Self::Schema => INCOMPATIBLE_SCHEMA,
             Self::Integrity => INTEGRITY_FAILED,
             Self::MissingProjectDirectory => MISSING_PROJECT_DIRECTORY,
+            Self::OtherCompletedImport => OTHER_COMPLETED_IMPORT,
         })
     }
 }
@@ -380,6 +383,9 @@ pub enum CompletionError {
     /// A pre-release import finished before the final transaction stored the path.
     #[error("{MISSING_PROJECT_DIRECTORY}")]
     MissingProjectDirectory,
+    /// The destination holds the finished import of another project.
+    #[error("{OTHER_COMPLETED_IMPORT}")]
+    OtherCompletedImport,
     #[error("invalid import completion snapshot")]
     InvalidSnapshot,
 }
@@ -404,6 +410,7 @@ pub fn read_completion_with_memory(
         Some(error) => error.into(),
         None if reason == INCOMPATIBLE_SCHEMA => CompletionError::Schema,
         None if reason == MISSING_PROJECT_DIRECTORY => CompletionError::MissingProjectDirectory,
+        None if reason == OTHER_COMPLETED_IMPORT => CompletionError::OtherCompletedImport,
         None => CompletionError::InvalidSnapshot,
     })
 }
@@ -473,7 +480,7 @@ fn read_records(
     )?;
     let Some(value) = value else {
         if count != 0 {
-            return Err("destination contains another completed import".into());
+            return Err(foreign_completion(tx, count));
         }
         return Ok(None);
     };
@@ -513,6 +520,34 @@ fn read_records(
     }
     complete.validate(project, &files)?;
     Ok(Some((complete, files)))
+}
+
+/// Why `count` completion markers, none of them this project's, refuse a
+/// destination. Only one whole completion of another project is named as such;
+/// anything else stays a damaged snapshot.
+fn foreign_completion(tx: &rusqlite::Connection, count: i64) -> Box<dyn std::error::Error> {
+    let read = || -> Result<bool, Box<dyn std::error::Error>> {
+        use rusqlite::OptionalExtension;
+        // The key of a valid project id is far shorter than this.
+        let key: Option<String> = tx
+            .query_row(
+                "SELECT key FROM daemon_config WHERE substr(key,1,16)='import-complete:' AND length(CAST(key AS BLOB))<=256",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let prefix = ImportComplete::key("");
+        let Some(other) = key.as_deref().and_then(|key| key.strip_prefix(&prefix)) else {
+            return Ok(false);
+        };
+        // Its marker exists, so this does not come back here.
+        Ok(read_records(tx, other)?.is_some())
+    };
+    if count == 1 && matches!(read(), Ok(true)) {
+        Refusal::OtherCompletedImport.into()
+    } else {
+        "conflicting import markers".into()
+    }
 }
 
 /// After the final writes and inside the same transaction, the persisted
@@ -1034,6 +1069,25 @@ mod final_record_tests {
             "INSERT INTO import_manifest VALUES('synthetic','legacy_file_v1','[\"state.json\",3]','0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',7)"
         ));
         assert!(damage("UPDATE import_manifest SET imported_at=8"));
+    }
+    #[test]
+    fn only_a_whole_completion_of_another_project_is_named() {
+        let (record, files) = record();
+        let refusal = |statement: &str| {
+            let conn = completed(&record, &files);
+            conn.execute_batch(statement).unwrap();
+            read_records(&conn, "second").unwrap_err().to_string()
+        };
+        assert_eq!(refusal(""), OTHER_COMPLETED_IMPORT);
+        for damage in [
+            "UPDATE daemon_config SET value='{}'",
+            "DELETE FROM import_manifest",
+            "INSERT INTO daemon_config VALUES('import:synthetic','{}',1)",
+            "INSERT INTO daemon_config VALUES('import-complete:v1:third','{}',1)",
+            "UPDATE daemon_config SET key='import-complete:v0:synthetic'",
+        ] {
+            assert_ne!(refusal(damage), OTHER_COMPLETED_IMPORT, "{damage}");
+        }
     }
 }
 
