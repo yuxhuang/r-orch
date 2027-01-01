@@ -809,12 +809,18 @@ fn fence(unit: &dyn UnitOfWork, lease: &Lease) -> orch_core::store::Result<()> {
     let leases = unit.list_leases()?;
     // Do not emit even an empty event batch until duplicate run leases have
     // been rejected. A corrupt row cannot choose which fence to honor (#449).
-    if leases.iter().filter(|l| l.run == lease.run).count() != 1
-        || !leases.iter().any(|l| same_lease(l, lease))
-    {
+    if !unique_run_lease(&leases, lease) {
         return Err(StoreError::StaleEpoch);
     }
     Ok(())
+}
+
+fn unique_run_lease(leases: &[Lease], expected: &Lease) -> bool {
+    let mut matching = leases.iter().filter(|lease| lease.run == expected.run);
+    matching
+        .next()
+        .is_some_and(|lease| same_lease(lease, expected))
+        && matching.next().is_none()
 }
 
 pub(super) struct ReleasedStart {
@@ -2110,8 +2116,11 @@ impl Publication {
         &self,
         view: &dyn orch_core::store::ReadSnapshot,
     ) -> orch_core::store::Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
         let run = view.get(EntityKind::Run, &self.lease.run).await?;
-        let lease = view.read_lease(&self.lease.task).await?;
+        let leases = view.read_leases().await?;
         let done = view.read_intent(self.intent.id).await?;
         let task = view.get(EntityKind::Task, &self.lease.task).await?;
         let agent = view.get(EntityKind::Agent, &self.lease.agent).await?;
@@ -2119,7 +2128,7 @@ impl Publication {
             return Ok(false);
         };
         Ok(run.as_ref() == Some(&self.running)
-            && lease.is_some_and(|lease| same_lease(&lease, &self.lease))
+            && unique_run_lease(&leases, &self.lease)
             && done.is_some_and(|done| {
                 done.id == self.intent.id
                     && done.payload == self.intent.payload
@@ -2136,9 +2145,6 @@ impl orch_core::store::CommitEvidence for Publication {
         &self,
         view: &dyn orch_core::store::ReadSnapshot,
     ) -> orch_core::store::Result<bool> {
-        if view.caller() != &self.caller {
-            return Err(StoreError::StaleEpoch);
-        }
         if self.stored(view).await? {
             return Ok(true);
         }
@@ -2331,10 +2337,6 @@ async fn preparing_matches(
         && view.get(EntityKind::Task, &lease.task).await?.as_ref() == Some(task)
         && view.get(EntityKind::Run, &lease.run).await?.as_ref() == Some(run)
         && view.get(EntityKind::Agent, &lease.agent).await?.as_ref() == Some(agent)
-        && view
-            .read_lease(&lease.task)
-            .await?
-            .as_ref()
-            .is_some_and(|actual| same_lease(actual, lease))
+        && unique_run_lease(&view.read_leases().await?, lease)
         && view.read_intent(intent.id).await?.as_ref() == Some(intent))
 }
