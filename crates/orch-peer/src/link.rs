@@ -1187,6 +1187,77 @@ impl SessionHealth {
 
 struct Links(BTreeMap<String, (Registration, crate::Shutdown, AbortOnDrop)>);
 
+impl Links {
+    async fn shutdown(self) -> bool {
+        // Signal every link before waiting on any one of them.
+        for (_, stop, _) in self.0.values() {
+            stop.stop();
+        }
+        let mut clean = true;
+        for (_, _, mut task) in self.0.into_values() {
+            if let Err(error) = (&mut task.0).await {
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "Peer link join failed during shutdown"
+                );
+                clean = false;
+            }
+        }
+        clean
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn shutdown_joins_remaining_links_after_panic_and_cancellation() {
+    let panicked = tokio::spawn(async { panic!("scripted link panic") });
+    let cancelled = tokio::spawn(std::future::pending());
+    cancelled.abort();
+    for failed in [panicked, cancelled] {
+        let first_stop = crate::Shutdown::default();
+        let last_stop = crate::Shutdown::default();
+        let until_stop = last_stop.clone();
+        let stopped_first = first_stop.clone();
+        let (stopped, stopping) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let last = tokio::spawn(async move {
+            until_stop.cancelled().await;
+            assert!(stopped_first.is_stopping());
+            stopped.send(()).expect("remaining link sees stop");
+            held.await.expect("release the remaining link");
+        });
+        let link = |alias: &str, task, stop| {
+            (
+                alias.to_owned(),
+                (
+                    (
+                        RemoteConfig {
+                            alias: alias.to_owned(),
+                            addr: String::new(),
+                            added_at: String::new(),
+                        },
+                        0,
+                    ),
+                    stop,
+                    AbortOnDrop(task),
+                ),
+            )
+        };
+        let links = Links(BTreeMap::from([
+            link("a", failed, first_stop),
+            link("z", last, last_stop),
+        ]));
+        let shutdown = links.shutdown();
+        tokio::pin!(shutdown);
+        tokio::select! {
+            result = &mut shutdown => panic!("stop returned before the remaining link: {result}"),
+            observed = stopping => observed.expect("the remaining link is stopping"),
+        }
+        release.send(()).expect("the remaining link is held");
+        assert!(!shutdown.await);
+    }
+}
+
 /// What a link task was started for: the registry value and the number it was
 /// read under.
 type Registration = (RemoteConfig, u64);
@@ -1195,8 +1266,9 @@ pub(crate) async fn manage(ctx: Context, hub: Arc<LinkHub>) {
     manage_owner(ctx.into(), hub).await;
 }
 
-pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
+pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) -> bool {
     let mut links = Links(BTreeMap::new());
+    let mut clean = true;
     // Per alias: when its link task may be respawned, and how long the next
     // wait is. A link that panics on every attempt must not spin at 4 Hz.
     let mut respawn: BTreeMap<String, (Instant, Backoff)> = BTreeMap::new();
@@ -1232,7 +1304,16 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
         for alias in removed {
             if let Some((_, stop, mut task)) = links.0.remove(&alias) {
                 stop.stop();
-                let _ = (&mut task.0).await;
+                if let Err(error) = (&mut task.0).await
+                    && ctx.is_native()
+                    && ctx.stop.is_stopping()
+                {
+                    tracing::error!(
+                        panicked = error.is_panic(),
+                        "Retiring peer link join failed during shutdown"
+                    );
+                    clean = false;
+                }
             }
             if !configs.iter().any(|config| config.alias == alias) {
                 hub.remove_alias(&alias);
@@ -1279,14 +1360,7 @@ pub(crate) async fn manage_owner(ctx: LinkContext, hub: Arc<LinkHub>) {
             }
         }
     }
-    // Stop all links before waiting on any one: a stalled state phase must
-    // not keep the other aliases admitting work during the drain.
-    for (_, stop, _) in links.0.values() {
-        stop.stop();
-    }
-    for (_, _, mut task) in std::mem::take(&mut links.0).into_values() {
-        let _ = (&mut task.0).await;
-    }
+    links.shutdown().await && clean
 }
 
 async fn blocked() -> bool {
@@ -5327,7 +5401,7 @@ mod tests {
             let (listener, owner, ctx) = peer().await;
             let stop = ctx.stop.clone();
             let hub = Arc::new(LinkHub::native(owner.clone()));
-            let manager = AbortOnDrop(tokio::spawn(manage_owner(ctx, hub)));
+            let manager = tokio::spawn(manage_owner(ctx, hub));
             let _first = synced(&listener).await;
             assert_eq!(owner.events(), ["begin 0"]);
 
@@ -5336,7 +5410,7 @@ mod tests {
             let _second = synced(&listener).await;
             assert_eq!(owner.events(), ["begin 0", "gone", "begin 1"]);
             stop.stop();
-            drop(manager);
+            assert!(manager.await.expect("link manager joins"));
         }
     }
 }

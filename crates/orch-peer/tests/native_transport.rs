@@ -3687,7 +3687,7 @@ mod r39 {
         /// The first poll revokes admission and stops the hub before the stop
         /// first waits, and nothing else runs until the caller awaits, so a
         /// task spawned earlier and not yet polled is polled after the revoke.
-        fn begin_stop(transport: NativePeerRuntime) -> Pin<Box<impl Future<Output = ()>>> {
+        fn begin_stop(transport: NativePeerRuntime) -> Pin<Box<impl Future<Output = bool>>> {
             let mut stop = Box::pin(transport.shutdown());
             let _ = Hand::new().poll(stop.as_mut());
             stop

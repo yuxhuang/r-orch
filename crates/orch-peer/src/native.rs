@@ -8,10 +8,11 @@ use orch_core::{
 };
 use orch_engine::peer_facade::{
     PeerFacade, PeerListenerSnapshot, PeerWorker, PeerWorkerAdmission, PeerWorkerCleanup,
+    PeerWorkerCleanupFailure,
 };
 use orch_infra::storage::remote::FileRemoteStore;
 
-use crate::{AbortOnDrop, Shutdown, link::LinkHub, transport::LinkContext};
+use crate::{Shutdown, link::LinkHub, transport::LinkContext};
 
 /// Synthetic E723 P2 boundary counters for one invented runtime, armed before
 /// startup and readable through teardown. Present only with `test-support`.
@@ -304,7 +305,7 @@ pub struct NativePeerRuntime {
     ctx: LinkContext,
     hub: Arc<LinkHub>,
     recovered: Vec<RemoteExecuteHandle>,
-    tasks: Vec<AbortOnDrop>,
+    manager: Option<LinkManager>,
     started: bool,
     admission: PeerWorkerAdmission,
     cleanup: Option<Arc<PeerWorkerCleanup>>,
@@ -398,7 +399,7 @@ impl NativePeerRuntime {
             ctx,
             hub,
             recovered,
-            tasks: vec![],
+            manager: None,
             started: false,
             admission: PeerWorkerAdmission::default(),
             cleanup: None,
@@ -532,11 +533,10 @@ impl NativePeerRuntime {
                     .expect("prepared listener start")
                     .send(listener);
             }
-            self.tasks
-                .push(AbortOnDrop(tokio::spawn(crate::link::manage_owner(
-                    self.ctx.clone(),
-                    self.hub.clone(),
-                ))));
+            self.manager = Some(LinkManager(tokio::spawn(crate::link::manage_owner(
+                self.ctx.clone(),
+                self.hub.clone(),
+            ))));
             #[cfg(feature = "test-support")]
             if let Some(boundary) = &self.boundary {
                 boundary.record_start();
@@ -555,26 +555,20 @@ impl NativePeerRuntime {
 
     /// Revoke native admission, then await every link/state phase outside the
     /// writer. Does not finish, release, or invent outcomes for durable rows.
-    pub async fn shutdown(mut self) {
+    /// Returns whether all outbound joins and inbound cleanup succeeded.
+    pub async fn shutdown(mut self) -> bool {
         self.admission.revoke();
         self.hub.stop_native();
         self.ctx.stop.stop();
         self.listener.take();
         self.listener_start.take();
-        for task in &mut self.tasks {
-            if let Err(error) = (&mut task.0).await {
-                tracing::error!(%error, "Native peer service failed during shutdown");
-            }
-        }
-        self.tasks.clear();
-        if let Some(cleanup) = &self.cleanup {
-            for error in cleanup.drain().await {
-                self.ctx.error(
-                    error.to_string(),
-                    "Native inbound worker shutdown failed".into(),
-                );
-            }
-        }
+        join_shutdown(self.manager.take(), self.cleanup.as_deref(), |error| {
+            self.ctx.error(
+                error.to_string(),
+                "Native inbound worker shutdown failed".into(),
+            );
+        })
+        .await
     }
 }
 
@@ -583,10 +577,45 @@ impl Drop for NativePeerRuntime {
         self.admission.revoke();
         self.hub.stop_native();
         self.ctx.stop.stop();
-        self.tasks.clear();
+        self.manager.take();
         self.listener.take();
         self.listener_start.take();
     }
+}
+
+struct LinkManager(tokio::task::JoinHandle<bool>);
+
+impl Drop for LinkManager {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn join_shutdown(
+    manager: Option<LinkManager>,
+    cleanup: Option<&PeerWorkerCleanup>,
+    report_cleanup_error: impl Fn(&PeerWorkerCleanupFailure),
+) -> bool {
+    let mut clean = match manager {
+        Some(mut manager) => match (&mut manager.0).await {
+            Ok(clean) => clean,
+            Err(error) => {
+                tracing::error!(
+                    panicked = error.is_panic(),
+                    "Native peer manager join failed"
+                );
+                false
+            }
+        },
+        None => true,
+    };
+    if let Some(cleanup) = cleanup {
+        for error in cleanup.drain().await {
+            report_cleanup_error(&error);
+            clean = false;
+        }
+    }
+    clean
 }
 
 struct PreparedListener {
@@ -719,6 +748,61 @@ async fn clear_native_listener_status(path: &std::path::Path, addr: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_joins_inbound_cleanup_after_manager_failure() {
+        let panicked = tokio::spawn(async { panic!("scripted manager panic") });
+        let cancelled = tokio::spawn(std::future::pending());
+        cancelled.abort();
+        let failed_link = tokio::spawn(async { false });
+        for manager in [panicked, cancelled, failed_link] {
+            let (entered, waiting) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel();
+            let cleanup = PeerWorkerCleanup::new(tokio::spawn(async move {
+                entered.send(()).expect("inbound cleanup entered");
+                held.await.expect("release the inbound cleanup");
+                Vec::new()
+            }));
+            waiting.await.expect("inbound cleanup is waiting");
+            let shutdown = join_shutdown(Some(LinkManager(manager)), Some(&cleanup), |_| {});
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                result = &mut shutdown => panic!("stop returned before inbound cleanup: {result}"),
+                () = tokio::task::yield_now() => {}
+            }
+            release.send(()).expect("inbound cleanup is held");
+            assert!(!shutdown.await);
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_inbound_join_failure_without_outbound_work() {
+        let task = tokio::spawn(std::future::pending());
+        task.abort();
+        let cleanup = PeerWorkerCleanup::new(task);
+        assert!(!join_shutdown(None, Some(&cleanup), |_| {}).await);
+        assert!(join_shutdown(None, None, |_| {}).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_shutdown_aborts_a_pending_manager() {
+        let (held, released) = tokio::sync::oneshot::channel::<()>();
+        let manager = LinkManager(tokio::spawn(async move {
+            let _held = held;
+            std::future::pending().await
+        }));
+        let mut shutdown = Box::pin(join_shutdown(Some(manager), None, |_| {}));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(shutdown.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(shutdown);
+        released
+            .await
+            .expect_err("dropped manager released its sender");
+    }
 
     #[tokio::test]
     async fn replacement_status_owns_same_address_through_canonical_parent() {
