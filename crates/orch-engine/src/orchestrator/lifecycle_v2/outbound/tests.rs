@@ -4,12 +4,17 @@
 use super::*;
 #[cfg(target_os = "linux")]
 use orch_infra::{
-    data_dir::DataDirError, process::EnvSnapshot, skills::FileSkillLoader, sqlite::SqliteStorage,
-    storage::Paths, template::LiquidTemplateEngine,
+    data_dir::DataDirError,
+    process::EnvSnapshot,
+    skills::FileSkillLoader,
+    sqlite::SqliteStorage,
+    storage::{Paths, remote::FileRemoteStore},
+    template::LiquidTemplateEngine,
 };
 mod park_write;
 #[cfg(target_os = "linux")]
 mod passage;
+mod removal;
 pub(crate) use park_write::ParkWrite;
 mod report;
 mod stop;
@@ -643,6 +648,7 @@ impl Fixture {
         self.runs
             .claim(
                 submit,
+                self.runs.aliases.number(ALIAS),
                 worker.into(),
                 Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
             )
@@ -774,6 +780,7 @@ fn e709_claim(f: &Fixture, launch: Arc<Launch>, body: runtime::ClaimBody) -> run
     f.runs
         .claim_gated(
             f.submit("run_e709"),
+            0,
             INSTANCE.into(),
             body,
             Some(Arc::new(runtime::Gate {
@@ -1658,7 +1665,7 @@ async fn an_unknown_commit_never_submits_and_a_rolled_back_one_leaves_nothing() 
     };
     assert!(matches!(
         f.runs
-            .submit(reservation, f.submit("run_b"))
+            .submit(reservation, 0, f.submit("run_b"))
             .unwrap()
             .wait()
             .await
@@ -1684,6 +1691,7 @@ async fn a_replaced_link_or_failed_enqueue_after_commit_holds_the_claim_and_neve
                 .runs
                 .claim(
                     submit,
+                    0,
                     INSTANCE.into(),
                     Box::new(move |unit, session| {
                         let claimed = reserve_remote_start(unit, session, input);
@@ -1738,7 +1746,7 @@ async fn a_replaced_link_or_failed_enqueue_after_commit_holds_the_claim_and_neve
         };
         assert!(matches!(
             f.runs
-                .submit(reservation, f.submit("run_a"))
+                .submit(reservation, 0, f.submit("run_a"))
                 .unwrap()
                 .wait()
                 .await
@@ -1750,6 +1758,7 @@ async fn a_replaced_link_or_failed_enqueue_after_commit_holds_the_claim_and_neve
             f.runs
                 .claim(
                     f.submit("run_a"),
+                    0,
                     INSTANCE.into(),
                     Box::new(|_, _| unreachable!())
                 )
@@ -2079,6 +2088,7 @@ async fn an_execution_key_already_admitted_is_refused_before_any_pin_or_commit()
     // reservation-first path, is refused outright: the body never runs.
     let refused = f.runs.claim(
         f.submit("run_a"),
+        0,
         INSTANCE.into(),
         Box::new(|_, _| panic!("a re-admitted key must not reach the claims lane")),
     );
@@ -2546,6 +2556,7 @@ async fn nothing_is_admitted_for_a_key_while_its_preflight_is_pending() {
         .runs
         .claim(
             f.submit("run_a"),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
         )
@@ -2580,6 +2591,7 @@ async fn a_claim_whose_phase_is_not_admitted_leaves_its_key_free() {
     let task = f.seed("tsk_a", |_| {}).await;
     let refused = f.runs.claim(
         f.submit("run_a"),
+        0,
         INSTANCE.into(),
         Box::new(|_, _| panic!("a refused admission must not reach the claims lane")),
     );
@@ -2602,6 +2614,7 @@ async fn a_claim_whose_phase_is_not_admitted_leaves_its_key_free() {
     f.runs.shutdown().await;
     let again = f.runs.claim(
         f.submit("run_b"),
+        0,
         INSTANCE.into(),
         Box::new(|_, _| panic!("a stopped runtime admits no phase")),
     );
@@ -2779,6 +2792,7 @@ async fn definite_non_creation_claim_outcomes_release_only_this_claims_pin() {
         .runs
         .claim_gated(
             f.submit("run_exhausted"),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
             Some(gate.clone()),

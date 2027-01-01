@@ -23,6 +23,7 @@ async fn production_claim(f: &Fixture, task: &Record, run: &str, key: &str) -> r
     f.runs
         .claim(
             f.submit(run),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
         )
@@ -76,6 +77,7 @@ async fn a_committed_claim_whose_reservation_is_not_on_record_fails_the_report()
         .runs
         .claim(
             f.submit("run_a"),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| {
                 let mut created = match reserve_remote_start(unit, session, input)? {

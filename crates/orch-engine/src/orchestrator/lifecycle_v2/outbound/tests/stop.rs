@@ -23,6 +23,7 @@ async fn pending_claim(
         .runs
         .claim(
             f.submit(run),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| {
                 entered.send(()).unwrap();
@@ -89,6 +90,7 @@ async fn shutdown_joins_a_claim_pending_in_its_transaction_before_the_transport_
     // Admission closed at the stop: nothing else is admitted, and its key is free.
     let late = f.runs.claim(
         f.submit("run_b"),
+        0,
         INSTANCE.into(),
         Box::new(|_, _| panic!("a stopping runtime admits no phase")),
     );
@@ -133,6 +135,7 @@ async fn a_transport_that_stops_first_leaves_the_committed_claim_held_and_typed_
     // Still running: the attempted key refuses a second claim before any pin.
     let again = f.runs.claim(
         f.submit("run_a"),
+        0,
         INSTANCE.into(),
         Box::new(|_, _| panic!("an attempted key reaches no claims transaction")),
     );
@@ -141,6 +144,7 @@ async fn a_transport_that_stops_first_leaves_the_committed_claim_held_and_typed_
     assert!(matches!(joined.as_slice(), [Ok(p)] if Arc::ptr_eq(p, &phase)));
     let stopped = f.runs.claim(
         f.submit("run_a"),
+        0,
         INSTANCE.into(),
         Box::new(|_, _| panic!("a stopped runtime admits no phase")),
     );

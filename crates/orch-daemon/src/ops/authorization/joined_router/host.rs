@@ -19,6 +19,7 @@ use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::joined_controls::{Answer, SetRefusal, Setting};
+use orch_engine::peer_facade::{RegistrationNote, RegistryEdit, RemoveAnswer};
 use orch_infra::models::DiscoveryRuntime;
 use orch_infra::process::gate::SpawnWork;
 use orch_infra::storage::global_config::FileGlobalConfigStore;
@@ -51,10 +52,14 @@ pub(crate) type ProbeRun = Pin<Box<dyn Future<Output = ProbeReport> + Send>>;
 /// One measurement of a filesystem, on its way.
 type Measurement = Pin<Box<dyn Future<Output = Result<FilesystemSpace, StoreError>> + Send>>;
 
-/// The answer to whether unfinished peer work names one registry alias. It
-/// must not keep the runtime alive, so it holds no more than a way to reach it.
-pub(crate) type Associations = Arc<
-    dyn Fn(Caller, String) -> Pin<Box<dyn Future<Output = Result<bool, NativeReadError>> + Send>>
+/// The runtime's removal of one registry alias. It must not keep the runtime
+/// alive, so it holds no more than a way to reach it.
+pub(crate) type PeerRemoval = Arc<
+    dyn Fn(
+            Caller,
+            String,
+            RegistryEdit,
+        ) -> Pin<Box<dyn Future<Output = Result<RemoveAnswer, NativeReadError>> + Send>>
         + Send
         + Sync,
 >;
@@ -110,7 +115,9 @@ pub(crate) struct HostFacts {
     pub(crate) probes: Box<dyn Fn() -> ProbeRun + Send + Sync>,
     pub(crate) disk: Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync>,
     pub(crate) task_ids: Arc<dyn IdGenerator>,
-    pub(crate) associations: Associations,
+    pub(crate) peer_removal: PeerRemoval,
+    /// Each call makes the note of one added peer.
+    pub(crate) peer_registration: Arc<dyn Fn() -> RegistrationNote + Send + Sync>,
     /// The same weak handle used by the router's runtime adapter.
     pub(crate) requests: Option<Arc<dyn DispatchRequests>>,
     /// The latch shared with this start's intake and shutdown driver.
@@ -228,12 +235,17 @@ impl Host for JoinedHost {
         FileRemoteStore::new(Paths::new(self.facts.status.project_root.as_path()))
     }
 
-    fn peer_alias_in_use(
+    fn registration_note(&self) -> RegistrationNote {
+        (self.facts.peer_registration)()
+    }
+
+    fn remove_remote(
         &self,
         caller: Caller,
         alias: String,
-    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send {
-        (self.facts.associations)(caller, alias)
+        edit: RegistryEdit,
+    ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send {
+        (self.facts.peer_removal)(caller, alias, edit)
     }
 
     fn task_ids(&self) -> Arc<dyn IdGenerator> {

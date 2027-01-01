@@ -420,12 +420,17 @@ impl Host for LogsHarness {
         unexpected("remote_registry")
     }
 
-    async fn peer_alias_in_use(
+    fn registration_note(&self) -> orch_engine::peer_facade::RegistrationNote {
+        Box::new(|_| {})
+    }
+
+    async fn remove_remote(
         &self,
         _caller: Caller,
         _alias: String,
-    ) -> Result<bool, NativeReadError> {
-        unexpected("peer_alias_in_use")
+        _edit: orch_engine::peer_facade::RegistryEdit,
+    ) -> Result<orch_engine::peer_facade::RemoveAnswer, NativeReadError> {
+        unexpected("remove_remote")
     }
 
     fn process(&self) -> crate::ops::state_projection::DaemonProcess {

@@ -630,6 +630,7 @@ impl Outbound {
             .peer
             .claim_gated(
                 submit,
+                number,
                 instance,
                 Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
                 controlled.clone(),

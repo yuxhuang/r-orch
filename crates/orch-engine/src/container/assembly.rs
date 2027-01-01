@@ -76,7 +76,9 @@ use crate::{
     orchestrator::lifecycle_v2::assembly::{
         Lifecycle, MergeMarkers, PromptStaging, Receipts, Report, StagedPrompt, TrustedNormalSource,
     },
-    peer_facade::alias::AliasTable,
+    peer_facade::{
+        RegistrationNote, RegistryEdit, RemoveAnswer, alias::AliasTable, runtime::Associations,
+    },
     scheduler::metrics::TickSample,
 };
 use tokio::{
@@ -144,6 +146,18 @@ impl MergeMarkers for SqliteStorage {
     ) -> orch_core::store::Result<()> {
         self.write_daemon_owned_synced(caller, orch_core::store::Lane::Entities, work, evidence)
             .await
+    }
+}
+
+/// The removal of a peer reads the alias's whole history here (SD-13).
+#[async_trait::async_trait]
+impl Associations for SqliteStorage {
+    async fn runs_of(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> orch_core::store::Result<Vec<String>> {
+        self.peer_alias_runs(caller, alias).await
     }
 }
 
@@ -838,6 +852,10 @@ impl From<Report> for NativeShutdown {
 /// Work lent one snapshot by [`NativeRuntime::read`]. It may borrow the
 /// snapshot, and only until it completes.
 pub type SnapshotWork<'s, T> = Pin<Box<dyn Future<Output = T> + Send + 's>>;
+
+/// The reply of one [`NativeRuntime::joined_peer_removal`] call.
+type PeerRemovalReply =
+    Pin<Box<dyn Future<Output = std::result::Result<RemoveAnswer, NativeReadError>> + Send>>;
 
 /// Why a joined storage request returned no result or write receipt.
 #[derive(Debug, thiserror::Error)]
@@ -2134,20 +2152,24 @@ impl NativeRuntime {
         JoinedRequestHandle::new(self.request_owner())
     }
 
-    /// The dormant joined host's association supplier. The closure holds only
-    /// the request handle and leaves the runtime's Stop in charge of admission.
-    pub fn joined_peer_associations(
+    /// The dormant joined host's removal of a peer. The closure holds only the
+    /// request handle and leaves the runtime's Stop in charge of admission.
+    pub fn joined_peer_removal(
         &self,
-    ) -> impl Fn(
-        Caller,
-        String,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = std::result::Result<bool, NativeReadError>> + Send>,
-    > + Send
-    + Sync
-    + use<> {
+    ) -> impl Fn(Caller, String, RegistryEdit) -> PeerRemovalReply + Send + Sync + use<> {
         let handle = self.joined_request_handle();
-        move |caller, alias| Box::pin(handle.peer_alias_in_use(caller, alias))
+        move |caller, alias, edit| Box::pin(handle.remove_remote(caller, alias, edit))
+    }
+
+    /// The dormant joined host's note of each peer it adds, which a removal
+    /// needs to tell a new registration from the one it selected. It holds the
+    /// alias table alone, so an add that outlives Stop still notes it.
+    pub fn joined_peer_registration(&self) -> impl Fn() -> RegistrationNote + Send + Sync + use<> {
+        let aliases = self.inner.peer.aliases.clone();
+        move || {
+            let aliases = aliases.clone();
+            Box::new(move |config: &orch_domain::RemoteConfig| aliases.added(config))
+        }
     }
 
     /// Read the daemon-wide saved switch for an already admitted caller of the
@@ -2246,15 +2268,49 @@ impl NativeRuntime {
         }
     }
 
-    /// Check peer custody before the caller takes the registry's file lock.
-    pub fn peer_alias_in_use(
+    /// Remove the served project's peer `alias` by running `edit` once, unless
+    /// a run tied to it has no confirmed end or one is being started on it. See
+    /// [`RemoveAnswer`]. The runtime owns the removal once it is admitted, even
+    /// if the reply is dropped.
+    pub fn remove_remote(
         &self,
         caller: Caller,
         alias: String,
-    ) -> impl Future<Output = std::result::Result<bool, NativeReadError>> + Send + use<> {
-        self.admit_read(caller, |storage, caller| async move {
-            storage.peer_alias_in_use(caller, alias).await
-        })
+        edit: RegistryEdit,
+    ) -> impl Future<Output = std::result::Result<RemoveAnswer, NativeReadError>> + Send + use<>
+    {
+        let admitted = if matches!(caller.principal, Principal::Owner { .. }) {
+            self.admit_request(caller, |owner, _| {
+                let facade = owner.facade.clone();
+                let reread: Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync> =
+                    Arc::new(move || {
+                        let facade = facade.clone();
+                        Box::pin(async move {
+                            // A failed read leaves the removal unsettled.
+                            if let Err(error) =
+                                crate::peer_facade::PeerFacade::remotes(facade.as_ref()).await
+                            {
+                                tracing::debug!(%error, "Peer registry reread failed");
+                            }
+                        })
+                    });
+                owner
+                    .peer
+                    .remove_remote(alias, owner.storage.clone(), reread, edit)
+                    .map_err(|_| NativeReadError::Stopping)
+            })
+        } else {
+            Err(NativeReadError::NotPermitted)
+        };
+        async move {
+            match admitted??.await {
+                Ok(answer) => Ok(answer),
+                Err(crate::peer_facade::runtime::Error::Store(error)) => {
+                    Err(NativeReadError::Store(error))
+                }
+                Err(_) => Err(NativeReadError::Stopping),
+            }
+        }
     }
 
     /// One backup or export at a time. Admitted work runs to its settlement
@@ -3724,8 +3780,7 @@ async fn build_gated(
         .await
         .map_err(|e| Error::other(e.to_string()))?,
     );
-    // One table: the links write it, outbound selection reads it.
-    let aliases = Arc::new(AliasTable::default());
+    let aliases = peer.aliases.clone();
     let outbound = Arc::new(
         crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
             storage.clone(),
@@ -10595,7 +10650,7 @@ mod peer_runtime_tests {
         let (_temp, runs, transport, faults, reservation) = fixture().await;
         faults.arm(CommitFault::CommittedUnknown).unwrap();
         assert!(
-            runs.submit(reservation.clone(), request())
+            runs.submit(reservation.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10607,7 +10662,7 @@ mod peer_runtime_tests {
             matches!(transport.storage.read(caller()).await.unwrap().read_peer_discovery().await.unwrap().as_slice(), [PeerDiscovery::Uncertain(r)] if r == &reservation)
         );
         assert!(matches!(
-            runs.submit(reservation, request())
+            runs.submit(reservation, 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10625,7 +10680,7 @@ mod peer_runtime_tests {
             .refuse_pin
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(
-            runs.submit(reservation.clone(), request())
+            runs.submit(reservation.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10717,7 +10772,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn caller_loss_retains_original_stream_and_unknown_keeps_reservation() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
-        drop(runs.submit(r.clone(), request()).unwrap());
+        drop(runs.submit(r.clone(), 0, request()).unwrap());
         let results = runs.shutdown().await;
         assert_eq!(results.len(), 1);
         assert!(matches!(
@@ -10748,13 +10803,13 @@ mod peer_runtime_tests {
                 .unwrap(),
             vec![r.lease.clone()]
         );
-        assert!(runs.submit(r, request()).is_err());
+        assert!(runs.submit(r, 0, request()).is_err());
     }
     #[tokio::test]
     async fn unknown_never_finishes_and_known_close_precedes_idempotent_ack() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
         assert!(matches!(
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10884,7 +10939,7 @@ mod peer_runtime_tests {
             let (_temp, runs, transport, _faults, r) = fixture().await;
             *transport.terminal.lock().unwrap() = outcome;
             assert!(matches!(
-                runs.submit(r.clone(), request())
+                runs.submit(r.clone(), 0, request())
                     .unwrap()
                     .wait()
                     .await
@@ -10984,7 +11039,7 @@ mod peer_runtime_tests {
                 .unwrap();
             *transport.terminal.lock().unwrap() = outcome;
             assert!(matches!(
-                runs.submit(r.clone(), request())
+                runs.submit(r.clone(), 0, request())
                     .unwrap()
                     .wait()
                     .await
@@ -11057,7 +11112,7 @@ mod peer_runtime_tests {
     async fn missing_original_stays_held_and_ack_failure_does_not_undo_known_close() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
         assert!(matches!(
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -11145,7 +11200,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn unknown_close_commit_suppresses_ack_until_authoritative_duplicate() {
         let (_temp, runs, transport, faults, r) = fixture().await;
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .unwrap()
             .wait()
             .await
@@ -11197,7 +11252,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn original_binding_is_consumed_by_the_native_fenced_writer() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .unwrap()
             .wait()
             .await
@@ -11216,7 +11271,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn dropped_shutdown_keeps_admitted_binding_work_joinable() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .unwrap()
             .wait()
             .await
@@ -11411,7 +11466,7 @@ mod peer_runtime_tests {
         let (_temp, runs, transport, faults, r) = fixture().await;
         faults.arm(CommitFault::RolledBackUnknown).unwrap();
         assert!(
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -11422,7 +11477,7 @@ mod peer_runtime_tests {
         // Backend may fail closed after rollback-unknown; neither a refusal
         // nor any later read grants original Submit permission.
         assert!(matches!(
-            runs.submit(r, request())
+            runs.submit(r, 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -11496,7 +11551,7 @@ mod peer_runtime_tests {
             tokens: Some(reported),
         };
         let submitted = runs
-            .submit(r.clone(), request())
+            .submit(r.clone(), 0, request())
             .expect("admit submit")
             .wait()
             .await
@@ -11632,7 +11687,7 @@ mod peer_runtime_tests {
                 tokens,
             };
             let submitted = runs
-                .submit(r.clone(), request())
+                .submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -11746,7 +11801,7 @@ mod peer_runtime_tests {
                 review_results: None,
                 tokens: Some(all_five),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -11833,7 +11888,7 @@ mod peer_runtime_tests {
                     cache_write: 9,
                 }),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -11916,7 +11971,7 @@ mod peer_runtime_tests {
             let (temp, runs, transport, faults, r) = fixture().await;
             orch_core::test_support::assert_hermetic(temp.path());
             *transport.terminal.lock().expect("lock terminal outcome") = outcome.clone();
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -12287,7 +12342,7 @@ mod peer_runtime_tests {
             review_results: None,
             tokens: Some(at_limit),
         };
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .expect("admit submit")
             .wait()
             .await
@@ -12464,7 +12519,7 @@ mod peer_runtime_tests {
             review_results: None,
             tokens: Some(over_limit),
         };
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .expect("admit submit")
             .wait()
             .await
@@ -12659,7 +12714,7 @@ mod peer_runtime_tests {
                     cache_write: 0,
                 }),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -12811,7 +12866,7 @@ mod peer_runtime_tests {
                     cache_write: 0,
                 }),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
