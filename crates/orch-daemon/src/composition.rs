@@ -5458,6 +5458,8 @@ mod tests {
 
     /// W4: a transport join that still runs at the cut is dropped there, and the
     /// owner stop begins. Every part that stop tells of then ends after the cut.
+    /// The dropped join makes the stop incomplete at the transport; an error of
+    /// the owner's own stop would be returned in its place.
     #[tokio::test]
     async fn a_transport_join_still_running_at_cut_is_dropped_before_the_owner_stops() {
         let fixture = Fixture::with_legacy_lock_file();
@@ -5514,7 +5516,11 @@ mod tests {
         fixture.assert_both_held(&legacy_before).await;
 
         release_outcome.send(()).expect("the supervisor waits");
-        assert_clean(within(startup.wait_stopped()).await);
+        let stopped = within(startup.wait_stopped()).await;
+        assert!(
+            matches!(stopped, Err(StopFailure::Incomplete("transport"))),
+            "{stopped:?}"
+        );
         fixture.released().await;
         fixture.assert_no_socket();
         contend(&fixture.project, "legacy-free").await;
