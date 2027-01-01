@@ -122,6 +122,7 @@ async fn gate_for_writer(
                     skip_tasks: &skip,
                     skip_agents: &skip,
                 },
+                remote: &[],
                 page_limit: 1,
                 now_ms: 10_000,
             },

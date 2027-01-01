@@ -195,6 +195,7 @@ fn claim_input(task: &Record) -> ClaimInput {
         hash: crate::container::held_launch::request_hash(b"original"),
         controller: CONTROLLER.into(),
         alias: ALIAS.into(),
+        plan: None,
     }
 }
 

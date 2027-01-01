@@ -897,10 +897,11 @@ impl Composition {
             return Ok(());
         };
         let owner = self.owner.as_ref().expect("composition owns the runtime");
-        owner.install_transport(
+        owner.install_transport_with_acceptance(
             transport.bridge(),
             transport.execution_authority(),
             transport.take_recovered(),
+            transport.acceptance(),
         )?;
         if let Some(listener) = transport.listener_observation() {
             owner.install_peer_listener(listener)?;
