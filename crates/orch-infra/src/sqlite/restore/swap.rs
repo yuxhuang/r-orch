@@ -55,7 +55,8 @@ pub(super) mod archive;
 
 /// What the marker keeps of step 1 beside what [`Preconditions`] holds.
 pub(crate) struct Record<'a> {
-    /// The backup directory's name. It is shown and never opened.
+    /// The backup directory's name. It is shown, and a continuation looks for
+    /// it in `backups/` alone, read only.
     pub backup: &'a str,
     pub manifest_sha256: &'a str,
     /// [`Marker::destination_sha256`].

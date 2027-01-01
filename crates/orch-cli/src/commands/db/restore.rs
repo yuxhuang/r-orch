@@ -540,9 +540,9 @@ pub(super) async fn run(cli: &crate::tree::Cli, args: &RestoreArgs, cwd: &Path) 
     }
     // A structured stdout stays the one document of the disclosure.
     let written = if format.is_some() || outcome.exit_code != 0 {
-        report(&outcome, &mut io::stderr())
+        report(&outcome, args.continue_restore, &mut io::stderr())
     } else {
-        report(&outcome, &mut io::stdout())
+        report(&outcome, args.continue_restore, &mut io::stdout())
     };
     match written {
         Ok(()) => ExitCode::from(outcome.exit_code),
@@ -654,7 +654,8 @@ fn row(preview: RestorePreview<'_>) -> io::Result<Preview<'_>> {
     })
 }
 
-fn report(outcome: &RestoreOutcome, output: &mut dyn Write) -> io::Result<()> {
+/// `continued` says that the form was `--continue`.
+fn report(outcome: &RestoreOutcome, continued: bool, output: &mut dyn Write) -> io::Result<()> {
     writeln!(output, "{}", escaped(&outcome.detail))?;
     for (name, value) in [
         ("lineage", &outcome.lineage),
@@ -669,8 +670,8 @@ fn report(outcome: &RestoreOutcome, output: &mut dyn Write) -> io::Result<()> {
         writeln!(output, "  runs ended: {ended}")?;
     }
     if let Some(held) = &outcome.held_finishes {
-        // Only a continuation ends no leases anew (D-1.3).
-        if outcome.ended_leases.is_none() {
+        // D-1.3.
+        if continued {
             writeln!(
                 output,
                 "Held finishes, recomputed from the replaced spool; not the record of what \

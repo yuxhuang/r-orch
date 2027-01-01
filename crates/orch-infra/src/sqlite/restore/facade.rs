@@ -15,8 +15,10 @@
 //! run sweeps. A recovery runs only for the project and the directory that the
 //! marker names, and holds the marker to the bytes that it admitted.
 //!
-//! What the restore cannot yet judge it refuses: a database it cannot read, a
-//! held finish (D-1) and an open peer reservation of the replaced database (D8).
+//! What the restore cannot yet judge it refuses: a database it cannot read and
+//! an open peer reservation of the replaced database (D8). A held finish (D-1)
+//! refuses nothing: it is disclosed and, on consent, set aside with the replaced
+//! state.
 use super::{
     Preconditions, SqliteError, abandon_restore, close,
     confirm::{self, Consent},
@@ -73,6 +75,8 @@ const RECORD_BYTES: i64 = 65_536;
 thread_local! {
     /// Runs in each pass of the checks, between the backup's verification and the read by name.
     static VERIFIED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// Times a recomputed listing went to the backup to be judged.
+    static REJUDGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Where one command runs. The caller has refused an agent context before this.
@@ -453,6 +457,7 @@ impl Session {
             listed: confirmed.listed(),
             workspaces: &checked.workspaces,
             preapproval: checked.restored_preapproval,
+            held: &checked.held,
         };
         let staged = stage_bound(
             &self.data,
@@ -858,6 +863,7 @@ struct Disclosed<'a> {
     listed: [u8; 32],
     workspaces: &'a [String],
     preapproval: bool,
+    held: &'a HeldFinishes,
 }
 
 /// The third read. The staged `database` holds the bytes that the manifest
@@ -881,6 +887,12 @@ fn check_staged(database: &Path, disclosed: &Disclosed<'_>) -> Result<()> {
         || preapproval(&transaction, disclosed.id)? != disclosed.preapproval
         || adopted_workspaces(&transaction, disclosed.project)? != disclosed.workspaces
     {
+        return Err(refused("the staged copy does not hold what was disclosed"));
+    }
+    // The same finishes, each with the effect that these bytes give it.
+    let mut held = disclosed.held.clone();
+    held::judge(&mut held, &transaction);
+    if held != *disclosed.held {
         return Err(refused("the staged copy does not hold what was disclosed"));
     }
     Ok(())
@@ -1008,16 +1020,21 @@ fn recomputed(
             };
         }
     };
-    // Left unjudged, which the report says of each finish.
-    let _ = judge_again(
-        &mut held,
-        &data_dir.join("backups").join(backup),
-        manifest_sha256,
-    );
+    // Only a valid finish has an effect to judge.
+    if matches!(&held, HeldFinishes::Listed { finishes, .. } if !finishes.is_empty()) {
+        // Left unjudged, which the report says of each finish.
+        let _ = judge_again(
+            &mut held,
+            &data_dir.join("backups").join(backup),
+            manifest_sha256,
+        );
+    }
     held
 }
 
 fn judge_again(held: &mut HeldFinishes, backup: &Path, manifest_sha256: &str) -> Result<()> {
+    #[cfg(test)]
+    REJUDGED.set(REJUDGED.get() + 1);
     let root = ConfinedDir::open(backup)?;
     if manifest_digest(&root)? != manifest_sha256 {
         return Err(refused("the backup is not the one that was restored"));
@@ -2305,6 +2322,7 @@ mod tests {
             listed: confirm::listed_digest(&connection).expect("its list"),
             workspaces: &[],
             preapproval: false,
+            held: &nothing_held(),
         };
         drop(connection);
         check_staged(&database, &disclosed).expect("what was disclosed");

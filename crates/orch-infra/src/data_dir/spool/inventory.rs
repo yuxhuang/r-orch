@@ -54,6 +54,12 @@ pub fn inventory(root: &ConfinedDir) -> Result<SpoolInventory, SpoolError> {
 /// A digest of the name and bytes of every entry of `spool/finish/`, so that two
 /// looks can be held against each other. An entry that cannot be read counts by
 /// its name alone.
+///
+/// `spool/error-blobs/` is not read here, which would have no bound but its
+/// size. [`inventory`] holds each object that a record names to the size and
+/// hash that the record states, so a changed object fails that record and the
+/// listing tells. Not covered: an object that no record names, and one whose
+/// record fails its check already.
 pub fn fingerprint(root: &ConfinedDir) -> Result<[u8; 32], SpoolError> {
     let mut digest = Sha256::new();
     let finish = match root.open_dir_if_present("spool")? {

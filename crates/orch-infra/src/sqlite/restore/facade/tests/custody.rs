@@ -396,6 +396,108 @@ fn assert_refused_as_invalid(fixture: &Fixture) {
     assert_eq!(tree(&fixture.data_dir), before);
 }
 
+/// The effects were read from the backup by name. The bytes that are installed
+/// have to say the same of every held finish. Here the file holds no lease
+/// whenever a pass of the checks reads it by name; runs, identities, policy and
+/// workspaces are the same in both, so only the effect can tell.
+#[tokio::test]
+async fn a_held_finish_judged_from_other_bytes_than_the_staged_ones_installs_nothing() {
+    let fixture = held().await;
+    let database = fixture.backup.join("orch.db");
+    let stated = fs::read(&database).expect("the backup's database");
+    change(&database, "DELETE FROM leases");
+    let other = fs::read(&database).expect("the other bytes");
+    write_file(&database, &stated);
+    let live = fs::read(fixture.live()).expect("the live database");
+    let spool = below(&fixture.data_dir.join("spool"));
+
+    let holder = holder();
+    let place = fixture.place(&holder);
+    let path = database.clone();
+    VERIFIED.set(Some(Box::new(move || write_file(&path, &other))));
+    // The last call of each pass of the checks.
+    let mut room = |_: &Path, _: u64| -> io::Result<bool> {
+        write_file(&database, &stated);
+        Ok(true)
+    };
+    let mut typed = || -> io::Result<bool> { Ok(true) };
+    let mut disclosed = Vec::new();
+    let result = Session::open(&place).and_then(|session| {
+        session.restore_agreed(
+            &place,
+            &fixture.backup,
+            &mut |preview| {
+                if let RestorePreview::HeldFinishes(held) = preview {
+                    disclosed.push(held.clone());
+                }
+                Ok(())
+            },
+            Consent::Typed(&mut typed),
+            &mut room,
+        )
+    });
+
+    assert_eq!(
+        disclosed,
+        [listed("run_test1", held::HeldEffect::Unleased)],
+        "{result:?}"
+    );
+    // The staged copy stays for the next run to sweep; nothing live has moved.
+    let message = result.expect_err("another effect").to_string();
+    assert!(
+        message.contains("does not hold what was disclosed"),
+        "{message}"
+    );
+    assert_eq!(fs::read(fixture.live()).expect("the live database"), live);
+    assert!(!fixture.data_dir.join(marker::NAME).exists());
+    assert_eq!(below(&fixture.data_dir.join("spool")), spool);
+    for entry in fs::read_dir(fixture.data_dir.join("backups")).expect("the backups") {
+        let name = entry.expect("an entry").file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("pre-restore-"),
+            "{name:?}"
+        );
+    }
+}
+
+/// With no valid finish there is nothing to judge, so the backup is not read.
+#[tokio::test]
+async fn a_recomputation_reads_the_backup_only_for_a_valid_finish() {
+    for valid in [false, true] {
+        let fixture = Fixture::new().await;
+        write_file(&spool_directory(&fixture.data_dir).join("stray"), b"{}");
+        if valid {
+            hold(&fixture, "run_test1");
+        }
+        let (disclosed, result, _) = disclose(&fixture, true);
+        let done = result.expect("a restore");
+        let root = ConfinedDir::open(&fixture.data_dir).expect("the data directory");
+        let name = fixture
+            .backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("a name");
+        let manifest = manifest_digest(&ConfinedDir::open(&fixture.backup).expect("the backup"))
+            .expect("its digest");
+        let before = REJUDGED.get();
+
+        let again = recomputed(&root, &fixture.data_dir, &done.pre_restore, name, &manifest);
+
+        assert_eq!(disclosed, [again]);
+        assert_eq!(REJUDGED.get() - before, u64::from(valid), "valid: {valid}");
+    }
+}
+
+/// Gives a directory mode 0700 back, on a failed assertion too.
+struct PrivateAgain(PathBuf);
+
+impl Drop for PrivateAgain {
+    fn drop(&mut self) {
+        // A panic here would abort a test that already fails.
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
 /// After the marker is gone there is no record of what was shown; the same
 /// inputs give the same listing, and other inputs say what they cannot tell.
 #[tokio::test]
@@ -426,6 +528,8 @@ async fn a_recomputation_after_a_lost_reply_reports_what_it_can_still_check() {
 
     let finish = pre_restore(&fixture, &done.pre_restore).join("spool/finish");
     fs::set_permissions(&finish, fs::Permissions::from_mode(0o000)).expect("its mode");
+    // Dropped before `fixture`, whose folder could not be removed otherwise.
+    let _private = PrivateAgain(finish);
     assert!(
         matches!(again(), HeldFinishes::NotListed { .. }),
         "{:?}",

@@ -426,7 +426,7 @@ fn prompt_and_report(found: &HeldFinishes, format: Option<StructuredFormat>) -> 
         ended_leases: None,
         held_finishes: Some(found.clone()),
     };
-    report(&outcome, &mut written).unwrap();
+    report(&outcome, true, &mut written).expect("a written report");
     (
         String::from_utf8(prompt).unwrap(),
         String::from_utf8(written).unwrap(),
@@ -440,11 +440,12 @@ fn no_held_finish_reads_the_same_before_consent_and_in_the_report() {
     assert!(report.contains("\n0 held finishes\n"), "{report}");
 }
 
-/// A continuation ends no leases anew and lists what it finds at that time.
+/// A continuation lists what it finds at that time. The form that ran says so,
+/// not the absence of a count.
 #[test]
 fn only_a_continuation_labels_its_held_finishes_as_recomputed() {
     let label = "recomputed from the replaced spool";
-    for (ended_leases, expected) in [(None, true), (Some(1), false)] {
+    for (continued, ended_leases) in [(true, None), (false, Some(1)), (false, None)] {
         let outcome = RestoreOutcome {
             exit_code: 0,
             detail: "the restore is in place".into(),
@@ -455,9 +456,9 @@ fn only_a_continuation_labels_its_held_finishes_as_recomputed() {
             held_finishes: Some(several()),
         };
         let mut written = Vec::new();
-        report(&outcome, &mut written).unwrap();
-        let written = String::from_utf8(written).unwrap();
-        assert_eq!(written.contains(label), expected, "{written}");
+        report(&outcome, continued, &mut written).expect("a written report");
+        let written = String::from_utf8(written).expect("a text report");
+        assert_eq!(written.contains(label), continued, "{written}");
     }
 }
 
