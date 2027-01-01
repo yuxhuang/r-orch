@@ -7315,7 +7315,6 @@ mod peer_contest {
         attach_release: Semaphore,
         terminal_queries: StdMutex<Vec<PeerTransition>>,
         acknowledgements: StdMutex<Vec<PeerReservation>>,
-        acknowledged: Notify,
         fail_ack: AtomicBool,
         ack_failed: AtomicUsize,
         fail_attachments: AtomicBool,
@@ -7506,7 +7505,6 @@ mod peer_contest {
             if let Some(queue) = self.cancel_queue.lock().expect("cancel queue").as_mut() {
                 queue.retain(|key| key != &closure.reservation().execution_key);
             }
-            self.acknowledged.notify_one();
             Ok(())
         }
     }
@@ -7525,7 +7523,6 @@ mod peer_contest {
             attach_release: Semaphore::new(0),
             terminal_queries: Default::default(),
             acknowledgements: Default::default(),
-            acknowledged: Default::default(),
             fail_ack: Default::default(),
             ack_failed: Default::default(),
             fail_attachments: Default::default(),
@@ -8024,13 +8021,18 @@ mod peer_contest {
         assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
         assert!(case.owner.peer.aliases.registered_number(ALIAS).is_none());
         case.assert_queue(&[]);
-        assert_eq!(
+        assert!(
+            !case
+                .owner
+                .peer
+                .retains_stream(ALIAS, &case.reservation.execution_key)
+        );
+        assert!(
             case.transport
                 .acknowledgements
                 .lock()
-                .expect("closed evictions")
-                .as_slice(),
-            std::slice::from_ref(&case.reservation)
+                .expect("closure acknowledgements")
+                .is_empty()
         );
         assert!(
             case.transport
@@ -8242,21 +8244,56 @@ mod peer_contest {
             .await
             .expect("removal owns the alias");
         let mut cancel = Box::pin(case.cancel(OwnerCancel::order()));
+        let retired = async {
+            while case
+                .owner
+                .peer
+                .retains_stream(ALIAS, &case.reservation.execution_key)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
         tokio::select! {
-            () = case.transport.acknowledged.notified() => {}
+            result = tokio::time::timeout(HANG_GUARD, retired) => {
+                result.expect("local custody retired while removal owns the alias");
+            }
             result = &mut cancel => panic!("cancel returned before removal settled: {result:?}"),
         }
         case.assert_queue(&[]);
         assert!(
-            !case
-                .owner
-                .peer
-                .retains_stream(ALIAS, &case.reservation.execution_key)
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .is_empty()
+        );
+        assert!(
+            case.transport
+                .cancellations
+                .lock()
+                .expect("cancel attempts")
+                .is_empty()
         );
         release.notify_one();
         assert!(matches!(removal.await, Ok(RemoveAnswer::Unconfirmed(_))));
         assert!(matches!(cancel.await, Ok(Outcome::Cancelled)));
         case.assert_queue(std::slice::from_ref(&case.reservation.execution_key));
+        assert_eq!(
+            case.transport
+                .acknowledgements
+                .lock()
+                .expect("closure acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&case.reservation)
+        );
+        assert_eq!(
+            case.transport
+                .cancellations
+                .lock()
+                .expect("cancel attempts")
+                .as_slice(),
+            &[(ALIAS.into(), case.reservation.execution_key.clone())]
+        );
         e903_closed(&case.owner, &case.reservation).await;
         case.close().await;
     }
