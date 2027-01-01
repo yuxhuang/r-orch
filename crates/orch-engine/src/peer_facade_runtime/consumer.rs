@@ -388,6 +388,9 @@ impl PeerRuns {
                     let mut stalled = false;
                     loop {
                         let before = events.high;
+                        // An attempt can fail before it reaches the drain, so
+                        // no earlier hint may carry into it.
+                        events.hinted = false;
                         match self
                             .settle_stream(
                                 transport,
@@ -429,15 +432,13 @@ impl PeerRuns {
                         if self.stop_consumers.is_cancelled() {
                             break;
                         }
-                        if !advanced && stalled {
-                            if !events.hinted {
-                                break;
-                            }
-                            // The worker sends no second copy of this hint.
-                            stalled = false;
-                            continue;
+                        // The worker sends no second copy of a drained hint, so
+                        // it restarts the budget on either refusal.
+                        let hinted = std::mem::take(&mut events.hinted);
+                        if !advanced && stalled && !hinted {
+                            break;
                         }
-                        stalled = !advanced;
+                        stalled = !advanced && !hinted;
                     }
                 }
                 RemoteRunEvent::Numbered { seq, event } => {
@@ -557,7 +558,7 @@ impl PeerRuns {
 pub(super) struct EventCursor<'a> {
     high: u64,
     conflicts: u64,
-    /// The latest drain took a terminal hint off the stream.
+    /// A drain took a terminal hint that the retry loop has not used yet.
     hinted: bool,
     attempt: u32,
     recovered: Option<&'a RestartBinding>,
@@ -578,7 +579,6 @@ impl EventCursor<'_> {
     ) -> Result<Option<u64>> {
         // The terminal observation is delivered by the link only after its
         // replay frames have been offered to this stream.
-        self.hinted = false;
         loop {
             if owner.stop_consumers.is_cancelled() {
                 return Err(Error::Unknown);

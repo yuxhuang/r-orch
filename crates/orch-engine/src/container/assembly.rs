@@ -11730,6 +11730,9 @@ mod peer_runtime_tests {
     struct Transport {
         terminal: Mutex<RemoteOutcome>,
         missing_original: std::sync::atomic::AtomicBool,
+        /// Lose the original once a refused challenge offers a terminal hint.
+        lose_original_on_hint: std::sync::atomic::AtomicBool,
+        lost_lookups: std::sync::atomic::AtomicUsize,
         ack_unavailable: std::sync::atomic::AtomicBool,
         calls: Mutex<Vec<&'static str>>,
         events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<RemoteRunEvent>>>,
@@ -11771,6 +11774,8 @@ mod peer_runtime_tests {
                 .missing_original
                 .load(std::sync::atomic::Ordering::Acquire)
             {
+                self.lost_lookups
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 return Err(orch_core::Error::other("synthetic missing original"));
             }
             Ok(ExecutionIdentity::PeerV2 {
@@ -11809,6 +11814,14 @@ mod peer_runtime_tests {
                 let sender = self.events.lock().expect("stream sender");
                 let sender = sender.as_ref().expect("the recovered stream");
                 for event in chunk {
+                    if event.is_terminal_hint()
+                        && self
+                            .lose_original_on_hint
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        self.missing_original
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     sender.send(event).expect("offer the refused chunk");
                 }
                 return Err(orch_core::Error::other("synthetic output remains queued"));
@@ -11894,6 +11907,8 @@ mod peer_runtime_tests {
                 reason: "challenged response".into(),
             }),
             missing_original: Default::default(),
+            lose_original_on_hint: Default::default(),
+            lost_lookups: Default::default(),
             ack_unavailable: Default::default(),
             calls: Mutex::new(vec![]),
             events: Mutex::new(None),
@@ -12666,6 +12681,16 @@ mod peer_runtime_tests {
         recovered_bound_replay(ReplayCase::FreshHintStalled).await;
     }
 
+    #[tokio::test]
+    async fn remote_hint_during_the_first_stalled_refusal_keeps_its_full_budget() {
+        recovered_bound_replay(ReplayCase::EarlyFreshHint).await;
+    }
+
+    #[tokio::test]
+    async fn drained_remote_hint_does_not_outlive_a_failure_before_the_next_drain() {
+        recovered_bound_replay(ReplayCase::FreshHintLostOriginal).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ReplayCase {
         Restart,
@@ -12679,6 +12704,8 @@ mod peer_runtime_tests {
         Stopped,
         FreshHint,
         FreshHintStalled,
+        EarlyFreshHint,
+        FreshHintLostOriginal,
     }
 
     async fn recovered_bound_replay(case: ReplayCase) {
@@ -12892,7 +12919,10 @@ mod peer_runtime_tests {
             ReplayCase::Conflict => (vec![(2, output("conflicting content"))], &[][..], None),
             ReplayCase::Chunks => (vec![], &[7, 8, 9][..], None),
             ReplayCase::Stalled | ReplayCase::Stopped => (vec![], &[7][..], None),
-            ReplayCase::FreshHint | ReplayCase::FreshHintStalled => (vec![], &[][..], None),
+            ReplayCase::FreshHint
+            | ReplayCase::FreshHintStalled
+            | ReplayCase::EarlyFreshHint
+            | ReplayCase::FreshHintLostOriginal => (vec![], &[][..], None),
         };
         let numbered = |seqs: &[u64]| {
             seqs.iter()
@@ -12908,16 +12938,27 @@ mod peer_runtime_tests {
             ReplayCase::Chunks => vec![&[7], &[7], &[8], &[], &[9]],
             ReplayCase::Stalled => [&[7][..]].into_iter().chain([&[][..]; 8]).collect(),
             ReplayCase::Stopped => vec![&[7], &[8], &[9]],
-            ReplayCase::FreshHint => vec![&[], &[]],
-            ReplayCase::FreshHintStalled => vec![&[]; 8],
+            ReplayCase::FreshHint | ReplayCase::FreshHintLostOriginal => vec![&[], &[]],
+            ReplayCase::FreshHintStalled | ReplayCase::EarlyFreshHint => vec![&[]; 8],
             _ => vec![],
         };
         let mut script = chunks.into_iter().map(numbered).collect::<Vec<_>>();
-        // The worker reconnects while the second refusal without progress is
-        // still in flight, and offers its only further hint there.
-        if matches!(case, ReplayCase::FreshHint | ReplayCase::FreshHintStalled) {
-            script[1].push(RemoteRunEvent::terminal_hint("reconnected".into()));
+        // The worker reconnects while a refusal without progress is still in
+        // flight, the first or the second, and offers its only further hint there.
+        let reconnect = match case {
+            ReplayCase::EarlyFreshHint => Some(0),
+            ReplayCase::FreshHint
+            | ReplayCase::FreshHintStalled
+            | ReplayCase::FreshHintLostOriginal => Some(1),
+            _ => None,
+        };
+        if let Some(refusal) = reconnect {
+            script[refusal].push(RemoteRunEvent::terminal_hint("reconnected".into()));
         }
+        transport.lose_original_on_hint.store(
+            case == ReplayCase::FreshHintLostOriginal,
+            std::sync::atomic::Ordering::Release,
+        );
         *transport.refused.lock().expect("refusal script") = script.into();
         transport.gate.store(
             case == ReplayCase::Stopped,
@@ -12950,7 +12991,9 @@ mod peer_runtime_tests {
             | ReplayCase::Stalled
             | ReplayCase::Stopped
             | ReplayCase::FreshHint
-            | ReplayCase::FreshHintStalled => 1,
+            | ReplayCase::FreshHintStalled
+            | ReplayCase::EarlyFreshHint
+            | ReplayCase::FreshHintLostOriginal => 1,
             _ => 2,
         };
         for _ in 0..hints {
@@ -12964,7 +13007,11 @@ mod peer_runtime_tests {
         };
         if matches!(
             case,
-            ReplayCase::Stalled | ReplayCase::Stopped | ReplayCase::FreshHintStalled
+            ReplayCase::Stalled
+                | ReplayCase::Stopped
+                | ReplayCase::FreshHintStalled
+                | ReplayCase::EarlyFreshHint
+                | ReplayCase::FreshHintLostOriginal
         ) {
             if case == ReplayCase::Stopped {
                 tokio::time::timeout(Duration::from_secs(5), transport.entered.notified())
@@ -12978,9 +13025,30 @@ mod peer_runtime_tests {
                 .expect("stop ends the replay loop");
                 assert!(joined.is_empty(), "{joined:?}");
                 assert_eq!(challenges(), 1);
+            } else if case == ReplayCase::FreshHintLostOriginal {
+                let lost = || {
+                    transport
+                        .lost_lookups
+                        .load(std::sync::atomic::Ordering::Acquire)
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while lost() < 2 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the allowed attempts");
+                // A hint that stayed noted would retry for as long as this waits.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert_eq!(lost(), 2);
+                assert_eq!(challenges(), 2);
+                assert!(owner.shutdown().await.is_empty());
             } else {
                 // The second hint buys two more challenges and no others.
-                let allowed = if case == ReplayCase::Stalled { 3 } else { 4 };
+                let allowed = match case {
+                    ReplayCase::FreshHintStalled => 4,
+                    _ => 3,
+                };
                 tokio::time::timeout(Duration::from_secs(5), async {
                     while challenges() < allowed {
                         tokio::task::yield_now().await;
