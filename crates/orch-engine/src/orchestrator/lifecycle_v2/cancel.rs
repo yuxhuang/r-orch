@@ -681,8 +681,8 @@ fn refuse_merged(
 }
 
 /// Read the actual state after settlement, which can have advanced the
-/// revision the waiting caller supplied. The warning is the first line of a
-/// terminal error that may also describe what Git reported.
+/// revision the waiting caller supplied. Use the settled conflict or the
+/// original warning when Git could have changed the target.
 fn merge_conflict(
     unit: &dyn UnitOfWork,
     task: &str,
@@ -698,12 +698,20 @@ fn merge_conflict(
     if run.task_id != task {
         return Err(StoreError::StaleEpoch);
     }
-    let Some(warning) = run
-        .error
-        .as_deref()
-        .and_then(|error| error.lines().next())
+    let Some(error) = run.error.as_deref() else {
+        return Ok(None);
+    };
+    let diagnostic = if run.status == RunStatus::Succeeded
+        && error.starts_with(super::completion::MERGE_CONFLICT)
+    {
+        error
+    } else if let Some(warning) = error
+        .lines()
+        .next()
         .filter(|error| error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX))
-    else {
+    {
+        warning
+    } else {
         return Ok(None);
     };
     let Some(Record {
@@ -713,7 +721,7 @@ fn merge_conflict(
     else {
         return Ok(None);
     };
-    Ok((task.status != TaskStatus::Done).then(|| format!("Task is {}; {warning}", task.status)))
+    Ok((task.status != TaskStatus::Done).then(|| format!("Task is {}; {diagnostic}", task.status)))
 }
 
 /// The task row an order names: at its revision, or as stored.

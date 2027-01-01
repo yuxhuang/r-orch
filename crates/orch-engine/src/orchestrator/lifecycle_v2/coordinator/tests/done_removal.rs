@@ -2762,10 +2762,9 @@ fn losing_writer(storage: Arc<dyn Storage>) -> crate::orchestrator::lifecycle_v2
     })
 }
 
-/// #1591: a failed Git closes admission for good. The cancel that was already
-/// waiting is still refused with the warning, and its key keeps that refusal.
-/// A test holder queued ahead of it keeps it off the gate until the worker has
-/// returned, so the closed admission is what it meets.
+/// A test holder queued ahead of the waiting cancel keeps it off the gate until
+/// the worker has returned. It then sees either a settled conflict with admission
+/// open or the warning with the fatal admission fence already in effect.
 async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, then: FailedMerge) {
     use crate::orchestrator::lifecycle_v2::cancel;
 
@@ -2829,25 +2828,33 @@ async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, the
     let ended = tokio::time::timeout(HANG_GUARD, job.wait())
         .await
         .expect("the worker returns");
-    assert!(
-        ended.expect("the completion").failed(),
-        "{git:?} is the worker's failure"
-    );
+    if matches!(git, GitFailure::Conflict) {
+        let disposition = ended.expect("the completion");
+        assert!(
+            !disposition.failed() && !disposition.blocked(),
+            "{disposition:?}"
+        );
+    } else {
+        assert!(
+            ended.expect("the completion").failed(),
+            "{git:?} is the worker's failure"
+        );
 
-    // The gate is still held. A cancel that arrives now did not wait through
-    // the failure, so it is refused without waiting for the gate.
-    let fresh = tokio::time::timeout(
-        PROMPT,
-        built
-            .lifecycle()
-            .cancel_unleased(order(Some("synthetic-fresh-cancel"))),
-    )
-    .await
-    .expect("a fresh cancel does not wait for the gate");
-    assert!(
-        matches!(fresh, Err(cancel::Error::Admission(_))),
-        "{fresh:?}"
-    );
+        // The gate is still held. A cancel that arrives now did not wait through
+        // the failure, so it is refused without waiting for the gate.
+        let fresh = tokio::time::timeout(
+            PROMPT,
+            built
+                .lifecycle()
+                .cancel_unleased(order(Some("synthetic-fresh-cancel"))),
+        )
+        .await
+        .expect("a fresh cancel does not wait for the gate");
+        assert!(
+            matches!(fresh, Err(cancel::Error::Admission(_))),
+            "{fresh:?}"
+        );
+    }
 
     let mut stopping =
         (then == FailedMerge::StopWhileWaiting).then(|| Box::pin(built.lifecycle().shutdown()));
@@ -2861,7 +2868,12 @@ async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, the
     let answer = tokio::time::timeout(HANG_GUARD, waiting)
         .await
         .expect("the waiting cancel is answered");
-    let expected = cancel::Outcome::MergeConflict(format!("Task is review; {warning}"));
+    let expected = match git {
+        GitFailure::Error => cancel::Outcome::MergeConflict(format!("Task is review; {warning}")),
+        GitFailure::Conflict => cancel::Outcome::MergeConflict(
+            "Task is review; MERGE CONFLICT: synthetic Git conflict".into(),
+        ),
+    };
     match then {
         FailedMerge::Answered | FailedMerge::StopAfterRefusal => {
             assert_eq!(answer.expect("an answer"), expected);
@@ -2884,7 +2896,7 @@ async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, the
         tokio::time::timeout(HANG_GUARD, built.lifecycle().shutdown())
             .await
             .expect("Stop settles");
-    } else if then != FailedMerge::StopWhileWaiting {
+    } else if then != FailedMerge::StopWhileWaiting && matches!(git, GitFailure::Error) {
         // The fence is closed to everything else.
         let later = built
             .lifecycle()
@@ -2899,8 +2911,25 @@ async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, the
     assert_eq!(task(&refused, ORIGINAL_TASK).status, TaskStatus::Review);
     assert!(refused.leases.is_empty());
     assert_eq!(refused.retries, [None, None]);
-    let kept = only_run(&refused).error.clone().expect("the warning stays");
-    assert!(kept.starts_with(&warning), "{kept}");
+    match git {
+        GitFailure::Error => {
+            let kept = only_run(&refused).error.clone().expect("the warning stays");
+            assert!(kept.starts_with(&warning), "{kept}");
+            assert_eq!(
+                task(&refused, ORIGINAL_TASK)
+                    .proof
+                    .as_ref()
+                    .and_then(|p| p.agent_summary.as_deref()),
+                Some("MERGE ERROR: synthetic Git failure")
+            );
+        }
+        GitFailure::Conflict => {
+            assert_eq!(
+                only_run(&refused).error.as_deref(),
+                Some("MERGE CONFLICT: synthetic Git conflict")
+            );
+        }
+    }
     built.close().await;
     drop((storage, stored));
 
@@ -2993,3 +3022,137 @@ failed_merge_test!(
     true,
     StopWhileWaiting
 );
+
+failed_merge_test!(
+    a_lost_waiting_conflict_reply_replays_after_restart,
+    Sqlite,
+    Conflict,
+    true,
+    ReplyLost
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_merge_conflict_blocks_dependent_but_allows_unrelated_start() {
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (git_entered, git_release) = (entered.clone(), release.clone());
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(ParkedMerge {
+                inner: deps.workspace.clone(),
+                entered: git_entered,
+                release: git_release,
+                fails: Some(GitFailure::Conflict),
+            });
+            spool
+        },
+        |_| {},
+    );
+    let built = fixture
+        .build(Store::Sqlite, fixture.acquire(), probe, None)
+        .await;
+    let storage = stored.get().expect("the stored storage handle");
+    seed(storage.as_ref()).await;
+    const DEPENDENT: &str = "tsk_conflictdependent";
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let mut dependent = orch_core::test_support::make_task();
+            dependent.id = DEPENDENT.into();
+            dependent.status = TaskStatus::Todo;
+            dependent.depends_on = vec![ORIGINAL_TASK.into()];
+            unit.create(Entity::Task(Box::new(dependent)))?;
+
+            let row = unit
+                .get(EntityKind::Task, BYSTANDER)?
+                .expect("the unrelated task");
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+            unit.update(Entity::Task(task), row.revision)?;
+
+            let row = unit
+                .get(EntityKind::Agent, &child_request(BYSTANDER).agent)?
+                .expect("the unrelated agent");
+            let Entity::Agent(mut agent) = row.entity else {
+                unreachable!()
+            };
+            agent.config.command = Some("printf 'unrelated output\n'".into());
+            unit.update(Entity::Agent(agent), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("write the dependent and unrelated fixtures");
+
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("dispatch the conflicted task");
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .expect("Git is entered");
+    release.notify_one();
+    let outcome = tokio::time::timeout(HANG_GUARD, job.wait())
+        .await
+        .expect("the conflict settles")
+        .expect("the completion");
+    assert!(!outcome.failed() && !outcome.blocked(), "{outcome:?}");
+
+    let settled = rows(storage.as_ref(), None).await;
+    let mirror = task(&settled, ORIGINAL_TASK);
+    let run = only_run(&settled);
+    let summary = "MERGE CONFLICT: synthetic Git conflict";
+    assert_eq!(mirror.status, TaskStatus::Review);
+    assert_eq!(
+        mirror
+            .proof
+            .as_ref()
+            .and_then(|p| p.agent_summary.as_deref()),
+        Some(summary)
+    );
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(run.error.as_deref(), Some(summary));
+    assert_eq!(
+        crate::peer_facade::inbound::derive_outcome(mirror, Some(run)),
+        Some(orch_core::remote::RemoteOutcome::IntegrationFailed {
+            info: summary.into(),
+            summary: summary.into(),
+        })
+    );
+    assert!(Path::new(&run.workspace_path).is_dir());
+    assert!(settled.intent.is_none());
+
+    let mut dependent = child_request(ORIGINAL_TASK);
+    dependent.task = DEPENDENT.into();
+    dependent.key = "synthetic-dependent-start".into();
+    let result = built
+        .lifecycle()
+        .dispatch(dependent)
+        .await
+        .expect("check the dependent")
+        .wait()
+        .await
+        .expect("the dependent result");
+    assert!(result.blocked(), "{result:?}");
+    assert_eq!(rows(storage.as_ref(), None).await, settled);
+
+    let result = built
+        .lifecycle()
+        .dispatch(child_request(BYSTANDER))
+        .await
+        .expect("dispatch the unrelated task")
+        .wait()
+        .await
+        .expect("the unrelated result");
+    assert!(!result.failed() && !result.blocked(), "{result:?}");
+    let after = rows(storage.as_ref(), None).await;
+    assert_eq!(task(&after, BYSTANDER).status, TaskStatus::Done);
+    assert_eq!(task(&after, DEPENDENT).status, TaskStatus::Todo);
+    assert!(Path::new(&run.workspace_path).is_dir());
+    built.close().await;
+}

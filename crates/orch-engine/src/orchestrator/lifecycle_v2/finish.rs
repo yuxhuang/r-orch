@@ -383,6 +383,15 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
     {
         return Ok(finish);
     }
+    let merge_warning = run.pending_workspace_merge();
+    let merge_summary = r.outcome.error.as_deref().filter(|error| {
+        merge_warning.is_some()
+            && r.outcome.status == RunStatus::Succeeded
+            && (error.starts_with(super::completion::MERGE_CONFLICT)
+                || error.starts_with(super::completion::MERGE_ERROR))
+    });
+    let merge_aborted =
+        merge_summary.is_some_and(|summary| summary.starts_with(super::completion::MERGE_CONFLICT));
     if let Some(row) = unit.get(EntityKind::Task, &r.task)? {
         let Entity::Task(mut task) = row.entity else {
             return Err(invalid());
@@ -473,7 +482,10 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
             if r.outcome.status == RunStatus::Succeeded {
                 let old = task.proof.take().unwrap_or_default();
                 task.proof = Some(TaskProof {
-                    agent_summary: r.result.clone().or(old.agent_summary.clone()),
+                    agent_summary: merge_summary
+                        .map(str::to_owned)
+                        .or_else(|| r.result.clone())
+                        .or(old.agent_summary.clone()),
                     ..old
                 });
                 task.feedback = None;
@@ -566,7 +578,8 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
         tokens_cache_read: count(r.usage.tokens_cache_read)?,
         tokens_cache_write: count(r.usage.tokens_cache_write)?,
     };
-    if let Some(warning) = run.pending_workspace_merge()
+    if let Some(warning) = merge_warning
+        && !merge_aborted
         && !finish
             .task
             .as_ref()

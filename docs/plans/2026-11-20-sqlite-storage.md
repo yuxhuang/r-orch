@@ -3605,6 +3605,12 @@ does not edit it. A change to a central registry (a module list, a crate-graph r
 | W3, workspace | `crates/orch-infra/src/workspace/**` only | `TaskWorkspaceManager` for `GitWorkspaceManager`: prepare, reuse, read, merge and cleanup checks of R145 (1) to (3), on the frozen W1 and W2, and the claim, fill and removal obligations WO1 to WO13 of the spec's "Claiming, filling and removing a task's directory"; the creation and fill of a new directory by Git is not held (H1 is decided: residual 6) | W1, W2 |
 | W4, runtime | the existing engine and process scope of T12 | the real task id and recorded branch at each call; the handle from preparation to the held process; restart and completion | W3's verified candidate; open point 2 of the spec (open point 1 is decided: R146 and the section below) |
 
+For the worktree merge marker exception, exercise a real conflict with a successful checked abort and
+an abort failure. Verify the run diagnostic and task summary, preserved workspace, blocked dependent,
+open admission for new work after a confirmed abort, and the fatal fence on Git errors. Verify waiting
+cancels with and without keys, including lost reply and restart, and require the hosted
+`s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dependent` proof.
+
 Order: W0, then W1 and W2 in parallel, then W3, then W4. Work that does not need an input continues on its own inputs. A
 change that two slices need to land together is one integration candidate, with the exact SHA and tree of every
 contributor and a verified patch or bundle for each. The v1 port, the file daemon's callers and the engine's existing tests
