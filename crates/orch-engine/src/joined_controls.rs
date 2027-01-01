@@ -24,8 +24,11 @@ use orch_core::remote::{RemoteExecuteHandle, RemoteSubmit};
 use orch_core::store::StoreError;
 use tokio_util::sync::CancellationToken;
 
-/// The end of a stop's drain, counted from T0.
-pub const DRAIN_BOUND: Duration = Duration::from_secs(10);
+/// The end of a stop's drain, counted from T0 (R139, E868): one second after the
+/// kill that ends the 10 s grace of a process that ignored TERM. The native stop,
+/// the stop ledger, the switch writer and the parking of a begun build all use
+/// this one value.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(11);
 
 /// The two one-way values every step reads: T0, the admission of Stop, and the
 /// loss of ownership. Neither needs a lock, so a stalled lock holder cannot
@@ -1521,7 +1524,7 @@ mod tests {
     }
 
     /// `cut` of a stop admitted at 0.
-    const CUT: u64 = 10_000;
+    const CUT: u64 = DRAIN_BOUND.as_secs() * 1_000;
 
     /// An active book with requests [`R`] and 2 open.
     fn active(clock: &Clock) -> Book {

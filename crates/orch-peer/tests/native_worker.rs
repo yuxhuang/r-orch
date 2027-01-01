@@ -463,6 +463,100 @@ fn submit(key: &str, agent: &str) -> Frame {
     }
 }
 #[tokio::test]
+async fn live_listener_tracks_bound_port_controller_replacement_disconnect_and_stop() {
+    let f = Fixture::new().await;
+    let mut runtime = f
+        .prepare("127.0.0.1:0")
+        .await
+        .expect("bind a loopback listener");
+    let mut observation = runtime
+        .listener_observation()
+        .expect("listener observation");
+    let bound = runtime.listen_addr().expect("bound address");
+    assert_ne!(bound.port(), 0);
+    assert_eq!(
+        observation.borrow().as_ref().expect("bound listener").bound,
+        bound
+    );
+    assert_eq!(
+        observation
+            .borrow()
+            .as_ref()
+            .expect("bound listener")
+            .controller,
+        None
+    );
+    runtime.start();
+
+    let mut first = hello(bound, "original-controller", "first", true).await;
+    assert!(matches!(
+        recv(&mut first).await,
+        Some(Frame::Welcome { .. })
+    ));
+    assert!(matches!(recv(&mut first).await, Some(Frame::Agents { .. })));
+    assert_eq!(
+        observation
+            .borrow()
+            .as_ref()
+            .and_then(|live| live.controller.as_deref()),
+        Some("first")
+    );
+
+    let mut refused = hello(bound, "other-controller", "other", true).await;
+    assert!(
+        matches!(recv(&mut refused).await, Some(Frame::Busy { controller }) if controller == "first")
+    );
+    assert_eq!(
+        observation
+            .borrow()
+            .as_ref()
+            .and_then(|live| live.controller.as_deref()),
+        Some("first")
+    );
+
+    // Quotes and backslashes are valid and each costs two bytes when encoded.
+    let longest = "\"\\".repeat(32);
+    let mut replacement = hello(bound, "original-controller", &longest, true).await;
+    assert!(matches!(
+        recv(&mut replacement).await,
+        Some(Frame::Welcome { .. })
+    ));
+    assert!(matches!(
+        recv(&mut replacement).await,
+        Some(Frame::Agents { .. })
+    ));
+    assert!(recv(&mut first).await.is_none());
+    // The replacement's Sync also crosses the session lock used by departure.
+    send(&mut replacement, Frame::Sync { active: vec![] }).await;
+    assert!(matches!(
+        recv(&mut replacement).await,
+        Some(Frame::SyncState { .. })
+    ));
+    assert_eq!(
+        observation
+            .borrow()
+            .as_ref()
+            .and_then(|live| live.controller.as_deref()),
+        Some(longest.as_str())
+    );
+
+    drop(replacement);
+    let disconnected = tokio::time::timeout(
+        HANG_LIMIT,
+        observation.wait_for(|live| live.as_ref().is_some_and(|live| live.controller.is_none())),
+    )
+    .await
+    .expect("disconnect clears the live controller")
+    .expect("listener is still held");
+    assert_eq!(disconnected.as_ref().expect("still bound").bound, bound);
+    drop(disconnected);
+
+    let _current = connect(&runtime, true).await;
+    runtime.shutdown().await;
+    assert!(observation.borrow().is_none(), "stop clears both fields");
+}
+
+#[tokio::test]
 async fn native_listener_dispatches_original_operations_and_messages() {
     let f = Fixture::new().await;
     let runtime = f.start().await;

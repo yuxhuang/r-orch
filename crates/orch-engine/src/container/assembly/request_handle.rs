@@ -17,6 +17,7 @@ use std::time::Instant;
 use orch_core::store::wal::WalBacklog;
 
 use crate::joined_controls::{Answer, Sample, SetRefusal, Setting};
+use crate::peer_facade::PeerListenerSnapshot;
 
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::switch_writer::SwitchWriter;
@@ -48,6 +49,14 @@ where
 impl JoinedRequestHandle {
     pub(super) fn new(owner: RequestOwner) -> Self {
         Self { owner }
+    }
+
+    /// Copy the display state while the owner can still admit a read.
+    pub fn peer_listener(&self) -> Option<PeerListenerSnapshot> {
+        self.owner
+            .admit(|owner| owner.peer_listener.get()?.borrow().clone())
+            .ok()
+            .flatten()
     }
 
     pub(super) fn install_launches(

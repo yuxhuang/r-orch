@@ -789,7 +789,7 @@ mod tests {
     const STORAGE_NAMES: &str = "reads, checkpoint call, writer lanes, storage close";
     const INCOMPLETE: &str = "daemon cleanup was incomplete; recovery evidence is kept";
 
-    /// The five policies that can hold a stale word: reconciliation, +10 s,
+    /// The five policies that can hold a stale word: reconciliation, the drain cut,
     /// +15 s, authorized ordinary force and the direct guard.
     const POLICIES: usize = 5;
     /// The five policies again as winners, then the composition ending done

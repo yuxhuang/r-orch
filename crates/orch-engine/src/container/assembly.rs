@@ -231,6 +231,9 @@ pub(crate) struct Inactive {
     launch_port: std::sync::OnceLock<Arc<saved_dispatch::SavedRow>>,
     automatic: std::sync::OnceLock<Arc<launches::Automatic>>,
     requests: Arc<RequestGate>,
+    peer_listener: std::sync::OnceLock<
+        tokio::sync::watch::Receiver<Option<crate::peer_facade::PeerListenerSnapshot>>,
+    >,
     #[cfg(test)]
     cancel_between_units: Mutex<Option<stop_tests::CancelPhase>>,
     #[cfg(test)]
@@ -870,8 +873,14 @@ impl NativeStopError {
     }
 }
 
-/// Writes drain for this long once a stop is admitted (R139).
-const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+/// Output and the lifecycle drain for this long once a stop is admitted
+/// (R139, E868): the writer takes what was handed over until then, and the
+/// workers' cutoff is the same instant. It is one second after the kill grace
+/// ([`orch_core::process::DEFAULT_KILL_GRACE`], 10 s from admission), so that
+/// what an agent that ignored TERM wrote up to its kill still reaches the
+/// writer. Every other deadline here is absolute from admission and does not
+/// move with it. A begun build that returns at or after it is parked.
+pub(crate) const STOP_DRAIN: std::time::Duration = crate::joined_controls::DRAIN_BOUND;
 /// Wait at most this long from admission for the writer to finish ending before
 /// reporting open and uncertain earlier survivors independently of a late
 /// writer (E777 F1-R).
@@ -886,6 +895,29 @@ const STOP_CUSTODY_BOUND: std::time::Duration = std::time::Duration::from_secs(1
 /// A stop gives its outcome no later than this after its admission, inside the
 /// 20 s that R139 allows the whole stop of a process.
 const STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(19);
+
+// The order of the deadlines, counted from admission (R139, E868): kill 10, drain
+// 11, writer wait 12, survivor report and final reaper horizon 15, custody 18, stop
+// bound 19, the whole stop of a process 20. A move of one of them that breaks the
+// order does not compile.
+const _: () = {
+    const fn ms(duration: std::time::Duration) -> u128 {
+        duration.as_millis()
+    }
+    assert!(ms(orch_core::process::DEFAULT_KILL_GRACE) == 10_000);
+    assert!(ms(STOP_DRAIN) > ms(orch_core::process::DEFAULT_KILL_GRACE));
+    assert!(ms(STOP_DRAIN) < ms(STOP_WRITER_WAIT));
+    assert!(ms(STOP_WRITER_WAIT) < ms(STOP_REPORT_BY));
+    assert!(ms(STOP_REPORT_BY) < ms(STOP_CUSTODY_BOUND));
+    assert!(ms(STOP_CUSTODY_BOUND) < ms(STOP_BOUND));
+    assert!(ms(STOP_BOUND) < 20_000);
+    // The reapers' last wait is counted from the drain, so their horizon is the
+    // survivor report's and never later.
+    assert!(
+        ms(STOP_DRAIN) + ms(crate::orchestrator::lifecycle_v2::assembly::STOP_REAP_WINDOW)
+            == ms(STOP_REPORT_BY)
+    );
+};
 
 /// The recorded pid of an earlier-generation survivor for cutoff reporting
 /// (E761 clarification 2, E773 option 1, E777). Never logs argv or environment.
@@ -1278,7 +1310,7 @@ impl EarlierSurvivors {
         }
     }
 
-    /// Run after the T0 + 10 s writer cutoff (`drain_by`): bound both the
+    /// Run after the T0 + 11 s writer cutoff (`drain_by`): bound both the
     /// writer wait (`writer_wait_by`) and the snapshot refresh (`report_by`)
     /// strictly before the 19 s stop bound, exclude settled siblings, preserve
     /// uncertainty on entered writes whose outcome is unknown, and never mark
@@ -2528,6 +2560,17 @@ impl NativeRuntime {
             .map_err(|e| Error::other(e.to_string()))
     }
 
+    /// Attach the prepared listener's read-only observation before serving requests.
+    pub fn install_peer_listener(
+        &self,
+        listener: tokio::sync::watch::Receiver<Option<crate::peer_facade::PeerListenerSnapshot>>,
+    ) -> Result<()> {
+        self.inner
+            .peer_listener
+            .set(listener)
+            .map_err(|_| Error::other("Peer listener observation is already installed"))
+    }
+
     /// Retain every execution stream the transport recovered, in its discovery
     /// order, so this owner consumes each one through native finish. Until this
     /// succeeds the transport must not start a link.
@@ -2673,7 +2716,7 @@ impl NativeRuntime {
     }
 
     /// As [`Self::stop`], for a caller that admitted the stop at `admitted`,
-    /// which is where its bound counts from. Writes drain until 10 s after it
+    /// which is where its bound counts from. Writes drain until 11 s after it
     /// and an outcome is given by 19 s after it. A stop not finished by then
     /// reports that and what it waits for, while the unsettled work goes on and
     /// keeps the data directory. A retained directory owner is reported as an
@@ -2731,8 +2774,8 @@ impl NativeRuntime {
     /// The stop of a runtime whose build had begun when the stop was admitted.
     /// The build is not dropped: it runs on, over the directory also held here,
     /// and the ordinary stop follows it. The bound still counts from `admitted`.
-    /// A build that returns, or fails, at or past the drain deadline, 10 s
-    /// after `admitted`, is parked: no part is drained and storage is not
+    /// A build that returns, or fails, at or past the drain deadline,
+    /// [`STOP_DRAIN`] after `admitted`, is parked: no part is drained and storage is not
     /// closed, what it holds and the directory stay until the process ends, and
     /// nothing is sent to `give_back`.
     pub fn stop_begun_build<B>(
@@ -3673,6 +3716,7 @@ async fn build_gated(
         launch_port: Default::default(),
         automatic: Default::default(),
         requests: Default::default(),
+        peer_listener: Default::default(),
         #[cfg(test)]
         cancel_between_units: Default::default(),
         #[cfg(test)]
@@ -3725,9 +3769,34 @@ pub(crate) fn collector_stop_answer(
     lifecycle: &Lifecycle,
     report: Report,
 ) -> std::result::Result<NativeShutdown, NativeStopError> {
-    let progress = StopProgress::default();
-    record_open_collectors(lifecycle, &progress);
-    NativeStopError::outcome(Some(report.into()), progress.format_unrecorded(), true)
+    TestStop::default().answer(lifecycle, report)
+}
+
+/// One stop's record of open collectors, for a test that drives the lifecycle's
+/// shutdown itself: what the drain deadline names stays in the stop's answer, as
+/// in `join_stop`.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct TestStop(StopProgress);
+
+#[cfg(test)]
+impl TestStop {
+    /// The drain deadline found the lifecycle still joining. Answers the runs
+    /// it names as runs whose output may be missing.
+    pub(crate) fn drain_deadline(&self, lifecycle: &Lifecycle) -> Option<String> {
+        record_open_collectors(lifecycle, &self.0);
+        self.0.format_unrecorded()
+    }
+
+    /// The stop's answer once the lifecycle's shutdown has returned.
+    pub(crate) fn answer(
+        &self,
+        lifecycle: &Lifecycle,
+        report: Report,
+    ) -> std::result::Result<NativeShutdown, NativeStopError> {
+        record_open_collectors(lifecycle, &self.0);
+        NativeStopError::outcome(Some(report.into()), self.0.format_unrecorded(), true)
+    }
 }
 
 fn log_and_record_custody_report(report: &StopReport, progress: &StopProgress) {
@@ -3947,6 +4016,45 @@ mod tests {
             .await
             .expect("the state is saved");
         runtime
+    }
+
+    #[tokio::test]
+    async fn joined_request_reads_the_live_listener_until_the_owner_stops() {
+        let root = fixture_root();
+        std::fs::create_dir(root.path().join(".orchestry")).expect("create fixture state root");
+        let data = Arc::new(
+            DataDir::acquire(&root.path().join("data"), &holder()).expect("hold fixture data"),
+        );
+        let runtime = NativeRuntime::build(
+            root.path().to_path_buf(),
+            data,
+            caller(),
+            image(root.path()),
+            environment(root.path()),
+            seams(root.path()),
+        )
+        .await
+        .expect("build the inactive fixture runtime");
+        let requests = runtime.joined_request_handle();
+        assert_eq!(requests.peer_listener(), None);
+
+        let (listener, observation) = tokio::sync::watch::channel(None);
+        runtime
+            .install_peer_listener(observation)
+            .expect("install fixture listener");
+        let live = crate::peer_facade::PeerListenerSnapshot {
+            bound: "127.0.0.1:37690".parse().expect("fixture address"),
+            controller: Some("invented-controller".into()),
+        };
+        listener.send_replace(Some(live.clone()));
+        assert_eq!(requests.peer_listener(), Some(live.clone()));
+        listener.send_replace(None);
+        assert_eq!(requests.peer_listener(), None);
+
+        listener.send_replace(Some(live));
+        let mut stop = runtime.stop();
+        assert_eq!(requests.peer_listener(), None);
+        stop.wait().await.as_ref().expect("stop fixture runtime");
     }
 
     #[tokio::test]
@@ -7336,8 +7444,8 @@ mod stop_bound_tests {
     }
 }
 
-/// E773 option 1 proofs over a real `NativeRuntime` with its real T0 + 10 s
-/// write cutoff (`STOP_DRAIN`) and 19 s bound (`STOP_BOUND`), using a scripted
+/// E773 option 1 proofs over a real `NativeRuntime` with its real T0 + 11 s
+/// write cutoff (`STOP_DRAIN`, 11 s) and 19 s bound (`STOP_BOUND`), using a scripted
 /// `HeldProcessManager` over an invented SQLite project. No process is
 /// launched and nothing is dispatched.
 #[cfg(test)]
@@ -7800,9 +7908,10 @@ mod survivor_cutoff_tests {
     }
 
     /// E773 proof 1: a sibling that exits immediately settles with a retry
-    /// before the T0 + 10 s writer cutoff while a slower survivor uses the full
-    /// 10 s grace, hits the cutoff, keeps its lease, is reported before the
-    /// 19 s bound and is cancelled on the next start by R41.
+    /// before the T0 + 11 s writer cutoff while a slower survivor uses the full
+    /// 10 s grace, is confirmed only 1.15 s after it, hits the cutoff, keeps its
+    /// lease, is reported before the 19 s bound and is cancelled on the next
+    /// start by R41.
     #[tokio::test]
     async fn immediate_sibling_settles_while_full_grace_survivor_hits_native_cutoff() {
         let temp = tempfile::tempdir().expect("invented project tempdir");
@@ -7815,7 +7924,7 @@ mod survivor_cutoff_tests {
         process.plan(PID, StopPlan::Immediate);
         process.plan(
             PID + 1,
-            StopPlan::SleepGracePlus(Duration::from_millis(150)),
+            StopPlan::SleepGracePlus(Duration::from_millis(1150)),
         );
 
         let runtime = open_scripted(temp.path(), &image, process.clone()).await;
@@ -7957,8 +8066,60 @@ mod survivor_cutoff_tests {
         );
     }
 
-    /// E773 proof 2: a survivor killed after the full 10 s grace misses the
-    /// T0 + 10 s writer cutoff, retains its lease, logs run, task and pid
+    /// E868: the drain ends a second after the kill that ends a survivor's 10 s
+    /// grace, so a survivor confirmed gone 150 ms after its kill is settled in
+    /// this stop, before the T0 + 11 s writer cutoff, and nothing is left for R41.
+    /// Before E868 the same survivor missed the cutoff and kept its lease.
+    #[tokio::test]
+    async fn a_survivor_killed_at_the_full_grace_is_settled_before_the_drain_deadline() {
+        let temp = tempfile::tempdir().expect("invented project tempdir");
+        let image = init_project(temp.path());
+        seed_earlier(temp.path(), 1).await;
+
+        let process = Arc::new(ScriptedCutoff::default());
+        process.alive(PID, START);
+        process.plan(PID, StopPlan::SleepGracePlus(Duration::from_millis(150)));
+
+        let runtime = open_scripted(temp.path(), &image, process.clone()).await;
+        let told = Told::default();
+        let (give_back, returned) = oneshot::channel();
+        let admitted = Instant::now();
+
+        let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+        let report = stop
+            .wait()
+            .await
+            .clone()
+            .expect("a survivor confirmed before the drain deadline leaves the stop clean");
+        let after = admitted.elapsed();
+        assert!(
+            after >= Duration::from_secs(10) && after < STOP_DRAIN,
+            "settled between the kill (10 s) and the drain deadline (11 s): +{after:?}"
+        );
+        assert_eq!(
+            (report.restart_remaining, report.failed),
+            (0, 0),
+            "{report:?}"
+        );
+        let parts = told.parts();
+        assert_eq!(parts.get(&StopPart::Runs), Some(&LineEnd::Done));
+        drop(returned.await.expect("stop returns directory"));
+        assert_eq!(
+            inspect_stored(temp.path(), 1).await,
+            StoredSurvivor {
+                run_status: RunStatus::Cancelled,
+                task_status: TaskStatus::Retrying,
+                agent_status: AgentStatus::Idle,
+                has_lease: false,
+                retry_attempt: Some(2),
+                pending_start_intents: 0,
+            }
+        );
+    }
+
+    /// E773 proof 2: a survivor killed after the full 10 s grace and confirmed
+    /// 1.15 s later misses the T0 + 11 s writer cutoff, retains its lease, logs
+    /// run, task and pid
     /// before the 19 s bound, exits 1, and is cancelled by R41 on the next
     /// start with no automatic retry.
     #[tokio::test]
@@ -7969,7 +8130,7 @@ mod survivor_cutoff_tests {
 
         let process = Arc::new(ScriptedCutoff::default());
         process.alive(PID, START);
-        process.plan(PID, StopPlan::SleepGracePlus(Duration::from_millis(150)));
+        process.plan(PID, StopPlan::SleepGracePlus(Duration::from_millis(1150)));
 
         let runtime = open_scripted(temp.path(), &image, process.clone()).await;
         let told = Told::default();
@@ -8154,7 +8315,7 @@ mod survivor_cutoff_tests {
     }
 
     /// E773 proof 4 (own-work delay): when earlier work holds the stop past the
-    /// T0 + 10 s writer cutoff before survivor reconciliation even begins, the
+    /// T0 + 11 s writer cutoff before survivor reconciliation even begins, the
     /// stop logs run, task and pid before the 19 s bound while that earlier
     /// work is still pending, never signals after the cutoff, retains the lease
     /// and exits 1, and the next start cancels the owned task under R41.
@@ -8186,8 +8347,8 @@ mod survivor_cutoff_tests {
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
         let logs = TimestampedLogs::default();
-        // Start with 150 ms left before the real T0 + 10 s writer cutoff so the
-        // held earlier work crosses the cutoff cleanly while 9.15 s remain
+        // Start with 150 ms left before the real T0 + 11 s writer cutoff so the
+        // held earlier work crosses the cutoff cleanly while 8.15 s remain
         // before the 19 s bound.
         let admitted = Instant::now() - STOP_DRAIN + Duration::from_millis(150);
         let bound = admitted + STOP_BOUND;
@@ -8318,9 +8479,9 @@ mod survivor_cutoff_tests {
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
         let logs = TimestampedLogs::default();
-        // 1 s until STOP_DRAIN (10 s), 6 s until STOP_REPORT_BY (15 s),
-        // 10 s until STOP_BOUND (19 s).
-        let admitted = Instant::now() - Duration::from_secs(9);
+        // 1 s until STOP_DRAIN (11 s), 5 s until STOP_REPORT_BY (15 s),
+        // 9 s until STOP_BOUND (19 s).
+        let admitted = Instant::now() - (STOP_DRAIN - Duration::from_secs(1));
         let bound = admitted + STOP_BOUND;
 
         let outcome = async {
@@ -8441,9 +8602,9 @@ mod survivor_cutoff_tests {
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
         let logs = TimestampedLogs::default();
-        // 1 s until STOP_DRAIN (10 s) so r1 settles first and then the armed
+        // 1 s until STOP_DRAIN (11 s) so r1 settles first and then the armed
         // real SQLite read fault fires on the cutoff refresh read.
-        let admitted = Instant::now() - Duration::from_secs(9);
+        let admitted = Instant::now() - (STOP_DRAIN - Duration::from_secs(1));
         let bound = admitted + STOP_BOUND;
 
         let outcome = async {
@@ -8681,9 +8842,9 @@ mod survivor_cutoff_tests {
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
         let logs = TimestampedLogs::default();
-        // 1 s until STOP_DRAIN (10 s), 3 s until STOP_WRITER_WAIT (12 s),
-        // 10 s until STOP_BOUND (19 s).
-        let admitted = Instant::now() - Duration::from_secs(9);
+        // 1 s until STOP_DRAIN (11 s), 2 s until STOP_WRITER_WAIT (12 s),
+        // 9 s until STOP_BOUND (19 s).
+        let admitted = Instant::now() - (STOP_DRAIN - Duration::from_secs(1));
         let bound = admitted + STOP_BOUND;
 
         let outcome = async {
@@ -8871,7 +9032,7 @@ mod survivor_cutoff_tests {
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
         let logs = TimestampedLogs::default();
-        let admitted = Instant::now() - Duration::from_secs(9);
+        let admitted = Instant::now() - (STOP_DRAIN - Duration::from_secs(1));
         let bound = admitted + STOP_BOUND;
 
         let outcome = async {
@@ -9198,6 +9359,38 @@ mod seal_tests {
                 .as_ref()
                 .expect("a clean stop after the seal");
             assert!(work.is_sealed(), "the stop left the tracker open");
+        });
+    }
+
+    /// E868: the seal counts the kill from admission, 10 s, and the workers'
+    /// cutoff, which the writer's drain shares, 11 s from it. Neither counts
+    /// from the moment of the call, and the first admission stands.
+    #[test]
+    fn the_seal_counts_the_kill_from_admission_and_the_workers_cutoff_from_the_drain() {
+        with_stop_test_runtime(|| async {
+            let root = tempfile::tempdir().expect("an invented project");
+            let runtime = open(root.path()).await;
+            let admitted = tokio::time::Instant::now();
+            assert_eq!(runtime.inner.lifecycle.worker_cutoff(), None);
+
+            runtime.seal(admitted);
+            runtime.seal(admitted + std::time::Duration::from_secs(3));
+
+            assert_eq!(
+                runtime
+                    .inner
+                    .held
+                    .begin_shutdown_grace_at(std::time::Instant::now()),
+                (admitted + orch_core::process::DEFAULT_KILL_GRACE).into_std(),
+                "the reapers kill 10 s after admission"
+            );
+            assert_eq!(
+                runtime.inner.lifecycle.worker_cutoff(),
+                Some(admitted + STOP_DRAIN),
+                "the workers end 11 s after admission, with the writer's drain"
+            );
+            assert!(STOP_DRAIN > orch_core::process::DEFAULT_KILL_GRACE);
+            let _ = runtime.stop_admitted(admitted).wait().await;
         });
     }
 
@@ -17146,9 +17339,9 @@ mod s3_ordered_stop_tests {
         });
         entered_rx.await.expect("request upgrade is parked");
 
-        // Admitted 9 s ago: drain_by is +1 s, STOP_WRITER_WAIT (+12 s) is +3 s,
-        // STOP_REPORT_BY (+15 s) is +6 s, STOP_BOUND (+19 s) is +10 s.
-        let admitted = Instant::now() - Duration::from_secs(9);
+        // Admitted 10 s ago: drain_by is +1 s, STOP_WRITER_WAIT (+12 s) is +2 s,
+        // STOP_REPORT_BY (+15 s) is +5 s, STOP_BOUND (+19 s) is +9 s.
+        let admitted = Instant::now() - (STOP_DRAIN - Duration::from_secs(1));
         let (give_back, returned) = oneshot::channel();
         let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
 

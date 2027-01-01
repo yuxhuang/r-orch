@@ -1,0 +1,1 @@
+Protocol 3, which stays switched off, now keeps the daemon's message and hint on a change it refused before running it, and keeps the inspect-before-retry and agent stop guidance when a reply is lost. An overloaded, stopping, unavailable or full daemon, and an unknown or unreported outcome, say whether the change ran.
