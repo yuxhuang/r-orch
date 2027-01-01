@@ -557,9 +557,8 @@ impl NativePeerRuntime {
     /// writer. Does not finish, release, or invent outcomes for durable rows.
     /// Returns whether all outbound joins and inbound cleanup succeeded.
     pub async fn shutdown(mut self) -> bool {
-        self.admission.revoke();
+        revoke_admission(&self.ctx.stop, &self.admission);
         self.hub.stop_native();
-        self.ctx.stop.stop();
         self.listener.take();
         self.listener_start.take();
         join_shutdown(self.manager.take(), self.cleanup.as_deref(), |error| {
@@ -574,13 +573,21 @@ impl NativePeerRuntime {
 
 impl Drop for NativePeerRuntime {
     fn drop(&mut self) {
-        self.admission.revoke();
+        revoke_admission(&self.ctx.stop, &self.admission);
         self.hub.stop_native();
-        self.ctx.stop.stop();
         self.manager.take();
         self.listener.take();
         self.listener_start.take();
     }
+}
+
+pub(crate) fn revoke_admission(stop: &Shutdown, admission: &PeerWorkerAdmission) {
+    // Outbound spawns hold a read borrow of this watch. Revoke inbound
+    // admission under the write lock so a spawn cannot pass it.
+    stop.0.send_modify(|stopping| {
+        admission.revoke();
+        *stopping = true;
+    });
 }
 
 struct LinkManager(tokio::task::JoinHandle<bool>);
