@@ -1064,8 +1064,11 @@ mod peer_diag {
         fn a_read_past_its_deadline_leaves_no_child_behind() {
             let scratch = tempfile::tempdir().expect("scratch directory");
             let record = scratch.path().join("pid");
-            let mut command = shell("echo $$ > \"$0\"; exec /bin/sleep 30");
-            command.arg(&record);
+            let finished = scratch.path().join("finished");
+            // No `exec`: a child that is waited for instead of killed goes on to
+            // write the second file, and is then just as gone as a killed one.
+            let mut command = shell("echo $$ > \"$0\"; /bin/sleep 10; : > \"$1\"");
+            command.arg(&record).arg(&finished);
             let read = bounded_read(command, Instant::now() + Duration::from_secs(1));
             let pid = std::fs::read_to_string(&record)
                 .expect("the child recorded its PID")
@@ -1075,8 +1078,8 @@ mod peer_diag {
             // A killed and reaped child no longer answers signal 0.
             let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
             assert_eq!(
-                (read, probe),
-                (Err("timeout"), Err(nix::errno::Errno::ESRCH))
+                (read, probe, finished.exists()),
+                (Err("timeout"), Err(nix::errno::Errno::ESRCH), false)
             );
         }
     }
