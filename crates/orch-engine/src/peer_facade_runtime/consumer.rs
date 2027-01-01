@@ -377,10 +377,15 @@ impl PeerRuns {
                 }
                 event if event.is_terminal_hint() => {
                     let record = consumer.finish_record(&self.caller.project, lease, &task);
-                    // Reprove once after a revoked or expired observation.
-                    // The link bounds readiness and confirmation together.
-                    // A subsequent hint can still start a fresh observation.
-                    for _ in 0..2 {
+                    // A replay longer than one budget refuses the proof once
+                    // per chunk, and each refusal stores its chunk. Keep
+                    // challenging while the cursor advances, and reprove once
+                    // when it does not. The link bounds readiness and
+                    // confirmation together. A subsequent hint can still start
+                    // a fresh observation.
+                    let mut stalled = false;
+                    loop {
+                        let before = events.high;
                         match self
                             .settle_stream(
                                 transport,
@@ -418,9 +423,11 @@ impl PeerRuns {
                             Err(Error::Transport(_) | Error::Unknown) => break,
                             result => return result,
                         }
-                        if self.stop_consumers.is_cancelled() {
+                        let advanced = events.high > before;
+                        if self.stop_consumers.is_cancelled() || (!advanced && stalled) {
                             break;
                         }
+                        stalled = !advanced;
                     }
                 }
                 RemoteRunEvent::Numbered { seq, event } => {
