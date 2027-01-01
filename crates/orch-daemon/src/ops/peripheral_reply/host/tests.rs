@@ -141,7 +141,7 @@ async fn model_catalog_keeps_requested_order_and_discovery_fallback() {
     let session = session();
     let auth = authority(&owner, &session);
     let frame = request("models.catalog", json!({"adapters": ["shell", "codex"]}));
-    let models = reply(&auth, &frame, SEQ, runtime.clone(), unexpected_config)
+    let models = reply(&auth, &frame, || SEQ, runtime.clone(), unexpected_config)
         .await
         .unwrap();
     assert_eq!(
@@ -153,7 +153,7 @@ async fn model_catalog_keeps_requested_order_and_discovery_fallback() {
     );
     assert_eq!(runtime.cache_reads.load(Ordering::Relaxed), 1);
     let frame = request("models.catalog", json!({"adapters": []}));
-    let empty = reply(&auth, &frame, SEQ, runtime.clone(), unexpected_config)
+    let empty = reply(&auth, &frame, || SEQ, runtime.clone(), unexpected_config)
         .await
         .unwrap();
     assert_eq!(answer(&empty), json!([]));
@@ -171,7 +171,7 @@ async fn template_reads_keep_shapes_and_stay_within_the_selected_fixture() {
     let runtime = Arc::new(Discovery::default());
     let read = async |op, args| {
         let request = request(op, args);
-        let reply = reply(&auth, &request, SEQ, runtime.clone(), unexpected_config)
+        let reply = reply(&auth, &request, || SEQ, runtime.clone(), unexpected_config)
             .await
             .unwrap();
         answer(&reply)
@@ -229,9 +229,13 @@ async fn template_reads_keep_shapes_and_stay_within_the_selected_fixture() {
     );
     let mut config = orch_domain::default_config();
     config.defaults.agent.adapter = "codex".into();
-    let resolved = reply(&auth, &frame, SEQ, runtime, || {
-        std::future::ready(Ok(config))
-    })
+    let resolved = reply(
+        &auth,
+        &frame,
+        || SEQ,
+        runtime,
+        || std::future::ready(Ok(config)),
+    )
     .await
     .unwrap();
     assert_eq!(answer(&resolved)["resolved_agents"][0]["adapter"], "codex");
@@ -269,7 +273,7 @@ async fn authority_refuses_every_row_before_host_work() {
             ),
         ] {
             let frame = request(op, args);
-            let denied = reply(&auth, &frame, SEQ, runtime.clone(), unexpected_config)
+            let denied = reply(&auth, &frame, || SEQ, runtime.clone(), unexpected_config)
                 .await
                 .unwrap_err();
             assert_eq!(denied.code, ErrorCode::NotPermitted, "{op}");
@@ -297,7 +301,7 @@ async fn template_show_streams_the_complete_escaped_result() {
     let result = reply(
         &auth,
         &frame,
-        SEQ,
+        || SEQ,
         Arc::new(Discovery::default()),
         unexpected_config,
     )
@@ -323,7 +327,7 @@ async fn a_missing_template_fails_the_whole_reply_before_config() {
     let error = reply(
         &auth,
         &frame,
-        SEQ,
+        || SEQ,
         Arc::new(Discovery::default()),
         unexpected_config,
     )

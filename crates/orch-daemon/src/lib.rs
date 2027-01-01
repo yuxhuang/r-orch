@@ -9,9 +9,9 @@
 //! `orch init` shares ([`RUNTIME_GITIGNORE_ENTRIES`]) and, behind the `testing`
 //! feature, [`testing::DaemonHarness`]. [`import_offline`] is the typed offline
 //! importer operation; its request and outcome carry no storage handle.
-//! [`restore_offline`] is the typed offline restore, which no command reaches
-//! yet. Nothing here re-exports a store implementation or an arbitrary execute
-//! closure.
+//! [`restore_offline`] is the typed offline restore and [`vacuum_offline`] the
+//! typed offline vacuum, which no command reaches yet. Nothing here re-exports a
+//! store implementation or an arbitrary execute closure.
 //!
 
 // Stricter than the workspace lints, for library code only (integration tests are separate crates and
@@ -72,6 +72,8 @@ mod restore_listener;
 mod session;
 #[allow(dead_code, reason = "inactive until T24 wires the daemon start")]
 mod start_locks;
+mod vacuum;
+pub use vacuum::{VacuumOutcome, VacuumPlace, vacuum_offline};
 #[cfg(all(test, not(feature = "testing")))]
 #[path = "testing/output.rs"]
 mod test_output;

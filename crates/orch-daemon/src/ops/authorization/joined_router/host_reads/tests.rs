@@ -976,6 +976,7 @@ async fn template_reads_serve_all_five_operations_with_lazy_config_projection() 
         .expect("resolved org.template.show succeeds with 1.1 settings"),
     );
     assert_eq!(runtime.reads(), 1);
+    assert_eq!(resolved["commit_seq"], OBSERVED_SEQ);
     let resolved_agent = &resolved["ok"]["resolved_agents"][0];
     assert_eq!(resolved_agent["name"], "lead");
     assert_eq!(resolved_agent["adapter"], "codex");
@@ -983,6 +984,47 @@ async fn template_reads_serve_all_five_operations_with_lazy_config_projection() 
     assert_eq!(resolved_agent["max_turns"], 12);
     assert_eq!(resolved_agent["timeout_ms"], 90_000);
     assert_eq!(resolved_agent["stall_timeout_ms"], 15_000);
+
+    // A resolved template uses the same pin check even though the snapshot
+    // opens lazily after loading the template. Occupy every SQLite reader so
+    // cancellation happens after admission and before SQLite can pin it.
+    let mut occupied = Vec::new();
+    for _ in 0..StorageOptions::default().read_connections {
+        occupied.push(
+            storage
+                .read(owner_of(project))
+                .await
+                .expect("occupy a reader"),
+        );
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let waiting = run_call_with_flag(
+        project,
+        SessionMode::ReadOnly,
+        &runtime,
+        &host,
+        "org.template.show",
+        json!({"selector": selector, "resolved": true}),
+        Some(cancelled.clone()),
+    );
+    tokio::pin!(waiting);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.reads() == 1 {
+            tokio::select! {
+                biased;
+                _ = &mut waiting => panic!("a resolved template cannot finish with every reader occupied"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }).await.expect("the resolved template reaches SQLite");
+    cancelled.store(true, Ordering::SeqCst);
+    drop(occupied);
+    let error = waiting
+        .await
+        .expect_err("the queued template read is cancelled");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.execution, Execution::NotExecuted);
+    assert_eq!(error.message.as_str(), "request cancelled before execution");
 
     // No writes to templates, decoy 1.0 config, or SQLite entity tables.
     assert_eq!(

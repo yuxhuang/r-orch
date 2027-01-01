@@ -1102,6 +1102,10 @@ const CLI_DAEMON_SITES: &[(&str, &[&str])] = &[
             "RestoreOutcome",
         ],
     ),
+    (
+        "commands/db/vacuum.rs",
+        &["vacuum_offline", "VacuumPlace", "VacuumOutcome"],
+    ),
 ];
 const CLI_TEST_ROOTS: &[(&str, &str, &str)] = &[
     (
