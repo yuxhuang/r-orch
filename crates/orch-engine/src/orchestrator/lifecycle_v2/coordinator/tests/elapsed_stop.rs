@@ -1181,6 +1181,7 @@ fn a_start_failure_outranked_by_a_stop_is_a_typed_secondary_and_settles_nothing(
         ))),
         cleanup: None,
         delivery_cleanup: None,
+        cleanup_outcome: None,
     };
     let Error::ElapsedStopped(stop) = Error::elapsed_stopped_start(Box::new(failure)) else {
         panic!("not the stop")
@@ -2232,6 +2233,7 @@ async fn settle_with(
         cause: Box::new((case.cause)()),
         cleanup: case.cleanup,
         delivery_cleanup: case.delivery_cleanup,
+        cleanup_outcome: None,
     });
     arrange(&authority, &script, &control);
     let deps = if case.failing_confirmation {
@@ -2640,6 +2642,7 @@ fn a_displayed_compound_diagnostic_is_bounded_and_never_prints_the_claim() {
         ))),
         cleanup: Some(orch_core::Error::other("u".repeat(100_000))),
         delivery_cleanup: Some(orch_core::Error::other("d".repeat(100_000))),
+        cleanup_outcome: None,
     };
     let stop = Error::elapsed_stopped_start(Box::new(failure()));
     let unconfirmed = Error::UnconfirmedStart {
@@ -4053,6 +4056,7 @@ mod per_step {
             ))),
             cleanup: None,
             delivery_cleanup: None,
+            cleanup_outcome: None,
         });
         let control = Arc::new(Control::new());
 

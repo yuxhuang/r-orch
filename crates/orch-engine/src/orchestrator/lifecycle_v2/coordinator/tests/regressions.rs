@@ -6934,6 +6934,7 @@ mod rq {
                 cause: Box::new(cause),
                 cleanup: None,
                 delivery_cleanup: None,
+                cleanup_outcome: None,
             });
             settle_failed_start(
                 &self.runtime.deps,
