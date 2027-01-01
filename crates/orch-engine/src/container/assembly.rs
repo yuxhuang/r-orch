@@ -76,7 +76,9 @@ use crate::{
     orchestrator::lifecycle_v2::assembly::{
         Lifecycle, MergeMarkers, PromptStaging, Receipts, Report, StagedPrompt, TrustedNormalSource,
     },
-    peer_facade::alias::AliasTable,
+    peer_facade::{
+        EditError, RegistryEdit, RemoveAnswer, alias::AliasTable, runtime::Associations,
+    },
     scheduler::metrics::TickSample,
 };
 use tokio::{
@@ -144,6 +146,18 @@ impl MergeMarkers for SqliteStorage {
     ) -> orch_core::store::Result<()> {
         self.write_daemon_owned_synced(caller, orch_core::store::Lane::Entities, work, evidence)
             .await
+    }
+}
+
+/// The removal of a peer reads the alias's whole history here (SD-13).
+#[async_trait::async_trait]
+impl Associations for SqliteStorage {
+    async fn runs_of(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> orch_core::store::Result<Vec<String>> {
+        self.peer_alias_runs(caller, alias).await
     }
 }
 
@@ -838,6 +852,10 @@ impl From<Report> for NativeShutdown {
 /// Work lent one snapshot by [`NativeRuntime::read`]. It may borrow the
 /// snapshot, and only until it completes.
 pub type SnapshotWork<'s, T> = Pin<Box<dyn Future<Output = T> + Send + 's>>;
+
+/// The reply of one [`NativeRuntime::joined_peer_removal`] call.
+type PeerRemovalReply =
+    Pin<Box<dyn Future<Output = std::result::Result<RemoveAnswer, NativeReadError>> + Send>>;
 
 /// Why a joined storage request returned no result or write receipt.
 #[derive(Debug, thiserror::Error)]
@@ -2134,20 +2152,13 @@ impl NativeRuntime {
         JoinedRequestHandle::new(self.request_owner())
     }
 
-    /// The dormant joined host's association supplier. The closure holds only
-    /// the request handle and leaves the runtime's Stop in charge of admission.
-    pub fn joined_peer_associations(
+    /// The dormant joined host's removal of a peer. The closure holds only the
+    /// request handle and leaves the runtime's Stop in charge of admission.
+    pub fn joined_peer_removal(
         &self,
-    ) -> impl Fn(
-        Caller,
-        String,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = std::result::Result<bool, NativeReadError>> + Send>,
-    > + Send
-    + Sync
-    + use<> {
+    ) -> impl Fn(Caller, String, RegistryEdit) -> PeerRemovalReply + Send + Sync + use<> {
         let handle = self.joined_request_handle();
-        move |caller, alias| Box::pin(handle.peer_alias_in_use(caller, alias))
+        move |caller, alias, edit| Box::pin(handle.remove_remote(caller, alias, edit))
     }
 
     /// Read the daemon-wide saved switch for an already admitted caller of the
@@ -2246,15 +2257,53 @@ impl NativeRuntime {
         }
     }
 
-    /// Check peer custody before the caller takes the registry's file lock.
-    pub fn peer_alias_in_use(
+    /// Remove the served project's peer `alias` by running `edit` once, unless
+    /// a run tied to it has no confirmed end or one is being started on it. See
+    /// [`RemoveAnswer`]. The runtime owns the removal once it is admitted, even
+    /// if the reply is dropped.
+    pub fn remove_remote(
         &self,
         caller: Caller,
         alias: String,
-    ) -> impl Future<Output = std::result::Result<bool, NativeReadError>> + Send + use<> {
-        self.admit_read(caller, |storage, caller| async move {
-            storage.peer_alias_in_use(caller, alias).await
-        })
+        edit: RegistryEdit,
+    ) -> impl Future<Output = std::result::Result<RemoveAnswer, NativeReadError>> + Send + use<>
+    {
+        let admitted = if matches!(caller.principal, Principal::Owner { .. }) {
+            self.admit_request(caller, |owner, _| {
+                let facade = owner.facade.clone();
+                let reread: Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync> =
+                    Arc::new(move || {
+                        let facade = facade.clone();
+                        Box::pin(async move {
+                            // A failed read leaves the removal unsettled.
+                            if let Err(error) =
+                                crate::peer_facade::PeerFacade::remotes(facade.as_ref()).await
+                            {
+                                tracing::debug!(%error, "Peer registry reread failed");
+                            }
+                        })
+                    });
+                owner
+                    .peer
+                    .remove_remote(alias, owner.storage.clone(), reread, edit)
+                    .map_err(|_| NativeReadError::Stopping)
+            })
+        } else {
+            Err(NativeReadError::NotPermitted)
+        };
+        async move {
+            match admitted??.await {
+                Ok(Ok(answer)) => Ok(answer),
+                Ok(Err(crate::peer_facade::runtime::Error::Store(error))) => {
+                    Err(NativeReadError::Store(error))
+                }
+                Ok(Err(_)) => Err(NativeReadError::Stopping),
+                // The job was lost, perhaps with its edit under way.
+                Err(_) => Ok(RemoveAnswer::Edit(EditError::Unknown(Error::other(
+                    "peer removal result lost",
+                )))),
+            }
+        }
     }
 
     /// One backup or export at a time. Admitted work runs to its settlement
@@ -3724,8 +3773,7 @@ async fn build_gated(
         .await
         .map_err(|e| Error::other(e.to_string()))?,
     );
-    // One table: the links write it, outbound selection reads it.
-    let aliases = Arc::new(AliasTable::default());
+    let aliases = peer.aliases.clone();
     let outbound = Arc::new(
         crate::orchestrator::lifecycle_v2::outbound::Outbound::new(
             storage.clone(),

@@ -6,6 +6,7 @@ use orch_core::clock::iso_from_epoch_ms;
 use orch_core::store::{Caller, WriteWork};
 use orch_domain::RemoteConfig;
 use orch_engine::NativeReadError;
+use orch_engine::peer_facade::{EditError, RegistryEdit, RemoveAnswer};
 use orch_infra::sqlite::WriteAttempt;
 use orch_infra::storage::remote::{FileRemoteStore, RegistryEditError, validate_alias};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -72,13 +73,15 @@ impl AdmittedChange {
         controls::settle_with_hint("remote.add", &self.cancelled, write).await
     }
 
+    /// `remove` is the owner of peer custody. It alone decides whether the one
+    /// registry edit runs, and `files` is opened only when it does.
     pub(in crate::ops::authorization) async fn run_remote_remove<F>(
         self,
-        associated: impl FnOnce(Caller, String) -> F,
-        files: impl FnOnce() -> FileRemoteStore,
+        remove: impl FnOnce(Caller, String, RegistryEdit) -> F,
+        files: impl FnOnce() -> FileRemoteStore + Send + 'static,
     ) -> Result<Executed, ErrorBody>
     where
-        F: Future<Output = Result<bool, NativeReadError>>,
+        F: Future<Output = Result<RemoveAnswer, NativeReadError>>,
     {
         let Request::RemoteRemove(args) = self.request.req else {
             return Err(refuse("this operation does not remove a remote"));
@@ -87,18 +90,43 @@ impl AdmittedChange {
         validate_alias(&alias).map_err(before_edit)?;
         let caller = self.caller;
         let write = async move {
-            if associated(caller, alias.clone())
+            let named = alias.clone();
+            let edit: RegistryEdit = Box::new(move || {
+                Box::pin(async move {
+                    files()
+                        .remove_bounded(&named)
+                        .await
+                        .map_err(|error| match error {
+                            RegistryEditError::NotExecuted(error) => EditError::NotExecuted(error),
+                            RegistryEditError::Unknown(error) => EditError::Unknown(error),
+                        })
+                })
+            });
+            let refused = match remove(caller, alias.clone(), edit)
                 .await
                 .map_err(association_error)?
             {
-                return Err(ErrorBody::new(
-                    ErrorCode::Conflict,
-                    &format!("Remote {alias} has an unfinished association"),
-                    Execution::NotExecuted,
-                ));
-            }
-            files().remove_bounded(&alias).await.map_err(edit_error)?;
-            Ok(Executed::Applied("null".into()))
+                RemoveAnswer::Removed => return Ok(Executed::Applied("null".into())),
+                RemoveAnswer::Edit(EditError::NotExecuted(error)) => {
+                    return Err(before_edit(error));
+                }
+                RemoveAnswer::Edit(EditError::Unknown(error)) => return Err(service_error(error)),
+                RemoveAnswer::Unconfirmed(runs) => format!(
+                    "Remote {alias} cannot be removed. The end of these runs is not confirmed: {}.",
+                    runs.join(", ")
+                ),
+                RemoveAnswer::Claiming => {
+                    format!("A run is being started on remote {alias}. Try again.")
+                }
+                RemoveAnswer::Removing => {
+                    format!("Remote {alias} is already being removed. Try again.")
+                }
+            };
+            Err(ErrorBody::new(
+                ErrorCode::Conflict,
+                &refused,
+                Execution::NotExecuted,
+            ))
         };
         controls::settle_with_hint("remote.remove", &self.cancelled, write).await
     }

@@ -21,7 +21,7 @@ use orch_engine::container::{
     LaunchError, LaunchKind, LaunchTicket, NativeEvents, OperationBoundary, Round, RoundResult,
 };
 use orch_engine::disk_floor::FilesystemSpace;
-use orch_engine::peer_facade::PeerListenerSnapshot;
+use orch_engine::peer_facade::{PeerListenerSnapshot, RegistryEdit, RemoveAnswer};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::models::DiscoveryRuntime;
@@ -675,13 +675,14 @@ pub(super) trait Host: Sync {
     fn peer_paths(&self) -> Paths {
         Paths::new(self.status().project_root.as_path())
     }
-    /// Whether unfinished peer work still names `alias`. The composed host
-    /// answers from the served runtime's admitted read.
-    fn peer_alias_in_use(
+    /// Remove the peer `alias` by running `edit` once, if the served runtime's
+    /// record of it allows that.
+    fn remove_remote(
         &self,
         caller: Caller,
         alias: String,
-    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send;
+        edit: RegistryEdit,
+    ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send;
     /// Live authority facts sampled before emitting each `logs.follow` part.
     fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority;
 

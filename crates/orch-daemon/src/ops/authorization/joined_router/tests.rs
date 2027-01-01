@@ -10,6 +10,7 @@ use orch_core::store::wal::WalStore;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
 use orch_engine::container::commit::{CommitRecord, Publication};
 use orch_engine::events::EventSubscription;
+use orch_engine::peer_facade::{RegistryEdit, RemoveAnswer};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{EventPrunePass, SqliteStorage, StorageOptions};
 use orch_infra::storage::paths::Paths;
@@ -1031,17 +1032,24 @@ impl Host for Refusing {
         FileRemoteStore::new(Paths::new(root))
     }
 
-    async fn peer_alias_in_use(
+    async fn remove_remote(
         &self,
         _caller: Caller,
         _alias: String,
-    ) -> Result<bool, NativeReadError> {
+        edit: RegistryEdit,
+    ) -> Result<RemoveAnswer, NativeReadError> {
         match self.associated {
             Some(associated) => {
-                self.note("peer_alias_in_use");
-                Ok(associated)
+                self.note("remove_remote");
+                if associated {
+                    return Ok(RemoveAnswer::Unconfirmed(vec!["run_held".into()]));
+                }
+                Ok(match edit().await {
+                    Ok(()) => RemoveAnswer::Removed,
+                    Err(error) => RemoveAnswer::Edit(error),
+                })
             }
-            None => self.refuse("peer_alias_in_use").await,
+            None => self.refuse("remove_remote").await,
         }
     }
 

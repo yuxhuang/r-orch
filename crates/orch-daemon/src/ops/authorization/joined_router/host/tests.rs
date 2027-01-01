@@ -5,6 +5,7 @@
 use std::sync::atomic::AtomicBool;
 
 use orch_engine::NativeReadError;
+use orch_engine::peer_facade::RemoveAnswer;
 use orch_infra::models::SnapshotDiscoveryRuntime;
 use orch_infra::process::EnvSnapshot;
 use orch_infra::storage::global_config::FileGlobalConfigStore;
@@ -116,7 +117,17 @@ pub(crate) fn fixture_facts(
             })))
         }),
         task_ids: Arc::new(orch_infra::ids::NanoIdGenerator),
-        associations: Arc::new(|_, alias| Box::pin(std::future::ready(Ok(alias == "held")))),
+        peer_removal: Arc::new(|_, alias, edit| {
+            Box::pin(async move {
+                if alias == "held" {
+                    return Ok(RemoveAnswer::Unconfirmed(vec!["run_held".into()]));
+                }
+                Ok(match edit().await {
+                    Ok(()) => RemoveAnswer::Removed,
+                    Err(error) => RemoveAnswer::Edit(error),
+                })
+            })
+        }),
         requests: None,
         stop,
     }
@@ -605,8 +616,17 @@ async fn joined_host_opens_the_served_registry_and_asks_composition_about_an_ali
     assert!(Paths::new(root.path()).remotes_path().is_file());
     let owner = super::super::tests::owner_of("invented");
     for (alias, held) in [("held", true), ("free", false)] {
-        let answer = front.host.peer_alias_in_use(owner.clone(), alias.into());
-        assert_eq!(answer.await.expect("the fixture answers"), held, "{alias}");
+        let edit = Box::new(|| Box::pin(std::future::ready(Ok(()))) as _);
+        let answer = front
+            .host
+            .remove_remote(owner.clone(), alias.into(), edit)
+            .await
+            .expect("the fixture answers");
+        match answer {
+            RemoveAnswer::Unconfirmed(runs) => assert!(held && runs == ["run_held"], "{alias}"),
+            RemoveAnswer::Removed => assert!(!held, "{alias}"),
+            other => panic!("{alias}: {other:?}"),
+        }
     }
 }
 

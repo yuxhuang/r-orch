@@ -58,13 +58,11 @@ async fn change(
         }
         Request::RemoteAdd(_) => admitted.run_remote_add(|| host.remote_registry()).await,
         Request::RemoteRemove(_) => {
-            // The association is read before the registry lock is taken, so
-            // the two are not one step. No joined route makes an association;
-            // whatever does must order itself against this removal.
+            let files = host.remote_registry();
             admitted
                 .run_remote_remove(
-                    |caller, alias| host.peer_alias_in_use(caller, alias),
-                    || host.remote_registry(),
+                    |caller, alias, edit| host.remove_remote(caller, alias, edit),
+                    move || files,
                 )
                 .await
         }

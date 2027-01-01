@@ -9,8 +9,9 @@ use crate::{
     },
     joined_controls::{Acceptance, Accepted, Effect, Launch, Refusal, Start},
     orchestrator::lifecycle_v2::evaluate_finish,
+    peer_facade::alias::{AliasTable, Held},
 };
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use orch_core::{
     remote::{
         RemoteBridge, RemoteExecuteHandle, RemoteExecutionAuthority, RemoteOutcome, RemoteRecovery,
@@ -24,6 +25,7 @@ use orch_core::{
 use orch_domain::{RunStatus, SchedulingConfig, TaskStatus};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
 };
 use tokio::{sync::oneshot, task::JoinSet};
@@ -101,6 +103,8 @@ pub(crate) enum Phase {
     AlreadyClosed,
     /// A remote claim's one claims transaction decided; see [`Claimed`].
     Claimed(Claimed),
+    /// A removal gave its own caller a [`RemoveAnswer`].
+    RemovalSettled,
 }
 /// The record of a committed remote claim: the task and Run it moved, the
 /// fenced lease, and the original reservation bound to that lease.
@@ -148,6 +152,46 @@ pub(crate) struct Gate {
 pub(crate) type ClaimBody = Box<
     dyn FnOnce(&mut dyn UnitOfWork, &RestartSession) -> orch_core::store::Result<Claimed> + Send,
 >;
+/// Every stored association of one alias, read as one snapshot (SD-13).
+#[async_trait::async_trait]
+pub(crate) trait Associations: Send + Sync {
+    /// The runs ever tied to `alias`, open or closed, or an error; never a part.
+    async fn runs_of(&self, caller: Caller, alias: String)
+    -> orch_core::store::Result<Vec<String>>;
+}
+/// How a removal's registry edit failed.
+#[derive(Debug)]
+pub enum EditError {
+    /// The registry was definitely not changed.
+    NotExecuted(orch_core::Error),
+    /// The registry may or may not have been changed.
+    Unknown(orch_core::Error),
+}
+/// The single registry edit of a removal. It runs once or not at all.
+pub type RegistryEdit =
+    Box<dyn FnOnce() -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
+/// What became of one `remote.remove`. Only [`Self::Removed`] and an unknown
+/// [`Self::Edit`] may have changed the registry.
+#[derive(Debug)]
+pub enum RemoveAnswer {
+    Removed,
+    /// These runs have no confirmed end on the other machine.
+    Unconfirmed(Vec<String>),
+    /// A run is being started on the alias.
+    Claiming,
+    /// Another removal of the alias is not settled.
+    Removing,
+    Edit(EditError),
+}
+/// Whether the other machine is known to have ended `run`. Nothing stored says
+/// so. A status, a closed reservation, a binding or a local close records only
+/// what happened here, and a retry or a restore removes even part of that
+/// (E877). The one later proof is a fresh challenged `finished` from the
+/// original worker, held in memory once SD-16 is in; this is the only place it
+/// would be read.
+fn end_confirmed(_run: &str) -> bool {
+    false
+}
 pub(crate) struct Job(oneshot::Receiver<Arc<Result<Phase>>>);
 impl Job {
     pub(crate) async fn wait(self) -> Result<Arc<Result<Phase>>> {
@@ -183,6 +227,9 @@ pub(crate) struct PeerRuns {
     attempted: Mutex<BTreeMap<(String, String), PeerReservation>>,
     /// Keys admitted to a claim whose reservation is not yet known.
     claiming: Mutex<BTreeSet<(String, String)>>,
+    /// One table: the links write it, outbound selection reads it, and claims
+    /// and removals exclude each other on it.
+    pub(crate) aliases: Arc<AliasTable>,
     streams: Mutex<BTreeMap<(String, String), RetainedStream>>,
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
@@ -210,6 +257,7 @@ impl PeerRuns {
             prepare_gate: tokio::sync::Mutex::new(()),
             attempted: Mutex::new(BTreeMap::new()),
             claiming: Mutex::new(BTreeSet::new()),
+            aliases: Arc::new(AliasTable::default()),
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
             work: Mutex::new(Work {
@@ -354,6 +402,96 @@ impl PeerRuns {
         });
         Ok(Job(receiver))
     }
+    /// Remove one registry alias, if no run tied to it may still live on the
+    /// other machine. This job owns the alias from before the snapshot until
+    /// the one edit has settled, so no claim and no second removal runs beside
+    /// it, and a lost caller changes nothing. It needs no transport. `reread`
+    /// reads the registry into the alias table, which is what settles an edit
+    /// whose result is unknown.
+    pub(crate) fn remove_remote(
+        self: &Arc<Self>,
+        alias: String,
+        associations: Arc<dyn Associations>,
+        reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+        edit: RegistryEdit,
+    ) -> Result<oneshot::Receiver<Result<RemoveAnswer>>> {
+        let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        if work.stopped {
+            return Err(Error::Stopped);
+        }
+        let owner = self.clone();
+        let (sender, receiver) = oneshot::channel();
+        work.tasks.spawn(async move {
+            let _ = sender.send(owner.removal(alias, associations, reread, edit).await);
+            Arc::new(Ok(Phase::RemovalSettled))
+        });
+        Ok(receiver)
+    }
+    async fn removal(
+        &self,
+        alias: String,
+        associations: Arc<dyn Associations>,
+        reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
+        edit: RegistryEdit,
+    ) -> Result<RemoveAnswer> {
+        let mut owned = self.aliases.begin_removal(&alias);
+        if matches!(owned, Err(Held::Removal)) {
+            // An earlier edit may be waiting for its registry read.
+            reread().await;
+            owned = self.aliases.begin_removal(&alias);
+        }
+        let removal = match owned {
+            Ok(removal) => removal,
+            Err(Held::Claim) => return Ok(RemoveAnswer::Claiming),
+            Err(Held::Removal) => return Ok(RemoveAnswer::Removing),
+        };
+        let mut runs = match associations.runs_of(self.caller.clone(), alias).await {
+            Ok(runs) => runs,
+            Err(error) => {
+                removal.refused();
+                return Err(error.into());
+            }
+        };
+        runs.retain(|run| !end_confirmed(run));
+        if !runs.is_empty() {
+            removal.refused();
+            return Ok(RemoveAnswer::Unconfirmed(runs));
+        }
+        let edited = AssertUnwindSafe(async move { edit().await })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| {
+                Err(EditError::Unknown(orch_core::Error::other(
+                    "the registry edit did not finish",
+                )))
+            });
+        Ok(match edited {
+            Ok(()) => {
+                removal.ended();
+                RemoveAnswer::Removed
+            }
+            Err(error @ EditError::NotExecuted(_)) => {
+                removal.refused();
+                RemoveAnswer::Edit(error)
+            }
+            Err(error) => {
+                drop(removal);
+                reread().await;
+                RemoveAnswer::Edit(error)
+            }
+        })
+    }
+    /// Forget one admitted key whose claim is decided.
+    fn end_claim(&self, key: &(String, String)) {
+        if self
+            .claiming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+        {
+            self.aliases.leave_claim(&key.0);
+        }
+    }
     /// Only the original known-committed Created result permits one enqueue.
     /// A dropped caller retains this entire phase and its returned stream.
     pub(crate) fn submit(
@@ -376,18 +514,26 @@ impl PeerRuns {
                 }
             }
         };
+        let number = self.aliases.number(&reservation.alias);
         self.phase(move |owner, transport| {
             Box::pin(async move {
                 if !first {
                     return Ok(Phase::Existing);
                 }
                 owner.authority.sample()?;
+                if !owner.aliases.enter_claim(&reservation.alias, number) {
+                    return Err(Error::Association);
+                }
                 // Capture the worker on the live link before the reservation
                 // commits: the committed original may be submitted only to it.
                 // A refusal here precedes the commit, so it holds no lease.
-                transport
+                if let Err(refused) = transport
                     .authority
-                    .pin_original(&reservation.alias, &reservation.execution_key)?;
+                    .pin_original(&reservation.alias, &reservation.execution_key)
+                {
+                    owner.aliases.leave_claim(&reservation.alias);
+                    return Err(refused.into());
+                }
                 let session = owner.authority.session.clone();
                 let copy = reservation.clone();
                 let outcome = owner
@@ -396,6 +542,7 @@ impl PeerRuns {
                         u.reserve_peer(&session, &copy)
                     })
                     .await?;
+                owner.aliases.leave_claim(&reservation.alias);
                 if outcome == ReservationOutcome::Existing {
                     return Ok(Phase::Existing);
                 }
@@ -470,6 +617,8 @@ impl PeerRuns {
         {
             return Err(Error::Association);
         }
+        // The registration the caller selected under: see `AliasTable`.
+        let number = self.aliases.number(&request.alias);
         #[cfg(feature = "r39-test-barrier")]
         let barrier = R39_CLAIM.try_with(std::cell::Cell::take).ok().flatten();
         self.phase(move |owner, transport| {
@@ -500,9 +649,15 @@ impl PeerRuns {
                 {
                     let attempted = owner.attempted.lock().unwrap_or_else(|e| e.into_inner());
                     let mut claiming = owner.claiming.lock().unwrap_or_else(|e| e.into_inner());
-                    if attempted.contains_key(&key) || !claiming.insert(key.clone()) {
+                    if attempted.contains_key(&key) || claiming.contains(&key) {
                         return Err(Error::Association);
                     }
+                    if !owner.aliases.enter_claim(&key.0, number) {
+                        return Ok(Phase::Claimed(Claimed::LinkRefused(
+                            "the remote is being removed".into(),
+                        )));
+                    }
+                    claiming.insert(key.clone());
                 }
                 // Final admission before retaining the link. A refusal leaves
                 // neither a pin nor a claims transaction behind.
@@ -510,11 +665,7 @@ impl PeerRuns {
                     None => None,
                     Some(Ok(admitted)) => Some(admitted),
                     Some(Err(refusal)) => {
-                        owner
-                            .claiming
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&key);
+                        owner.end_claim(&key);
                         return Ok(Phase::Claimed(Claimed::Controlled(refusal)));
                     }
                 };
@@ -527,11 +678,7 @@ impl PeerRuns {
                         start.settle(Effect::NotCommitted);
                         start.end(false);
                     }
-                    owner
-                        .claiming
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key);
+                    owner.end_claim(&key);
                     return Ok(Phase::Claimed(Claimed::LinkRefused(refused.to_string())));
                 }
                 let session = owner.authority.session.clone();
@@ -581,11 +728,7 @@ impl PeerRuns {
                             start.end(false);
                         }
                     }
-                    owner
-                        .claiming
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&key);
+                    owner.end_claim(&key);
                     return Ok(Phase::Claimed(claimed));
                 };
                 if let Some((start, _)) = &start {
@@ -601,11 +744,7 @@ impl PeerRuns {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .insert(key.clone(), created.reservation.clone());
-                owner
-                    .claiming
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
+                owner.end_claim(&key);
                 if !valid {
                     if let Some((start, _)) = start {
                         start.end(true);
