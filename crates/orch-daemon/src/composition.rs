@@ -246,7 +246,8 @@ impl Front {
         let config = self.config.clone();
         self.serve = Box::new(move |owner, control| {
             let mut composed = compose(control.clone());
-            composed.host.associations = Arc::new(owner.joined_peer_associations());
+            composed.host.peer_removal = Arc::new(owner.joined_peer_removal());
+            composed.host.peer_registration = Arc::new(owner.joined_peer_registration());
             control.hold_discovery_work(Arc::clone(&composed.host.discovery_work));
             Some(Server::joined(
                 config,
@@ -2198,7 +2199,8 @@ fn served_facts(
         probes: doctor_probes(root.clone(), environment, clock),
         disk: disk_measurements(disk, &root),
         task_ids: Arc::new(NanoIdGenerator::new()),
-        associations: Arc::new(runtime.joined_peer_associations()),
+        peer_removal: Arc::new(runtime.joined_peer_removal()),
+        peer_registration: Arc::new(runtime.joined_peer_registration()),
         requests: None,
         stop,
         status,
@@ -13831,17 +13833,31 @@ mod tests {
 
         facts
             .remote_files
-            .add_bounded(orch_domain::RemoteConfig {
-                alias: "peer".into(),
-                addr: "example.invalid:7690".into(),
-                added_at: "synthetic".into(),
-            })
+            .add_bounded(
+                orch_domain::RemoteConfig {
+                    alias: "peer".into(),
+                    addr: "example.invalid:7690".into(),
+                    added_at: "synthetic".into(),
+                },
+                (facts.peer_registration)(),
+            )
             .await
             .expect("add an invented remote");
         assert!(Paths::new(&fixture.project).remotes_path().is_file());
 
-        let answer = |caller: Caller| (facts.associations)(caller, "peer".into());
-        assert!(!within(answer(caller())).await.expect("the served project"));
+        // The edit touches no file: only the runtime's decision is under test.
+        let answer = |caller: Caller| {
+            (facts.peer_removal)(
+                caller,
+                "peer".into(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+            )
+        };
+        assert!(matches!(
+            within(answer(caller())).await,
+            Ok(RemoveAnswer::Removed)
+        ));
+        assert!(Paths::new(&fixture.project).remotes_path().is_file());
         let other = Caller {
             project: "another-project".into(),
             ..caller()

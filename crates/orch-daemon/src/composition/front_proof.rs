@@ -150,7 +150,8 @@ impl Invented {
             Box::new(|| Box::pin(std::future::pending())),
             control.clone(),
         );
-        host.associations = Arc::new(runtime.joined_peer_associations());
+        host.peer_removal = Arc::new(runtime.joined_peer_removal());
+        host.peer_registration = Arc::new(runtime.joined_peer_registration());
         host.status.instance = INSTANCE.into();
         let composed = Composed {
             project: self.served(),
