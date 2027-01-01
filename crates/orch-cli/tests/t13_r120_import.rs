@@ -1213,7 +1213,7 @@ mod import {
             .iter()
             .map(|row| match row {
                 RemoteRecovery::Uncertain { alias, exec_key } => format!("{alias} {exec_key}"),
-                RemoteRecovery::Bound(_) => "bound".into(),
+                RemoteRecovery::Bound(..) => "bound".into(),
             })
             .collect();
         assert_eq!(offered, ["peer run_held"]);

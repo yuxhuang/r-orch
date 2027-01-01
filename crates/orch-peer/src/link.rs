@@ -62,6 +62,9 @@ struct Execution {
     /// Events the worker numbered that never arrived, not yet told to the
     /// collector. Cleared when their notice and a progress event are admitted.
     missing: u64,
+    /// Greatest native sequence refused by a full queue. Terminal proof
+    /// must leave this tail available for replay until progress covers it.
+    dropped_through: u64,
 }
 mod late_results;
 use late_results::{LOOKUP_LIMIT, LateReason, LateResults, Observer, ResultLink, ResultMessage};
@@ -77,13 +80,14 @@ enum QueuedRunEvent {
         event: orch_core::adapter::AgentEvent,
         missing: u64,
         seq: u64,
+        native: bool,
     },
 }
 
 enum RecoveredExecution {
     Legacy,
     Uncertain,
-    Bound(orch_core::store::leases::restart::ExecutionIdentity),
+    Bound(ExecutionIdentity, u64),
 }
 
 #[derive(Default)]
@@ -687,7 +691,7 @@ impl LinkHub {
             .queues()
             .get_mut(alias)
             .and_then(|q| q.executions.get_mut(key))
-            && seq > e.seq
+            && (seq > e.seq || (e.native && seq != 0))
         {
             let authority = e
                 .native
@@ -697,6 +701,30 @@ impl LinkHub {
                     authority.admits_progress(alias, key, generation, None)
                 })
             }) {
+                return;
+            }
+            if e.native {
+                let missing = seq.saturating_sub(e.seq).saturating_sub(1);
+                let entry = if missing == 0 {
+                    QueuedRunEvent::Single(RemoteRunEvent::Numbered { seq, event })
+                } else {
+                    QueuedRunEvent::WithMissing {
+                        event,
+                        missing,
+                        seq,
+                        native: true,
+                    }
+                };
+                if e.events.try_send(entry).is_ok() {
+                    e.seq = e.seq.max(seq);
+                    if e.seq >= e.dropped_through {
+                        e.dropped_through = 0;
+                    }
+                } else if seq > e.seq {
+                    // Replay starts after the last offered event. A dropped
+                    // tail cannot stand in for bytes delivered before proof.
+                    e.dropped_through = e.dropped_through.max(seq);
+                }
                 return;
             }
             // The worker numbers its events without gaps, so a sequence that
@@ -713,6 +741,7 @@ impl LinkHub {
                     event,
                     missing: e.missing,
                     seq,
+                    native: false,
                 }
             };
             // A notice shares the event's slot, so it cannot displace progress.
@@ -920,7 +949,7 @@ fn execution_handle(rx: mpsc::Receiver<QueuedRunEvent>) -> RemoteExecuteHandle {
         events: Box::pin(stream::unfold((rx, None), |(mut rx, pending)| async move {
             // Finish expanding the entry before reading later progress or a terminal.
             if let Some(event) = pending {
-                return Some((RemoteRunEvent::Event(event), (rx, None)));
+                return Some((event, (rx, None)));
             }
             match rx.recv().await? {
                 QueuedRunEvent::Single(event) => Some((event, (rx, None))),
@@ -928,8 +957,14 @@ fn execution_handle(rx: mpsc::Receiver<QueuedRunEvent>) -> RemoteExecuteHandle {
                     event,
                     missing,
                     seq,
+                    native,
                 } => {
                     let notice = missing_notice(missing, seq, &event.timestamp);
+                    let event = if native {
+                        RemoteRunEvent::Numbered { seq, event }
+                    } else {
+                        RemoteRunEvent::Event(event)
+                    };
                     Some((RemoteRunEvent::Hint(notice), (rx, Some(event))))
                 }
             }
@@ -1039,6 +1074,7 @@ impl LinkHub {
                 hint: None,
                 reported: None,
                 missing: 0,
+                dropped_through: 0,
             },
         );
         // E723 P2: the actual Frame::Submit is now queued behind its permit;
@@ -1066,6 +1102,7 @@ impl LinkHub {
             return Err(Error::other("Execution stream already registered"));
         }
         let native = !matches!(recovery, RecoveredExecution::Legacy);
+        let mut seq = 0;
         match recovery {
             RecoveredExecution::Legacy => {}
             RecoveredExecution::Uncertain => {
@@ -1074,7 +1111,8 @@ impl LinkHub {
                     .unwrap_or_else(|e| e.into_inner())
                     .insert((alias.into(), exec_key.into()));
             }
-            RecoveredExecution::Bound(binding) => {
+            RecoveredExecution::Bound(binding, after_seq) => {
+                seq = after_seq;
                 self.authority
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1090,12 +1128,13 @@ impl LinkHub {
                 submit: None,
                 events: tx,
                 attempted: true,
-                seq: 0,
+                seq,
                 terminal: None,
                 delivered: false,
                 hint: None,
                 reported: None,
                 missing: 0,
+                dropped_through: 0,
             },
         );
         Ok(execution_handle(rx))
@@ -2571,17 +2610,7 @@ impl orch_core::remote::RemoteExecutionAuthority for LinkHub {
         &self,
         binding: orch_core::store::leases::restart::ExecutionIdentity,
     ) -> Result<RemoteExecuteHandle> {
-        use orch_core::store::leases::restart::ExecutionIdentity;
-        let ExecutionIdentity::PeerV2 {
-            alias,
-            execution_key,
-            ..
-        } = &binding
-        else {
-            return Err(Error::other("Original peer binding required"));
-        };
-        let (alias, key) = (alias.clone(), execution_key.clone());
-        self.rehydrate_request(&alias, &key, RecoveredExecution::Bound(binding))
+        self.rehydrate_numbered(binding, 0)
     }
 
     async fn observe(&self, transition: PeerTransition) -> Result<()> {
@@ -2629,6 +2658,26 @@ impl orch_core::remote::RemoteExecutionAuthority for LinkHub {
 }
 
 impl LinkHub {
+    pub(crate) fn rehydrate_numbered(
+        &self,
+        binding: ExecutionIdentity,
+        after_seq: u64,
+    ) -> Result<RemoteExecuteHandle> {
+        let ExecutionIdentity::PeerV2 {
+            alias,
+            execution_key,
+            ..
+        } = &binding
+        else {
+            return Err(Error::other("Original peer binding required"));
+        };
+        self.rehydrate_request(
+            &alias.clone(),
+            &execution_key.clone(),
+            RecoveredExecution::Bound(binding, after_seq),
+        )
+    }
+
     async fn observe_response(
         &self,
         transition: PeerTransition,
@@ -2699,6 +2748,17 @@ impl LinkHub {
             .await
             .map_err(|_| Error::other("Peer authority observation expired"))?
             .map_err(|_| Error::other("Peer authority observation revoked"))?;
+        if result.as_ref().is_ok_and(Option::is_some)
+            && self
+                .queues()
+                .get(&alias)
+                .and_then(|q| q.executions.get(&key))
+                .is_some_and(|execution| execution.dropped_through != 0)
+        {
+            return Err(Error::other(
+                "Peer terminal replay did not fit in the progress queue",
+            ));
+        }
         if result.is_ok() {
             self.authority
                 .lock()
@@ -4176,11 +4236,63 @@ mod tests {
         hub.event_on("w1", "run1", Some(resumed), 1, progress("authorized"));
         assert_eq!(phase(handle.events.next().await), running);
         assert!(
-            matches!(handle.events.next().await, Some(RemoteRunEvent::Event(event))
+            matches!(handle.events.next().await, Some(RemoteRunEvent::Numbered { seq: 1, event })
             if event.data == progress("authorized").data)
         );
         assert_eq!(hub.queues()["w1"].executions["run1"].seq, 1);
         assert!(hub.submits("w1").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_overflow_keeps_worker_numbers_after_a_recovered_attach() {
+        let hub = LinkHub::new(Arc::new(FakeMessageStore::new()));
+        hub.install_peer_authority(Box::new(ready::Issuer))
+            .expect("install authority");
+        let binding = ExecutionIdentity::PeerV2 {
+            controller_id: "controller".into(),
+            alias: "w1".into(),
+            execution_key: "run1".into(),
+            worker_task_id: "mirror".into(),
+            session: format!("worker:{}", "n".repeat(32)),
+        };
+        let mut handle = hub.rehydrate_numbered(binding, 6).expect("recover at 6");
+        let generation = hub
+            .authority
+            .lock()
+            .expect("authority")
+            .connect("w1", "controller", "worker", true)
+            .expect("original connection");
+        assert!(hub.ready("w1", generation));
+        assert!(matches!(
+            hub.attachments("w1").as_slice(),
+            [Frame::Attach { after_seq: 6, .. }]
+        ));
+        for seq in 7..=1032 {
+            hub.event_on("w1", "run1", Some(generation), seq, progress("output"));
+        }
+        // The 1024 queued events advance the offered cursor. The two refused
+        // events are still replayable and cannot authorize terminal close.
+        assert!(matches!(
+            hub.attachments("w1").as_slice(),
+            [Frame::Attach {
+                after_seq: 1030,
+                ..
+            }]
+        ));
+        assert_eq!(hub.queues()["w1"].executions["run1"].dropped_through, 1032);
+        for seq in 7..=1030 {
+            assert!(matches!(handle.events.next().await,
+                Some(RemoteRunEvent::Numbered { seq: actual, .. }) if actual == seq));
+        }
+        hub.event_on("w1", "run1", Some(generation), 1033, progress("after gap"));
+        assert!(matches!(handle.events.next().await,
+            Some(RemoteRunEvent::Hint(event)) if event.data["missing_events"] == 2));
+        assert!(matches!(
+            handle.events.next().await,
+            Some(RemoteRunEvent::Numbered { seq: 1033, .. })
+        ));
+        assert_eq!(hub.queues()["w1"].executions["run1"].dropped_through, 0);
     }
 
     /// The inclusive limit on a ready link with a valid selected pin: the last

@@ -1,19 +1,137 @@
-//! Controller-side consumption of a single original native Submit.
+//! Controller-side consumption of original and recovered native executions.
 use super::*;
 use crate::{
     container::finish_spool::port::{CriteriaObservation, CriteriaState, FinishPolicy},
+    orchestrator::lifecycle_v2::outbound::RemoteReads,
     run_events::RunEventSequence,
 };
 use orch_core::{
+    adapter::AgentEvent,
     clock::Clock,
-    store::{Entity, EntityKind, finish::RunOutcome},
+    store::{Entity, EntityKind, ReadSnapshot, finish::RunOutcome},
 };
 use orch_domain::{ApprovalPolicy, RemotePhase, RunEvent, Task};
+
+pub(super) struct Recovered {
+    reservation: PeerReservation,
+    pub(super) binding: RestartBinding,
+    task: Box<Task>,
+    running: bool,
+    pub(super) cursor: u64,
+}
+
+impl Recovered {
+    pub(super) async fn read(
+        view: &dyn ReadSnapshot,
+        binding: &RestartBinding,
+    ) -> Result<Option<Self>> {
+        let ExecutionIdentity::PeerV2 {
+            controller_id,
+            alias,
+            execution_key,
+            ..
+        } = &binding.evidence
+        else {
+            return Err(Error::Association);
+        };
+        let Some(row) = view.read_peer_reservation(alias, execution_key).await? else {
+            // A legacy binding still belongs in Sync. It has no reservation
+            // with which to authorize native progress or settlement.
+            return Ok(None);
+        };
+        let original = row.reservation;
+        let lease = &binding.lease;
+        if row.state != PeerReservationState::Bound
+            || original.controller_id != *controller_id
+            || original.alias != *alias
+            || original.execution_key != *execution_key
+            || !binding.evidence.valid_peer_v2()
+            || !same_attempt(&original.lease, lease)
+            || view.read_lease(&lease.task).await?.as_ref() != Some(lease)
+        {
+            return Err(Error::Association);
+        }
+        let Some(Record {
+            entity: Entity::Task(task),
+            ..
+        }) = view.get(EntityKind::Task, &lease.task).await?
+        else {
+            return Err(StoreError::StaleEpoch.into());
+        };
+        let Some(Record {
+            entity: Entity::Run(run),
+            ..
+        }) = view.get(EntityKind::Run, &lease.run).await?
+        else {
+            return Err(StoreError::StaleEpoch.into());
+        };
+        if run.task_id != lease.task
+            || run.agent_id != lease.agent
+            || run.attempt != task.attempts
+            || !matches!(run.status, RunStatus::Preparing | RunStatus::Running)
+        {
+            return Err(StoreError::StaleEpoch.into());
+        }
+        // Startup recovery folds events-at-stop into the durable gap rows
+        // before peer discovery can run. Read that high in this snapshot too.
+        let events = RunEventSequence::restart(view, &lease.run, 0).await?;
+        Ok(Some(Self {
+            reservation: original,
+            binding: binding.clone(),
+            task,
+            running: run.status == RunStatus::Running,
+            cursor: events.last(),
+        }))
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RecoveryPolicy {
+    clock: Arc<dyn Clock>,
+    scheduling: SchedulingConfig,
+    remote: Arc<dyn RemoteReads>,
+}
+
+impl RecoveryPolicy {
+    pub(crate) fn new(
+        clock: Arc<dyn Clock>,
+        scheduling: SchedulingConfig,
+        remote: Arc<dyn RemoteReads>,
+    ) -> Self {
+        Self {
+            clock,
+            scheduling,
+            remote,
+        }
+    }
+
+    async fn approval(&self, recovered: &Recovered) -> Option<ApprovalPolicy> {
+        let ExecutionIdentity::PeerV2 { session, .. } = &recovered.binding.evidence else {
+            return None;
+        };
+        let (worker, _) = session.split_once(':')?;
+        let agents = self.remote.observe().await.ok()?;
+        agents.into_iter().find_map(|(agent, instance)| {
+            (agent.id == recovered.reservation.lease.agent && instance.as_deref() == Some(worker))
+                .then_some(agent.config.approval_policy)
+                .flatten()
+        })
+    }
+}
+
+fn same_attempt(original: &Lease, live: &Lease) -> bool {
+    *original
+        == Lease {
+            expires_at: original.expires_at,
+            ..live.clone()
+        }
+}
 
 pub(crate) struct Consumer {
     clock: Arc<dyn Clock>,
     scheduling: SchedulingConfig,
     auto_approve: bool,
+    allow_task_auto: bool,
 }
 
 impl Consumer {
@@ -26,12 +144,13 @@ impl Consumer {
             clock,
             scheduling,
             auto_approve,
+            allow_task_auto: true,
         }
     }
 
     fn finish_record(&self, project: &str, lease: &Lease, task: &Task) -> FinishRecord {
         let now_ms = self.clock.now_ms();
-        let auto = (self.auto_approve || task.is_autonomous())
+        let auto = (self.auto_approve || (self.allow_task_auto && task.is_autonomous()))
             && task
                 .review_criteria
                 .as_deref()
@@ -111,17 +230,66 @@ impl PeerRuns {
             else {
                 return Arc::new(Ok(Phase::ConsumerEnded));
             };
-            let run = reservation.lease.run.clone();
-            let result = owner.consume(&transport, reservation, task, consumer).await;
-            if let Err(error) = &result {
-                // Failed persistence leaves custody held. Let Stop account
-                // for this consumer without taking any further outcomes.
-                tracing::warn!(%run, %error, "Native peer consumer retained custody");
-                owner.stop_consumers.cancelled().await;
-            }
-            Arc::new(result.map(|_| Phase::ConsumerEnded))
+            owner
+                .run_consumer(&transport, reservation, task, consumer, None)
+                .await
         });
         send
+    }
+
+    pub(super) fn attach_recovered(
+        self: &Arc<Self>,
+        transport: Arc<Transport>,
+        tasks: &mut JoinSet<PhaseCompletion>,
+        recovered: Arc<Recovered>,
+        policy: RecoveryPolicy,
+    ) {
+        let owner = self.clone();
+        tasks.spawn(async move {
+            let approval = tokio::select! {
+                biased;
+                () = owner.stop_consumers.cancelled() => return Arc::new(Ok(Phase::ConsumerEnded)),
+                approval = policy.approval(&recovered) => approval,
+            };
+            let consumer = Consumer {
+                clock: policy.clock,
+                scheduling: policy.scheduling,
+                auto_approve: approval == Some(ApprovalPolicy::Auto),
+                allow_task_auto: approval.is_some(),
+            };
+            owner
+                .run_consumer(
+                    &transport,
+                    recovered.reservation.clone(),
+                    recovered.task.clone(),
+                    consumer,
+                    Some(&recovered),
+                )
+                .await
+        });
+    }
+
+    async fn run_consumer(
+        &self,
+        transport: &Transport,
+        reservation: PeerReservation,
+        task: Box<Task>,
+        consumer: Consumer,
+        recovered: Option<&Recovered>,
+    ) -> PhaseCompletion {
+        let run = reservation.lease.run.clone();
+        let result = self
+            .consume(transport, reservation, task, consumer, recovered)
+            .await;
+        if let Err(error) = &result {
+            // Failed persistence leaves custody held. Let Stop account
+            // for this consumer without taking any further outcomes.
+            tracing::warn!(%run, %error, "Native peer consumer retained custody");
+            #[cfg(test)]
+            self.consumer_failed.notify_one();
+            self.stop_consumers.cancelled().await;
+        }
+        Arc::new(result.map(|_| Phase::ConsumerEnded))
     }
 
     async fn consume(
@@ -130,11 +298,19 @@ impl PeerRuns {
         reservation: PeerReservation,
         task: Box<Task>,
         consumer: Consumer,
+        recovered: Option<&Recovered>,
     ) -> Result<Phase> {
         let lease = &reservation.lease;
-        let mut bound = false;
-        let mut running = false;
-        let mut events = RunEventSequence::resume(0, 0, 0);
+        let mut bound = recovered.is_some();
+        let mut running = recovered.is_some_and(|state| state.running);
+        let recovered_binding = recovered.map(|state| &state.binding);
+        let mut events = EventCursor {
+            high: recovered.map_or(0, |state| state.cursor),
+            conflicts: 0,
+            attempt: task.attempts,
+            recovered: recovered_binding,
+            same_event: transport.same_event,
+        };
         loop {
             let event = tokio::select! {
                 biased;
@@ -143,8 +319,13 @@ impl PeerRuns {
             };
             let event = match event {
                 Ok(Some(event)) => event,
-                // Stop or a concurrent known close can remove this stream.
-                Ok(None) | Err(Error::Association) => return Ok(Phase::ConsumerEnded),
+                // A concurrent exact close may retire the stream first.
+                Ok(None) | Err(Error::Association) => {
+                    return Ok(self
+                        .retire_closed(transport, &reservation)
+                        .await?
+                        .unwrap_or(Phase::ConsumerEnded));
+                }
                 Err(error) => return Err(error),
             };
             match event {
@@ -162,7 +343,9 @@ impl PeerRuns {
                         }
                     }
                     if bound && !running && phase.phase == RemotePhase::Running {
-                        let Ok(evidence) = progress_origin(transport, &reservation) else {
+                        let Ok(evidence) =
+                            progress_origin(transport, &reservation, recovered_binding)
+                        else {
                             continue;
                         };
                         if !matches!(&evidence, ExecutionIdentity::PeerV2 { worker_task_id, .. }
@@ -171,7 +354,12 @@ impl PeerRuns {
                             continue;
                         }
                         match self
-                            .publish_running(&reservation, task.attempts, evidence)
+                            .publish_running(
+                                &reservation,
+                                task.attempts,
+                                evidence,
+                                recovered_binding.cloned(),
+                            )
                             .await
                         {
                             Ok(()) => running = true,
@@ -187,8 +375,7 @@ impl PeerRuns {
                     }
                 }
                 event if event.is_terminal_hint() => {
-                    let mut record = consumer.finish_record(&self.caller.project, lease, &task);
-                    record.last_event_number = (events.last() != 0).then_some(events.last());
+                    let record = consumer.finish_record(&self.caller.project, lease, &task);
                     // Reprove once after a revoked or expired observation.
                     // The link bounds readiness and confirmation together.
                     // A subsequent hint can still start a fresh observation.
@@ -199,6 +386,7 @@ impl PeerRuns {
                                 &reservation,
                                 record.clone(),
                                 &consumer.scheduling,
+                                Some(&mut events),
                             )
                             .await
                         {
@@ -209,6 +397,16 @@ impl PeerRuns {
                                     return Ok(phase);
                                 }
                             }
+                            Err(
+                                Error::Association | Error::ReplayAppend(StoreError::StaleEpoch),
+                            ) => {
+                                if let Some(phase) =
+                                    self.retire_closed(transport, &reservation).await?
+                                {
+                                    return Ok(phase);
+                                }
+                                return Err(Error::Association);
+                            }
                             Err(Error::Transport(_)) if !self.stop_consumers.is_cancelled() => {}
                             Err(Error::Transport(_) | Error::Unknown) => break,
                             result => return result,
@@ -218,37 +416,24 @@ impl PeerRuns {
                         }
                     }
                 }
-                RemoteRunEvent::Event(event) => {
-                    let Ok(evidence) = progress_origin(transport, &reservation) else {
+                RemoteRunEvent::Numbered { seq, event } => {
+                    let Ok(evidence) = progress_origin(transport, &reservation, recovered_binding)
+                    else {
                         continue;
                     };
-                    let mut admitted = RunEventSequence::resume(events.last(), 0, 0);
-                    let event = admitted
-                        .handover(RunEvent {
-                            timestamp: event.timestamp,
-                            event_type: event.kind.to_run_event_type(),
-                            data: event.data,
-                        })
-                        .map_err(|_| StoreError::CounterExhausted)?;
-                    let original = reservation.clone();
-                    let session = self.authority.session.clone();
-                    let attempt = task.attempts;
-                    let result = self
-                        .storage
-                        .transaction(self.caller.clone(), Lane::Entities, move |unit| {
-                            progress_run(unit, &session, &original, attempt, &evidence, false)?;
-                            let lease = &original.lease;
-                            unit.append_events(&lease.run, &lease.lineage, lease.epoch, &[event])?;
-                            Ok(())
-                        })
-                        .await;
-                    match result {
-                        Ok(()) => events = admitted,
+                    match events
+                        .append(self, &reservation, &evidence, seq, event)
+                        .await
+                    {
+                        Ok(()) => {}
                         Err(StoreError::StaleEpoch) => {
                             if let Some(phase) = self.retire_closed(transport, &reservation).await?
                             {
                                 return Ok(phase);
                             }
+                            // The event did not reach storage. This consumer
+                            // cannot settle from a cursor with uncertain custody.
+                            return Err(StoreError::StaleEpoch.into());
                         }
                         Err(error) => return Err(error.into()),
                     }
@@ -279,6 +464,7 @@ impl PeerRuns {
         reservation: &PeerReservation,
         attempt: u32,
         evidence: ExecutionIdentity,
+        binding: Option<RestartBinding>,
     ) -> Result<()> {
         self.authority.sample()?;
         let session = self.authority.session.clone();
@@ -289,7 +475,15 @@ impl PeerRuns {
                     entity: Entity::Run(mut run),
                     revision,
                     ..
-                } = progress_run(unit, &session, &reservation, attempt, &evidence, true)?
+                } = progress_run(
+                    unit,
+                    &session,
+                    &reservation,
+                    attempt,
+                    &evidence,
+                    binding.as_ref(),
+                    true,
+                )?
                 else {
                     return Err(StoreError::StaleEpoch);
                 };
@@ -302,9 +496,120 @@ impl PeerRuns {
     }
 }
 
+pub(super) struct EventCursor<'a> {
+    high: u64,
+    conflicts: u64,
+    attempt: u32,
+    recovered: Option<&'a RestartBinding>,
+    same_event: fn(SequencedEvent, &SequencedEvent) -> bool,
+}
+
+impl EventCursor<'_> {
+    pub(super) fn recovered_evidence(&self) -> Option<&ExecutionIdentity> {
+        self.recovered.map(|binding| &binding.evidence)
+    }
+
+    pub(super) async fn drain(
+        &mut self,
+        owner: &PeerRuns,
+        stream: &mut Stream,
+        reservation: &PeerReservation,
+        evidence: &ExecutionIdentity,
+    ) -> Result<Option<u64>> {
+        // The terminal observation is delivered by the link only after its
+        // replay frames have been offered to this stream.
+        loop {
+            if owner.stop_consumers.is_cancelled() {
+                return Err(Error::Unknown);
+            }
+            // Tokio's cooperative receive budget can yield even with a
+            // queued frame. This is one nonblocking poll, then a writer await.
+            match tokio::task::unconstrained(stream.handle.events.next()).now_or_never() {
+                Some(Some(RemoteRunEvent::Numbered { seq, event })) => {
+                    self.append(owner, reservation, evidence, seq, event)
+                        .await
+                        .map_err(Error::ReplayAppend)?;
+                }
+                Some(Some(_)) => {}
+                _ => return Ok((self.high != 0).then_some(self.high)),
+            }
+        }
+    }
+
+    async fn append(
+        &mut self,
+        owner: &PeerRuns,
+        reservation: &PeerReservation,
+        evidence: &ExecutionIdentity,
+        seq: u64,
+        event: AgentEvent,
+    ) -> orch_core::store::Result<()> {
+        if seq == 0 || seq > i64::MAX as u64 {
+            return Err(StoreError::InvalidEvents(
+                "Invalid remote event sequence".into(),
+            ));
+        }
+        let row = SequencedEvent {
+            seq,
+            event: RunEvent {
+                timestamp: event.timestamp,
+                event_type: event.kind.to_run_event_type(),
+                data: event.data,
+            },
+        };
+        if seq <= self.high {
+            // Only this reader writes this run's events. Previously stored
+            // bytes are immutable. Compare in the representation the writer
+            // stores so an identical replay of redacted output stays quiet.
+            let view = owner.storage.read(owner.caller.clone()).await?;
+            if view
+                .read_events(&reservation.lease.run, seq - 1, 1)
+                .await?
+                .first()
+                .is_some_and(|stored| stored.seq == seq && !(self.same_event)(row, stored))
+            {
+                self.conflicts = self.conflicts.saturating_add(1);
+                tracing::warn!(run = %reservation.lease.run, seq,
+                    conflicts = self.conflicts, "Conflicting repeated remote event");
+            }
+            return Ok(());
+        }
+
+        let original = reservation.clone();
+        let session = owner.authority.session.clone();
+        let attempt = self.attempt;
+        let binding = self.recovered.cloned();
+        let evidence = evidence.clone();
+        let high = self.high;
+        owner
+            .storage
+            .transaction(owner.caller.clone(), Lane::Entities, move |unit| {
+                progress_run(
+                    unit,
+                    &session,
+                    &original,
+                    attempt,
+                    &evidence,
+                    binding.as_ref(),
+                    false,
+                )?;
+                let lease = &original.lease;
+                if seq - high > 1 {
+                    unit.record_event_gap(&lease.run, high, seq - high - 1)?;
+                }
+                unit.append_events(&lease.run, &lease.lineage, lease.epoch, &[row])?;
+                Ok(())
+            })
+            .await?;
+        self.high = seq;
+        Ok(())
+    }
+}
+
 fn progress_origin(
     transport: &Transport,
     reservation: &PeerReservation,
+    recovered: Option<&RestartBinding>,
 ) -> Result<ExecutionIdentity> {
     // The stream only admits native frames from the link that matches this
     // immutable Submitted identity. Check the entire association at the writer.
@@ -315,6 +620,7 @@ fn progress_origin(
         if controller_id == &reservation.controller_id && alias == &reservation.alias
             && execution_key == &reservation.execution_key)
         && evidence.valid_peer_v2()
+        && recovered.is_none_or(|binding| binding.evidence == evidence)
     {
         Ok(evidence)
     } else {
@@ -328,17 +634,15 @@ fn progress_run(
     original: &PeerReservation,
     attempt: u32,
     evidence: &ExecutionIdentity,
+    recovered: Option<&RestartBinding>,
     running_update: bool,
 ) -> orch_core::store::Result<Record> {
     let lease = &original.lease;
     if unit.get_restart_session()?.as_ref() != Some(session)
-        || original.session != session.sequence
-        || !unit.get_lease(&lease.task)?.is_some_and(|live| {
-            live == Lease {
-                expires_at: live.expires_at,
-                ..lease.clone()
-            }
-        })
+        || (recovered.is_none() && original.session != session.sequence)
+        || !unit
+            .get_lease(&lease.task)?
+            .is_some_and(|live| same_attempt(lease, &live))
         || !matches!(unit.get(EntityKind::Task, &lease.task)?, Some(Record {
             entity: Entity::Task(task), ..
         }) if task.status == TaskStatus::InProgress && task.attempts == attempt)
@@ -350,15 +654,11 @@ fn progress_run(
     let valid = row.as_ref().is_some_and(|row| {
         row.reservation == *original
             && match (&row.state, binding) {
-                (PeerReservationState::Uncertain, None) => !running_update,
+                (PeerReservationState::Uncertain, None) => recovered.is_none() && !running_update,
                 (PeerReservationState::Bound, Some(binding)) => {
-                    binding.session == session.sequence
+                    binding.session == recovered.map_or(session.sequence, |saved| saved.session)
                         && binding.evidence == *evidence
-                        && binding.lease
-                            == Lease {
-                                expires_at: binding.lease.expires_at,
-                                ..lease.clone()
-                            }
+                        && same_attempt(lease, &binding.lease)
                 }
                 _ => false,
             }
