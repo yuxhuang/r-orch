@@ -3740,12 +3740,21 @@ fn s17e_worker_restart_ignores_unrelated_recycled_saved_pid() {
 
 fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) {
     let worker = Peer::new("worker");
+    // Trial 36 proved the joined replacements in
+    // orchestrator::lifecycle_v2::coordinator::recovery::tests::mirror:
+    // worker_mirror_without_lease_closes_once_without_pid_lookup,
+    // worker_mirror_preparing_restart_releases_without_launch,
+    // worker_mirror_reused_pid_does_not_signal_or_reserve, and
+    // dead_worker_mirror_reports_collector_loss_at_startup.
+    let joined = worker.joined();
+    if joined && persistence != "complete" {
+        return;
+    }
     let controller = Peer::new("controller");
     for peer in [&worker, &controller] {
         fs::copy(env!("CARGO_BIN_EXE_orch"), peer.home.join("orch-copy")).unwrap();
     }
     // s17 and s17b on a joined worker follow R41, not the 1.0 quarantine.
-    let joined = worker.joined() && persistence == "complete";
     // A joined survivor keeps its lease for `LEASE_MS`, past the end of a
     // timed decoy, so that one lives for as long as the test holds it.
     let mut unrelated = if joined {
@@ -3817,32 +3826,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
         }
         .settles_once(exit_before_restart, unrelated);
     }
-    // A joined worker keeps these facts in its store, and `state` serves them.
-    // Its half-saved starts have no equivalent that this file can write, and an
-    // unforged s17c, s17d or s17e would only be s17 under another name, so each
-    // is an expected red. Their replacements run in-process, in `orch-engine`
-    // `lifecycle_v2::coordinator::recovery::tests::mirror`:
-    // s17c `worker_mirror_without_lease_closes_once_without_pid_lookup`,
-    // s17d `worker_mirror_preparing_restart_releases_without_launch`,
-    // s17e `worker_mirror_reused_pid_does_not_signal_or_reserve`.
-    // These branches leave once their replacement has passed in hosted CI.
-    if worker.joined() {
-        match persistence {
-            "missing-entry" => panic!(
-                "expected red (s17c): a joined `running` entry is the lease and the run row \
-                 themselves, so a running run cannot be claimed without one"
-            ),
-            "preparing" => panic!(
-                "expected red (s17d): a joined owner releases the held shell only after the \
-                 run is stored running with its PID, so no live shell has a preparing run"
-            ),
-            "recycled-pid" => panic!(
-                "expected red (s17e): a joined owner trusts a saved PID only with its start \
-                 identity (R41, R146), so a recycled PID holds no reservation"
-            ),
-            other => panic!("unknown persistence {other}"),
-        }
-    } else {
+    {
         let state_path = worker.path(".orchestry/state.json");
         let mut state = read_json(&state_path);
         if matches!(persistence, "missing-entry" | "preparing") {
@@ -4338,9 +4322,42 @@ fn s08a_worker_review_failure_cannot_autoapprove_or_release_a_dependent() {
         .tasks()
         .into_iter()
         .find(|task| task["review_criteria"][0] == "test_pass")
-        .unwrap();
-    assert_eq!(mirror["status"], "review");
-    assert_eq!(mirror["review_results"][0]["passed"], false);
+        .unwrap_or_else(|| panic!("{}", mirror_observation(&Value::Null)));
+    assert!(
+        mirror["status"] == "review",
+        "{}",
+        mirror_observation(&mirror)
+    );
+    assert!(
+        mirror["review_results"][0]["passed"].as_bool() == Some(false),
+        "{}",
+        mirror_observation(&mirror)
+    );
+}
+
+fn mirror_observation(mirror: &Value) -> String {
+    // The hosted formatter keeps source vocabulary from the panic's first line.
+    // Use only fixed choices, with no raw mirror values in the panic.
+    let status = match mirror["status"].as_str() {
+        Some("todo") => "todo",
+        Some("in_progress") => "in progress",
+        Some("retrying") => "retrying",
+        Some("review") => "review",
+        Some("done") => "done",
+        Some("failed") => "failed",
+        Some("cancelled") => "cancelled",
+        _ => "unknown",
+    };
+    let summary = match mirror["proof"]["agent_summary"].as_str() {
+        Some(summary) if summary.starts_with("MERGE CONFLICT") => "MERGE CONFLICT",
+        Some(summary) if summary.starts_with("MERGE ERROR") => "MERGE ERROR",
+        _ => "neither",
+    };
+    let acknowledged = mirror["labels"]
+        .as_array()
+        .is_some_and(|labels| labels.iter().any(|label| label == "remote-finished-ack"));
+    let acknowledged = if acknowledged { "yes" } else { "no" };
+    format!("mirror status {status}, summary {summary}, acknowledged {acknowledged}")
 }
 
 #[test]
@@ -4407,12 +4424,13 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
         .tasks()
         .into_iter()
         .find(|t| t["status"] == "review")
-        .expect("worker mirror requires review");
+        .unwrap_or_else(|| panic!("{}", mirror_observation(&Value::Null)));
     assert!(
         mirror["proof"]["agent_summary"]
             .as_str()
-            .unwrap()
-            .contains("MERGE CONFLICT")
+            .is_some_and(|summary| summary.contains("MERGE CONFLICT")),
+        "{}",
+        mirror_observation(&mirror)
     );
 }
 
