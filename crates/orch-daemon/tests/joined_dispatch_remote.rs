@@ -3,7 +3,9 @@
 //!
 //! The storage controls spawn no process. No fixture opens a network socket,
 //! an existing project, or an ambient home directory.
-//! Every test seeds an invented saved-off project in its own temporary root.
+//! Every test seeds an invented project in its own temporary root: saved off,
+//! except the `r157_remote_*` cases, which save on. Of those, only
+//! `r157_remote_storage_*` is a storage control; the rest are joined.
 //!
 //! The storage controls never enter local or remote dispatch. They check that
 //! saved-off persists across reopen, snapshot durable dispatch state and remote
@@ -37,11 +39,12 @@ use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use orch_core::clock::iso_from_epoch_ms;
+use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::process::{
     EnvInheritance, HeldEntry, HeldSpawn, NoopSpawnAdmission, SpawnAdmission, StdioMode,
 };
@@ -53,7 +56,7 @@ use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::restart::{
     PeerDiscovery, PeerReservation, PeerReservationRecord, PeerReservationState,
 };
-use orch_core::store::leases::{ClaimedRunOutcome, Lease};
+use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::retries::Retry;
 use orch_core::store::{
@@ -63,12 +66,13 @@ use orch_core::store::{
 use orch_domain::{LinkState, Message, RemoteConfig, RemoteStatus, Run, RunStatus, TaskStatus};
 use orch_engine::attention::inputs::DiskProbe;
 use orch_engine::container::{
-    EngineSeams, NativeRemoteDispatch, NativeRemoteOutcome, NativeRuntime, NativeShutdown,
-    NativeStopError,
+    EngineSeams, NativeRemoteDispatch, NativeRemoteError, NativeRemoteOutcome, NativeRuntime,
+    NativeShutdown, NativeStopError,
 };
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::joined_controls::{Controls, Refusal as ControlsRefusal};
 use orch_engine::maintenance::dispatch::{self, DataOrigin, DispatchReason, StartupDispatch};
+use orch_engine::orchestrator::claim_v2::Refusal as ClaimRefusal;
 use orch_engine::peer_facade::PeerFacade;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::process::EnvSnapshot;
@@ -1318,28 +1322,36 @@ impl DiskProbe for AmpleDisk {
 /// Publish the remote agent as online in the invented project's peer record.
 /// The returned publisher holds the health lease that keeps it online, and the
 /// status is what the peer advertised.
-async fn advertise_remote_agent(project: &Project) -> (FileRemoteStore, RemoteStatus) {
+async fn advertise_remote_agents(
+    project: &Project,
+    advertised: &[&str],
+) -> (FileRemoteStore, RemoteStatus) {
     let paths = Paths::new(&project.project_root);
     // The directory calls a peer online only under a live project owner.
     fs::write(paths.lock_path(), std::process::id().to_string())
         .expect("write the invented owner lock");
-    let (agent_id, _) = REMOTE_AGENT
-        .split_once('@')
-        .expect("a remote agent id names its alias");
-    let agent = serde_json::from_value(json!({
-        "id": agent_id,
-        "name": "Invented remote agent",
-        "adapter": "shell",
-        "status": "idle",
-        "config": {},
-        "stats": {
-            "tasks_completed": 0,
-            "tasks_failed": 0,
-            "total_runs": 0,
-            "total_runtime_ms": 0
-        }
-    }))
-    .expect("valid advertised agent");
+    let agents = advertised
+        .iter()
+        .map(|advertised| {
+            let (agent_id, _) = advertised
+                .split_once('@')
+                .expect("a remote agent id names its alias");
+            serde_json::from_value(json!({
+                "id": agent_id,
+                "name": format!("Invented remote agent {agent_id}"),
+                "adapter": "shell",
+                "status": "idle",
+                "config": {},
+                "stats": {
+                    "tasks_completed": 0,
+                    "tasks_failed": 0,
+                    "total_runs": 0,
+                    "total_runtime_ms": 0
+                }
+            }))
+            .expect("valid advertised agent")
+        })
+        .collect();
     let publisher = FileRemoteStore::new(paths.clone());
     publisher
         .add(RemoteConfig {
@@ -1358,7 +1370,7 @@ async fn advertise_remote_agent(project: &Project) -> (FileRemoteStore, RemoteSt
         peer_name: Some("invented-worker".into()),
         instance_id: Some(WORKER_INSTANCE.into()),
         os: Some("linux".into()),
-        agents: vec![agent],
+        agents,
         peer_version: None,
         link_state: LinkState::Online,
         next_retry_at: None,
@@ -1373,16 +1385,15 @@ async fn advertise_remote_agent(project: &Project) -> (FileRemoteStore, RemoteSt
         .observe()
         .await
         .expect("read the invented peer directory");
-    assert!(
-        matches!(
-            observed.as_slice(),
-            [(agent, Some(instance))]
-                if agent.id == REMOTE_AGENT
-                    && agent.remote.as_ref().is_some_and(|remote| remote.online)
-                    && instance == WORKER_INSTANCE
-        ),
-        "the invented remote agent is not dispatchable: {observed:?}"
-    );
+    assert_eq!(observed.len(), advertised.len(), "{observed:?}");
+    for wanted in advertised {
+        assert!(
+            observed.iter().any(|(agent, instance)| agent.id == *wanted
+                && agent.remote.as_ref().is_some_and(|remote| remote.online)
+                && instance.as_deref() == Some(WORKER_INSTANCE)),
+            "the invented remote agent is not dispatchable: {observed:?}"
+        );
+    }
     (publisher, status)
 }
 
@@ -1529,19 +1540,33 @@ impl Composed {
     }
 
     async fn open_with_image(project: Project, image: PathBuf) -> Self {
+        let seed = RemoteSeed::SAVED_OFF_DUE_RETRY;
+        Self::open_seeded(project, image, seed, None, &[REMOTE_AGENT]).await
+    }
+
+    async fn open_seeded(
+        project: Project,
+        image: PathBuf,
+        seed: RemoteSeed,
+        clock: Option<Arc<PinnedClock>>,
+        advertised: &[&str],
+    ) -> Self {
         {
             let store = SqliteStorage::open(project.lock_data(), StorageOptions::default())
                 .expect("open SQLite R44 fixture");
-            seed_remote_project(
-                &DispatchStore::Sqlite(&store),
-                &project,
-                RemoteSeed::SAVED_OFF_DUE_RETRY,
-            )
-            .await;
+            seed_remote_project(&DispatchStore::Sqlite(&store), &project, seed).await;
             store.close().await.expect("close seeded SQLite R44 store");
         }
 
         let data = project.lock_data();
+        let mut seams = EngineSeams {
+            global_config_path: Some(project.home.join("global.yml")),
+            claude_prompt_directory: Some(project.home.join("claude-prompts")),
+            ..EngineSeams::default()
+        };
+        if let Some(clock) = clock {
+            seams.clock = clock;
+        }
         let runtime = within(NativeRuntime::build(
             project.project_root.clone(),
             data.clone(),
@@ -1554,16 +1579,12 @@ impl Composed {
                 ],
                 forced: vec![],
             },
-            EngineSeams {
-                global_config_path: Some(project.home.join("global.yml")),
-                claude_prompt_directory: Some(project.home.join("claude-prompts")),
-                ..EngineSeams::default()
-            },
+            seams,
         ))
         .await
         .expect("build the inactive runtime");
 
-        let (publisher, status) = advertise_remote_agent(&project).await;
+        let (publisher, status) = advertise_remote_agents(&project, advertised).await;
         let link = Arc::new(RecordingLink::default());
         let startup = within(PeerFacade::prepare(runtime.owner().as_ref()))
             .await
@@ -2099,4 +2120,639 @@ async fn r44_remote_shutdown_seal_still_replays_a_stored_receipt() {
     assert_eq!(link.calls(), calls, "stop reached the link after replay");
     witness.assert_no_attempt();
     assert_eq!(project.starts(), 0);
+}
+
+// Issue 157: the reservation outcomes a remote caller sees.
+
+const SECOND_TASK: &str = "tsk_r157second";
+const SECOND_REMOTE_AGENT: &str = "x-agent@worker-alpha";
+
+/// A clock that moves only when a case moves it, handed to the built runtime.
+struct PinnedClock(AtomicI64);
+
+impl PinnedClock {
+    fn at(now_ms: i64) -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(now_ms)))
+    }
+
+    fn set(&self, now_ms: i64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for PinnedClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn now_iso(&self) -> String {
+        iso_from_epoch_ms(self.now_ms())
+    }
+}
+
+/// Saved on, with a due retry assigned to the remote agent.
+const SAVED_ON_DUE_RETRY: RemoteSeed = RemoteSeed {
+    saved_dispatch_enabled: Some(true),
+    ..RemoteSeed::SAVED_OFF_DUE_RETRY
+};
+
+/// Makes SQLite refuse the last write of a claim, its receipt.
+fn refuse_receipts(data: &DataDir) {
+    open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the fixture database")
+        .execute_batch(
+            "CREATE TRIGGER r157_refuse_receipt BEFORE INSERT ON request_keys \
+             BEGIN SELECT RAISE(ABORT, 'r157 synthetic receipt failure'); END",
+        )
+        .expect("install the invented write failure");
+}
+
+fn allow_receipts(data: &DataDir) {
+    open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the fixture database")
+        .execute_batch("DROP TRIGGER r157_refuse_receipt")
+        .expect("remove the invented write failure");
+}
+
+/// The claim a lease request would get now, taken and rolled back.
+async fn next_claim(store: &dyn Storage) -> ClaimOutcome {
+    let seen = Arc::new(Mutex::new(None));
+    let kept = seen.clone();
+    let rolled_back = store
+        .transaction(owner_caller(), Lane::Claims, move |unit| {
+            let outcome = unit.claim_lease(
+                &NewLease {
+                    task: TASK.into(),
+                    agent: "agt_r157probe".into(),
+                    run: "run_r157probe".into(),
+                },
+                NOW,
+            )?;
+            *kept.lock().expect("keep the probe") = Some(outcome);
+            Err::<(), _>(StoreError::Unrepresentable)
+        })
+        .await;
+    assert!(matches!(rolled_back, Err(StoreError::Unrepresentable)));
+    seen.lock()
+        .expect("read the probe")
+        .take()
+        .expect("the probe claimed")
+}
+
+/// A second ready task beside the seeded one.
+async fn seed_second_task(store: &dyn Storage) {
+    store
+        .transaction(owner_caller(), Lane::Entities, |unit| {
+            let task = serde_json::from_value(json!({
+                "id": SECOND_TASK,
+                "title": "Invented second remote task",
+                "description": "",
+                "status": "todo",
+                "priority": 2,
+                "attempts": 0,
+                "max_attempts": 3,
+                "workspace_mode": "shared",
+                "created_at": STAMP,
+                "updated_at": STAMP
+            }))
+            .expect("valid second task");
+            unit.create(Entity::Task(Box::new(task)))?;
+            Ok(())
+        })
+        .await
+        .expect("commit the second invented task");
+}
+
+/// The run a claim added: the only one that was not there before.
+fn added_run<'a>(before: &RemoteSnapshot, after: &'a RemoteSnapshot) -> &'a Run {
+    let added: Vec<&Run> = after
+        .runs
+        .iter()
+        .filter(|row| {
+            before
+                .runs
+                .iter()
+                .all(|old| old.entity.id() != row.entity.id())
+        })
+        .map(|row| match &row.entity {
+            Entity::Run(run) => run.as_ref(),
+            other => panic!("expected a run, got {other:?}"),
+        })
+        .collect();
+    let [run] = added.as_slice() else {
+        panic!("expected one new run, got {added:?}");
+    };
+    run
+}
+
+impl Composed {
+    async fn open_saved_on(seed: RemoteSeed, clock: Option<Arc<PinnedClock>>) -> Self {
+        assert_eq!(seed.saved_dispatch_enabled, Some(true));
+        let project = Project::fresh();
+        let image = project.project_root.join("unused-image");
+        fs::write(&image, b"#!/bin/sh\nexit 97\n").expect("write inert bootstrap image");
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o700))
+            .expect("make inert bootstrap image executable");
+        Self::open_seeded(
+            project,
+            image,
+            seed,
+            clock,
+            &[REMOTE_AGENT, SECOND_REMOTE_AGENT],
+        )
+        .await
+    }
+
+    async fn request(
+        &self,
+        task: &str,
+        agent: &str,
+        key: &str,
+        explicit: bool,
+    ) -> Result<NativeRemoteOutcome, NativeRemoteError> {
+        within(self.runtime.dispatch_remote(NativeRemoteDispatch {
+            task: task.into(),
+            agent: agent.into(),
+            key: key.into(),
+            explicit,
+        }))
+        .await
+    }
+
+    async fn answer(
+        &self,
+        task: &str,
+        agent: &str,
+        key: &str,
+        explicit: bool,
+    ) -> NativeRemoteOutcome {
+        self.request(task, agent, key, explicit)
+            .await
+            .expect("the remote entry returned an outcome")
+    }
+
+    /// A refusal: the answer, no row, no receipt and no Submit. A refusal found
+    /// inside the claim transaction has already asked the link to pin.
+    async fn assert_refusal(
+        &self,
+        key: &str,
+        explicit: bool,
+        expected: NativeRemoteOutcome,
+        at: i64,
+    ) {
+        let before = self.snapshot().await;
+        let submitted = submit_calls(&self.link.calls());
+        assert_eq!(
+            self.answer(TASK, REMOTE_AGENT, key, explicit).await,
+            expected
+        );
+        self.snapshot().await.assert_refused(&before, &self.project);
+        assert_eq!(
+            receipt(&self.observer, owner_caller(), key, "0".repeat(64), at).await,
+            KeyCheck::New,
+            "a refusal stored a request receipt"
+        );
+        assert_eq!(
+            submit_calls(&self.link.calls()),
+            submitted,
+            "a refusal was submitted"
+        );
+    }
+
+    /// A claim that committed and that the recording link then refused to carry.
+    async fn claim(&self, task: &str, agent: &str, key: &str, explicit: bool) -> String {
+        let outcome = self.answer(task, agent, key, explicit).await;
+        let NativeRemoteOutcome::Held {
+            task: held_task,
+            run,
+            agent: held_agent,
+            ..
+        } = outcome
+        else {
+            let (kind, reason) = outcome_words(&outcome);
+            panic!("expected a committed claim, got {kind} {reason}");
+        };
+        assert_eq!((held_task.as_str(), held_agent.as_str()), (task, agent));
+        run
+    }
+
+    /// Stops the runtime. A case that claimed keeps its held reservation, so only
+    /// the end of the stop and the absence of a late Submit are required of it.
+    async fn finish(self) {
+        let submitted = submit_calls(&self.link.calls());
+        let (project, link, result) = stop_remote_proof(self, tokio::time::Instant::now()).await;
+        eprintln!("joined remote #157 stop result: {result:?}");
+        assert_eq!(
+            submit_calls(&link.calls()),
+            submitted,
+            "stop submitted work"
+        );
+        assert_eq!(project.starts(), 0);
+    }
+}
+
+/// The control behind the rollback proof: the invented failure refuses the receipt, and one
+/// transaction of a whole remote claim then leaves nothing behind.
+#[tokio::test]
+async fn r157_remote_storage_refused_receipt_rolls_back_claim_and_reservation_on_sqlite() {
+    const KEY: &str = "r157-remote-control-key";
+    let project = Project::fresh();
+    let data = project.lock_data();
+    let store = SqliteStorage::open(data.clone(), StorageOptions::default()).expect("open SQLite");
+    let handle = DispatchStore::Sqlite(&store);
+    seed_remote_project(&handle, &project, SAVED_ON_DUE_RETRY).await;
+    // A lock ownership gets one restart session, as a daemon start does.
+    let session = store
+        .transaction(owner_caller(), Lane::Claims, |unit| {
+            unit.begin_restart_session()
+        })
+        .await
+        .expect("begin the control restart session");
+    let before = snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN]).await;
+    let revision = before.task_record(TASK).revision;
+    let reached = Arc::new(AtomicBool::new(false));
+    let claim = || {
+        let scope = RequestScope::of(&owner_caller(), KEY).expect("a well-formed key");
+        let reached = reached.clone();
+        let session = session.clone();
+        store.transaction(owner_caller(), Lane::Claims, move |unit| {
+            let run = serde_json::from_value(json!({
+                "id": MUTATED_RUN, "task_id": TASK, "agent_id": REMOTE_AGENT, "attempt": 2,
+                "status": "preparing", "started_at": STAMP,
+                "workspace_path": format!("remote:{REMOTE_ALIAS}"), "prompt": ""
+            }))
+            .expect("valid invented run");
+            let lease = match unit.allocate_claimed_run(run, NOW)? {
+                ClaimedRunOutcome::Granted { lease, .. } => lease,
+                ClaimedRunOutcome::Held(other) => panic!("unexpected lease: {other:?}"),
+            };
+            unit.delete_retry(TASK)?;
+            let row = unit.get(EntityKind::Task, TASK)?.expect("the seeded task");
+            let Entity::Task(mut task) = row.entity else {
+                panic!("expected a task");
+            };
+            task.status = TaskStatus::InProgress;
+            task.attempts = 2;
+            unit.update(Entity::Task(task), revision)?;
+            let reservation = PeerReservation {
+                lease,
+                session: session.sequence,
+                controller_id: CONTROLLER_ID.into(),
+                alias: REMOTE_ALIAS.into(),
+                execution_key: MUTATED_RUN.into(),
+            };
+            unit.reserve_peer(&session, &reservation)?;
+            reached.store(true, Ordering::SeqCst);
+            unit.store_request_key(&scope, "run.start", &"a".repeat(64), MUTATED_RUN, NOW)
+        })
+    };
+
+    refuse_receipts(&data);
+    let error = claim()
+        .await
+        .expect_err("the receipt write must be refused");
+    // The port hides SQLite's words, so the flag shows where the unit failed.
+    assert!(matches!(error, StoreError::Backend(_)), "{error:?}");
+    assert!(
+        reached.load(Ordering::SeqCst),
+        "the unit failed before its receipt write"
+    );
+    snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN])
+        .await
+        .assert_refused(&before, &project);
+
+    allow_receipts(&data);
+    claim()
+        .await
+        .expect("the same writes commit without the failure");
+    let after = snapshot(&handle, &[PRIOR_RUN, MUTATED_RUN]).await;
+    assert_eq!(after.runs.len(), before.runs.len() + 1);
+    assert_eq!(after.leases.len(), 1);
+    assert!(after.retry(TASK).is_none());
+    assert_eq!(after.task(TASK).status, TaskStatus::InProgress);
+    assert!(
+        after
+            .probed_reservations
+            .iter()
+            .any(|(_, row)| row.is_some())
+    );
+    assert_eq!(
+        receipt(&store, owner_caller(), KEY, "a".repeat(64), NOW).await,
+        KeyCheck::Replay(MUTATED_RUN.into())
+    );
+    store.close().await.expect("close the control store");
+}
+
+#[tokio::test]
+async fn r157_remote_awaiting_approval_task_is_claimed_only_after_the_label_goes() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(
+        RemoteSeed {
+            awaiting_approval: true,
+            ..SAVED_ON_DUE_RETRY
+        },
+        None,
+    )
+    .await;
+    let key = "r157-remote-approval";
+    for (key, explicit) in [(key, false), ("r157-remote-approval-explicit", true)] {
+        composed
+            .assert_refusal(key, explicit, NativeRemoteOutcome::Blocked("approval"), NOW)
+            .await;
+    }
+    assert!(
+        composed.link.calls().is_empty(),
+        "nothing was pinned or sent"
+    );
+
+    composed
+        .observer
+        .transaction(owner_caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Task, TASK)?.expect("the held task");
+            let Entity::Task(mut task) = row.entity else {
+                panic!("expected a task");
+            };
+            task.labels.clear();
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .expect("release the held task");
+    // The refused request left its key unused, so the same key now claims.
+    composed.claim(TASK, REMOTE_AGENT, key, false).await;
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_awaiting_approval_rerun_is_refused_without_a_budget_reset() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(
+        RemoteSeed {
+            status: TaskStatus::Failed,
+            attempts: 3,
+            deadline: None,
+            awaiting_approval: true,
+            ..SAVED_ON_DUE_RETRY
+        },
+        None,
+    )
+    .await;
+    composed
+        .assert_refusal(
+            "r157-remote-approval-rerun",
+            true,
+            NativeRemoteOutcome::Blocked("approval"),
+            NOW,
+        )
+        .await;
+    assert_eq!(composed.snapshot().await.task(TASK).attempts, 3);
+    assert!(
+        composed.link.calls().is_empty(),
+        "nothing was pinned or sent"
+    );
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_spent_retry_budget_fails_the_task_without_a_claim_and_stays_refused() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(
+        RemoteSeed {
+            attempts: 3,
+            ..SAVED_ON_DUE_RETRY
+        },
+        None,
+    )
+    .await;
+    let before = composed.snapshot().await;
+    let key = "r157-remote-exhausted";
+    assert_eq!(
+        composed.answer(TASK, REMOTE_AGENT, key, false).await,
+        NativeRemoteOutcome::Exhausted(1)
+    );
+
+    let after = composed.snapshot().await;
+    assert_eq!(after.task(TASK).status, TaskStatus::Failed);
+    assert_eq!(after.task(TASK).attempts, 3);
+    assert!(after.retry(TASK).is_none());
+    assert_eq!(after.runs, before.runs);
+    assert!(after.leases.is_empty());
+    assert!(
+        after
+            .probed_reservations
+            .iter()
+            .all(|(_, row)| row.is_none())
+    );
+    assert!(submit_calls(&composed.link.calls()).is_empty());
+    after.assert_unrelated_untouched(&before);
+    assert_eq!(
+        receipt(&composed.observer, owner_caller(), key, "0".repeat(64), NOW).await,
+        KeyCheck::New,
+        "an exhausted budget is not a start"
+    );
+    composed
+        .assert_refusal(key, false, NativeRemoteOutcome::Blocked("unavailable"), NOW)
+        .await;
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_explicit_rerun_of_a_spent_terminal_task_is_claimed_on_a_fresh_budget() {
+    require_hosted_remote_proof();
+    for status in [TaskStatus::Failed, TaskStatus::Cancelled] {
+        let composed = Composed::open_saved_on(
+            RemoteSeed {
+                status,
+                attempts: 3,
+                deadline: None,
+                ..SAVED_ON_DUE_RETRY
+            },
+            None,
+        )
+        .await;
+        composed
+            .assert_refusal(
+                "r157-remote-automatic-terminal",
+                false,
+                NativeRemoteOutcome::Blocked("unavailable"),
+                NOW,
+            )
+            .await;
+        let before = composed.snapshot().await;
+
+        composed
+            .claim(TASK, REMOTE_AGENT, "r157-remote-rerun", true)
+            .await;
+
+        let after = composed.snapshot().await;
+        assert_eq!(added_run(&before, &after).attempt, 1, "{status:?}");
+        assert_eq!(after.task(TASK).attempts, 1, "{status:?}");
+        assert_eq!(after.task(TASK).status, TaskStatus::InProgress);
+        after.assert_unrelated_untouched(&before);
+        composed.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn r157_remote_supplied_clock_decides_the_retry_deadline_and_stamps_the_claim() {
+    require_hosted_remote_proof();
+    let clock = PinnedClock::at(DUE - 1);
+    let composed = Composed::open_saved_on(SAVED_ON_DUE_RETRY, Some(clock.clone())).await;
+    let key = "r157-remote-clock";
+    composed
+        .assert_refusal(
+            key,
+            false,
+            NativeRemoteOutcome::Refused(ClaimRefusal::RetryNotDue { due_at: DUE }),
+            DUE - 1,
+        )
+        .await;
+    let before = composed.snapshot().await;
+
+    let at = DUE + 1_234;
+    clock.set(at);
+    composed.claim(TASK, REMOTE_AGENT, key, false).await;
+
+    let after = composed.snapshot().await;
+    assert_eq!(added_run(&before, &after).started_at, iso_from_epoch_ms(at));
+    assert_eq!(after.task(TASK).updated_at, iso_from_epoch_ms(at));
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_two_callers_for_one_task_commit_one_claim() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(SAVED_ON_DUE_RETRY, None).await;
+    let before = composed.snapshot().await;
+    let keys = ["r157-remote-race-first", "r157-remote-race-second"];
+    let (first, second) = tokio::join!(
+        composed.answer(TASK, REMOTE_AGENT, keys[0], false),
+        composed.answer(TASK, REMOTE_AGENT, keys[1], false),
+    );
+    let answers = [first, second];
+    let winners: Vec<usize> = (0..2)
+        .filter(|&i| matches!(answers[i], NativeRemoteOutcome::Held { .. }))
+        .collect();
+    let [winner] = winners.as_slice() else {
+        let words = answers.each_ref().map(outcome_words);
+        panic!("expected one claim, got {words:?}");
+    };
+    let loser = 1 - winner;
+    assert_eq!(answers[loser], NativeRemoteOutcome::Blocked("unavailable"));
+
+    let after = composed.snapshot().await;
+    assert_eq!(added_run(&before, &after).agent_id, REMOTE_AGENT);
+    assert_eq!(after.leases.len(), 1);
+    assert_eq!(after.task(TASK).attempts, 2);
+    assert_eq!(
+        after
+            .probed_reservations
+            .iter()
+            .filter(|(_, row)| row.is_some())
+            .count(),
+        1
+    );
+    assert_eq!(submit_calls(&composed.link.calls()), ["submit_original"]);
+    assert_eq!(
+        receipt(
+            &composed.observer,
+            owner_caller(),
+            keys[loser],
+            "0".repeat(64),
+            orch_core::clock::Clock::now_ms(&orch_infra::clock::SystemClock),
+        )
+        .await,
+        KeyCheck::New,
+        "the losing caller stored a receipt"
+    );
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_agent_holding_a_lease_is_refused_and_another_agent_progresses() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(SAVED_ON_DUE_RETRY, None).await;
+    seed_second_task(&composed.observer).await;
+    composed
+        .claim(TASK, REMOTE_AGENT, "r157-remote-holder", false)
+        .await;
+    let held = composed.snapshot().await;
+    let [lease] = held.leases.as_slice() else {
+        panic!("expected one lease, got {:?}", held.leases);
+    };
+
+    // The peer still advertises the held agent as idle: only the lease refuses it.
+    assert_eq!(
+        composed
+            .answer(SECOND_TASK, REMOTE_AGENT, "r157-remote-held", false)
+            .await,
+        NativeRemoteOutcome::Refused(ClaimRefusal::Held(lease.clone()))
+    );
+    composed
+        .snapshot()
+        .await
+        .assert_refused(&held, &composed.project);
+
+    composed
+        .claim(SECOND_TASK, SECOND_REMOTE_AGENT, "r157-remote-next", false)
+        .await;
+    let after = composed.snapshot().await;
+    assert_eq!(added_run(&held, &after).task_id, SECOND_TASK);
+    assert_eq!(after.leases.len(), 2);
+    assert_eq!(after.task(TASK), held.task(TASK));
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_refused_receipt_write_rolls_back_and_the_same_key_claims_after() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(SAVED_ON_DUE_RETRY, None).await;
+    let key = "r157-remote-rollback";
+    let before = composed.snapshot().await;
+    let epoch = next_claim(&composed.observer).await;
+    refuse_receipts(&composed.data);
+
+    let failed = composed.request(TASK, REMOTE_AGENT, key, false).await;
+    assert!(
+        failed.is_err(),
+        "the refused write was reported as {failed:?}"
+    );
+    composed
+        .snapshot()
+        .await
+        .assert_refused(&before, &composed.project);
+    assert_eq!(next_claim(&composed.observer).await, epoch);
+    assert!(submit_calls(&composed.link.calls()).is_empty());
+
+    allow_receipts(&composed.data);
+    let run = composed.claim(TASK, REMOTE_AGENT, key, false).await;
+    let after = composed.snapshot().await;
+    assert_eq!(added_run(&before, &after).id, run);
+    assert_eq!(added_run(&before, &after).attempt, 2);
+    assert!(after.retry(TASK).is_none());
+    composed.finish().await;
+}
+
+#[tokio::test]
+async fn r157_remote_claimed_key_with_another_body_is_refused_without_work() {
+    require_hosted_remote_proof();
+    let composed = Composed::open_saved_on(SAVED_ON_DUE_RETRY, None).await;
+    let key = "r157-remote-conflict";
+    composed.claim(TASK, REMOTE_AGENT, key, false).await;
+    let claimed = composed.snapshot().await;
+    let calls = composed.link.calls();
+
+    let Err(error) = composed
+        .request(TASK, SECOND_REMOTE_AGENT, key, false)
+        .await
+    else {
+        panic!("a changed body under a live key was admitted");
+    };
+    assert_eq!(
+        error.to_string(),
+        "start failed: start request key conflicts with an earlier body"
+    );
+    assert_eq!(composed.snapshot().await, claimed);
+    assert_eq!(composed.link.calls(), calls);
+    composed.finish().await;
 }
