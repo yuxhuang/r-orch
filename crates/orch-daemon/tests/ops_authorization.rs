@@ -878,6 +878,46 @@ fn every_1_0_operation_keeps_its_owner_sessions() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Issue 1573: confirming that a remote's closed runs ended is the local owner's alone.
+/// The removal without the confirmation stays in the 1.0 catalogue (AP3).
+#[test]
+fn only_the_local_owner_confirms_a_remote_removal() {
+    let current = lease();
+    let confirmed = request("remote.remove", r#"{"alias":"a","assume_stopped":true}"#);
+    let plain = request("remote.remove", r#"{"alias":"a"}"#);
+    for (what, caller) in [
+        ("owner", owner("me", "p")),
+        ("foreign owner", owner("me", "q")),
+        ("worker", worker("w", "p")),
+        ("bound task", task_holder()),
+    ] {
+        let local = what == "owner";
+        for kind in CALLER_KINDS {
+            for mode in SESSION_MODES {
+                let connection = session(kind, mode);
+                let from = authority(&caller, &connection, Some(held(&current)));
+                let case = format!("{what} {kind:?} {mode:?}");
+                let writing = mode != SessionMode::ReadOnly;
+
+                let result = authorize(&from, Subject::Request(&confirmed));
+                if local && kind == CallerKind::Cli && writing {
+                    result.unwrap_or_else(|_| panic!("refused: {case}"));
+                } else {
+                    not_permitted(result, &case);
+                }
+
+                // MCP is not offered the removal in either form.
+                let result = authorize(&from, Subject::Request(&plain));
+                if local && kind != CallerKind::Mcp && writing {
+                    result.unwrap_or_else(|_| panic!("refused the plain removal: {case}"));
+                } else {
+                    not_permitted(result, &case);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_wire_request_without_a_session_is_refused() {
     let owner = owner("me", "p");

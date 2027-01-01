@@ -375,3 +375,20 @@ fn the_planned_operations_are_the_twelve_of_the_spec_with_their_classes() {
         );
     }
 }
+
+/// An older daemon refuses the unknown field, and a request without the
+/// confirmation stays as it was.
+#[test]
+fn remote_remove_omits_assume_stopped_until_it_is_set() {
+    use orch_proto::ops::args::RemoteRemoveArgs;
+    let plain: RemoteRemoveArgs = serde_json::from_str(r#"{"alias":"r1"}"#).expect("no field");
+    assert!(!plain.assume_stopped);
+    assert_eq!(
+        serde_json::to_string(&plain).expect("encode"),
+        r#"{"alias":"r1"}"#
+    );
+    let set = r#"{"alias":"r1","assume_stopped":true}"#;
+    let assumed: RemoteRemoveArgs = serde_json::from_str(set).expect("the confirmation");
+    assert!(assumed.assume_stopped);
+    assert_eq!(serde_json::to_string(&assumed).expect("encode"), set);
+}

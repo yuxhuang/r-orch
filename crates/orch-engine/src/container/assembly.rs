@@ -156,7 +156,7 @@ impl Associations for SqliteStorage {
         &self,
         caller: Caller,
         alias: String,
-    ) -> orch_core::store::Result<Vec<String>> {
+    ) -> orch_core::store::Result<Vec<orch_core::store::leases::restart::AliasRun>> {
         self.peer_alias_runs(caller, alias).await
     }
 }
@@ -2156,9 +2156,11 @@ impl NativeRuntime {
     /// request handle and leaves the runtime's Stop in charge of admission.
     pub fn joined_peer_removal(
         &self,
-    ) -> impl Fn(Caller, String, RegistryEdit) -> PeerRemovalReply + Send + Sync + use<> {
+    ) -> impl Fn(Caller, String, bool, RegistryEdit) -> PeerRemovalReply + Send + Sync + use<> {
         let handle = self.joined_request_handle();
-        move |caller, alias, edit| Box::pin(handle.remove_remote(caller, alias, edit))
+        move |caller, alias, assume_stopped, edit| {
+            Box::pin(handle.remove_remote(caller, alias, assume_stopped, edit))
+        }
     }
 
     /// The dormant joined host's note of each peer it adds, which a removal
@@ -2276,6 +2278,7 @@ impl NativeRuntime {
         &self,
         caller: Caller,
         alias: String,
+        assume_stopped: bool,
         edit: RegistryEdit,
     ) -> impl Future<Output = std::result::Result<RemoveAnswer, NativeReadError>> + Send + use<>
     {
@@ -2296,7 +2299,7 @@ impl NativeRuntime {
                     });
                 owner
                     .peer
-                    .remove_remote(alias, owner.storage.clone(), reread, edit)
+                    .remove_remote(alias, assume_stopped, owner.storage.clone(), reread, edit)
                     .map_err(|_| NativeReadError::Stopping)
             })
         } else {

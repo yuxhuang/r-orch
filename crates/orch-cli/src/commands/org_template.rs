@@ -1059,12 +1059,36 @@ mod rpc_tests {
             Some(super::super::remote::DEFAULT_LISTEN)
         );
         assert!(status.listen.is_none());
+        let refused = super::super::remote::run(
+            &rpc,
+            &ctx,
+            &styles,
+            &crate::tree::RemoteSub::Remove {
+                alias: "worker".into(),
+                assume_stopped: true,
+            },
+        )
+        .await
+        .expect_err("the current daemon refuses the confirmation");
+        let refused = super::super::rpc::recover_client_error(&refused)
+            .expect("the daemon's own answer")
+            .render(false);
+        assert!(refused.contains("Nothing was removed"), "{refused}");
+        assert_eq!(
+            rpc.request(args::RemoteListArgs {})
+                .await
+                .expect("the registry still reads")
+                .len(),
+            1,
+            "the refused removal kept the remote"
+        );
         super::super::remote::run(
             &rpc,
             &ctx,
             &styles,
             &crate::tree::RemoteSub::Remove {
                 alias: "worker".into(),
+                assume_stopped: false,
             },
         )
         .await

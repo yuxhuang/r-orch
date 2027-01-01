@@ -282,11 +282,12 @@ impl JoinedRequestHandle {
         &self,
         caller: Caller,
         alias: String,
+        assume_stopped: bool,
         edit: RegistryEdit,
     ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send + 'static {
         detached(
             self.owner
-                .lend(|runtime| runtime.remove_remote(caller, alias, edit)),
+                .lend(|runtime| runtime.remove_remote(caller, alias, assume_stopped, edit)),
         )
     }
 

@@ -266,6 +266,10 @@ fn row(subject: Subject<'_>) -> Row {
         {
             Row::CatalogueOwner
         }
+        // Saying that a remote's closed runs ended is not in the 1.0 catalogue: it
+        // is the owner's at the command line (issue 1573). The removal without it
+        // keeps its row below.
+        Wire(R::RemoteRemove(args)) if args.assume_stopped => Row::LocalOwner,
         // The reads of the 1.0 catalogue.
         Wire(
             R::StatusGet(_)
