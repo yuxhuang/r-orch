@@ -8,13 +8,18 @@
 //!
 //! The saved switch exists only on SQLite; the file reference has no port for it. Its controls
 //! cover the work rows alone. Each test makes its own invented project in a temporary folder.
+//!
+//! The `r157_local_*` cases are the reservation outcomes of issue 157 at the same local entries.
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use orch_core::clock::{Clock, iso_from_epoch_ms};
 
 use orch_core::store::intents::{Intent, IntentPayload};
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
@@ -399,30 +404,34 @@ impl Forbidden {
                             NOW,
                         )?;
                     }
-                    Self::WholeStart => {
-                        let claimed = unit.allocate_claimed_run(run(NEW_RUN, TASK, AGENT), NOW)?;
-                        assert!(matches!(claimed, ClaimedRunOutcome::Granted { .. }));
-                        unit.add_intent(
-                            &IntentPayload::ProcessStart {
-                                run: NEW_RUN.into(),
-                            },
-                            NOW,
-                        )?;
-                        assert!(unit.delete_retry(TASK)?, "no retry to consume");
-                        let row = unit.get(EntityKind::Task, TASK)?.expect("the waiting task");
-                        unit.update(
-                            task(TASK, TaskStatus::InProgress, Some(AGENT)),
-                            row.revision,
-                        )?;
-                        let row = unit.get(EntityKind::Agent, AGENT)?.expect("the idle agent");
-                        unit.update(agent(AGENT, "running", Some(TASK)), row.revision)?;
-                    }
+                    Self::WholeStart => write_whole_start(unit)?,
                 }
                 Ok(())
             })
             .await
             .expect("commit the forbidden write");
     }
+}
+
+/// Everything a successful local start of the waiting task writes, bar its receipt.
+fn write_whole_start(unit: &mut dyn UnitOfWork) -> Result<(), StoreError> {
+    let claimed = unit.allocate_claimed_run(run(NEW_RUN, TASK, AGENT), NOW)?;
+    assert!(matches!(claimed, ClaimedRunOutcome::Granted { .. }));
+    unit.add_intent(
+        &IntentPayload::ProcessStart {
+            run: NEW_RUN.into(),
+        },
+        NOW,
+    )?;
+    assert!(unit.delete_retry(TASK)?, "no retry to consume");
+    let row = unit.get(EntityKind::Task, TASK)?.expect("the waiting task");
+    unit.update(
+        task(TASK, TaskStatus::InProgress, Some(AGENT)),
+        row.revision,
+    )?;
+    let row = unit.get(EntityKind::Agent, AGENT)?.expect("the idle agent");
+    unit.update(agent(AGENT, "running", Some(TASK)), row.revision)?;
+    Ok(())
 }
 
 /// Seed, show that reading alone changes nothing, then write and compare.
@@ -926,12 +935,25 @@ async fn within_case<T>(proof: impl Future<Output = T>) -> T {
 /// Put one request to a built runtime. No refusal to admit it is retried: each runtime takes one
 /// request only, so no earlier job can still hold the task.
 async fn request(runtime: &NativeRuntime, key: &str, by_owner: bool) -> NativeCompletion {
-    let request = NativeDispatch {
+    request_as(runtime, key, by_owner, false).await
+}
+
+fn local_request(agent: &str, key: &str, explicit: bool) -> NativeDispatch {
+    NativeDispatch {
         task: TASK.into(),
-        agent: AGENT.into(),
+        agent: agent.into(),
         key: key.into(),
-        explicit: false,
-    };
+        explicit,
+    }
+}
+
+async fn request_as(
+    runtime: &NativeRuntime,
+    key: &str,
+    by_owner: bool,
+    explicit: bool,
+) -> NativeCompletion {
+    let request = local_request(AGENT, key, explicit);
     let admitted = if by_owner {
         runtime.dispatch_for_owner(&owner(), request).await
     } else {
@@ -970,10 +992,20 @@ struct Seeded {
     witness: PathBuf,
     switch: SavedDispatch,
     before: Work,
+    /// The clock of every runtime built from here on; the system clock when unset.
+    clock: Option<Arc<PinnedClock>>,
 }
 
 impl Seeded {
     async fn new(enabled: bool) -> Self {
+        Self::with_rows(enabled, seed_waiting).await
+    }
+
+    /// `rows` receives the fake agent's command.
+    async fn with_rows(
+        enabled: bool,
+        rows: impl FnOnce(&mut dyn UnitOfWork, &str) -> Result<(), StoreError> + Send + 'static,
+    ) -> Self {
         let project = Project::new();
         let root = project.temp.path().join("project");
         tokio::fs::create_dir_all(root.join(".orchestry"))
@@ -1005,11 +1037,9 @@ impl Seeded {
 
         let (store, _data) = project.sqlite();
         store
-            .transaction(owner(), Lane::Entities, move |unit| {
-                seed_waiting(unit, &command)
-            })
+            .transaction(owner(), Lane::Entities, move |unit| rows(unit, &command))
             .await
-            .expect("seed one due retry and its idle local agent");
+            .expect("seed the invented task and its idle local agent");
         switch(&store).save(enabled).await.expect("save the switch");
         let kept = saved(&store).await;
         assert_eq!(kept.enabled, enabled);
@@ -1025,6 +1055,7 @@ impl Seeded {
             image,
             switch: kept,
             before,
+            clock: None,
         }
     }
 
@@ -1042,20 +1073,37 @@ impl Seeded {
                 ],
                 forced: vec![],
             },
-            EngineSeams {
-                global_config_path: Some(self.root.join("global.yml")),
-                claude_prompt_directory: Some(self.root.join("claude-prompts")),
-                ..Default::default()
-            },
+            self.seams(),
         )
         .await
         .expect("build over the seeded SQLite project")
     }
 
+    fn seams(&self) -> EngineSeams {
+        let mut seams = EngineSeams {
+            global_config_path: Some(self.root.join("global.yml")),
+            claude_prompt_directory: Some(self.root.join("claude-prompts")),
+            ..Default::default()
+        };
+        if let Some(clock) = &self.clock {
+            seams.clock = clock.clone();
+        }
+        seams
+    }
+
     /// One runtime for one request that must give out no work, so its stop has to be clean.
     async fn ask_without_start(&self, key: &str, by_owner: bool) -> NativeCompletion {
+        self.ask_without_start_as(key, by_owner, false).await
+    }
+
+    async fn ask_without_start_as(
+        &self,
+        key: &str,
+        by_owner: bool,
+        explicit: bool,
+    ) -> NativeCompletion {
         let runtime = self.build().await;
-        let completion = request(&runtime, key, by_owner).await;
+        let completion = request_as(&runtime, key, by_owner, explicit).await;
         stop_cleanly(runtime.stop()).await;
         completion
     }
@@ -1064,8 +1112,12 @@ impl Seeded {
     /// clean: until the ordered Stop is repaired (step S3) it can report a lost run where no
     /// output was lost. It must still give the data directory back, or the next read fails.
     async fn ask_to_start(&self, key: &str, by_owner: bool) -> NativeCompletion {
+        self.ask_to_start_as(key, by_owner, false).await
+    }
+
+    async fn ask_to_start_as(&self, key: &str, by_owner: bool, explicit: bool) -> NativeCompletion {
         let runtime = self.build().await;
-        let completion = request(&runtime, key, by_owner).await;
+        let completion = request_as(&runtime, key, by_owner, explicit).await;
         let mut stop = runtime.stop();
         let result = stop.wait().await;
         eprintln!("joined local proof stop result: {result:?}");
@@ -1340,6 +1392,417 @@ async fn r44_local_shutdown_seal_refuses_a_fresh_start() {
 
         assert_eq!(seeded.saved_switch().await, seeded.switch);
         seeded.assert_comparison_sees_writes().await;
+    })
+    .await;
+}
+
+// Issue 157: the reservation outcomes a local caller sees.
+
+const SECOND_AGENT: &str = "agt_r157second";
+
+/// A clock that moves only when a case moves it, handed to the built runtime.
+struct PinnedClock(AtomicI64);
+
+impl PinnedClock {
+    fn at(now_ms: i64) -> Arc<Self> {
+        Arc::new(Self(AtomicI64::new(now_ms)))
+    }
+
+    fn set(&self, now_ms: i64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for PinnedClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn now_iso(&self) -> String {
+        iso_from_epoch_ms(self.now_ms())
+    }
+}
+
+/// Makes SQLite refuse the last write of a start, its receipt.
+fn refuse_receipts(data: &DataDir) {
+    open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the fixture database")
+        .execute_batch(
+            "CREATE TRIGGER r157_refuse_receipt BEFORE INSERT ON request_keys \
+             BEGIN SELECT RAISE(ABORT, 'r157 synthetic receipt failure'); END",
+        )
+        .expect("install the invented write failure");
+}
+
+fn allow_receipts(data: &DataDir) {
+    open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+        .expect("open the fixture database")
+        .execute_batch("DROP TRIGGER r157_refuse_receipt")
+        .expect("remove the invented write failure");
+}
+
+/// One task assigned to nobody, beside one idle agent.
+fn seed_one_task(
+    unit: &mut dyn UnitOfWork,
+    command: &str,
+    status: TaskStatus,
+    attempts: u32,
+    labels: &[&str],
+) -> Result<(), StoreError> {
+    let row = serde_json::from_value(json!({
+        "id": TASK, "title": "Invented #157 task", "description": "", "status": status,
+        "priority": 2, "labels": labels, "attempts": attempts, "max_attempts": 3,
+        "workspace_mode": "shared", "created_at": STAMP, "updated_at": STAMP
+    }))
+    .expect("valid invented task");
+    unit.create(Entity::Task(Box::new(row)))?;
+    unit.create(agent_with_command(AGENT, "idle", None, command))?;
+    Ok(())
+}
+
+fn only_task(work: &Work) -> &orch_domain::Task {
+    let [row] = work.tasks.as_slice() else {
+        panic!("expected one task, got {:?}", work.tasks);
+    };
+    let Entity::Task(task) = &row.entity else {
+        panic!("expected a task, got {row:?}");
+    };
+    task
+}
+
+fn only_run(work: &Work) -> &Run {
+    let [row] = work.runs.as_slice() else {
+        panic!("expected one run, got {:?}", work.runs);
+    };
+    let Entity::Run(run) = &row.entity else {
+        panic!("expected a run, got {row:?}");
+    };
+    run
+}
+
+impl Seeded {
+    /// What the owner's approval does to the fixture: the label goes.
+    async fn release_approval(&self) {
+        let (store, _data) = self.project.sqlite();
+        store
+            .transaction(owner(), Lane::Entities, |unit| {
+                let row = unit.get(EntityKind::Task, TASK)?.expect("the held task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected a task");
+                };
+                task.labels.clear();
+                unit.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("release the held task");
+        store.close().await.expect("close the approving writer");
+    }
+}
+
+/// The control behind the rollback proof: the invented failure refuses the receipt, and one
+/// transaction of a whole start then leaves nothing behind.
+#[tokio::test]
+async fn r157_local_storage_refused_receipt_rolls_back_the_whole_start_on_sqlite() {
+    const KEY: &str = "r157-local-control-key";
+    let project = Project::new();
+    let (store, data) = project.sqlite();
+    seed(&store).await;
+    let before = Work::read(&store).await;
+    let reached = Arc::new(AtomicBool::new(false));
+    let start = || {
+        let scope = RequestScope::of(&owner(), KEY).expect("a well-formed key");
+        let reached = reached.clone();
+        store.transaction(owner(), Lane::Claims, move |unit| {
+            write_whole_start(unit)?;
+            reached.store(true, Ordering::SeqCst);
+            unit.store_request_key(&scope, "run.start", &"a".repeat(64), NEW_RUN, NOW)
+        })
+    };
+
+    refuse_receipts(&data);
+    let error = start()
+        .await
+        .expect_err("the receipt write must be refused");
+    // The port hides SQLite's words, so the flag shows where the unit failed.
+    assert!(matches!(error, StoreError::Backend(_)), "{error:?}");
+    assert!(
+        reached.load(Ordering::SeqCst),
+        "the unit failed before its receipt write"
+    );
+    assert_eq!(
+        Work::read(&store).await.changed_from(&before),
+        BTreeSet::new()
+    );
+    assert_eq!(receipts(&data), []);
+
+    allow_receipts(&data);
+    start()
+        .await
+        .expect("the same writes commit without the failure");
+    assert_eq!(
+        Work::read(&store).await.changed_from(&before),
+        Forbidden::WholeStart.expected()
+    );
+    assert_eq!(stored(&receipts(&data)), [&owner_start(KEY, NEW_RUN)]);
+    store.close().await.expect("close the fixture writer");
+}
+
+#[tokio::test]
+async fn r157_local_awaiting_approval_task_starts_only_after_the_label_goes() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::with_rows(true, |unit, command| {
+            seed_one_task(unit, command, TaskStatus::Todo, 0, &["awaiting-approval"])
+        })
+        .await;
+        let key = "r157-local-approval";
+
+        for by_owner in [false, true] {
+            let refused = seeded.ask_without_start(key, by_owner).await;
+            assert_eq!(
+                refused.block_kind(),
+                Some("unavailable"),
+                "by owner {by_owner}: {refused:?}"
+            );
+            seeded.assert_untouched().await;
+        }
+
+        // Nothing but the label changes, and the same key then starts.
+        seeded.release_approval().await;
+        let started = seeded.ask_to_start(key, false).await;
+        seeded.assert_one_start(&started, key).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_awaiting_approval_rerun_is_refused_without_a_budget_reset() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::with_rows(true, |unit, command| {
+            seed_one_task(unit, command, TaskStatus::Failed, 3, &["awaiting-approval"])
+        })
+        .await;
+        let key = "r157-local-held-rerun";
+
+        for by_owner in [false, true] {
+            let refused = seeded.ask_without_start_as(key, by_owner, true).await;
+            assert_eq!(
+                refused.block_kind(),
+                Some("unavailable"),
+                "by owner {by_owner}: {refused:?}"
+            );
+            // The task row is compared whole, its three spent attempts included.
+            seeded.assert_untouched().await;
+        }
+
+        seeded.release_approval().await;
+        let started = seeded.ask_to_start_as(key, false, true).await;
+        let (after, _) = seeded.assert_one_start(&started, key).await;
+        assert_eq!(only_run(&after.work).attempt, 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_spent_retry_budget_fails_the_task_without_a_run_and_stays_refused() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::with_rows(true, |unit, command| {
+            seed_one_task(unit, command, TaskStatus::Retrying, 3, &[])?;
+            unit.put_retry(&retry(TASK, NOW))
+        })
+        .await;
+
+        let exhausted = seeded.ask_without_start("r157-local-spent", false).await;
+        assert_eq!(format!("{exhausted:?}"), "Completion(Ok(Exhausted(1)))");
+        let after = seeded.on_file().await;
+        assert_eq!(
+            after.work.changed_from(&seeded.before),
+            BTreeSet::from(["tasks", "retries"])
+        );
+        let task = only_task(&after.work);
+        assert_eq!((task.status, task.attempts), (TaskStatus::Failed, 3));
+        assert_eq!(after.work.retries, []);
+        assert_eq!(after.receipts, [], "an exhaustion is not a start");
+
+        let again = seeded
+            .ask_without_start("r157-local-spent-again", false)
+            .await;
+        assert_eq!(again.block_kind(), Some("unavailable"), "{again:?}");
+        let later = seeded.on_file().await;
+        assert_eq!(later.work.changed_from(&after.work), BTreeSet::new());
+        assert_eq!(later.receipts, []);
+        assert_eq!(seeded.starts().await, 0);
+        seeded.assert_agent_never_ran().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_explicit_rerun_of_a_spent_terminal_task_starts_on_a_fresh_budget() {
+    require_hosted_local_proof();
+    within_case(async {
+        for status in [TaskStatus::Failed, TaskStatus::Cancelled] {
+            let seeded = Seeded::with_rows(true, move |unit, command| {
+                seed_one_task(unit, command, status, 3, &[])
+            })
+            .await;
+
+            let refused = seeded
+                .ask_without_start("r157-local-terminal-automatic", false)
+                .await;
+            assert_eq!(
+                refused.block_kind(),
+                Some("unavailable"),
+                "{status:?}: {refused:?}"
+            );
+            seeded.assert_untouched().await;
+
+            let key = "r157-local-terminal-rerun";
+            let started = seeded.ask_to_start_as(key, false, true).await;
+            let (after, _) = seeded.assert_one_start(&started, key).await;
+            assert_eq!(only_run(&after.work).attempt, 1, "{status:?}");
+            assert_eq!(only_task(&after.work).attempts, 1, "{status:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_supplied_clock_decides_the_retry_deadline_and_stamps_the_start() {
+    require_hosted_local_proof();
+    within_case(async {
+        let mut seeded = Seeded::new(true).await;
+        // The seeded retry is due at NOW.
+        let clock = PinnedClock::at(NOW - 1);
+        seeded.clock = Some(clock.clone());
+        let key = "r157-local-clock";
+
+        let early = seeded.ask_without_start(key, false).await;
+        assert_eq!(early.block_kind(), Some("unavailable"), "{early:?}");
+        seeded.assert_untouched().await;
+
+        let at = NOW + 1_234;
+        clock.set(at);
+        let started = seeded.ask_to_start(key, false).await;
+        let (after, _) = seeded.assert_one_start(&started, key).await;
+
+        let stamp = iso_from_epoch_ms(at);
+        assert_ne!(stamp, STAMP, "the stamp must differ from the seeded one");
+        let run = only_run(&after.work);
+        assert_eq!(run.started_at, stamp);
+        assert_eq!(run.finished_at.as_ref(), Some(&stamp));
+        assert_eq!(only_task(&after.work).updated_at, stamp);
+        let [receipt] = after.receipts.as_slice() else {
+            panic!("expected one receipt, got {:?}", after.receipts);
+        };
+        assert_eq!(receipt.created_at, at);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_second_dispatch_of_a_starting_task_never_starts_it_again() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::with_rows(true, |unit, command| {
+            seed_waiting(unit, command)?;
+            unit.create(agent_with_command(SECOND_AGENT, "idle", None, command))?;
+            Ok(())
+        })
+        .await;
+        let second_agent = |work: &Work| {
+            work.agents
+                .iter()
+                .find(|row| row.entity.id() == SECOND_AGENT)
+                .cloned()
+        };
+        let key = "r157-local-first";
+
+        let runtime = seeded.build().await;
+        let first = runtime
+            .dispatch(local_request(AGENT, key, false))
+            .await
+            .expect("admit the first request");
+        // Refused at admission while the first is registered, or blocked at the claim once it
+        // has been collected: which one depends on how far the first got.
+        match runtime
+            .dispatch(local_request(SECOND_AGENT, "r157-local-second", false))
+            .await
+        {
+            Err(error) => assert_eq!(error.to_string(), "lifecycle stopped or full"),
+            Ok(job) => {
+                let second = job.wait().await.expect("decide the second request");
+                assert!(second.blocked(), "{second:?}");
+            }
+        }
+        let first = first.wait().await.expect("decide the first request");
+        let mut stop = runtime.stop();
+        let result = stop.wait().await;
+        eprintln!("joined local contention stop result: {result:?}");
+        drop(stop);
+
+        assert!(
+            !first.blocked() && !first.replayed() && !first.failed(),
+            "{first:?}"
+        );
+        let after = seeded.on_file().await;
+        let run = only_run(&after.work);
+        assert_eq!((run.task_id.as_str(), run.agent_id.as_str()), (TASK, AGENT));
+        assert_eq!(stored(&after.receipts), [&owner_start(key, &run.id)]);
+        assert!(after.work.leases.is_empty(), "{:?}", after.work.leases);
+        assert_eq!(second_agent(&after.work), second_agent(&seeded.before));
+        assert_eq!(seeded.starts().await, 1);
+        seeded.assert_agent_never_ran().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_refused_receipt_write_rolls_back_and_the_same_key_starts_after() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::new(true).await;
+        let key = "r157-local-rollback";
+        refuse_receipts(&seeded.project.lock());
+
+        // The claim's writes all precede the receipt, and the bootstrap never starts. The stop
+        // after a failed start need not be clean, so this asks as a start does.
+        let failed = seeded.ask_to_start(key, false).await;
+        assert!(failed.failed(), "{failed:?}");
+        // Rows, receipts and the epoch a claim would get are all as seeded.
+        seeded.assert_untouched().await;
+
+        allow_receipts(&seeded.project.lock());
+        let started = seeded.ask_to_start(key, false).await;
+        let (after, _) = seeded.assert_one_start(&started, key).await;
+        assert_eq!(only_run(&after.work).attempt, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn r157_local_started_key_with_another_body_is_refused_without_work() {
+    require_hosted_local_proof();
+    within_case(async {
+        let seeded = Seeded::new(true).await;
+        let key = "r157-local-conflict";
+        let started = seeded.ask_to_start(key, false).await;
+        let (after, _) = seeded.assert_one_start(&started, key).await;
+        let settled = seeded.restart_idle(&after).await;
+
+        let runtime = seeded.build().await;
+        let Err(error) = runtime.dispatch(local_request(AGENT, key, true)).await else {
+            panic!("a changed body under a live key was admitted");
+        };
+        assert_eq!(
+            error.to_string(),
+            "start failed: start request key conflicts with an earlier body"
+        );
+        stop_cleanly(runtime.stop()).await;
+        seeded.assert_unchanged_since(&settled).await;
     })
     .await;
 }
