@@ -46,6 +46,7 @@ pub(crate) enum Outcome {
     /// stale.
     Missing,
     RecoveryPending,
+    MergeConflict(String),
 }
 
 /// A cancellation as the transaction applies it. An inactive entry hands over
@@ -85,11 +86,23 @@ pub(crate) struct Seen {
     pub(crate) stored: OnceLock<Option<String>>,
     /// The identified stop committed with this cancellation, if any.
     pub(crate) stop: OnceLock<(u64, String)>,
+    /// Exact in-flight run observed before waiting for the transition gate.
+    pub(super) waiting_run: OnceLock<String>,
+}
+
+#[cfg(test)]
+impl Seen {
+    /// What a cancel that saw `run` before it waited records, for an owner
+    /// outside this module that dispatches nothing.
+    pub(crate) fn observed(&self, run: &str) {
+        let _ = self.waiting_run.set(run.into());
+    }
 }
 
 // Private receipt metadata. The wire reply is still returned verbatim. A
 // replay that could not keep its reply must still keep the stop reference.
 const STOP_RECEIPT: &str = "\0stop:";
+const MERGE_CONFLICT_RECEIPT: &str = "\0merge-conflict:";
 
 fn stop_prefix(id: u64, run: &str) -> String {
     format!("{STOP_RECEIPT}{id}:{run}:")
@@ -130,7 +143,10 @@ fn store_reply(
 }
 
 impl Seen {
-    fn replay(&self, stored: String) -> Result<(), StoreError> {
+    fn replay(&self, stored: String) -> Result<Outcome, StoreError> {
+        if let Some(conflict) = stored.strip_prefix(MERGE_CONFLICT_RECEIPT) {
+            return Ok(Outcome::MergeConflict(conflict.to_owned()));
+        }
         let reply = if let Some(receipt) = stored.strip_prefix(STOP_RECEIPT) {
             let mut parts = receipt.splitn(3, ':');
             let (Some(id), Some(run), Some(reply)) = (parts.next(), parts.next(), parts.next())
@@ -154,7 +170,26 @@ impl Seen {
             Some(stored)
         };
         let _ = self.stored.set(reply);
-        Ok(())
+        Ok(Outcome::Replay)
+    }
+
+    /// What the request key already answers in `unit`, if anything.
+    fn replayed(
+        &self,
+        unit: &mut dyn UnitOfWork,
+        scope: &RequestScope,
+        hash: &str,
+        now: i64,
+    ) -> Result<Option<Outcome>, StoreError> {
+        Ok(match unit.check_request_key(scope, OP, hash, now)? {
+            KeyCheck::Replay(stored) => Some(self.replay(stored)?),
+            KeyCheck::ReplayWithoutResult => {
+                let _ = self.stored.set(None);
+                Some(Outcome::Replay)
+            }
+            KeyCheck::Mismatch => Some(Outcome::KeyConflict),
+            KeyCheck::New => None,
+        })
     }
 }
 
@@ -254,6 +289,43 @@ impl Transaction {
         self.commit_retained(storage.as_ref(), order, None).await
     }
 
+    /// #1591: the refusal of a cancel that was already waiting when its run's
+    /// failed Git closed admission. It stores the refusal under the key and
+    /// writes nothing else. A run that no finish has settled answers nothing.
+    pub(super) async fn refuse_waiting(&self, order: Order) -> Result<Option<Outcome>, StoreError> {
+        let Some(run) = order.seen.waiting_run.get().cloned() else {
+            return Ok(None);
+        };
+        if self.authority.sample().is_err() {
+            return Ok(None);
+        }
+        let storage = self.authority.storage(&self.caller)?;
+        let Bound {
+            task, caller, key, ..
+        } = self.bound(&order)?;
+        let Order { writer, seen, .. } = order;
+        let now = self.clock.now_ms();
+        let session = self.authority.session.clone();
+        transact(storage.as_ref(), writer, caller, move |unit| {
+            if unit.get_restart_session()?.as_ref() != Some(&session) {
+                return Err(StoreError::StaleEpoch);
+            }
+            if let Some((scope, hash)) = &key
+                && let Some(outcome) = seen.replayed(unit, scope, hash, now)?
+            {
+                return Ok(Some(outcome));
+            }
+            if !matches!(unit.get(EntityKind::Run, &run)?,
+                Some(Record { entity: Entity::Run(run), .. })
+                    if run.status != RunStatus::Running)
+            {
+                return Ok(None);
+            }
+            refuse_merged(unit, &task, &run, key.as_ref(), now)
+        })
+        .await
+    }
+
     /// What `order`'s key already answers, read in a unit of its own before any
     /// gate, so that a stored reply outlives the gate's refusals.
     pub(super) fn answered<'a>(
@@ -276,18 +348,7 @@ impl Transaction {
                 if unit.get_restart_session()?.as_ref() != Some(&session) {
                     return Err(StoreError::StaleEpoch);
                 }
-                Ok(match unit.check_request_key(&scope, OP, &hash, now)? {
-                    KeyCheck::Replay(stored) => {
-                        seen.replay(stored)?;
-                        Some(Outcome::Replay)
-                    }
-                    KeyCheck::ReplayWithoutResult => {
-                        let _ = seen.stored.set(None);
-                        Some(Outcome::Replay)
-                    }
-                    KeyCheck::Mismatch => Some(Outcome::KeyConflict),
-                    KeyCheck::New => None,
-                })
+                seen.replayed(unit, &scope, &hash, now)
             })
             .await
         }
@@ -491,21 +552,17 @@ impl Transaction {
             if unit.get_restart_session()?.as_ref() != Some(&session) {
                 return Err(StoreError::StaleEpoch);
             }
-            if let Some((scope, hash)) = &key {
-                match unit.check_request_key(scope, OP, hash, now)? {
-                    KeyCheck::Replay(stored) => {
-                        seen.replay(stored)?;
-                        return Ok(Outcome::Replay);
-                    }
-                    KeyCheck::ReplayWithoutResult => {
-                        let _ = seen.stored.set(None);
-                        return Ok(Outcome::Replay);
-                    }
-                    KeyCheck::Mismatch => return Ok(Outcome::KeyConflict),
-                    KeyCheck::New => {}
-                }
+            if let Some((scope, hash)) = &key
+                && let Some(outcome) = seen.replayed(unit, scope, hash, now)?
+            {
+                return Ok(outcome);
             }
 
+            if let Some(run) = seen.waiting_run.get()
+                && let Some(refusal) = refuse_merged(unit, &id, run, key.as_ref(), now)?
+            {
+                return Ok(refusal);
+            }
             let Some(row) = selected(unit, &id, revision)? else {
                 return Ok(Outcome::Missing);
             };
@@ -599,6 +656,64 @@ async fn transact<T: Send + 'static>(
             "the cancel writer ran no work".to_owned(),
         ))
     })
+}
+
+/// Refuse a cancel that waited out `run`'s merge, and store that refusal under
+/// its key in the same unit. It writes nothing else.
+fn refuse_merged(
+    unit: &mut dyn UnitOfWork,
+    task: &str,
+    run: &str,
+    key: Option<&(RequestScope, String)>,
+    now: i64,
+) -> Result<Option<Outcome>, StoreError> {
+    let Some(conflict) = merge_conflict(unit, task, run)? else {
+        return Ok(None);
+    };
+    if let Some((scope, hash)) = key {
+        let receipt = format!("{MERGE_CONFLICT_RECEIPT}{conflict}");
+        if receipt.len() > MAX_RESULT_BYTES {
+            return Err(StoreError::Unrepresentable);
+        }
+        unit.store_request_key(scope, OP, hash, &receipt, now)?;
+    }
+    Ok(Some(Outcome::MergeConflict(conflict)))
+}
+
+/// Read the actual state after settlement, which can have advanced the
+/// revision the waiting caller supplied. The warning is the first line of a
+/// terminal error that may also describe what Git reported.
+fn merge_conflict(
+    unit: &dyn UnitOfWork,
+    task: &str,
+    run: &str,
+) -> Result<Option<String>, StoreError> {
+    let Some(Record {
+        entity: Entity::Run(run),
+        ..
+    }) = unit.get(EntityKind::Run, run)?
+    else {
+        return Ok(None);
+    };
+    if run.task_id != task {
+        return Err(StoreError::StaleEpoch);
+    }
+    let Some(warning) = run
+        .error
+        .as_deref()
+        .and_then(|error| error.lines().next())
+        .filter(|error| error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX))
+    else {
+        return Ok(None);
+    };
+    let Some(Record {
+        entity: Entity::Task(task),
+        ..
+    }) = unit.get(EntityKind::Task, task)?
+    else {
+        return Ok(None);
+    };
+    Ok((task.status != TaskStatus::Done).then(|| format!("Task is {}; {warning}", task.status)))
 }
 
 /// The task row an order names: at its revision, or as stored.
@@ -712,6 +827,7 @@ impl StopExecution {
         };
         if lost(stored_task.feedback.as_deref())
             || lost(stored_run.error.as_deref())
+            || stored_run.pending_workspace_merge().is_some()
             || stored_task
                 .labels
                 .iter()
@@ -776,7 +892,9 @@ impl Execution {
         // A running process without a recorded PID could never be stopped.
         let live = match stored.status {
             RunStatus::Preparing => true,
-            RunStatus::Running => stored.pid.is_some(),
+            RunStatus::Running => {
+                stored.pid.is_some() && stored.pending_workspace_merge().is_none()
+            }
             _ => false,
         };
         let agreed = stored.task_id == lease.task

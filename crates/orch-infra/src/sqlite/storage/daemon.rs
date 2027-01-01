@@ -66,7 +66,48 @@ impl CommitPolicy {
     };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+tokio::task_local! {
+    /// Drops the receipt of a successful synced write.
+    static LOSE_SETTLEMENT: ();
+}
+
 impl SqliteStorage {
+    /// Run `write` so that a synced write in it commits and gets no receipt,
+    /// for a test of what a caller does then.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn losing_settlement<F: std::future::Future>(write: F) -> F::Output {
+        LOSE_SETTLEMENT.scope((), write).await
+    }
+
+    /// `write_daemon_owned` with a COMMIT that syncs the log. `Ok` only when
+    /// this attempt's own synced COMMIT is proven. A row read back, an unknown
+    /// outcome and a missing receipt are errors, though the unit may be stored.
+    pub async fn write_daemon_owned_synced(
+        &self,
+        caller: Caller,
+        lane: store::Lane,
+        work: store::WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> store::Result<()> {
+        let work = Box::new(move |unit: &mut Unit<'_, '_>| work(unit));
+        let (result, settlement) = self
+            .daemon_write_settled(caller, lane, work, Arc::new(evidence))
+            .await;
+        result?;
+        #[cfg(any(test, feature = "test-support"))]
+        let settlement = settlement.filter(|_| LOSE_SETTLEMENT.try_with(|_| ()).is_err());
+        match settlement {
+            Some(settlement)
+                if settlement.commit_attempted
+                    && settlement.attempted == WriteOutcome::Committed =>
+            {
+                Ok(())
+            }
+            _ => Err(backend("the write is not proven durable")),
+        }
+    }
+
     pub(super) async fn daemon_write(
         &self,
         caller: Caller,

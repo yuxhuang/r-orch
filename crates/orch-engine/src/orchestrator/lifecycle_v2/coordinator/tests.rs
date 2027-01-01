@@ -8908,12 +8908,19 @@ impl JoinedChildFinish {
     ) {
         // Checked completion saves the changed-file proof before publishing
         // the finish. Predict that exact update from the fixture's one file.
-        let (run, mut task) = before.clone();
+        let (mut run, mut task) = before.clone();
         let Entity::Task(row) = &mut task.entity else {
             unreachable!()
         };
         row.proof.as_mut().unwrap().files_changed = vec!["original-output".into()];
+        let branch = row.proof.as_ref().unwrap().branch.clone().unwrap();
         task.revision = task.revision.next().unwrap();
+        // The merge warning is on the run from before Git until the finish.
+        let Entity::Run(row) = &mut run.entity else {
+            unreachable!()
+        };
+        row.error = Some(super::super::completion::merge_warning(&branch));
+        run.revision = run.revision.next().unwrap();
         assert!(
             self.selected
                 .set((lease.clone(), (run, task), writer.clone()))

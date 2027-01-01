@@ -86,6 +86,18 @@ pub struct Run {
     pub tokens: Option<TokenUsage>,
 }
 
+impl Run {
+    /// Prefix of the internal warning written before an admitted workspace merge.
+    pub const MERGE_STARTED_PREFIX: &'static str = "merge started: ";
+
+    /// Recognize the internal warning only while the run is still running.
+    pub fn pending_workspace_merge(&self) -> Option<&str> {
+        self.error.as_deref().filter(|error| {
+            self.status == RunStatus::Running && error.starts_with(Self::MERGE_STARTED_PREFIX)
+        })
+    }
+}
+
 /// `total == input + output + reasoning`. The cache counters are informational
 /// and are deliberately *not* part of the total.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

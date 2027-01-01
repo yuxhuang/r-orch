@@ -1996,3 +1996,35 @@ async fn a_pre_signal_storage_read_error_is_reported_as_inspection_not_settlemen
     );
     started.close().await;
 }
+
+/// #1591: a survivor that carries the merge warning stays Cancelled with no
+/// retry, so the daemon never runs possibly merged work again by itself.
+#[tokio::test]
+async fn a_survivor_with_the_merge_warning_is_cancelled_and_not_retried() {
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("recovery-data");
+    let marked = warning.clone();
+    earlier(&path, 1, None, true, move |unit, _| {
+        let row = unit.get(EntityKind::Run, "r1")?.unwrap();
+        let Entity::Run(mut run) = row.entity else {
+            unreachable!()
+        };
+        run.error = Some(marked);
+        unit.update(Entity::Run(run), row.revision)?;
+        Ok(())
+    })
+    .await;
+    let process = Scripted::default();
+    process.alive(PID, START);
+    let started = restart(root, process, None, None).await;
+    let before = rows(&started.storage, 1).await;
+
+    let report = started.runtime.shutdown().await;
+
+    assert_eq!(report.survivors.settled, vec![case(1, recorded(PID))]);
+    let after = rows(&started.storage, 1).await;
+    assert_settled(&before, &after, PID, TaskStatus::Cancelled, None);
+    assert_eq!(run(&after).error.as_deref(), Some(warning.as_str()));
+    started.close().await;
+}
