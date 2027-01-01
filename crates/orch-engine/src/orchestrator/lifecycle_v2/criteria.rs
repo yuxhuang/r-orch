@@ -123,7 +123,6 @@ fn criterion_params(
     task: &Task,
     agent: &str,
     workspace: &LocalWorkspace,
-    command: &str,
     cancel: CancellationToken,
 ) -> ExecuteParams {
     ExecuteParams {
@@ -133,6 +132,9 @@ fn criterion_params(
         env: BTreeMap::from([
             ("ORCH_TASK_ID".into(), task.id.clone()),
             ("ORCH_AGENT_ID".into(), agent.into()),
+            // Preserve the empty prompt from the old launch path so criteria
+            // cannot inherit a prompt from the process that started the daemon.
+            ("ORCHESTRY_TASK_PROMPT".into(), String::new()),
         ]),
         // The same mirror classification as admission and the agent launch.
         inherit_env: if controller_of(task).is_some() {
@@ -140,24 +142,8 @@ fn criterion_params(
         } else {
             EnvInheritance::Full
         },
-        config: orch_domain::AgentConfig {
-            command: Some(command.into()),
-            ..Default::default()
-        },
+        config: Default::default(),
         cancel,
-    }
-}
-
-/// The variable that carries the daemon's `PATH` past the login profile.
-const CRITERION_PATH: &str = "ORCH_CRITERION_PATH";
-
-/// The shell adapter starts a login shell, whose profile replaces `PATH`. 1.0
-/// runs completion commands directly, on the daemon's own `PATH`, so put that
-/// one back once the profile has run.
-fn restore_path(params: &mut ExecuteParams, path: String) {
-    params.env.insert(CRITERION_PATH.into(), path);
-    if let Some(command) = &mut params.config.command {
-        *command = format!("export PATH=\"${CRITERION_PATH}\"; unset {CRITERION_PATH}; {command}");
     }
 }
 
@@ -208,28 +194,16 @@ pub(super) async fn run(
         if token.is_cancelled() {
             break;
         }
-        let command = match criterion {
-            ReviewCriterion::Typecheck => "npx tsc --noEmit",
-            ReviewCriterion::Lint => "npm run lint",
-            ReviewCriterion::TestPass => "npm test",
-        };
         let cancel = token.child_token();
-        let mut params = criterion_params(task, &lease.agent, workspace, command, cancel.clone());
-        #[cfg(not(test))]
-        let path = std::env::var("PATH").ok();
-        #[cfg(test)]
-        let path = control.criterion_path();
-        if let Some(path) = path {
-            restore_path(&mut params, path);
-        }
+        let params = criterion_params(task, &lease.agent, workspace, cancel.clone());
         #[cfg(test)]
         {
             control.before_criterion_hold().await;
             control.seam(|seams| &seams.criterion_before_hold);
         }
-        let pending = deps
-            .factory
-            .start("shell", params, deps.admission.reserve().await)?;
+        let pending =
+            deps.factory
+                .start_criterion(criterion, params, deps.admission.reserve().await)?;
         let record = pending.launch_record();
         #[cfg(test)]
         control.observe_launch(&record, &cancel);

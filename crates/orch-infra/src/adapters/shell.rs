@@ -53,6 +53,33 @@ impl ShellAdapter {
         self.clock = clock;
         self
     }
+
+    /// Run explicit argv through the same output and exit handling as the shell adapter.
+    pub fn execute_argv(
+        &self,
+        program: &str,
+        args: &[String],
+        options: SpawnOptions,
+        cancel: CancellationToken,
+    ) -> Result<ExecuteHandle, AdapterError> {
+        let io = spawn_child(
+            &self.process_manager,
+            program,
+            args,
+            options,
+            StderrPolicy::Stream,
+            &cancel,
+        )?;
+
+        let pid = io.pid;
+        let events = shell_events(
+            io,
+            Arc::clone(&self.process_manager),
+            Arc::clone(&self.clock),
+            cancel,
+        );
+        Ok(ExecuteHandle { pid, events })
+    }
 }
 
 impl std::fmt::Debug for ShellAdapter {
@@ -249,8 +276,7 @@ impl Adapter for ShellAdapter {
             build_full_prompt(params.system_prompt.as_deref(), &params.prompt),
         );
 
-        let io = spawn_child(
-            &self.process_manager,
+        self.execute_argv(
             "bash",
             &["-lc".to_owned(), command],
             SpawnOptions {
@@ -259,18 +285,8 @@ impl Adapter for ShellAdapter {
                 stdin: StdioMode::Ignore,
                 inherit_env: params.inherit_env,
             },
-            StderrPolicy::Stream,
-            &params.cancel,
-        )?;
-
-        let pid = io.pid;
-        let events = shell_events(
-            io,
-            Arc::clone(&self.process_manager),
-            Arc::clone(&self.clock),
             params.cancel,
-        );
-        Ok(ExecuteHandle { pid, events })
+        )
     }
 
     async fn stop(&self, pid: u32) -> orch_core::Result<()> {
