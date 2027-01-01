@@ -278,7 +278,7 @@ pub(super) fn is_time(text: &str) -> bool {
         })
 }
 
-/// One component to show in a report. Nothing opens it.
+/// One path component, as a report shows it and a continuation looks it up.
 fn is_name(text: &str) -> bool {
     !matches!(text, "" | "." | "..")
         && text.len() <= BACKUP_NAME_BYTES

@@ -23,11 +23,13 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod checked;
+mod inventory;
 pub use checked::{
     CheckedFinish, CriteriaObservation, CriteriaState, CriterionOutcome, DecisionContext,
     ErrorBlob, FinishPolicy, FinishRecordV2, FinishRecordV3, FinishTraversal, RetryObservation,
     SelectedFinish, StoredFinish, TraversalStep,
 };
+pub use inventory::{SpoolInventory, fingerprint, inventory};
 
 pub const MAX_FINISH_BYTES: usize = 128 * 1024;
 

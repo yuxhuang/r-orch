@@ -10,7 +10,7 @@
 //! A peer attempt ends with its lease (D10). Its reservation is closed and kept,
 //! its restart binding is deleted, and the history of restart sessions is left:
 //! every head there is of the old lineage, so none passes `restart::active`.
-use super::{Result, SqliteError, refused};
+use super::{Result, SqliteError, held::HeldEffect, refused};
 use crate::{
     blob::{BlobHash, INLINE_TEXT_MAX_BYTES},
     sqlite::{
@@ -275,30 +275,17 @@ fn close_run(
     if !run.is("status", &RunStatus::Preparing)? && !run.is("status", &RunStatus::Running)? {
         return Ok(());
     }
-    let warning = run
-        .detail
-        .get("error")
-        .and_then(Value::as_str)
-        .filter(|error| error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX));
-    let warning = if run.is("status", &RunStatus::Running)? {
-        warning.map(str::to_owned)
-    } else {
-        None
-    };
+    let warning = merge_warning(&run)?;
     let at = iso_from_epoch_ms(now_ms);
     // The task, its retry row and the agent are written only while this attempt
     // owns them. A task that was assigned again keeps its new assignee: it waits
     // for that agent where the transfer is proven, and is cancelled otherwise.
-    if run.is("task_id", &lease.task)?
-        && run.is("agent_id", &lease.agent)?
-        && let Some(mut task) = Stored::task(tx, project, &lease.task)?
-        && task.is("status", &TaskStatus::InProgress)?
-        && let Some(original) = owned_agent(tx, project, lease, held)?
+    if let Some(Claim {
+        mut task,
+        agent: original,
+        transferred,
+    }) = claim(tx, project, lease, held, &run, warning.is_some())?
     {
-        // A transfer needs the original agent's own row to show the pair.
-        let transferred = warning.is_none()
-            && original.is_some()
-            && proven_transfer(tx, project, lease, &run, &task)?;
         let status = if transferred {
             TaskStatus::Todo
         } else {
@@ -398,6 +385,92 @@ fn close_run(
         params![project, run.form, run.key],
     )?;
     Ok(())
+}
+
+/// What R100 would do with the run `run` of this state, read only.
+pub(super) fn effect_of(tx: &Transaction<'_>, project: &str, run: &str) -> Result<HeldEffect> {
+    let (form, stored) = key(run);
+    let status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM runs WHERE project_id=?1 AND id_form=?2 AND id=?3",
+            params![project, form, stored],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(status) = status else {
+        return Ok(HeldEffect::Absent);
+    };
+    let held = leases::list_leases(tx, &owner(project.into()))?;
+    let lease = held.iter().find(|lease| lease.run == run);
+    if status != RunStatus::Preparing.to_string() && status != RunStatus::Running.to_string() {
+        return Ok(HeldEffect::Finished {
+            lease_ends: lease.is_some(),
+        });
+    }
+    let Some(lease) = lease else {
+        return Ok(HeldEffect::Unleased);
+    };
+    let Some(record) = Stored::run(tx, project, run)? else {
+        return Ok(HeldEffect::Absent);
+    };
+    let warned = merge_warning(&record)?.is_some();
+    Ok(match claim(tx, project, lease, &held, &record, warned)? {
+        None => HeldEffect::RunCancelled,
+        Some(claim) if claim.transferred => HeldEffect::TaskReturned {
+            task: lease.task.clone(),
+        },
+        Some(_) => HeldEffect::TaskCancelled {
+            task: lease.task.clone(),
+        },
+    })
+}
+
+/// The warning that a running run keeps through its closure.
+fn merge_warning(run: &Stored) -> Result<Option<String>> {
+    let warning = run
+        .detail
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|error| error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX));
+    Ok(if run.is("status", &RunStatus::Running)? {
+        warning.map(str::to_owned)
+    } else {
+        None
+    })
+}
+
+/// What an unfinished run still owns of its lease's task.
+struct Claim {
+    task: Stored,
+    /// `None` for a peer's agent, which has no row.
+    agent: Option<Stored>,
+    transferred: bool,
+}
+
+fn claim(
+    tx: &Transaction<'_>,
+    project: &str,
+    lease: &Lease,
+    held: &[Lease],
+    run: &Stored,
+    warned: bool,
+) -> Result<Option<Claim>> {
+    if run.is("task_id", &lease.task)?
+        && run.is("agent_id", &lease.agent)?
+        && let Some(task) = Stored::task(tx, project, &lease.task)?
+        && task.is("status", &TaskStatus::InProgress)?
+        && let Some(agent) = owned_agent(tx, project, lease, held)?
+    {
+        // A transfer needs the original agent's own row to show the pair.
+        let transferred =
+            !warned && agent.is_some() && proven_transfer(tx, project, lease, run, &task)?;
+        return Ok(Some(Claim {
+            task,
+            agent,
+            transferred,
+        }));
+    }
+    Ok(None)
 }
 
 /// Whether the run of `lease` owns its task, and if so the agent row to free.
