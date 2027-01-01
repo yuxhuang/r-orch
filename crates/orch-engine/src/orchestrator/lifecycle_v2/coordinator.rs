@@ -647,9 +647,6 @@ pub(super) struct Seams {
     pub(super) criterion_stream: std::sync::Mutex<Option<CriterionStream>>,
     pub(super) criterion_output_exceeded: AtomicBool,
     pub(super) criterion_timeout: std::sync::Mutex<Option<std::time::Duration>>,
-    /// The daemon `PATH` a test stands in; a fixture that sets none keeps the
-    /// command its fake shell expects.
-    pub(super) criterion_path: std::sync::Mutex<Option<String>>,
     /// What this dispatch's live renewals and its reap observed, for a test.
     pub(super) renewal: Arc<crate::container::restart_authority::renewal_witness::RenewalWitness>,
     supervision_events:
@@ -890,11 +887,6 @@ impl Control {
             .lock()
             .unwrap()
             .unwrap_or(default)
-    }
-
-    #[cfg(test)]
-    pub(super) fn criterion_path(&self) -> Option<String> {
-        self.seams.criterion_path.lock().unwrap().clone()
     }
 
     #[cfg(test)]
