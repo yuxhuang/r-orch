@@ -122,3 +122,16 @@ itself keeps its overwriting retry behaviour for the legacy submit path. A refus
 tombstone: nothing is stored, and a terminal refusal for a key remains a separate row. Wire frames and persistent
 formats are unchanged. The declared instance is still not authenticated (enrolment is 1.4); two workers declaring
 one instance id remain indistinguishable.
+
+## Addendum: first terminal observation
+
+Automatic and manual starts attach one controller consumer before their original Submit. It attempts the
+live Reserve on Submitted and publishes Running after the bound worker reports running. Stop joins the consumer.
+
+If Finished arrives before live binding, the controller can close Uncertain directly. The process must
+have recorded the complete PeerV2 identity from the first Submitted answering its own Submit. Finished
+only prompts a fresh terminal challenge for that exact identity. The writer consumes that proof once within
+5,000 ms, rechecks the original controller session, attempt, lease, absence of a binding and projected finish,
+and commits settlement and closure together. This route records no binding, Running state or lease renewal.
+The controller acknowledges only after a known commit. A lost Submitted or a restart before binding leaves
+the reservation held for the owner's cancel. An unknown commit retains custody and never permits another Submit.

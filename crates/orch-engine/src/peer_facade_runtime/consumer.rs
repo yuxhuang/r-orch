@@ -1,0 +1,243 @@
+//! Controller-side consumption of a single original native Submit.
+use super::*;
+use crate::{
+    container::finish_spool::port::{CriteriaObservation, CriteriaState, FinishPolicy},
+    run_events::RunEventSequence,
+};
+use orch_core::{
+    clock::Clock,
+    store::{Entity, EntityKind, finish::RunOutcome},
+};
+use orch_domain::{ApprovalPolicy, RemotePhase, RunEvent, Task};
+
+pub(crate) struct Consumer {
+    clock: Arc<dyn Clock>,
+    scheduling: SchedulingConfig,
+    auto_approve: bool,
+}
+
+impl Consumer {
+    pub(crate) fn new(
+        clock: Arc<dyn Clock>,
+        scheduling: SchedulingConfig,
+        auto_approve: bool,
+    ) -> Self {
+        Self {
+            clock,
+            scheduling,
+            auto_approve,
+        }
+    }
+
+    fn finish_record(&self, project: &str, lease: &Lease, task: &Task) -> FinishRecord {
+        let now_ms = self.clock.now_ms();
+        let auto = (self.auto_approve || task.is_autonomous())
+            && task
+                .review_criteria
+                .as_deref()
+                .unwrap_or_default()
+                .is_empty();
+        // evaluate_finish checks the owner's preapproval in the closing
+        // writer. A worker's policy alone cannot approve a controller task.
+        let decision = if auto {
+            DecisionContext::Auto {
+                configuration: vec![],
+                observation: CriteriaObservation {
+                    state: CriteriaState::Observed,
+                    results: vec![],
+                },
+            }
+        } else {
+            DecisionContext::Ordinary
+        };
+        FinishRecord {
+            project: project.into(),
+            run: lease.run.clone(),
+            task: lease.task.clone(),
+            agent: lease.agent.clone(),
+            lineage: lease.lineage.clone(),
+            epoch: lease.epoch,
+            // settle_stream replaces these defaults with the challenged
+            // outcome and evaluates the finish inside the fenced writer.
+            outcome: RunOutcome {
+                status: RunStatus::Succeeded,
+                finished_at: orch_core::clock::iso_from_epoch_ms(now_ms),
+                error: None,
+                error_kind: None,
+                tokens: None,
+            },
+            result: None,
+            usage: Default::default(),
+            last_event_number: None,
+            event_gaps: vec![],
+            policy: FinishPolicy {
+                decision: Some(decision),
+                attempt: task.attempts,
+                max_attempts: task.max_attempts,
+                task_autonomous: task.is_autonomous(),
+                remote_controlled: false,
+                approval_policy: auto.then_some(ApprovalPolicy::Auto),
+                completion_override: None,
+                local_accounting: false,
+                runtime_ms: 0,
+                remove_workspace: false,
+                now_ms,
+                retry: None,
+            },
+        }
+    }
+}
+
+impl PeerRuns {
+    /// Register the owner before the synchronous transport acceptance. The
+    /// handoff fails closed if acceptance refuses or the claim phase unwinds.
+    pub(super) fn attach_consumer(
+        self: &Arc<Self>,
+        consumer: Consumer,
+    ) -> Result<oneshot::Sender<(PeerReservation, Record)>> {
+        let (send, recv) = oneshot::channel::<(PeerReservation, Record)>();
+        self.phase(move |owner, transport| {
+            Box::pin(async move {
+                let Ok((
+                    reservation,
+                    Record {
+                        entity: Entity::Task(task),
+                        ..
+                    },
+                )) = recv.await
+                else {
+                    return Ok(Phase::ConsumerEnded);
+                };
+                let run = reservation.lease.run.clone();
+                let result = owner.consume(&transport, reservation, task, consumer).await;
+                if let Err(error) = &result {
+                    // Failed persistence leaves custody held. Let Stop account
+                    // for this consumer without taking any further outcomes.
+                    tracing::warn!(%run, %error, "Native peer consumer retained custody");
+                    owner.stop_consumers.cancelled().await;
+                }
+                result.map(|_| Phase::ConsumerEnded)
+            })
+        })?;
+        Ok(send)
+    }
+
+    async fn consume(
+        &self,
+        transport: &Transport,
+        reservation: PeerReservation,
+        task: Box<Task>,
+        consumer: Consumer,
+    ) -> Result<Phase> {
+        let lease = &reservation.lease;
+        let mut bound = false;
+        let mut running = false;
+        let mut events = RunEventSequence::resume(0, 0, 0);
+        loop {
+            let event = tokio::select! {
+                biased;
+                _ = self.stop_consumers.cancelled() => return Ok(Phase::ConsumerEnded),
+                event = self.next(&reservation.alias, &reservation.execution_key) => event,
+            };
+            let event = match event {
+                Ok(Some(event)) => event,
+                // Stop or a concurrent known close can remove this stream.
+                Ok(None) | Err(Error::Association) => return Ok(Phase::ConsumerEnded),
+                Err(error) => return Err(error),
+            };
+            match event {
+                RemoteRunEvent::Phase(phase)
+                    if matches!(phase.phase, RemotePhase::Queued | RemotePhase::Running) =>
+                {
+                    if !bound {
+                        match self.bind_original(transport, &reservation).await {
+                            Ok(()) => bound = true,
+                            // Finished may have arrived before the request or
+                            // revoked Reserve while the writer was queued.
+                            // Keep reading: only the terminal challenge can close.
+                            Err(Error::Transport(_) | Error::Store(StoreError::StaleEpoch)) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    if bound
+                        && !running
+                        && phase.phase == RemotePhase::Running
+                        && let Some(mirror) = phase.worker_task_id
+                    {
+                        match self
+                            .publish_running(lease.clone(), task.attempts, mirror)
+                            .await
+                        {
+                            Ok(()) => running = true,
+                            Err(Error::Store(StoreError::StaleEpoch)) => {}
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                event if event.is_terminal_hint() => {
+                    let mut record = consumer.finish_record(&self.caller.project, lease, &task);
+                    record.last_event_number = (events.last() != 0).then_some(events.last());
+                    match self
+                        .settle_stream(transport, &reservation, record, &consumer.scheduling)
+                        .await
+                    {
+                        // The link can send the next hint after recovery. A
+                        // rejected observation grants no storage authority.
+                        Err(Error::Transport(_) | Error::Unknown) => {}
+                        result => return result,
+                    }
+                }
+                RemoteRunEvent::Event(event) => {
+                    let event = events
+                        .handover(RunEvent {
+                            timestamp: event.timestamp,
+                            event_type: event.kind.to_run_event_type(),
+                            data: event.data,
+                        })
+                        .map_err(|_| StoreError::CounterExhausted)?;
+                    let lease = lease.clone();
+                    self.storage
+                        .transaction(self.caller.clone(), Lane::Entities, move |unit| {
+                            unit.append_events(&lease.run, &lease.lineage, lease.epoch, &[event])?;
+                            Ok(())
+                        })
+                        .await?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn publish_running(&self, lease: Lease, attempt: u32, mirror: String) -> Result<()> {
+        self.authority.sample()?;
+        let session = self.authority.session.clone();
+        self.storage.transaction(self.caller.clone(), Lane::Entities, move |unit| {
+            if unit.get_restart_session()?.as_ref() != Some(&session)
+                || unit.get_lease(&lease.task)?.as_ref() != Some(&lease)
+                || !unit.get_restart_binding(&lease.task)?.is_some_and(|binding| {
+                    binding.lease == lease
+                        && matches!(binding.evidence, ExecutionIdentity::PeerV2 { worker_task_id, .. } if worker_task_id == mirror)
+                })
+                || !matches!(unit.get(EntityKind::Task, &lease.task)?, Some(Record {
+                    entity: Entity::Task(task), ..
+                }) if task.status == TaskStatus::InProgress && task.attempts == attempt)
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            let Some(Record { entity: Entity::Run(mut run), revision, .. }) =
+                unit.get(EntityKind::Run, &lease.run)?
+            else {
+                return Err(StoreError::StaleEpoch);
+            };
+            if run.task_id != lease.task || run.agent_id != lease.agent || run.attempt != attempt
+                || run.status != RunStatus::Preparing
+            {
+                return Err(StoreError::StaleEpoch);
+            }
+            run.status = RunStatus::Running;
+            unit.update(Entity::Run(run), revision)?;
+            Ok(())
+        }).await?;
+        Ok(())
+    }
+}

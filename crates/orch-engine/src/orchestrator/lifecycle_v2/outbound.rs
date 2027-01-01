@@ -637,6 +637,11 @@ impl Outbound {
             review_criteria: task.review_criteria.clone().unwrap_or_default(),
             goal_id: task.goal_id.clone(),
         };
+        let consumer = runtime::Consumer::new(
+            self.clock.clone(),
+            self.config.scheduling.clone(),
+            projection.config.approval_policy == Some(orch_domain::ApprovalPolicy::Auto),
+        );
         let input = ClaimInput {
             selection: RemoteClaimRequest {
                 task_id: request.task.clone(),
@@ -745,12 +750,13 @@ impl Outbound {
         }
         let job = self
             .peer
-            .claim_gated(
+            .claim_collected(
                 submit,
                 number,
                 instance,
                 Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
                 controlled.clone(),
+                consumer,
             )
             .map_err(peer)?;
         // The peer phase is already retained. Hand off the gate and the drain

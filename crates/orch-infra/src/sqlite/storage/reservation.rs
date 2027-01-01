@@ -248,21 +248,22 @@ pub(super) fn close_terminal(
     finish: &RunFinish,
     now: i64,
 ) -> store::Result<ReservationClose> {
-    super::restart::verified(
+    super::restart::verified_origin(
         unit,
         current,
         None,
         &r.lease,
         evidence,
         super::restart::Proof::Terminal(proof),
-        |unit, task_status| {
+        |unit, task_status, original_submission| {
             if !sql::correlated(r, evidence) {
                 return Err(StoreError::StaleEpoch);
             }
             let row = unit.observed(sql::stored(unit.tx, unit.caller, r).map_err(Into::into))?;
-            // A result has no route to an `uncertain` row: no original binding
-            // ever said which execution would report it.
-            if row == "uncertain" {
+            // For a first terminal observation the proof itself must tie the
+            // result to this process's own original Submit. A challenge from
+            // a rehydrated binding may close only the already-bound attempt.
+            if row == "uncertain" && (!original_submission || r.session != current.sequence) {
                 return Err(StoreError::StaleEpoch);
             }
             if row == "bound" {
@@ -824,6 +825,47 @@ mod tests {
             Ok(ReservationClose::Settled(_))
         ));
         assert_ne!(f.dump(), before);
+    }
+
+    #[tokio::test]
+    async fn original_terminal_refuses_changed_attempt_lease_or_controller_session() {
+        for mismatch in ["attempt", "lease epoch", "controller session"] {
+            let mut f = Fixture::reserved().await;
+            if mismatch == "attempt" {
+                f.set_attempts(2).await;
+            } else if mismatch == "lease epoch" {
+                assert_eq!(change(&f.db(), "lease epoch"), 1);
+            } else {
+                f = f.restart().await;
+            }
+            let peer = peer(&f.storage);
+            let proof = peer
+                .link
+                .challenge_original_terminal(transition(&f.session, &f.r, PeerAction::Terminal))
+                .expect("original terminal challenge")
+                .confirm_terminal(outcome())
+                .expect("confirmed terminal");
+            let before = f.dump();
+            let (session, reservation, finish) = (f.session.clone(), f.r.clone(), f.finish.clone());
+            let answer = f
+                .storage
+                .transaction(owner(), Lane::Entities, move |unit| {
+                    unit.close_peer_terminal(
+                        &session,
+                        &reservation,
+                        &evidence(),
+                        &proof,
+                        &finish,
+                        1,
+                    )
+                })
+                .await;
+            assert!(
+                matches!(answer, Err(StoreError::StaleEpoch)),
+                "{mismatch}: {answer:?}"
+            );
+            assert_eq!(f.dump(), before, "{mismatch}");
+        }
     }
 
     #[tokio::test]

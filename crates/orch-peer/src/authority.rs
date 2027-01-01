@@ -26,6 +26,9 @@ struct Original {
     /// When the matching `Submitted` arrived, until the one `Reserve` it may
     /// allow has been taken or withdrawn.
     acknowledged: Option<u64>,
+    /// The first Submitted answered this process's Submit on its own link.
+    /// Revoking running permission does not forget that identity.
+    submitted_here: bool,
 }
 /// A `Submitted` is strong enough for its one `Reserve` only this long.
 const ACKNOWLEDGED_MS: u64 = 5000;
@@ -362,6 +365,7 @@ impl Authority {
                 captured: true,
                 generation,
                 acknowledged: None,
+                submitted_here: false,
             },
         );
         Ok(())
@@ -393,6 +397,7 @@ impl Authority {
                 captured: false,
                 generation: 0,
                 acknowledged: None,
+                submitted_here: false,
             },
         );
         Ok(())
@@ -437,6 +442,7 @@ impl Authority {
         // a `Reserve`; a repeat never refreshes it. A failed clock allows none.
         if original.binding.is_none() && self.generations.get(alias) == Some(&original.generation) {
             original.acknowledged = link.elapsed.sample().ok();
+            original.submitted_here = true;
         }
         original.binding = Some(binding);
         Ok(())
@@ -534,10 +540,17 @@ impl Authority {
                 rx,
             ));
         }
-        let native = link
-            .native
-            .challenge(transition.clone())
-            .map_err(|_| unavailable())?;
+        let native = if transition.action == PeerAction::Terminal
+            && self
+                .originals
+                .get(&(alias.clone(), execution_key.clone()))
+                .is_some_and(|original| original.submitted_here)
+        {
+            link.native.challenge_original_terminal(transition.clone())
+        } else {
+            link.native.challenge(transition.clone())
+        }
+        .map_err(|_| unavailable())?;
         let (tx, rx) = oneshot::channel();
         link.pending.insert(
             execution_key.clone(),
@@ -1210,8 +1223,8 @@ mod tests {
     mod submitted {
         use super::*;
         use orch_core::store::{
-            Caller, Entity, Lane, Principal, StorageExt,
-            leases::{ClaimedRunOutcome, restart::*},
+            Caller, Entity, Lane, Principal, StorageExt, StoreError,
+            leases::{ClaimedRunOutcome, Lease, restart::*},
         };
         use orch_infra::{
             data_dir::{DataDir, Holder, LockKind},
@@ -1369,10 +1382,13 @@ mod tests {
                     .await
                     .is_ok()
             }
-            /// The owner cancel's closing transaction.
-            async fn cancel(&self) {
+            async fn close(
+                &self,
+                proof: Option<Arc<RemoteOutcome>>,
+            ) -> orch_core::store::Result<ReservationClose> {
                 use orch_core::store::finish::{RunFinish, TaskFinish};
                 let (s, r) = (self.session.clone(), self.r.clone());
+                let evidence = self.evidence();
                 self.storage
                     .transaction(owner(), Lane::Entities, move |u| {
                         let task = u
@@ -1401,10 +1417,52 @@ mod tests {
                             totals: Default::default(),
                             remove_workspace: false,
                         };
-                        u.close_peer(&s, &r, &finish, 1)
+                        match proof {
+                            Some(proof) => {
+                                u.close_peer_terminal(&s, &r, &evidence, &proof, &finish, 1)
+                            }
+                            None => u.close_peer(&s, &r, &finish, 1),
+                        }
                     })
                     .await
-                    .expect("cancel commits first");
+            }
+            /// The owner cancel's closing transaction.
+            async fn cancel(&self) {
+                self.close(None).await.expect("cancel commits first");
+            }
+            fn terminal_request(&mut self) -> Result<(Frame, oneshot::Receiver<ObservationReply>)> {
+                let mut request = self.reserve_request(self.evidence());
+                request.action = PeerAction::Terminal;
+                self.authority.request(request, "terminal".into(), 0)
+            }
+            fn terminal_item(frame: Frame) -> SyncItem {
+                let mut item = item(frame);
+                item.state = "finished".into();
+                item.outcome = Some(RemoteOutcome::Cancelled {
+                    reason: "synthetic cancel".into(),
+                });
+                item
+            }
+            async fn rows(
+                &self,
+            ) -> (
+                Vec<PeerDiscovery>,
+                Option<Lease>,
+                Option<orch_core::store::Record>,
+                Option<orch_core::store::Record>,
+            ) {
+                self.storage
+                    .transaction(owner(), Lane::Entities, |u| {
+                        use orch_core::store::EntityKind;
+                        Ok((
+                            u.peer_discovery()?,
+                            u.get_lease("t")?,
+                            u.get(EntityKind::Task, "t")?,
+                            u.get(EntityKind::Run, "r")?,
+                        ))
+                    })
+                    .await
+                    .expect("synthetic rows")
             }
             async fn discovery(&self) -> Vec<PeerDiscovery> {
                 self.storage
@@ -1448,6 +1506,114 @@ mod tests {
             f.acknowledge("worker").expect("repeated Submitted");
             assert!(!f.request("two"));
             assert_eq!(f.discovery().await, bound);
+        }
+
+        #[tokio::test]
+        async fn original_terminal_directly_closes_both_reserve_races() {
+            for reserve_already_taken in [false, true] {
+                let mut f = submitted_once().await;
+                f.acknowledge("worker").expect("original Submitted");
+                if reserve_already_taken {
+                    assert!(f.request("reserve"));
+                }
+                f.authority.revoke_running("w1", "key");
+                if !reserve_already_taken {
+                    assert!(!f.request("reserve"));
+                }
+                let before = f.rows().await;
+                assert!(!f.bind(f.evidence()).await, "Finished precludes live bind");
+                assert_eq!(f.rows().await, before);
+                let (frame, mut reply) = f.terminal_request().expect("terminal Attach");
+                let mut terminal = Stored::terminal_item(frame);
+                let observation = terminal.execution_observation.take();
+                assert!(!f.authority.response("w1", &terminal));
+                assert!(matches!(
+                    reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Empty)
+                ));
+                terminal.execution_observation = observation;
+                assert!(f.authority.response("w1", &terminal));
+                let proof = reply
+                    .await
+                    .expect("response")
+                    .expect("proved")
+                    .expect("outcome");
+                assert!(matches!(
+                    f.close(Some(proof.clone())).await,
+                    Ok(ReservationClose::Settled(_))
+                ));
+                let after = f.rows().await;
+                assert!(after.0.is_empty());
+                assert!(after.1.is_none());
+                assert!(
+                    matches!(after.3.as_ref().map(|row| &row.entity), Some(Entity::Run(run)) if run.status == orch_domain::RunStatus::Cancelled)
+                );
+                assert!(matches!(
+                    f.close(Some(proof)).await,
+                    Err(StoreError::StaleEpoch)
+                ));
+                assert_eq!(f.rows().await, after);
+            }
+        }
+
+        #[tokio::test]
+        async fn original_terminal_refuses_wrong_session_mirror_or_replaced_worker() {
+            for mismatch in ["session", "mirror", "worker"] {
+                let mut f = submitted_once().await;
+                f.acknowledge("worker").expect("original Submitted");
+                f.authority.revoke_running("w1", "key");
+                let before = f.rows().await;
+                if mismatch == "worker" {
+                    f.authority
+                        .connect("w1", "controller", "replacement", true)
+                        .expect("replacement link");
+                    f.authority.ready("w1");
+                    assert!(f.terminal_request().is_err());
+                } else {
+                    let (frame, reply) = f.terminal_request().expect("terminal Attach");
+                    let mut item = Stored::terminal_item(frame);
+                    if mismatch == "session" {
+                        item.execution_observation
+                            .as_mut()
+                            .expect("challenge")
+                            .session
+                            .push('x');
+                    } else {
+                        item.worker_task_id = Some("different_mirror".into());
+                    }
+                    assert!(!f.authority.response("w1", &item));
+                    assert!(reply.await.expect("refusal reply").is_err());
+                }
+                assert_eq!(f.rows().await, before, "{mismatch}");
+            }
+        }
+
+        #[tokio::test]
+        async fn terminal_observation_without_this_submit_acknowledgement_cannot_close_uncertain() {
+            let mut f = submitted_once().await;
+            assert!(
+                f.terminal_request().is_err(),
+                "the acknowledgement was lost"
+            );
+            // Even a complete discovery binding and fresh challenged response
+            // cannot supply the missing original provenance.
+            f.authority.evict("w1", "controller", "key");
+            f.authority
+                .rehydrate(f.evidence())
+                .expect("discovery binding");
+            let before = f.rows().await;
+            let (frame, reply) = f.terminal_request().expect("ordinary terminal Attach");
+            assert!(f.authority.response("w1", &Stored::terminal_item(frame)));
+            let proof = reply
+                .await
+                .expect("response")
+                .expect("proved")
+                .expect("outcome");
+            assert!(matches!(
+                f.close(Some(proof)).await,
+                Err(StoreError::StaleEpoch)
+            ));
+            assert_eq!(f.rows().await, before);
         }
 
         #[tokio::test]
