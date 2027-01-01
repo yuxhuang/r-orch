@@ -185,3 +185,7 @@ mod tests;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod s8_tests;
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod db_export_import;

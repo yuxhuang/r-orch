@@ -12070,6 +12070,8 @@ For E3, assert the following changes by value. Require equality for all other ro
 - Each pending `process.stop` intent gets `done_at` equal to the stamp time. Every other intent row and field stays equal.
 - The saved `daemon_config` dispatch value is `off` (R44). Assert its revision for an inserted, changed or already-off row as applicable.
 
+A restore ends every attempt recorded in the database, so all restart bindings are removed; every row outside the listed changes is reproduced.
+
 Also require the installed blob name set to match the snapshot, each blob name to equal the hash of its bytes, and `repos/` to match the snapshot. Verify an empty spool, the R138 generation file matching the installed `generation` row, and both exact R115 destination discovery mappings. A staged comparison alone leaves the installed checks pending.
 
 ## Verification
