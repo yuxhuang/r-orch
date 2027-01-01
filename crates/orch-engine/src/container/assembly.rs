@@ -8434,6 +8434,8 @@ mod survivor_cutoff_tests {
     /// grace, so a survivor confirmed gone 150 ms after its kill is settled in
     /// this stop, before the T0 + 11 s writer cutoff, and nothing is left for R41.
     /// Before E868 the same survivor missed the cutoff and kept its lease.
+    /// The cutoff is judged at the settlement's log line, written after its
+    /// commit. The teardown behind it may end past the cutoff (#1794).
     #[tokio::test]
     async fn a_survivor_killed_at_the_full_grace_is_settled_before_the_drain_deadline() {
         let temp = tempfile::tempdir().expect("invented project tempdir");
@@ -8447,18 +8449,39 @@ mod survivor_cutoff_tests {
         let runtime = open_scripted(temp.path(), &image, process.clone()).await;
         let told = Told::default();
         let (give_back, returned) = oneshot::channel();
+        let logs = TimestampedLogs::default();
         let admitted = Instant::now();
 
-        let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
-        let report = stop
-            .wait()
-            .await
-            .clone()
-            .expect("a survivor confirmed before the drain deadline leaves the stop clean");
+        let outcome = async {
+            let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+            stop.wait().await.clone()
+        }
+        .with_subscriber(logs.clone())
+        .await;
+        let report =
+            outcome.expect("a survivor confirmed before the drain deadline leaves the stop clean");
         let after = admitted.elapsed();
         assert!(
-            after >= Duration::from_secs(10) && after < STOP_DRAIN,
-            "settled between the kill (10 s) and the drain deadline (11 s): +{after:?}"
+            after >= Duration::from_secs(10),
+            "the stop waits out the survivor's full grace: +{after:?}"
+        );
+        let events = logs.events();
+        let settled_at: Vec<Duration> = events
+            .iter()
+            .filter(|(_, fields)| {
+                fields.get("run").map(String::as_str) == Some("r1")
+                    && fields
+                        .get("message")
+                        .is_some_and(|msg| msg.contains("ended or found gone"))
+            })
+            .map(|(at, _)| at.duration_since(admitted))
+            .collect();
+        assert!(
+            matches!(
+                settled_at.as_slice(),
+                [at] if *at >= Duration::from_secs(10) && *at < STOP_DRAIN
+            ),
+            "one settlement, between the kill (10 s) and the drain deadline (11 s): {settled_at:?}"
         );
         assert_eq!(
             (report.restart_remaining, report.failed),
