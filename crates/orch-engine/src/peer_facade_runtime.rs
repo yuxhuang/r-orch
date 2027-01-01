@@ -287,6 +287,7 @@ type RetainedStream = Arc<tokio::sync::Mutex<Stream>>;
 struct Transport {
     bridge: Arc<dyn RemoteBridge>,
     authority: Arc<dyn RemoteExecutionAuthority>,
+    acceptance: Option<Arc<dyn Acceptance>>,
 }
 struct Work {
     stopped: bool,
@@ -403,6 +404,16 @@ impl PeerRuns {
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
     ) -> Result<()> {
+        self.install_with_acceptance(bridge, authority, recovered, None)
+    }
+
+    pub(crate) fn install_with_acceptance(
+        &self,
+        bridge: Arc<dyn RemoteBridge>,
+        authority: Arc<dyn RemoteExecutionAuthority>,
+        recovered: Vec<RemoteExecuteHandle>,
+        acceptance: Option<Arc<dyn Acceptance>>,
+    ) -> Result<()> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         let discovery = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
         let discovery = discovery.as_ref().ok_or(Error::Stopped)?;
@@ -441,9 +452,21 @@ impl PeerRuns {
             }
         }
         *self.streams.lock().unwrap_or_else(|e| e.into_inner()) = streams;
-        work.transport = Some(Arc::new(Transport { bridge, authority }));
+        work.transport = Some(Arc::new(Transport {
+            bridge,
+            authority,
+            acceptance,
+        }));
         Ok(())
     }
+    pub(crate) fn acceptance(&self) -> Option<Arc<dyn Acceptance>> {
+        let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+        if work.stopped {
+            return None;
+        }
+        work.transport.as_ref()?.acceptance.clone()
+    }
+
     pub(crate) fn reservation(
         &self,
         lease: Lease,
