@@ -154,7 +154,10 @@ impl<'a> RegistryCall<'a> {
 
     async fn add(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
         self.admit(frame)?
-            .run_remote_add(|| self.files.clone())
+            .run_remote_add(
+                || self.files.clone(),
+                self.runtime.joined_peer_registration()(),
+            )
             .await
     }
 
@@ -518,11 +521,14 @@ async fn round_trip() {
     assert_eq!(duplicate.execution, Execution::NotExecuted);
 
     other_files
-        .add_bounded(orch_domain::RemoteConfig {
-            alias: "peer".into(),
-            addr: "other-node:7690".into(),
-            added_at: "synthetic".into(),
-        })
+        .add_bounded(
+            orch_domain::RemoteConfig {
+                alias: "peer".into(),
+                addr: "other-node:7690".into(),
+                added_at: "synthetic".into(),
+            },
+            |_| {},
+        )
         .await
         .expect("same alias in an unrelated project");
     let removed = remove("peer");
@@ -730,7 +736,7 @@ async fn refused_writes() {
         };
         let reply = async {
             AdmittedChange::admit(&served, ctx, Some(&record), &add("peer", "node"))?
-                .run_remote_add(files)
+                .run_remote_add(files, Box::new(|_| {}))
                 .await
         }
         .await;
@@ -911,7 +917,7 @@ async fn lock_wait_during_stop() {
         json!({"alias":"peer","addr":"node"}),
         false,
     ))
-    .run_remote_add(|| files.clone())
+    .run_remote_add(|| files.clone(), Box::new(|_| {}))
     .await
     .expect("seed the registry");
     let before = std::fs::read(paths.remotes_path()).expect("read seeded bytes");
@@ -929,10 +935,13 @@ async fn lock_wait_during_stop() {
     let (waiting, observed) = tokio::sync::oneshot::channel();
     let change = tokio::spawn(async move {
         admitted
-            .run_remote_add(|| {
-                waiting.send(()).expect("the stop test is still waiting");
-                files
-            })
+            .run_remote_add(
+                || {
+                    waiting.send(()).expect("the stop test is still waiting");
+                    files
+                },
+                Box::new(|_| {}),
+            )
             .await
     });
     observed.await.expect("the edit has entered the file route");

@@ -77,7 +77,8 @@ use crate::{
         Lifecycle, MergeMarkers, PromptStaging, Receipts, Report, StagedPrompt, TrustedNormalSource,
     },
     peer_facade::{
-        EditError, RegistryEdit, RemoveAnswer, alias::AliasTable, runtime::Associations,
+        EditError, RegistrationNote, RegistryEdit, RemoveAnswer, alias::AliasTable,
+        runtime::Associations,
     },
     scheduler::metrics::TickSample,
 };
@@ -2159,6 +2160,17 @@ impl NativeRuntime {
     ) -> impl Fn(Caller, String, RegistryEdit) -> PeerRemovalReply + Send + Sync + use<> {
         let handle = self.joined_request_handle();
         move |caller, alias, edit| Box::pin(handle.remove_remote(caller, alias, edit))
+    }
+
+    /// The dormant joined host's note of each peer it adds, which a removal
+    /// needs to tell a new registration from the one it selected. It holds the
+    /// alias table alone, so an add that outlives Stop still notes it.
+    pub fn joined_peer_registration(&self) -> impl Fn() -> RegistrationNote + Send + Sync + use<> {
+        let aliases = self.inner.peer.aliases.clone();
+        move || {
+            let aliases = aliases.clone();
+            Box::new(move |config: &orch_domain::RemoteConfig| aliases.added(config))
+        }
     }
 
     /// Read the daemon-wide saved switch for an already admitted caller of the

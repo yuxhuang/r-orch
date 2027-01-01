@@ -56,7 +56,11 @@ async fn change(
                 .run_remote_listen(|caller, work| runtime.write(caller, work))
                 .await
         }
-        Request::RemoteAdd(_) => admitted.run_remote_add(|| host.remote_registry()).await,
+        Request::RemoteAdd(_) => {
+            admitted
+                .run_remote_add(|| host.remote_registry(), host.registration_note())
+                .await
+        }
         Request::RemoteRemove(_) => {
             let files = host.remote_registry();
             admitted

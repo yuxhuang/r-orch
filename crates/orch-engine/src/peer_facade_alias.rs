@@ -46,12 +46,37 @@ pub(crate) enum Held {
     Claim,
 }
 
+/// One registration a removal selected. The number tells it from a later one
+/// that is equal in every byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Registration {
+    number: u64,
+    config: RemoteConfig,
+}
+
+/// What a removal finds once it owns the alias and has read the registry.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Selection {
+    /// The one registration it may remove; none if the alias is not known.
+    Remove(Option<Registration>),
+    /// The registration of an edit with an unknown result is gone.
+    Done,
+    /// Another registration has taken its place.
+    Replaced,
+}
+
 #[derive(Default)]
 struct Entry {
     /// Rises on every removal that may have happened and every seen change.
     number: u64,
+    /// Rises only when the alias is registered anew or seen to change, so an
+    /// unknown edit leaves it alone.
+    registration: u64,
     registered: Option<RemoteConfig>,
     removing: Option<Removing>,
+    /// The registration of an edit whose result is unknown, kept until a
+    /// removal has settled it.
+    unsettled: Option<Registration>,
     /// Claims whose reservation is not yet known. No removal starts beside one.
     claims: usize,
     generation: u64,
@@ -61,10 +86,23 @@ struct Entry {
 
 impl Entry {
     /// Nothing captured or published before this stays usable.
-    fn supersede(&mut self, registered: Option<RemoteConfig>) {
+    fn invalidate(&mut self) {
         self.number += 1;
-        self.registered = registered;
         self.view = None;
+    }
+
+    /// The alias now names `registered`, which is not the earlier registration.
+    fn supersede(&mut self, registered: Option<RemoteConfig>) {
+        self.invalidate();
+        self.registration += 1;
+        self.registered = registered;
+    }
+
+    fn registration(&self) -> Option<Registration> {
+        self.registered.clone().map(|config| Registration {
+            number: self.registration,
+            config,
+        })
     }
 
     fn current(&self, ticket: &LinkTicket) -> bool {
@@ -121,6 +159,26 @@ impl AliasTable {
                 entry.supersede(listed.cloned());
             }
         }
+    }
+
+    /// The registry now names `config`, added by this process. It is a new
+    /// registration even if it equals an earlier one in every byte. Called
+    /// under the registry lock, so a removal's edit sees it.
+    pub(crate) fn added(&self, config: &RemoteConfig) {
+        self.entries()
+            .entry(config.alias.clone())
+            .or_default()
+            .supersede(Some(config.clone()));
+    }
+
+    /// Whether `listed`, read from the registry under its lock, is the
+    /// registration a removal selected.
+    pub(crate) fn still(&self, selected: &Registration, listed: &RemoteConfig) -> bool {
+        selected.config == *listed
+            && self
+                .entries()
+                .get(&listed.alias)
+                .is_some_and(|entry| entry.registration == selected.number)
     }
 
     /// Whether an attempt that captured `number` may still use `alias`.
@@ -243,15 +301,71 @@ impl Removal {
             .is_some_and(|entry| entry.removing == Some(Removing::Reconciling))
     }
 
+    /// What this removal may edit. Asked after the registry read. An unknown
+    /// earlier edit binds it to that edit's registration, never to the alias.
+    pub(crate) fn selection(&self) -> Selection {
+        let entries = self.table.entries();
+        let Some(entry) = entries.get(&self.alias) else {
+            return Selection::Remove(None);
+        };
+        let current = entry.registration();
+        match &entry.unsettled {
+            None => Selection::Remove(current),
+            Some(_) if current.is_none() => Selection::Done,
+            Some(original) if current.as_ref() == Some(original) => Selection::Remove(current),
+            Some(_) => Selection::Replaced,
+        }
+    }
+
+    /// The edit of `selected` is about to run. Until its result is known the
+    /// alias keeps that registration, however this removal ends.
+    pub(crate) fn editing(&self, selected: Option<Registration>) {
+        if let Some(entry) = self.table.entries().get_mut(&self.alias) {
+            entry.unsettled = selected;
+        }
+    }
+
+    /// The edit's result is unknown. The removal keeps the alias and now waits
+    /// for a registry read that starts after this.
+    pub(crate) fn unknown(&self) {
+        if let Some(entry) = self.table.entries().get_mut(&self.alias) {
+            entry.invalidate();
+            entry.removing = Some(Removing::Reconciling);
+        }
+    }
+
+    /// End an unknown edit's removal after its read. A read that failed leaves
+    /// the alias held; one that no longer lists it shows the edit is done.
+    pub(crate) fn after_read(mut self) {
+        if self.awaits_read() {
+            return;
+        }
+        let gone = self.selection() == Selection::Done;
+        self.settle(|entry| {
+            if gone {
+                entry.unsettled = None;
+            }
+            entry.removing = None;
+        });
+    }
+
     /// The registry was definitely not edited.
     pub(crate) fn refused(mut self) {
-        self.settle(|entry| entry.removing = None);
+        self.settle(|entry| {
+            entry.unsettled = None;
+            entry.removing = None;
+        });
     }
 
     /// The registry edit is known to have happened.
     pub(crate) fn ended(mut self) {
         self.settle(|entry| {
-            entry.supersede(None);
+            // A registration added since the edit stays.
+            if entry.registration() == entry.unsettled.take() {
+                entry.supersede(None);
+            } else {
+                entry.invalidate();
+            }
             entry.removing = None;
         });
     }
@@ -269,7 +383,7 @@ impl Drop for Removal {
         if !self.settled {
             self.settle(|entry| {
                 if entry.removing != Some(Removing::Reconciling) {
-                    entry.supersede(None);
+                    entry.invalidate();
                 }
                 entry.removing = Some(Removing::Unsettled);
             });
@@ -420,6 +534,37 @@ mod tests {
         assert!(attempt(&table, "w1").is_some(), "a later read settles it");
         let repeat = table.begin_removal("w1").expect("the user may repeat");
         assert!(!repeat.awaits_read());
+    }
+
+    #[test]
+    fn an_unknown_edit_keeps_its_registration_through_drops_and_reads() {
+        let table = Arc::new(AliasTable::default());
+        let read = |listed: &[RemoteConfig]| table.observe(&table.numbers(), listed);
+        read(&[config("w1")]);
+        let removal = table.begin_removal("w1").expect("free");
+        let Selection::Remove(Some(original)) = removal.selection() else {
+            panic!("a registered alias is selected");
+        };
+        removal.editing(Some(original.clone()));
+        drop(removal);
+
+        // A reconciler that is lost before its read changes nothing.
+        drop(table.begin_removal("w1").expect("free"));
+        read(&[config("w1")]);
+        let removal = table.begin_removal("w1").expect("free");
+        assert_eq!(
+            removal.selection(),
+            Selection::Remove(Some(original.clone()))
+        );
+        assert!(table.still(&original, &config("w1")));
+
+        table.added(&config("w1"));
+        assert_eq!(removal.selection(), Selection::Replaced);
+        assert!(!table.still(&original, &config("w1")), "equal is not same");
+        drop(removal);
+        read(&[]);
+        let removal = table.begin_removal("w1").expect("free");
+        assert_eq!(removal.selection(), Selection::Done);
     }
 
     #[test]

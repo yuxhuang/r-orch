@@ -122,12 +122,13 @@ pub(crate) fn fixture_facts(
                 if alias == "held" {
                     return Ok(RemoveAnswer::Unconfirmed(vec!["run_held".into()]));
                 }
-                Ok(match edit().await {
+                Ok(match edit(Box::new(|_| true)).await {
                     Ok(()) => RemoveAnswer::Removed,
                     Err(error) => RemoveAnswer::Edit(error),
                 })
             })
         }),
+        peer_registration: Arc::new(|| Box::new(|_| {})),
         requests: None,
         stop,
     }
@@ -606,17 +607,20 @@ async fn joined_host_opens_the_served_registry_and_asks_composition_about_an_ali
     front
         .host
         .remote_registry()
-        .add_bounded(orch_domain::RemoteConfig {
-            alias: "peer".into(),
-            addr: "example.invalid:7690".into(),
-            added_at: "synthetic".into(),
-        })
+        .add_bounded(
+            orch_domain::RemoteConfig {
+                alias: "peer".into(),
+                addr: "example.invalid:7690".into(),
+                added_at: "synthetic".into(),
+            },
+            |_| {},
+        )
         .await
         .expect("add an invented remote");
     assert!(Paths::new(root.path()).remotes_path().is_file());
     let owner = super::super::tests::owner_of("invented");
     for (alias, held) in [("held", true), ("free", false)] {
-        let edit = Box::new(|| Box::pin(std::future::ready(Ok(()))) as _);
+        let edit = Box::new(|_| Box::pin(std::future::ready(Ok(()))) as _);
         let answer = front
             .host
             .remove_remote(owner.clone(), alias.into(), edit)

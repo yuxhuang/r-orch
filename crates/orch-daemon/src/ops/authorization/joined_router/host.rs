@@ -19,7 +19,7 @@ use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::joined_controls::{Answer, SetRefusal, Setting};
-use orch_engine::peer_facade::{RegistryEdit, RemoveAnswer};
+use orch_engine::peer_facade::{RegistrationNote, RegistryEdit, RemoveAnswer};
 use orch_infra::models::DiscoveryRuntime;
 use orch_infra::process::gate::SpawnWork;
 use orch_infra::storage::global_config::FileGlobalConfigStore;
@@ -116,6 +116,8 @@ pub(crate) struct HostFacts {
     pub(crate) disk: Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync>,
     pub(crate) task_ids: Arc<dyn IdGenerator>,
     pub(crate) peer_removal: PeerRemoval,
+    /// Each call makes the note of one added peer.
+    pub(crate) peer_registration: Arc<dyn Fn() -> RegistrationNote + Send + Sync>,
     /// The same weak handle used by the router's runtime adapter.
     pub(crate) requests: Option<Arc<dyn DispatchRequests>>,
     /// The latch shared with this start's intake and shutdown driver.
@@ -231,6 +233,10 @@ impl Host for JoinedHost {
 
     fn remote_registry(&self) -> FileRemoteStore {
         FileRemoteStore::new(Paths::new(self.facts.status.project_root.as_path()))
+    }
+
+    fn registration_note(&self) -> RegistrationNote {
+        (self.facts.peer_registration)()
     }
 
     fn remove_remote(

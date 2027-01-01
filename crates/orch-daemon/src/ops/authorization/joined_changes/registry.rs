@@ -6,7 +6,7 @@ use orch_core::clock::iso_from_epoch_ms;
 use orch_core::store::{Caller, WriteWork};
 use orch_domain::RemoteConfig;
 use orch_engine::NativeReadError;
-use orch_engine::peer_facade::{EditError, RegistryEdit, RemoveAnswer};
+use orch_engine::peer_facade::{EditError, RegistrationNote, RegistryEdit, RemoveAnswer};
 use orch_infra::sqlite::WriteAttempt;
 use orch_infra::storage::remote::{FileRemoteStore, RegistryEditError, validate_alias};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution, MAX_ERROR_MESSAGE_BYTES};
@@ -55,6 +55,7 @@ impl AdmittedChange {
     pub(in crate::ops::authorization) async fn run_remote_add(
         self,
         files: impl FnOnce() -> FileRemoteStore,
+        note: RegistrationNote,
     ) -> Result<Executed, ErrorBody> {
         let Request::RemoteAdd(args) = self.request.req else {
             return Err(refuse("this operation does not add a remote"));
@@ -67,7 +68,7 @@ impl AdmittedChange {
         validate_alias(&entry.alias).map_err(before_edit)?;
         let body = encode(&entry, "remote.add")?.get().to_owned();
         let write = async move {
-            files().add_bounded(entry).await.map_err(edit_error)?;
+            files().add_bounded(entry, note).await.map_err(edit_error)?;
             Ok(Executed::Applied(body))
         };
         controls::settle_with_hint("remote.add", &self.cancelled, write).await
@@ -91,15 +92,16 @@ impl AdmittedChange {
         let caller = self.caller;
         let write = async move {
             let named = alias.clone();
-            let edit: RegistryEdit = Box::new(move || {
+            let edit: RegistryEdit = Box::new(move |still| {
                 Box::pin(async move {
-                    files()
-                        .remove_bounded(&named)
-                        .await
-                        .map_err(|error| match error {
-                            RegistryEditError::NotExecuted(error) => EditError::NotExecuted(error),
-                            RegistryEditError::Unknown(error) => EditError::Unknown(error),
-                        })
+                    match files().remove_bounded(&named, still).await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(EditError::Replaced),
+                        Err(RegistryEditError::NotExecuted(error)) => {
+                            Err(EditError::NotExecuted(error))
+                        }
+                        Err(RegistryEditError::Unknown(error)) => Err(EditError::Unknown(error)),
+                    }
                 })
             });
             let refused = match remove(caller, alias.clone(), edit)
@@ -118,6 +120,10 @@ impl AdmittedChange {
                 RemoveAnswer::Removing => {
                     format!("Remote {alias} is already being removed. Try again.")
                 }
+                RemoveAnswer::Replaced | RemoveAnswer::Edit(EditError::Replaced) => format!(
+                    "Remote {alias} is no longer the registration this removal selected. \
+                     Nothing was removed. Try again."
+                ),
             };
             Err(ErrorBody::new(
                 ErrorCode::Conflict,

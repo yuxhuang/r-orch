@@ -1032,6 +1032,10 @@ impl Host for Refusing {
         FileRemoteStore::new(Paths::new(root))
     }
 
+    fn registration_note(&self) -> orch_engine::peer_facade::RegistrationNote {
+        Box::new(|_| {})
+    }
+
     async fn remove_remote(
         &self,
         _caller: Caller,
@@ -1044,7 +1048,7 @@ impl Host for Refusing {
                 if associated {
                     return Ok(RemoveAnswer::Unconfirmed(vec!["run_held".into()]));
                 }
-                Ok(match edit().await {
+                Ok(match edit(Box::new(|_| true)).await {
                     Ok(()) => RemoveAnswer::Removed,
                     Err(error) => RemoveAnswer::Edit(error),
                 })

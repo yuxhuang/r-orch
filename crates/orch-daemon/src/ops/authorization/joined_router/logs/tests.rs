@@ -420,6 +420,10 @@ impl Host for LogsHarness {
         unexpected("remote_registry")
     }
 
+    fn registration_note(&self) -> orch_engine::peer_facade::RegistrationNote {
+        Box::new(|_| {})
+    }
+
     async fn remove_remote(
         &self,
         _caller: Caller,

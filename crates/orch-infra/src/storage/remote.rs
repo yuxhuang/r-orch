@@ -1076,9 +1076,12 @@ impl FileRemoteStore {
     }
 
     /// Add a registration while bounding the wait and the resulting YAML.
+    /// `published` runs once the registry names it, still under the registry
+    /// lock, so no conditional removal comes between the two.
     pub async fn add_bounded(
         &self,
         config: RemoteConfig,
+        published: impl FnOnce(&RemoteConfig) + Send + 'static,
     ) -> std::result::Result<(), RegistryEditError> {
         validate_alias(&config.alias)?;
         if config.addr.trim().is_empty() {
@@ -1089,22 +1092,33 @@ impl FileRemoteStore {
         if entries.iter().any(|entry| entry.alias == config.alias) {
             return Err(Error::other(format!("Remote {} already exists", config.alias)).into());
         }
-        entries.push(config);
-        self.publish_registry_edit(guard, entries, None).await
+        entries.push(config.clone());
+        self.publish_registry_edit(guard, entries, None, move || published(&config))
+            .await
     }
 
-    /// Remove the registration and its cached status, in that order.
-    pub async fn remove_bounded(&self, alias: &str) -> std::result::Result<(), RegistryEditError> {
+    /// Remove the registration and its cached status, in that order, if
+    /// `selected` accepts the one listed under the registry lock. `false` means
+    /// it did not, and nothing was touched.
+    pub async fn remove_bounded(
+        &self,
+        alias: &str,
+        selected: impl FnOnce(&RemoteConfig) -> bool,
+    ) -> std::result::Result<bool, RegistryEditError> {
         validate_alias(alias)?;
         let guard = self.lock_bounded_registry().await?;
         let mut entries = self.list_bounded().await?;
         let Some(index) = entries.iter().position(|entry| entry.alias == alias) else {
             return Err(Error::other(format!("Remote {alias} not found")).into());
         };
+        if !selected(&entries[index]) {
+            return Ok(false);
+        }
         entries.remove(index);
         let status = self.paths.remotes_dir().join(format!("{alias}.json"));
-        self.publish_registry_edit(guard, entries, Some(status))
-            .await
+        self.publish_registry_edit(guard, entries, Some(status), || {})
+            .await?;
+        Ok(true)
     }
 
     async fn lock_bounded_registry(&self) -> Result<File> {
@@ -1120,6 +1134,7 @@ impl FileRemoteStore {
         guard: File,
         entries: Vec<RemoteConfig>,
         remove_status: Option<std::path::PathBuf>,
+        published: impl FnOnce() + Send + 'static,
     ) -> std::result::Result<(), RegistryEditError> {
         let path = self.paths.remotes_path();
         tokio::task::spawn_blocking(move || {
@@ -1149,6 +1164,7 @@ impl FileRemoteStore {
             if let Ok(dir) = File::open(dir) {
                 let _ = dir.sync_all();
             }
+            published();
             if let Some(status) = remove_status {
                 match std::fs::remove_file(&status) {
                     Ok(()) => {}
@@ -1434,7 +1450,7 @@ mod tests {
             std::fs::write(&path, bytes).expect("seed bad registry bytes");
             assert!(store.list_bounded().await.is_err());
             assert!(matches!(
-                store.add_bounded(config("peer")).await,
+                store.add_bounded(config("peer"), |_| {}).await,
                 Err(RegistryEditError::NotExecuted(_))
             ));
             assert_eq!(std::fs::read(&path).expect("read unchanged input"), bytes);
@@ -1447,7 +1463,7 @@ mod tests {
             std::os::unix::fs::symlink(&target, &path).expect("link the test registry");
             assert!(store.list_bounded().await.is_err());
             assert!(matches!(
-                store.remove_bounded("peer").await,
+                store.remove_bounded("peer", |_| true).await,
                 Err(RegistryEditError::NotExecuted(_))
             ));
             assert_eq!(std::fs::read_link(&path).expect("the link remains"), target);
@@ -1461,13 +1477,13 @@ mod tests {
         let paths = Paths::new(root.path());
         let store = FileRemoteStore::new(paths.clone());
         store
-            .add_bounded(config("peer"))
+            .add_bounded(config("peer"), |_| {})
             .await
             .expect("seed the registry");
         std::fs::create_dir_all(paths.remotes_dir().join("peer.json"))
             .expect("the status path is a directory");
         assert!(matches!(
-            store.remove_bounded("peer").await,
+            store.remove_bounded("peer", |_| true).await,
             Err(RegistryEditError::Unknown(_))
         ));
         assert!(
@@ -1478,7 +1494,7 @@ mod tests {
                 .is_empty()
         );
         assert!(matches!(
-            store.remove_bounded("peer").await,
+            store.remove_bounded("peer", |_| true).await,
             Err(RegistryEditError::NotExecuted(error)) if error.to_string() == "Remote peer not found"
         ));
     }

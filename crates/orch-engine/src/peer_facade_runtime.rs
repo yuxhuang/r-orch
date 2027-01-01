@@ -9,7 +9,7 @@ use crate::{
     },
     joined_controls::{Acceptance, Accepted, Effect, Launch, Refusal, Start},
     orchestrator::lifecycle_v2::evaluate_finish,
-    peer_facade::alias::{AliasTable, Held},
+    peer_facade::alias::{AliasTable, Held, Selection},
 };
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use orch_core::{
@@ -22,7 +22,7 @@ use orch_core::{
         leases::{Lease, restart::*},
     },
 };
-use orch_domain::{RunStatus, SchedulingConfig, TaskStatus};
+use orch_domain::{RemoteConfig, RunStatus, SchedulingConfig, TaskStatus};
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
@@ -166,10 +166,18 @@ pub enum EditError {
     NotExecuted(orch_core::Error),
     /// The registry may or may not have been changed.
     Unknown(orch_core::Error),
+    /// The listed registration is not the selected one. Nothing was changed.
+    Replaced,
 }
-/// The single registry edit of a removal. It runs once or not at all.
+/// Whether the registration listed under the registry lock is still the one the
+/// removal selected.
+pub type StillSelected = Box<dyn FnOnce(&RemoteConfig) -> bool + Send>;
+/// Told, under the registry lock, of a registration this process has added.
+pub type RegistrationNote = Box<dyn FnOnce(&RemoteConfig) + Send>;
+/// The single registry edit of a removal. It runs once or not at all, and
+/// deletes only an entry [`StillSelected`] accepts.
 pub type RegistryEdit =
-    Box<dyn FnOnce() -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
+    Box<dyn FnOnce(StillSelected) -> BoxFuture<'static, std::result::Result<(), EditError>> + Send>;
 /// What became of one `remote.remove`. Only [`Self::Removed`] and an unknown
 /// [`Self::Edit`] may have changed the registry.
 #[derive(Debug)]
@@ -181,6 +189,8 @@ pub enum RemoveAnswer {
     Claiming,
     /// Another removal of the alias is not settled.
     Removing,
+    /// The alias no longer names the selected registration.
+    Replaced,
     Edit(EditError),
 }
 /// Whether the other machine is known to have ended `run`. Nothing stored says
@@ -441,13 +451,26 @@ impl PeerRuns {
             Err(Held::Claim) => return Ok(RemoveAnswer::Claiming),
             Err(Held::Removal) => return Ok(RemoveAnswer::Removing),
         };
+        // The registration is selected from a read made while owning the alias.
+        reread().await;
         if removal.awaits_read() {
-            reread().await;
-            if removal.awaits_read() {
-                return Ok(RemoveAnswer::Removing);
-            }
+            return Ok(RemoveAnswer::Removing);
         }
-        let mut runs = match associations.runs_of(self.caller.clone(), alias).await {
+        let selected = match removal.selection() {
+            Selection::Remove(selected) => selected,
+            Selection::Done => {
+                removal.ended();
+                return Ok(RemoveAnswer::Removed);
+            }
+            Selection::Replaced => {
+                removal.refused();
+                return Ok(RemoveAnswer::Replaced);
+            }
+        };
+        let mut runs = match associations
+            .runs_of(self.caller.clone(), alias.clone())
+            .await
+        {
             Ok(runs) => runs,
             Err(error) => {
                 removal.refused();
@@ -459,7 +482,15 @@ impl PeerRuns {
             removal.refused();
             return Ok(RemoveAnswer::Unconfirmed(runs));
         }
-        let edited = AssertUnwindSafe(async move { edit().await })
+        removal.editing(selected.clone());
+        let table = self.aliases.clone();
+        let still: StillSelected = Box::new(move |listed| {
+            listed.alias == alias
+                && selected
+                    .as_ref()
+                    .is_some_and(|selected| table.still(selected, listed))
+        });
+        let edited = AssertUnwindSafe(async move { edit(still).await })
             .catch_unwind()
             .await
             .unwrap_or_else(|_| {
@@ -472,13 +503,18 @@ impl PeerRuns {
                 removal.ended();
                 RemoveAnswer::Removed
             }
+            Err(EditError::Replaced) => {
+                removal.refused();
+                RemoveAnswer::Replaced
+            }
             Err(error @ EditError::NotExecuted(_)) => {
                 removal.refused();
                 RemoveAnswer::Edit(error)
             }
             Err(error) => {
-                drop(removal);
+                removal.unknown();
                 reread().await;
+                removal.after_read();
                 RemoveAnswer::Edit(error)
             }
         })

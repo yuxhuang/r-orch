@@ -478,7 +478,7 @@ impl RemoteReads for Replaced {
 
 #[tokio::test]
 async fn a_dispatch_selected_before_a_re_add_claims_nothing_on_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("a new project");
     let root = root.path();
     let data = acquire(root);
     let (owner, _) = open(root, data.clone()).await;
@@ -499,7 +499,7 @@ async fn a_dispatch_selected_before_a_re_add_claims_nothing_on_it() {
     let refused = dispatch
         .dispatch(request(TASK, REMOTE, "selected", false))
         .await
-        .unwrap();
+        .expect("the stale dispatch answers");
     assert_eq!(looks.load(Ordering::SeqCst), 2, "the replacement happened");
     // The claim's refusal. Either look would have answered "unavailable".
     assert_eq!(refused, Dispatched::Blocked("remote"));
@@ -514,7 +514,7 @@ async fn a_dispatch_selected_before_a_re_add_claims_nothing_on_it() {
     let outcome = dispatch
         .dispatch(request(TASK, REMOTE, "reselected", false))
         .await
-        .unwrap();
+        .expect("the fresh dispatch answers");
     let Dispatched::Submitted { run, .. } = &outcome else {
         panic!("{outcome:?}");
     };

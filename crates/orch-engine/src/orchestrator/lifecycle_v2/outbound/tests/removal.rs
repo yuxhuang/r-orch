@@ -1,7 +1,9 @@
-//! Removing a peer (8c-3) on real SQLite. No transport is asked and no file is
-//! edited: the single edit is a counted closure.
+//! Removing a peer (8c-3) on real SQLite. No transport is asked. The single
+//! edit is a counted closure, except where the registration's identity is the
+//! subject: those use a real registry file in a new temporary folder.
 use super::*;
 use crate::peer_facade::EditError;
+use crate::peer_facade::alias::AliasTable;
 use crate::peer_facade::{RegistryEdit, RemoveAnswer};
 use futures::future::BoxFuture;
 use orch_domain::{RemoteConfig, RemoteStatus};
@@ -48,7 +50,7 @@ fn edit(
     result: fn() -> std::result::Result<(), EditError>,
 ) -> RegistryEdit {
     let ran = ran.clone();
-    Box::new(move || {
+    Box::new(move |_| {
         ran.fetch_add(1, SeqCst);
         Box::pin(async move { result() })
     })
@@ -65,7 +67,7 @@ fn parked(
     let (started, at_edit) = tokio::sync::oneshot::channel();
     let (release, released) = tokio::sync::oneshot::channel::<()>();
     let ran = ran.clone();
-    let edit: RegistryEdit = Box::new(move || {
+    let edit: RegistryEdit = Box::new(move |_| {
         Box::pin(async move {
             started.send(()).expect("the test waits for the edit");
             released.await.expect("the test releases the edit");
@@ -292,7 +294,8 @@ async fn each_end_of_the_edit_settles_the_alias() {
             "{answer:?}"
         );
         assert_eq!(f.runs.aliases.number(ALIAS), number);
-        assert_eq!(reads.load(SeqCst), number as usize);
+        // One read selects the registration, one follows the unknown edit.
+        assert_eq!(reads.load(SeqCst), 2 * number as usize);
         assert!(f.runs.aliases.enter_claim(ALIAS, number), "settled");
         f.runs.aliases.leave_claim(ALIAS);
     }
@@ -542,4 +545,243 @@ async fn an_unreadable_history_refuses_without_an_edit() {
     );
     assert_eq!(ran.load(SeqCst), 0);
     assert!(f.runs.aliases.begin_removal(ALIAS).is_ok(), "released");
+}
+
+/// A registry file of an invented project, written as the daemon writes it:
+/// each add is noted on the alias table. Every add is equal in every byte.
+struct Registry {
+    _root: tempfile::TempDir,
+    files: FileRemoteStore,
+    aliases: Arc<AliasTable>,
+}
+
+impl Registry {
+    async fn new(f: &Fixture) -> Arc<Self> {
+        let root = tempfile::tempdir().expect("a new project");
+        let registry = Arc::new(Self {
+            files: FileRemoteStore::new(Paths::new(root.path())),
+            _root: root,
+            aliases: f.runs.aliases.clone(),
+        });
+        registry.add().await;
+        registry
+    }
+
+    async fn add(&self) {
+        let aliases = self.aliases.clone();
+        self.files
+            .add_bounded(config(), move |added| aliases.added(added))
+            .await
+            .expect("add the registration");
+    }
+
+    async fn listed(&self) -> Vec<RemoteConfig> {
+        self.files.list_bounded().await.expect("read the registry")
+    }
+
+    /// Delete the row as an edit would whose result was then lost.
+    async fn delete(&self) {
+        assert!(
+            self.files
+                .remove_bounded(ALIAS, |_| true)
+                .await
+                .expect("delete the row")
+        );
+    }
+
+    fn reread(self: &Arc<Self>) -> Reread {
+        let registry = self.clone();
+        Arc::new(move || {
+            let registry = registry.clone();
+            Box::pin(async move {
+                let numbers = registry.aliases.numbers();
+                let listed = registry.listed().await;
+                registry.aliases.observe(&numbers, &listed);
+            })
+        })
+    }
+
+    /// A read that waits to be released before it lists the registry. The
+    /// first `pass` reads do not wait.
+    fn held_reread(self: &Arc<Self>, pass: usize) -> (Reread, Arc<Notify>, Arc<Notify>) {
+        let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (read, at_read, gate) = (self.reread(), entered.clone(), release.clone());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let held: Reread = Arc::new(move || {
+            let (read, at_read, gate) = (read.clone(), at_read.clone(), gate.clone());
+            let wait = reads.fetch_add(1, SeqCst) >= pass;
+            Box::pin(async move {
+                if wait {
+                    at_read.notify_one();
+                    gate.notified().await;
+                }
+                read().await;
+            })
+        });
+        (held, entered, release)
+    }
+
+    /// The daemon's edit: one conditional delete under the registry lock.
+    fn edit(self: &Arc<Self>, ran: &Arc<AtomicUsize>) -> RegistryEdit {
+        let (registry, ran) = (self.clone(), ran.clone());
+        Box::new(move |still| {
+            ran.fetch_add(1, SeqCst);
+            Box::pin(async move {
+                match registry.files.remove_bounded(ALIAS, still).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(EditError::Replaced),
+                    Err(error) => panic!("the registry edit failed: {error}"),
+                }
+            })
+        })
+    }
+
+    /// An edit with an unknown result, whose own read also fails. `deleted`
+    /// says whether it had deleted the row.
+    async fn torn(self: &Arc<Self>, f: &Fixture, deleted: bool) {
+        let registry = self.clone();
+        let edit: RegistryEdit = Box::new(move |_| {
+            Box::pin(async move {
+                if deleted {
+                    registry.delete().await;
+                }
+                Err(EditError::Unknown(orch_core::Error::other("torn")))
+            })
+        });
+        // The first read selects the registration, the second one fails.
+        let first = self.reread();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let read: Reread = Arc::new(move || {
+            if reads.fetch_add(1, SeqCst) == 0 {
+                first()
+            } else {
+                Box::pin(async {})
+            }
+        });
+        let answer = start_with(f, read, edit)
+            .await
+            .expect("answered")
+            .expect("settled");
+        assert!(
+            matches!(answer, RemoveAnswer::Edit(EditError::Unknown(_))),
+            "{answer:?}"
+        );
+    }
+}
+
+async fn settled(f: &Fixture, reread: Reread, edit: RegistryEdit) -> RemoveAnswer {
+    start_with(f, reread, edit)
+        .await
+        .expect("answered")
+        .expect("settled")
+}
+
+#[tokio::test]
+async fn an_unknown_edit_that_left_the_registration_removes_exactly_it() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    registry.torn(&f, false).await;
+    let ran = Arc::new(AtomicUsize::new(0));
+
+    let answer = settled(&f, registry.reread(), registry.edit(&ran)).await;
+    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
+    assert_eq!(ran.load(SeqCst), 1);
+    assert!(registry.listed().await.is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_edit_that_deleted_the_registration_is_done_without_an_edit() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    registry.torn(&f, true).await;
+    let ran = Arc::new(AtomicUsize::new(0));
+
+    let answer = settled(&f, registry.reread(), registry.edit(&ran)).await;
+    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
+    assert_eq!(ran.load(SeqCst), 0, "nothing is left to remove");
+}
+
+/// A stale removal is refused although the replacement is equal in every byte.
+/// Only a removal asked after that refusal may take the replacement.
+#[tokio::test]
+async fn a_replacement_of_an_unknown_edit_is_refused_and_untouched() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    registry.torn(&f, true).await;
+    registry.add().await;
+    let ran = Arc::new(AtomicUsize::new(0));
+
+    let answer = settled(&f, registry.reread(), registry.edit(&ran)).await;
+    assert!(matches!(answer, RemoveAnswer::Replaced), "{answer:?}");
+    assert_eq!(ran.load(SeqCst), 0);
+    assert_eq!(registry.listed().await, [config()], "the replacement stays");
+
+    let answer = settled(&f, registry.reread(), registry.edit(&ran)).await;
+    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
+    assert!(registry.listed().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_replacement_between_the_read_and_the_transaction_survives() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (inner, replace) = (registry.edit(&ran), registry.clone());
+    let edit: RegistryEdit = Box::new(move |still| {
+        Box::pin(async move {
+            replace.delete().await;
+            replace.add().await;
+            inner(still).await
+        })
+    });
+
+    let answer = settled(&f, registry.reread(), edit).await;
+    assert!(matches!(answer, RemoveAnswer::Replaced), "{answer:?}");
+    assert_eq!(ran.load(SeqCst), 1, "the transaction ran and refused");
+    assert_eq!(registry.listed().await, [config()]);
+}
+
+/// The removal of an unknown edit keeps the alias through its own read.
+#[tokio::test]
+async fn no_removal_follows_an_unknown_edit_before_its_read_ends() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    let delete = registry.clone();
+    let torn: RegistryEdit = Box::new(move |_| {
+        Box::pin(async move {
+            delete.delete().await;
+            Err(EditError::Unknown(orch_core::Error::other("torn")))
+        })
+    });
+    let (read, entered, release) = registry.held_reread(1);
+    let first = start_with(&f, read, torn);
+    entered.notified().await;
+    let ran = Arc::new(AtomicUsize::new(0));
+
+    let beside = settled(&f, registry.reread(), registry.edit(&ran)).await;
+    assert!(matches!(beside, RemoveAnswer::Removing), "{beside:?}");
+    release.notify_one();
+    first.await.expect("answered").expect("settled");
+    registry.add().await;
+    assert_eq!(ran.load(SeqCst), 0);
+    assert_eq!(registry.listed().await, [config()]);
+}
+
+/// A reconciling removal outlives its caller, and an add arrives before its
+/// read ends.
+#[tokio::test]
+async fn a_reconciliation_with_a_lost_caller_leaves_a_replacement() {
+    let f = fixture().await;
+    let registry = Registry::new(&f).await;
+    registry.torn(&f, true).await;
+    let (read, entered, release) = registry.held_reread(0);
+    let ran = Arc::new(AtomicUsize::new(0));
+    drop(start_with(&f, read, registry.edit(&ran)));
+    entered.notified().await;
+    registry.add().await;
+    release.notify_one();
+    assert_eq!(f.runs.shutdown().await.len(), 2, "both removals joined");
+
+    assert_eq!(ran.load(SeqCst), 0);
+    assert_eq!(registry.listed().await, [config()]);
 }

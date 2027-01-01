@@ -7929,7 +7929,7 @@ mod tests {
             removal(
                 caller,
                 "fixture-peer".into(),
-                Box::new(|| Box::pin(std::future::ready(Ok(())))),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
             )
         };
         assert!(matches!(

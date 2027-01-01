@@ -21,7 +21,9 @@ use orch_engine::container::{
     LaunchError, LaunchKind, LaunchTicket, NativeEvents, OperationBoundary, Round, RoundResult,
 };
 use orch_engine::disk_floor::FilesystemSpace;
-use orch_engine::peer_facade::{PeerListenerSnapshot, RegistryEdit, RemoveAnswer};
+use orch_engine::peer_facade::{
+    PeerListenerSnapshot, RegistrationNote, RegistryEdit, RemoveAnswer,
+};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::models::DiscoveryRuntime;
@@ -672,6 +674,8 @@ pub(super) trait Host: Sync {
     fn stop(&self) -> impl Future<Output = Result<StopOutcome, ErrorBody>> + Send;
     /// The peer registry files of the served project.
     fn remote_registry(&self) -> FileRemoteStore;
+    /// What the served runtime is told of the next peer added.
+    fn registration_note(&self) -> RegistrationNote;
     fn peer_paths(&self) -> Paths {
         Paths::new(self.status().project_root.as_path())
     }

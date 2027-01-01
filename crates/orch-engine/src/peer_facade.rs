@@ -116,7 +116,7 @@ pub trait PeerFacade: Send + Sync {
 pub(crate) mod runtime;
 
 #[cfg(target_os = "linux")]
-pub use runtime::{EditError, RegistryEdit, RemoveAnswer};
+pub use runtime::{EditError, RegistrationNote, RegistryEdit, RemoveAnswer, StillSelected};
 
 #[cfg(all(target_os = "linux", feature = "r39-test-barrier"))]
 #[doc(hidden)]
