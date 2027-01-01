@@ -147,7 +147,10 @@ impl Authority {
         true
     }
     pub(crate) fn admit_response(&mut self, alias: &str, generation: u64, item: &SyncItem) -> bool {
-        self.generation(alias) == Some(generation) && self.response(alias, item)
+        self.generation(alias) == Some(generation)
+            && (self.binding(alias, &item.exec_key).is_err()
+                || self.matches_original_link(alias, &item.exec_key, generation))
+            && self.response(alias, item)
     }
     pub(crate) fn disconnect(&mut self, alias: &str) {
         self.generations.remove(alias);
@@ -447,6 +450,39 @@ impl Authority {
         original.binding = Some(binding);
         Ok(())
     }
+    pub(crate) fn matches_original_link(&self, alias: &str, key: &str, generation: u64) -> bool {
+        self.generation(alias) == Some(generation)
+            && self.links.get(alias).is_some_and(|link| {
+                self.originals
+                    .get(&(alias.into(), key.into()))
+                    .is_some_and(|original| {
+                        link.controller == original.controller && link.worker == original.worker
+                    })
+            })
+    }
+
+    pub(crate) fn admits_progress(
+        &self,
+        alias: &str,
+        key: &str,
+        generation: u64,
+        mirror: Option<&str>,
+    ) -> bool {
+        self.matches_original_link(alias, key, generation)
+            && self.originals.get(&(alias.into(), key.into())).is_some_and(|original| {
+                (original.submitted_here || !original.captured)
+                    && matches!(&original.binding, Some(ExecutionIdentity::PeerV2 { worker_task_id, .. })
+                        if mirror.is_none_or(|mirror| mirror == worker_task_id))
+            })
+    }
+
+    pub(crate) fn terminal_ready(&self, alias: &str, key: &str) -> bool {
+        self.generation(alias).is_some_and(|generation| {
+            self.matches_original_link(alias, key, generation)
+                && self.links.get(alias).is_some_and(|link| link.ready)
+        })
+    }
+
     pub(crate) fn binding(&self, alias: &str, key: &str) -> Result<ExecutionIdentity> {
         self.originals
             .get(&(alias.into(), key.into()))
@@ -1554,6 +1590,55 @@ mod tests {
                 ));
                 assert_eq!(f.rows().await, after);
             }
+        }
+
+        #[tokio::test]
+        async fn terminal_confirmed_before_disconnect_requires_fresh_proof_at_the_writer() {
+            let mut f = submitted_once().await;
+            f.acknowledge("worker").expect("original Submitted");
+            f.authority.revoke_running("w1", "key");
+            let before = f.rows().await;
+            let (frame, reply) = f.terminal_request().expect("first terminal Attach");
+            assert!(f.authority.response("w1", &Stored::terminal_item(frame)));
+            let stale = reply
+                .await
+                .expect("response")
+                .expect("proof")
+                .expect("outcome");
+            f.authority.disconnect("w1");
+            assert!(matches!(
+                f.close(Some(stale)).await,
+                Err(StoreError::StaleEpoch)
+            ));
+            assert_eq!(f.rows().await, before);
+
+            let generation = f
+                .authority
+                .connect("w1", "controller", "worker", true)
+                .expect("original worker reconnects");
+            f.authority.ready("w1");
+            let (frame, reply) = f.terminal_request().expect("fresh terminal Attach");
+            assert!(
+                f.authority
+                    .admit_response("w1", generation, &Stored::terminal_item(frame))
+            );
+            let exact = reply
+                .await
+                .expect("response")
+                .expect("proof")
+                .expect("outcome");
+            assert!(matches!(
+                f.close(Some(exact.clone())).await,
+                Ok(ReservationClose::Settled(_))
+            ));
+            let after = f.rows().await;
+            assert!(after.0.is_empty());
+            assert!(after.1.is_none());
+            assert!(matches!(
+                f.close(Some(exact)).await,
+                Err(StoreError::StaleEpoch)
+            ));
+            assert_eq!(f.rows().await, after);
         }
 
         #[tokio::test]

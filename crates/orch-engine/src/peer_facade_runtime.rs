@@ -1187,11 +1187,15 @@ impl PeerRuns {
         let (phase, closure) = self
             .finish_terminal(transport, reservation, record, scheduling)
             .await?;
+        self.acknowledge_closure(transport, &closure);
+        Ok(phase)
+    }
+
+    fn acknowledge_closure(&self, transport: &Transport, closure: &KnownPeerClosure) {
         self.evict(closure.reservation());
-        if let Err(error) = transport.authority.acknowledge_closed(&closure) {
+        if let Err(error) = transport.authority.acknowledge_closed(closure) {
             tracing::debug!(%error, "Peer closure acknowledgement deferred");
         }
-        Ok(phase)
     }
 
     async fn finish_terminal(

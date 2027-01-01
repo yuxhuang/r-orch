@@ -175,6 +175,8 @@ pub(crate) struct Link {
     pub(crate) wrong_controller: std::sync::atomic::AtomicBool,
     /// The terminal challenge is superseded before it is confirmed.
     pub(crate) stale_terminal: std::sync::atomic::AtomicBool,
+    /// Disconnect this link once after the terminal proof has been confirmed.
+    pub(crate) terminal_turnover: std::sync::atomic::AtomicBool,
     pub(crate) ack_fails: std::sync::atomic::AtomicBool,
 }
 impl Link {
@@ -207,6 +209,7 @@ impl Link {
             terminal_at_submit: Default::default(),
             wrong_controller: Default::default(),
             stale_terminal: Default::default(),
+            terminal_turnover: Default::default(),
             ack_fails: Default::default(),
         })
     }
@@ -407,11 +410,11 @@ impl RemoteExecutionAuthority for Link {
             .unwrap()
             .clone()
             .ok_or_else(|| orch_core::Error::other("no trusted terminal observation"))?;
-        let mut link = self.link.lock().unwrap();
-        if link.is_none() {
-            *link = Some(self.issuer.link(ALIAS).map_err(refused)?);
+        let mut current_link = self.link.lock().unwrap();
+        if current_link.is_none() {
+            *current_link = Some(self.issuer.link(ALIAS).map_err(refused)?);
         }
-        let link = link.as_ref().unwrap();
+        let link = current_link.as_ref().expect("scripted link");
         let challenge = if self
             .terminal_at_submit
             .load(std::sync::atomic::Ordering::Acquire)
@@ -428,7 +431,19 @@ impl RemoteExecutionAuthority for Link {
             // A newer challenge for the same key supersedes the first.
             let _newer = link.challenge(request).map_err(refused)?;
         }
-        challenge.confirm_terminal(outcome).map_err(refused)
+        let proof = challenge.confirm_terminal(outcome).map_err(refused)?;
+        if self
+            .terminal_turnover
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            link.invalidate();
+            self.calls
+                .lock()
+                .expect("scripted calls")
+                .push("terminal-link-disconnected".into());
+            *current_link = None;
+        }
+        Ok(proof)
     }
     async fn observe(&self, request: PeerTransition) -> orch_core::Result<()> {
         if self
