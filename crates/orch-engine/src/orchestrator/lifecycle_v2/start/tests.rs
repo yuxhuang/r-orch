@@ -756,52 +756,99 @@ async fn running_prompt_identity_and_receipt_survive_sqlite_reopen() {
 #[tokio::test]
 async fn retry_start_preserves_missing_row_and_explicit_override_without_spending_exhausted_budget()
 {
+    enum Expected {
+        Prepared(u32),
+        Exhausted,
+        Unavailable,
+    }
+    use Expected::{Exhausted, Prepared, Unavailable};
+    use TaskStatus::{Cancelled, Failed, Retrying, Todo};
+
     super::super::exhaustion_tests::exhaustion_cascade_proof().await;
     for kind in ["memory", "file", "sqlite"] {
-        for (status, attempts, row, explicit) in [
-            (TaskStatus::Retrying, 1, false, false),
-            (TaskStatus::Retrying, 1, true, true),
-            (TaskStatus::Failed, 3, true, true),
-            (TaskStatus::Retrying, 3, true, true),
-            (TaskStatus::Todo, 3, false, false),
-            (TaskStatus::Todo, 3, true, true),
+        for (row, status, attempts, retry, explicit, expected) in [
+            ("V1.1", Retrying, 1, false, false, Prepared(2)),
+            ("V1.2", Retrying, 1, true, true, Prepared(2)),
+            ("V1.3", Failed, 3, true, true, Prepared(1)),
+            ("V1.4", Retrying, 3, true, true, Exhausted),
+            ("V1.5", Todo, 3, false, false, Prepared(4)),
+            ("V1.6", Todo, 3, true, true, Prepared(4)),
+            ("V1.7", Cancelled, 3, false, true, Prepared(1)),
+            ("V1.8", Failed, 3, false, false, Unavailable),
+            ("V1.9", Retrying, 3, false, false, Exhausted),
+            // The last permitted attempt distinguishes M1-b's early exhaustion.
+            ("final automatic", Retrying, 2, false, false, Prepared(3)),
+            ("final explicit", Retrying, 2, true, true, Prepared(3)),
         ] {
             let fixture = Fixture::new(kind).await;
-            seed(fixture.storage.as_ref(), status, attempts, row).await;
-            let before = state(fixture.storage.as_ref()).await;
+            let storage = fixture.storage.as_ref();
+            let case = format!("{kind} {row}");
+            seed(storage, status, attempts, retry).await;
+            let before = state(storage).await;
             let mut req = request();
             req.explicit = explicit;
-            match prepare(fixture.storage.as_ref(), req).await {
-                PrepareOutcome::Prepared(prepared) => {
-                    assert!(
-                        attempts < 3 || matches!(status, TaskStatus::Failed | TaskStatus::Todo)
+            assert!(
+                matches!(&before.0[0].entity, Entity::Task(task)
+                    if task.status == status && task.attempts == attempts && task.max_attempts == 3),
+                "{case}: seeded task and attempt budget"
+            );
+            assert_eq!(
+                before.3.as_ref().map(|retry| retry.due_at),
+                retry.then_some(10000),
+                "{case}: seeded retry"
+            );
+            assert_eq!(req.selection.now_ms, 1000, "{case}: prepare time");
+            let outcome = prepare(storage, req).await;
+            let after = state(storage).await;
+            match (expected, outcome) {
+                (Prepared(attempt), PrepareOutcome::Prepared(prepared)) => {
+                    assert_eq!(
+                        after.0,
+                        [prepared.task, prepared.agent, prepared.run],
+                        "{case}: durable claim"
                     );
-                    let Entity::Run(run) = prepared.run.entity else {
-                        panic!("run")
+                    let [task, _, run] = after.0.as_slice() else {
+                        panic!("{case}: expected task, agent and run");
                     };
-                    assert_eq!(
-                        run.attempt,
-                        if status == TaskStatus::Failed {
-                            1
-                        } else {
-                            attempts + 1
-                        }
+                    assert!(
+                        matches!(&task.entity, Entity::Task(task)
+                            if task.attempts == attempt && task.max_attempts == 3),
+                        "{case}: stored task attempts and budget"
                     );
-                    assert!(state(fixture.storage.as_ref()).await.3.is_none());
-                }
-                PrepareOutcome::Exhausted(task) => {
-                    assert_eq!(
-                        status,
-                        TaskStatus::Retrying,
-                        "todo retains its legacy attempt count"
+                    assert!(
+                        matches!(&run.entity, Entity::Run(run) if run.attempt == attempt),
+                        "{case}: stored run attempt"
                     );
-                    assert_eq!(task, before.0[0]);
-                    assert_eq!(state(fixture.storage.as_ref()).await, before);
+                    assert_eq!(after.1, [prepared.lease], "{case}: one lease");
+                    assert_eq!(after.2, [prepared.intent], "{case}: one start intent");
+                    assert_eq!(after.3, None, "{case}: no retry");
+                    assert!(after.4.is_empty(), "{case}: no run events");
                 }
-                _ => panic!("unexpected retry outcome"),
+                (Exhausted, PrepareOutcome::Exhausted(task)) => {
+                    assert_eq!(task, before.0[0], "{case}: original exhausted task");
+                    assert_eq!(after, before, "{case}: no writes");
+                    let mut same = request();
+                    same.explicit = explicit;
+                    assert!(
+                        matches!(prepare(storage, same).await, PrepareOutcome::Exhausted(task)
+                            if task == before.0[0]),
+                        "{case}: same key is still exhausted"
+                    );
+                    assert_no_tick_key(storage).await;
+                    assert_eq!(
+                        state(storage).await,
+                        before,
+                        "{case}: repeat made no writes"
+                    );
+                }
+                (Unavailable, PrepareOutcome::Refused(Refusal::TaskUnavailable)) => {
+                    assert_no_tick_key(storage).await;
+                    assert_eq!(after, before, "{case}: unavailable made no writes");
+                }
+                _ => panic!("{case}: wrong retry outcome"),
             }
             if let Some(sql) = fixture.sqlite {
-                sql.close().await.unwrap();
+                sql.close().await.expect("close the synthetic SQLite store");
             }
         }
     }
