@@ -43,7 +43,7 @@ pub(crate) fn available_query_bytes() -> usize {
     super::read_reply::QueryBytes::of_daemon().available()
 }
 
-use super::authorization::{Authority, Subject, authorize, work_admission};
+use super::authorization::{Authority, Subject, authorize, same_lease_holder, work_admission};
 use super::read_reply;
 use super::write_evidence;
 use std::future::Future;
@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::store::attention::{Attention, DiskSubject};
+use orch_core::store::leases::Lease;
 use orch_core::store::request_keys::{KeyCheck, RequestScope};
 use orch_core::store::{
     self, Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, ReadSnapshot, Record,
@@ -666,7 +667,7 @@ where
 {
     authorize(&caller)?;
     let keyed = change_key(&caller, request)?;
-    execute_scoped_change(write, caller, keyed, now_ms, change).await
+    execute_scoped_change(write, caller, keyed, now_ms, None, change).await
 }
 
 pub(super) async fn execute_scoped_change<F>(
@@ -674,6 +675,7 @@ pub(super) async fn execute_scoped_change<F>(
     caller: Caller,
     keyed: Option<(RequestScope, String, String)>,
     now_ms: i64,
+    bound_lease: Option<Lease>,
     change: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send + 'static,
 ) -> Result<Executed, ErrorBody>
 where
@@ -685,6 +687,17 @@ where
         caller,
         Box::new(move |unit| {
             if unit.caller() != &admitted {
+                let _ = reply.send(Outcome::Refused);
+                return Ok(());
+            }
+            // Recheck the holder inside the same write transaction as key
+            // lookup and apply. A renewal preserves the holder; replacement
+            // and release cannot expose results belonging to the old one.
+            if let Some(bound) = bound_lease
+                && !unit
+                    .get_lease(&bound.task)?
+                    .is_some_and(|current| same_lease_holder(&bound, &current))
+            {
                 let _ = reply.send(Outcome::Refused);
                 return Ok(());
             }

@@ -17,8 +17,10 @@ use orch_proto::ops::{Request, args::ContextSetArgs};
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::revision::Revision;
 
-use super::{AdmittedChange, Authenticated, OpContext, Served};
-use crate::ops::protocol3::{Executed, refuse, versioned};
+use super::{AdmittedChange, Authenticated, OpContext, Served, controls, settled_write};
+use crate::ops::protocol3::{Executed, change_key, execute_scoped_change, refuse, versioned};
+
+type ContextChange = Box<dyn FnOnce(&mut dyn UnitOfWork) -> store::Result<String> + Send>;
 
 pub(in crate::ops::authorization) async fn change_context<F>(
     served: &Served<'_>,
@@ -33,21 +35,29 @@ where
     let admitted = AdmittedChange::admit(served, connection, authenticated, request)?;
     let now_ms = admitted.now_ms;
     let expected = admitted.request.expected_revision;
-    match &admitted.request.req {
+    let operation = admitted.request.req.name();
+    let change: ContextChange = match &admitted.request.req {
         Request::ContextSet(args) => {
             let args = args.clone();
-            admitted
-                .run(write, move |unit| set(unit, args, expected, now_ms))
-                .await
+            Box::new(move |unit| set(unit, args, expected, now_ms))
         }
         Request::ContextDelete(args) => {
             let key = args.key.clone();
-            admitted
-                .run(write, move |unit| delete(unit, &key, expected))
-                .await
+            Box::new(move |unit| delete(unit, &key, expected))
         }
-        _ => Err(refuse("this operation does not change context")),
-    }
+        _ => return Err(refuse("this operation does not change context")),
+    };
+    let keyed = change_key(&admitted.caller, &admitted.request)?;
+    let bound_lease = authenticated.and_then(|record| record.lease.clone());
+    let write = execute_scoped_change(
+        |caller, work| settled_write(write, caller, work),
+        admitted.caller,
+        keyed,
+        now_ms,
+        bound_lease,
+        change,
+    );
+    controls::settle_with_hint(operation, &admitted.cancelled, write).await
 }
 
 fn invalid_argument(message: &str) -> StoreError {

@@ -1,14 +1,17 @@
 use orch_core::clock::iso_from_epoch_ms;
 use orch_core::storage::ContextEntry;
+use orch_core::store::{self as store, Principal, UnitOfWork};
 use orch_engine::container::NativeRuntime;
 use orch_proto::bounded::MAX_TEXT_BYTES;
+use orch_proto::error::Execution;
 use orch_proto::v3::revision::Versioned;
 
+use super::tasks::{agent_row, claim, run_row, task_row};
 use super::{
     Authenticated, Caller, CallerKind, Entity, EntityKind, ErrorBody, ErrorCode, Executed, Filter,
     Lane, Lease, NOW, OTHER, PageRequest, Paths, RequestFrame3, Served, ServedProject, SessionMode,
     Storage, StorageExt, assert_error, json, open_storage, owner, session, start, stop_and_reopen,
-    task, within,
+    within,
 };
 use crate::ops::OpContext;
 use crate::ops::authorization::joined_changes::context::change_context;
@@ -59,6 +62,32 @@ async fn stored_change(
         |caller, work| runtime.write(caller, work),
     )
     .await
+}
+
+async fn update_lease(
+    runtime: &NativeRuntime,
+    project: &str,
+    update: impl FnOnce(&mut dyn UnitOfWork) -> store::Result<Lease> + Send + 'static,
+) -> Lease {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    runtime
+        .write(
+            owner(project),
+            Box::new(move |unit| {
+                let lease = update(unit)?;
+                send.send(lease).expect("the test is waiting for the lease");
+                Ok(())
+            }),
+        )
+        .await
+        .expect("lease fixture write admitted")
+        .result
+        .expect("lease fixture write committed");
+    receive.await.expect("the writer returned the lease")
+}
+
+fn release(unit: &mut dyn UnitOfWork, lease: &Lease) -> store::Result<Lease> {
+    unit.release_lease(&lease.task, &lease.lineage, lease.epoch)
 }
 
 async fn assert_visible(
@@ -190,14 +219,13 @@ async fn exercise() {
         .is_err()
     );
 
-    let lease = Lease {
-        task: "tsk_1".into(),
-        agent: "agt_1".into(),
-        run: "run_1".into(),
-        lineage: "lineage".into(),
-        epoch: 1,
-        expires_at: NOW + 100,
-    };
+    let lease = update_lease(&runtime, &served.key, |unit| {
+        unit.create(task_row("tsk_1", "in_progress"))?;
+        unit.create(agent_row("agt_1", Some("tsk_1")))?;
+        unit.create(run_row("run_1", "tsk_1", "agt_1", "running", None))?;
+        claim(unit, "tsk_1", "agt_1", "run_1", NOW)
+    })
+    .await;
     let bound = Served {
         lease: Some(&lease),
         ..later
@@ -206,7 +234,13 @@ async fn exercise() {
         session_id: connection.session_id,
         caller: Caller {
             project: served.key.clone(),
-            ..task()
+            principal: Principal::Task {
+                identity: "task-identity".into(),
+                task: lease.task.clone(),
+                run: lease.run.clone(),
+                lineage: lease.lineage.clone(),
+                epoch: lease.epoch,
+            },
         },
         lease: Some(lease.clone()),
     };
@@ -233,8 +267,16 @@ async fn exercise() {
         "temporary",
         json!({"key": "temporary", "value": "task created", "ttl_ms": 2_592_000_000_u64}),
     );
-    let result =
-        applied(stored_change(&runtime, &bound, &connection, &task_record, temporary).await);
+    let result = applied(
+        stored_change(
+            &runtime,
+            &bound,
+            &connection,
+            &task_record,
+            temporary.clone(),
+        )
+        .await,
+    );
     let reply: Versioned<ContextEntry> =
         serde_json::from_str(&result).expect("task set returns the stored row");
     assert_eq!(reply.revision.get(), 1);
@@ -300,7 +342,7 @@ async fn exercise() {
         ..owner_record.clone()
     };
     let expired = Served {
-        now_ms: NOW + 101,
+        now_ms: lease.expires_at + 1,
         ..bound
     };
     for (served, record, request) in [
@@ -317,6 +359,108 @@ async fn exercise() {
             ErrorCode::NotPermitted,
         );
     }
+
+    let different_connection = session(CallerKind::Cli, SessionMode::Normal);
+    assert_error(
+        change_context(
+            &facts,
+            &different_connection,
+            Some(&owner_record),
+            &set,
+            |_, _| async { panic!("a record from another connection must not reach the writer") },
+        )
+        .await,
+        ErrorCode::NotPermitted,
+    );
+
+    let renewal = lease.clone();
+    let renewed = update_lease(&runtime, &served.key, move |unit| {
+        unit.renew_lease(&renewal.task, &renewal.lineage, renewal.epoch, NOW + 1)
+    })
+    .await;
+    assert!(renewed.expires_at > lease.expires_at);
+    let deadline = Served {
+        now_ms: lease.expires_at,
+        ..bound
+    };
+    assert!(matches!(
+        stored_change(
+            &runtime,
+            &deadline,
+            &connection,
+            &task_record,
+            temporary.clone()
+        )
+        .await,
+        Ok(Executed::Replayed(Some(_)))
+    ));
+
+    // Bind the call to the old holder, then change the stored holder after
+    // admission, immediately before passing its work to the SQLite writer.
+    let stale = lease.clone();
+    let replacement = std::cell::OnceCell::new();
+    let refused = change_context(
+        &bound,
+        &connection,
+        Some(&task_record),
+        &temporary,
+        |caller, work| async {
+            let next = update_lease(&runtime, &served.key, move |unit| {
+                release(unit, &stale)?;
+                claim(unit, "tsk_1", "agt_1", "run_1", NOW + 1)
+            })
+            .await;
+            replacement.set(next).expect("the writer is invoked once");
+            runtime.write(caller, work).await
+        },
+    )
+    .await
+    .expect_err("a stored result stays private after replacement");
+    assert_eq!(refused.code, ErrorCode::NotPermitted);
+    assert_eq!(refused.execution, Execution::NotExecuted);
+    let replacement = replacement.into_inner().expect("the holder was replaced");
+    assert!(replacement.epoch > lease.epoch);
+
+    let fresh_key = request(
+        "context.set",
+        "stale-fresh-key",
+        json!({"key": "absent", "value": "must not be written"}),
+    );
+    let refused = stored_change(&runtime, &bound, &connection, &task_record, fresh_key)
+        .await
+        .expect_err("the old holder cannot apply a fresh key");
+    assert_eq!(refused.code, ErrorCode::NotPermitted);
+    assert_eq!(refused.execution, Execution::NotExecuted);
+
+    let mismatch = request(
+        "task.assign",
+        "wrong-action",
+        json!({"id": "tsk_1", "agent_id": "agt_1"}),
+    );
+    assert_error(
+        change_context(
+            &facts,
+            &connection,
+            Some(&owner_record),
+            &mismatch,
+            |_, _| async { panic!("an admitted operation cannot stand in for a context change") },
+        )
+        .await,
+        ErrorCode::InvalidArguments,
+    );
+
+    update_lease(&runtime, &served.key, move |unit| {
+        let released = release(unit, &replacement)?;
+        unit.delete(
+            EntityKind::Run,
+            "run_1",
+            unit.get(EntityKind::Run, "run_1")?
+                .expect("the fixture run is stored")
+                .revision,
+        )?;
+        Ok(released)
+    })
+    .await;
 
     assert!(runtime.shutdown().await.workspace_outstanding.is_empty());
     assert_error(owner_change(set).await, ErrorCode::ShuttingDown);

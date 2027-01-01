@@ -89,11 +89,11 @@ fn task_entity(id: &str, status: &str, extra: Value) -> Entity {
     ))
 }
 
-fn task_row(id: &str, status: &str) -> Entity {
+pub(super) fn task_row(id: &str, status: &str) -> Entity {
     task_entity(id, status, json!({}))
 }
 
-fn agent_row(id: &str, current_task: Option<&str>) -> Entity {
+pub(super) fn agent_row(id: &str, current_task: Option<&str>) -> Entity {
     let mut row = json!({
         "id": id, "name": format!("name of {id}"), "status": "idle", "adapter": "shell",
         "config": {},
@@ -108,7 +108,7 @@ fn agent_row(id: &str, current_task: Option<&str>) -> Entity {
     ))
 }
 
-fn run_row(id: &str, task: &str, agent: &str, status: &str, pid: Option<u32>) -> Entity {
+pub(super) fn run_row(id: &str, task: &str, agent: &str, status: &str, pid: Option<u32>) -> Entity {
     let mut row = json!({
         "id": id, "task_id": task, "agent_id": agent, "attempt": 1, "status": status,
         "started_at": SEEDED, "workspace_path": "invented-workspace", "prompt": "Invented prompt"
@@ -128,7 +128,7 @@ fn config_row(key: &str, value: &str) -> Entity {
     })
 }
 
-fn claim(
+pub(super) fn claim(
     unit: &mut dyn UnitOfWork,
     task: &str,
     agent: &str,
