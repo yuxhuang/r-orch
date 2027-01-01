@@ -1,3 +1,4 @@
+use super::super::tests::limits::{CEILING, measured};
 use super::*;
 use crate::data_dir::confined::{PUBLICATION_FAULT, PublicationPhase};
 use std::{
@@ -718,17 +719,20 @@ fn pack_at_both_real_e539_limits() {
         fs::metadata(backup.join(MANIFEST)).unwrap().len(),
         201_326_592
     );
-    let result = pack(
-        &f.backup,
-        1_048_576,
-        &f.parent,
-        OsStr::new(NAME),
-        &mut |_| Ok(()),
-        &mut |_| Ok(()),
-    )
-    .unwrap();
+    let (result, peak) = measured("write", || {
+        pack(
+            &f.backup,
+            1_048_576,
+            &f.parent,
+            OsStr::new(NAME),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        )
+        .unwrap()
+    });
     assert!(matches!(result.publication, Publication::Durable));
     assert_eq!(fs::metadata(f.output()).unwrap().len(), result.bytes);
+    assert!(peak <= CEILING, "{peak}");
 }
 
 fn fixture_command(mut command: Command, f: &Fixture) -> Command {
