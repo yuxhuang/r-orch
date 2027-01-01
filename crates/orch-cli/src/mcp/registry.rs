@@ -28,8 +28,8 @@ use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use orch_client::ClientError;
-use orch_client::lane::Connection;
-use orch_proto::ops::Op;
+use orch_client::lane::{Connection, Protocol};
+use orch_proto::ops::{Op, OpClass};
 use rmcp::ErrorData;
 use rmcp::handler::server::common::schema_for_input;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
@@ -45,6 +45,7 @@ use tokio::sync::{Mutex, OnceCell};
 pub(crate) use super::identity::Identity;
 pub(crate) use super::mode::{Class, Mode};
 use super::server::{Connector, McpServer};
+use crate::commands::rpc::write_reconciliation::joined_failure;
 
 /// Which admission lane a tool runs in (design D8). Every tool is
 /// [`Execution::Store`] except `doctor`, the only [`Execution::Diagnostic`]
@@ -194,14 +195,24 @@ impl CallContext {
     /// One typed request to the daemon. Never retried: an unknown outcome
     /// is reported as such.
     pub(crate) async fn request<A: Op>(&self, args: A) -> ToolResult<A::Output> {
-        Ok(self.session().await?.lock().await.request(args).await?)
+        let mut lane = self.session().await?.lock().await;
+        let protocol = lane.protocol();
+        Ok(lane
+            .request(args)
+            .await
+            .map_err(|error| presented::<A>(protocol, error))?)
     }
 
     /// [`CallContext::request`], keeping the daemon's JSON result as sent.
     /// For results whose typed form cannot say "present and null" (a config
     /// value stored as `null`).
     pub(crate) async fn request_json<A: Op>(&self, args: A) -> ToolResult {
-        Ok(self.session().await?.lock().await.call_json(args).await?)
+        let mut lane = self.session().await?.lock().await;
+        let protocol = lane.protocol();
+        Ok(lane
+            .call_json(args)
+            .await
+            .map_err(|error| presented::<A>(protocol, error))?)
     }
 
     /// Upload `bytes` as a sealed transfer that a later request of this
@@ -218,6 +229,18 @@ impl CallContext {
             .await
             .upload(purpose, bytes)
             .await?)
+    }
+}
+
+/// A failed `A` as the caller is told it. A joined write says only what is
+/// known about its execution, as the CLI does; every other failure is the
+/// daemon's own.
+fn presented<A: Op>(protocol: Protocol, error: ClientError) -> ClientError {
+    let write = matches!(A::CLASS, OpClass::Mutate | OpClass::Destructive);
+    if protocol == Protocol::V3 && write {
+        joined_failure(error)
+    } else {
+        error
     }
 }
 

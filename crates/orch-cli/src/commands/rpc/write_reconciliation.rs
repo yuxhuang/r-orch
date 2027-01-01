@@ -114,6 +114,10 @@ impl WriteOutcome {
             Self::NotExecuted(ErrorCode::StaleRevision) => {
                 "Change not executed because the expected revision is stale."
             }
+            // The one refusal a caller may send again as it is.
+            Self::NotExecuted(ErrorCode::Overloaded) => {
+                "Change was not executed: daemon or storage overloaded."
+            }
             Self::NotExecuted(_) => "Change was not executed.",
             Self::Unknown(Some(_)) => "The daemon could not establish whether the change ran.",
             Self::Unknown(None) => "Change outcome is unknown because no usable reply arrived.",
@@ -157,10 +161,10 @@ impl WriteOutcome {
     }
 }
 
-/// Present a joined write failure through the CLI's existing typed exit
-/// boundary. Keep the client's actual exit, which can differ from the code's
-/// default. The old message and hint never enter the presentation error.
-pub(super) fn joined_failure(error: ClientError) -> ClientError {
+/// Present a joined write failure through the CLI's and the MCP bridge's
+/// existing typed error. Keep the client's actual exit, which can differ from
+/// the code's default. The old message and hint never enter the presentation error.
+pub(crate) fn joined_failure(error: ClientError) -> ClientError {
     let outcome = WriteOutcome::from_failure(&error);
     let mut body = ErrorBody::new(
         outcome.code().unwrap_or(ErrorCode::General),

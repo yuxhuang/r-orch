@@ -302,6 +302,12 @@ mod tests {
                 ErrorCode::Overloaded,
                 Execution::NotExecuted,
                 7,
+                "Change was not executed: daemon or storage overloaded.",
+            ),
+            (
+                ErrorCode::ShuttingDown,
+                Execution::NotExecuted,
+                7,
                 "Change was not executed.",
             ),
             (
