@@ -1081,6 +1081,415 @@ fn caller() -> Caller {
     }
 }
 
+/// A completion command runs the `npm` of the daemon's `PATH`, as
+/// 1.0 does, although the shell adapter starts a login shell whose profile
+/// puts its own directories first. The invented home stands in for any host
+/// profile, so no installed `npm` is reached either way.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn criterion_command_resolves_on_the_daemon_path_behind_a_login_profile() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new("sqlite").await;
+    let root = tempfile::tempdir().unwrap();
+    let [bin, home, login] = ["bin", "home", "home/login-bin"].map(|name| {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    });
+    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+    std::fs::write(home.join(".profile"), "PATH=\"$HOME/login-bin:$PATH\"\n").unwrap();
+    for (dir, body) in [
+        (
+            &bin,
+            "echo worker-review-failure-marker\necho worker-stderr-marker >&2\n\
+             echo \"carrier=${ORCH_CRITERION_PATH:-unset}\"\nexit 1",
+        ),
+        (&login, "echo login-profile-npm\nexit 1"),
+    ] {
+        let npm = dir.join("npm");
+        std::fs::write(&npm, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let lineage = f
+        .storage
+        .transaction(caller(), Lane::Entities, |u| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = "tsk_rt00001".into();
+            task.status = TaskStatus::Todo;
+            task.assignee = None;
+            task.attempts = 0;
+            task.review_criteria = Some(vec![orch_domain::ReviewCriterion::TestPass]);
+            task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+            u.create(Entity::Task(Box::new(task)))?;
+            let mut agent = orch_core::test_support::make_agent();
+            agent.id = "agent".into();
+            agent.adapter = "shell".into();
+            agent.status = orch_domain::AgentStatus::Idle;
+            agent.current_task = None;
+            agent.config.command = Some(
+                "n=0; while [ ! -e go ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; \
+                 echo produced"
+                    .into(),
+            );
+            u.create(Entity::Agent(Box::new(agent)))?;
+            let ClaimOutcome::Granted(lease) = u.claim_lease(
+                &NewLease {
+                    task: "probe".into(),
+                    agent: "probe".into(),
+                    run: "probe".into(),
+                },
+                0,
+            )?
+            else {
+                panic!()
+            };
+            u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+            Ok(lease.lineage)
+        })
+        .await
+        .unwrap();
+    let daemon_path = format!("{}:/usr/bin:/bin", bin.display());
+    let work = Arc::new(SpawnWork::default());
+    let manager = Arc::new(
+        LinuxHeldProcessManager::new(
+            &crate::container::held_image::shared(),
+            Some(orch_infra::process::EnvSnapshot {
+                base: vec![
+                    ("PATH".into(), daemon_path.clone().into()),
+                    ("HOME".into(), home.clone().into()),
+                ],
+                forced: Vec::new(),
+            }),
+            work.clone(),
+            2,
+        )
+        .unwrap(),
+    );
+    let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+    let runtime = Runtime::new(
+        Dependencies {
+            normal: None,
+            inbound: None,
+            storage: f.storage.clone(),
+            caller: caller(),
+            scratch: f.scratch.clone(),
+            process: manager.clone(),
+            factory: Arc::new(factory_for(ports.process, manager, 2)),
+            workspace: ports.workspace,
+            admission: Arc::new(orch_core::process::NoopSpawnAdmission),
+            config: orch_domain::default_config(),
+            templates: ports.templates,
+            skills: Arc::new(FakeSkillLoader::new()),
+            clock: Arc::new(FixedClock::new()),
+            ids: Arc::new(SeqIdGenerator::new()),
+            events: Arc::new(crate::events::EventBus::new()),
+            drop_completion_workspace: false,
+        },
+        ports.spool,
+        lineage,
+    )
+    .unwrap();
+    // The control exists once the dispatch is accepted; the agent waits for
+    // `go`, so the stand-in path is set before any criterion can start.
+    let job = runtime
+        .dispatch(Dispatch {
+            task: "tsk_rt00001".into(),
+            agent: "agent".into(),
+            key: "synthetic-criterion-path".into(),
+            explicit: false,
+        })
+        .await
+        .unwrap();
+    let control = runtime
+        .cancels
+        .lock()
+        .unwrap()
+        .get("tsk_rt00001")
+        .expect("the started run keeps its control")
+        .clone();
+    *control.seams.criterion_path.lock().unwrap() = Some(daemon_path);
+    std::fs::write(root.path().join("go"), b"").unwrap();
+    drop(job);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(30), runtime.drain())
+        .await
+        .unwrap();
+    assert_eq!((report.failed, report.completed), (0, 1), "{report:?}");
+    assert!(work.is_idle());
+
+    let view = f.storage.read(caller()).await.unwrap();
+    let row = view
+        .get(EntityKind::Task, "tsk_rt00001")
+        .await
+        .unwrap()
+        .unwrap();
+    let Entity::Task(task) = row.entity else {
+        panic!("task")
+    };
+    let results = task.review_results.expect("the criterion started");
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].passed);
+    assert_eq!(
+        results[0].output,
+        "worker-review-failure-marker\ncarrier=unset\n\nworker-stderr-marker\n\
+         Shell command exited with code 1"
+    );
+}
+
+/// 1.0 gives a delegated mirror its own system prompt and the delegated
+/// description alone. Each thing a local prompt carries from this project is
+/// seeded with its own marker: none reaches the stored or the launched mirror
+/// prompt, and the waiting message stays pending until a local task takes it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mirror_prompt_is_the_delegated_input_alone_and_delivers_no_message() {
+    use crate::peer_facade::{PeerController, PeerWorker, PeerWorkerAdmission};
+
+    const SYSTEM: &str = "You are inbound (role-marker)\n\n## Remote execution\n\
+        You are executing a task delegated by `controller`.\n\
+        Paths refer to this machine; controller files are not available. If a required input is missing, fail and say so.\n\
+        Do not use `orch task add`, `orch goal`, or `orch context` here: they are not visible to the requester.\n\
+        To ask the requester, run `orch msg send requester@controller \"…\"`.\n\
+        Put your result in your final message.";
+    // Each local task's prompt is the control: it must carry these.
+    const LOCAL_ONLY: [&str; 5] = [
+        "context-marker",
+        "mail-marker",
+        "goal-marker",
+        "feedback-marker",
+        "roster-marker",
+    ];
+
+    for template in [None, Some("template-marker {{ task.description }}")] {
+        let f = Fixture::new("sqlite").await;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        let lineage = f
+            .storage
+            .transaction(caller(), Lane::Entities, |u| {
+                for (id, mirrored) in [("tsk_mirror1", true), ("tsk_local01", false)] {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = id.into();
+                    task.status = TaskStatus::Todo;
+                    task.attempts = 0;
+                    task.assignee = Some("agent".into());
+                    task.description = "delegated-input-marker".into();
+                    task.feedback = Some("feedback-marker".into());
+                    task.goal_id = Some("goal_marker".into());
+                    task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+                    if mirrored {
+                        task.labels = [
+                            "remote:controller",
+                            "remote-ctl:controller-1",
+                            "exec:execution-1",
+                            "remote-from:requester",
+                        ]
+                        .map(String::from)
+                        .into();
+                    }
+                    u.create(Entity::Task(Box::new(task)))?;
+                }
+                for (id, name, role) in [
+                    ("agent", "inbound", "role-marker"),
+                    ("other", "roster-marker", "bystander"),
+                ] {
+                    let mut agent = orch_core::test_support::make_agent();
+                    agent.id = id.into();
+                    agent.name = name.into();
+                    agent.role = Some(role.into());
+                    agent.adapter = "shell".into();
+                    agent.status = orch_domain::AgentStatus::Idle;
+                    agent.current_task = None;
+                    agent.config.skills = Some(vec!["own-skill".into()]);
+                    agent.config.command = Some(
+                        "printf '%s' \"$ORCHESTRY_TASK_PROMPT\" > \"captured-$ORCH_TASK_ID\""
+                            .into(),
+                    );
+                    u.create(Entity::Agent(Box::new(agent)))?;
+                }
+                u.create(Entity::Goal(Box::new(orch_domain::Goal {
+                    id: "goal_marker".into(),
+                    title: "goal-marker".into(),
+                    description: "goal detail".into(),
+                    status: orch_domain::GoalStatus::Active,
+                    assignee: None,
+                    created_at: "2025-01-01T00:00:00.000Z".into(),
+                    updated_at: None,
+                })))?;
+                u.create(Entity::Context(orch_core::storage::ContextEntry {
+                    key: "shared".into(),
+                    value: "context-marker".into(),
+                    created_at: "2025-01-01T00:00:00.000Z".into(),
+                    updated_at: "2025-01-01T00:00:00.000Z".into(),
+                    ttl_ms: None,
+                    expires_at: None,
+                }))?;
+                u.create(Entity::Message(Box::new(orch_domain::Message {
+                    id: "msg_marker".into(),
+                    channel: orch_domain::MessageChannel::Direct,
+                    from_agent_id: "other".into(),
+                    to_agent_id: Some("agent".into()),
+                    subject: "subject".into(),
+                    body: "mail-marker".into(),
+                    created_at: "2025-01-01T00:00:00.000Z".into(),
+                    expires_at: None,
+                    status: orch_domain::MessageStatus::Pending,
+                    delivered_at: None,
+                    team_id: None,
+                    reply_to: None,
+                })))?;
+                let ClaimOutcome::Granted(lease) = u.claim_lease(
+                    &NewLease {
+                        task: "probe".into(),
+                        agent: "probe".into(),
+                        run: "probe".into(),
+                    },
+                    0,
+                )?
+                else {
+                    panic!()
+                };
+                u.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+                Ok(lease.lineage)
+            })
+            .await
+            .unwrap();
+        let mut config = orch_domain::default_config();
+        if let Some(template) = template {
+            config.prompt = Some(orch_domain::PromptConfig {
+                template: Some(template.into()),
+                ..Default::default()
+            });
+        }
+        let clock = Arc::new(FixedClock::new());
+        let ids = Arc::new(SeqIdGenerator::new());
+        let events = Arc::new(crate::events::EventBus::new());
+        let inbound = Arc::new(crate::peer_facade::inbound::Inbound::new(
+            f.storage.clone(),
+            caller(),
+            ids.clone(),
+            clock.clone(),
+            config.clone(),
+            events.clone(),
+        ));
+        inbound
+            .connected(&PeerController {
+                instance_id: "controller-1".into(),
+                name: "controller".into(),
+                admission: PeerWorkerAdmission::default(),
+            })
+            .await
+            .unwrap();
+        let (manager, work, _seal) = real(root.path());
+        let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+        let runtime = Runtime::new(
+            Dependencies {
+                normal: Some(Arc::new(
+                    crate::orchestrator::lifecycle_v2::assembly::TrustedNormalSource {
+                        config: Arc::new(orch_core::test_support::FakeConfigStore::new()),
+                    },
+                )),
+                inbound: Some(Arc::downgrade(&inbound)),
+                storage: f.storage.clone(),
+                caller: caller(),
+                scratch: f.scratch.clone(),
+                process: manager.clone(),
+                factory: Arc::new(factory_for(ports.process, manager, 2)),
+                workspace: ports.workspace,
+                admission: Arc::new(orch_core::process::NoopSpawnAdmission),
+                config,
+                templates: ports.templates,
+                skills: Arc::new(FakeSkillLoader::with_skills([(
+                    "own-skill",
+                    "skill-marker",
+                )])),
+                clock,
+                ids,
+                events,
+                drop_completion_workspace: false,
+            },
+            ports.spool,
+            lineage,
+        )
+        .unwrap();
+        let system = format!(
+            "{SYSTEM}\n\n{}",
+            orch_core::skills::format_skills_block(&[(
+                "own-skill".to_owned(),
+                "skill-marker".to_owned()
+            )])
+        );
+        for task in ["tsk_mirror1", "tsk_local01"] {
+            let job = runtime
+                .dispatch(Dispatch {
+                    task: task.into(),
+                    agent: "agent".into(),
+                    key: format!("synthetic-{task}"),
+                    explicit: false,
+                })
+                .await
+                .unwrap();
+            let outcome = tokio::time::timeout(std::time::Duration::from_secs(20), job.wait())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(outcome.is_ok(), "{outcome:?}");
+
+            let view = f.storage.read(caller()).await.unwrap();
+            let runs = view
+                .list(
+                    &Filter::Runs {
+                        task: Some(task.into()),
+                        agent: None,
+                        finished_since: None,
+                    },
+                    &Default::default(),
+                )
+                .await
+                .unwrap();
+            let [row] = runs.items.as_slice() else {
+                panic!("one run of {task}: {runs:?}")
+            };
+            let Entity::Run(run) = &row.entity else {
+                panic!("run")
+            };
+            let launched =
+                std::fs::read_to_string(root.path().join(format!("captured-{task}"))).unwrap();
+            let row = view
+                .get(EntityKind::Message, "msg_marker")
+                .await
+                .unwrap()
+                .unwrap();
+            let Entity::Message(mail) = row.entity else {
+                panic!("message")
+            };
+            if task == "tsk_mirror1" {
+                assert_eq!(run.prompt, "delegated-input-marker");
+                assert_eq!(launched, format!("{system}\n\ndelegated-input-marker"));
+                for marker in LOCAL_ONLY.into_iter().chain(["template-marker"]) {
+                    assert!(!launched.contains(marker), "{marker}: {launched}");
+                }
+                assert_eq!(mail.status, orch_domain::MessageStatus::Pending);
+                assert_eq!(mail.delivered_at, None);
+            } else {
+                let expected: &[&str] = match template {
+                    Some(_) => &["template-marker"],
+                    None => &LOCAL_ONLY,
+                };
+                for marker in expected {
+                    assert!(launched.contains(marker), "{marker}: {launched}");
+                }
+                assert_eq!(mail.status, orch_domain::MessageStatus::Delivered);
+            }
+        }
+        let report = tokio::time::timeout(std::time::Duration::from_secs(30), runtime.drain())
+            .await
+            .unwrap();
+        assert_eq!(report.failed, 0, "{report:?}");
+        assert!(work.is_idle());
+    }
+}
+
 // Each owner test runs the owned runtime and its regressions on one storage adapter.
 pub(in crate::orchestrator::lifecycle_v2) async fn native_owned_runtime(kind: &str) {
     for (worktree, approve, revoke, criteria, unknown_prepare) in [
