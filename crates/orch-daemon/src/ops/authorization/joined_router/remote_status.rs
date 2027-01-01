@@ -11,8 +11,7 @@ pub(super) async fn run(
         .run_remote_status_with(
             |caller, work| runtime.read(caller, when_pinned(pin, work)),
             || host.remote_status_files(),
-            |alias| runtime.peer_online(alias),
-            |alias| runtime.peer_link_fault(alias),
+            |alias| runtime.peer_link(alias),
             || runtime.peer_listener(),
         )
         .await

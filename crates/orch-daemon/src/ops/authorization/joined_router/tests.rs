@@ -426,13 +426,11 @@ impl Runtime for Refusing {
 
     type LogStream = EventSubscription;
 
-    fn peer_online(&self, alias: &str) -> bool {
-        self.linked == Some(alias)
-    }
-
-    fn peer_link_fault(&self, alias: &str) -> Option<&'static str> {
-        self.faulted
-            .and_then(|(faulted, reason)| (faulted == alias).then_some(reason))
+    fn peer_link(&self, alias: &str) -> (bool, Option<&'static str>) {
+        let fault = self
+            .faulted
+            .and_then(|(faulted, reason)| (faulted == alias).then_some(reason));
+        (self.linked == Some(alias), fault)
     }
 
     fn peer_listener(&self) -> Option<PeerListenerSnapshot> {

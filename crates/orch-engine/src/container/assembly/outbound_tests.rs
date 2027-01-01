@@ -807,7 +807,7 @@ async fn an_unsaved_peer_status_claims_nothing_until_the_same_link_saves() {
             .outbound
             .dispatch(e.request("tsk_a", REMOTE, "unsaved"))
             .await
-            .unwrap(),
+            .expect("dispatch beside an unsaved status"),
         Dispatched::Blocked("unavailable")
     );
     assert_eq!(e.link.calls(), Vec::<String>::new(), "no pin or Submit");
@@ -819,7 +819,7 @@ async fn an_unsaved_peer_status_claims_nothing_until_the_same_link_saves() {
             .outbound
             .dispatch(e.request("tsk_a", REMOTE, "unsaved"))
             .await
-            .unwrap(),
+            .expect("dispatch once the link saved again"),
         Dispatched::Submitted { .. }
     ));
     e.engine.shutdown().await;

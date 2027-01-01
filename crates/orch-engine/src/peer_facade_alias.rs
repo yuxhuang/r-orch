@@ -281,21 +281,51 @@ impl AliasTable {
             .is_some_and(|entry| entry.view.is_some())
     }
 
+    /// One sample of what status shows for `alias`: whether its link is online
+    /// and, if not, why a connected link is not ready.
+    pub(crate) fn shown(&self, alias: &str) -> (bool, Option<&'static str>) {
+        self.entries().get(alias).map_or((false, None), |entry| {
+            (
+                entry.view.is_some(),
+                entry.unsaved.then_some(STATUS_UNSAVED),
+            )
+        })
+    }
+
     /// Whether the current link of `alias` is withdrawn for an unsaved status.
+    #[cfg(test)]
     pub(crate) fn unsaved(&self, alias: &str) -> bool {
         self.entries().get(alias).is_some_and(|entry| entry.unsaved)
     }
 
     /// Enter one claim on the registration captured as `number`. Refused once
-    /// that registration is gone, changed or being removed.
+    /// that registration is gone, changed or being removed, and while its
+    /// link's status is unsaved.
     pub(crate) fn enter_claim(&self, alias: &str, number: u64) -> bool {
         let mut entries = self.entries();
         let entry = entries.entry(alias.into()).or_default();
-        if entry.removing.is_some() || entry.number != number {
+        if entry.removing.is_some() || entry.number != number || entry.unsaved {
             return false;
         }
         entry.claims += 1;
         true
+    }
+
+    /// Take the new pin of a claim entered as `number`, unless its link's
+    /// status is unsaved by now. The table stays locked over `pin`, so a failed
+    /// save either comes first and refuses, or finds the pin already admitted.
+    /// `pin` works in memory only and must not use the table.
+    pub(crate) fn admit_pin<T>(
+        &self,
+        alias: &str,
+        number: u64,
+        pin: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let entries = self.entries();
+        let admitted = entries.get(alias).map_or(number == 0, |entry| {
+            entry.number == number && !entry.unsaved
+        });
+        admitted.then(pin)
     }
 
     /// The claim's reservation is committed, or definitely never will be. A
@@ -537,6 +567,28 @@ mod tests {
         table.link_gone(&ticket);
         assert!(!table.unsaved("w1"), "the mark ends with its link");
         assert!(table.unchanged("w1", 0));
+    }
+
+    #[test]
+    fn an_unsaved_status_admits_no_claim_and_no_new_pin() {
+        let table = Arc::new(AliasTable::default());
+        table.added(&config("w1"));
+        let number = table.number("w1");
+        let ticket = table.link_begin(&config("w1"), number).expect("live");
+        table.link_ready(&ticket, &status("w1"));
+        assert!(
+            table.enter_claim("w1", number),
+            "entered before the failure"
+        );
+        table.link_unsaved(&ticket);
+        assert!(!table.enter_claim("w1", number), "no new claim");
+        assert_eq!(table.admit_pin("w1", number, || "pin"), None);
+        table.link_ready(&ticket, &status("w1"));
+        assert_eq!(
+            table.admit_pin("w1", number, || table.0.try_lock().is_err()),
+            Some(true),
+            "no failed save lands between the check and the pin"
+        );
     }
 
     #[test]

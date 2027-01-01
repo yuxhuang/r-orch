@@ -130,8 +130,7 @@ where
             .run_remote_status_with(
                 read,
                 || std::future::ready(files),
-                |_| false,
-                |_| None,
+                |_| (false, None),
                 listener,
             )
             .await
