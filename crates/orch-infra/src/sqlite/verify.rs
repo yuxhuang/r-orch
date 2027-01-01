@@ -7,6 +7,7 @@
 
 mod findings;
 mod positions;
+mod records;
 #[cfg(test)]
 mod tests;
 
@@ -81,7 +82,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// The checks that did not finish, those that are not built included.
+    /// The checks that did not finish.
     pub fn pending(&self) -> &[Check] {
         &self.pending
     }
@@ -377,6 +378,19 @@ fn scan(
     if request.blobs {
         findings::blob_names(data, &request.bounds, &mut report.findings)?;
         report.finished(Check::BlobNames);
+    }
+    records::registrations(tx, request, &mut report.findings)?;
+    report.finished(Check::BlobRegistrations);
+    records::fold_keys(tx, request, &mut report.findings)?;
+    report.finished(Check::TaskFoldIndexAndKeys);
+    if records::tasks(tx, &blobs, request, &mut report.findings)? {
+        report.finished(Check::TaskRecordsAndOrphans);
+    }
+    if records::entities(tx, &blobs, request, &mut report.findings)? {
+        report.finished(Check::EntityRecordsAndOrphans);
+    }
+    if request.blobs && records::blob_bytes(tx, &blobs, request, &mut report.findings)? {
+        report.finished(Check::BlobBytes);
     }
     Ok(())
 }

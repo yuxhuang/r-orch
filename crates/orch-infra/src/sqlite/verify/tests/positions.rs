@@ -298,7 +298,7 @@ fn key_forms_remain_distinct_and_an_oversized_key_is_unavailable() {
 }
 
 #[test]
-fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
+fn composed_positions_share_the_row_budget() {
     let (_temp, data) = database();
     let db = writer(&data.database_path());
     retry_row(&db, "retry", 0);
@@ -324,17 +324,8 @@ fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
 
     options.bounds.rows_per_walk = 2;
     let report = verify(&data, &options);
-    assert_eq!(report.stop(), Some(Stop::ChecksMissing));
-    assert_eq!(
-        report.pending(),
-        [
-            Check::BlobRegistrations,
-            Check::TaskFoldIndexAndKeys,
-            Check::TaskRecordsAndOrphans,
-            Check::EntityRecordsAndOrphans,
-            Check::BlobBytes,
-        ]
-    );
+    assert_eq!(report.stop(), None);
+    assert_eq!(report.pending(), []);
     assert_eq!(
         report.findings(),
         [
@@ -347,6 +338,13 @@ fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
                 row: Name::Id("a".into()),
                 position: 2,
                 counter: 1,
+            },
+            // The fixture's rows hold no record, which the record checks name.
+            Finding::InvalidTaskRecord {
+                task: Name::Id("a".into())
+            },
+            Finding::InvalidEntityRecord {
+                row: Name::Id("a".into())
             },
         ]
     );
@@ -446,16 +444,22 @@ fn composed_positions_use_the_snapshot_pinned_before_the_walk() {
         })
     });
     for (report, position, counter) in [(report, 2, 1), (verify(&data, &options), 5, 4)] {
-        assert_eq!(report.stop(), Some(Stop::ChecksMissing));
+        assert_eq!(report.stop(), None);
         assert!(!report.pending().contains(&Check::Positions));
         assert_eq!(
             report.findings(),
-            [Finding::PositionBeyondCounter {
-                table: PositionTable::Tasks,
-                row: Name::Id("a".into()),
-                position,
-                counter,
-            }]
+            [
+                Finding::PositionBeyondCounter {
+                    table: PositionTable::Tasks,
+                    row: Name::Id("a".into()),
+                    position,
+                    counter,
+                },
+                // The fixture's row holds no record.
+                Finding::InvalidTaskRecord {
+                    task: Name::Id("a".into())
+                },
+            ]
         );
     }
 }
