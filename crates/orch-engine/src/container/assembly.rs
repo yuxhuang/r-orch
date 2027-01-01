@@ -4009,6 +4009,7 @@ async fn build_gated(
         .map_err(|e| Error::other(e.to_string()))?,
     );
     let aliases = peer.aliases.clone();
+    lifecycle.cancel_peers_with(&peer);
     let remote_projection = Arc::new(PersistedRemote {
         metadata: orch_infra::storage::remote::FileRemoteStore::new(paths.clone()),
         aliases: aliases.clone(),

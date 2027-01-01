@@ -12279,6 +12279,26 @@ impl BoundFixture {
             orch_infra::data_dir::DataDir::acquire(&root.path().join("data"), &holder)
                 .expect("fixture released all data directory custody");
     }
+
+    pub(super) fn reacquire_for_restart(self) -> Self {
+        let Self {
+            root,
+            data,
+            holder,
+            probe,
+        } = self;
+        drop(data);
+        let data = Arc::new(
+            orch_infra::data_dir::DataDir::acquire(&root.path().join("data"), &holder)
+                .expect("a restart needs a newly acquired data-directory lock"),
+        );
+        Self {
+            root,
+            data,
+            holder,
+            probe,
+        }
+    }
 }
 
 /// Read the private fixture's checked content-addressed object independently
