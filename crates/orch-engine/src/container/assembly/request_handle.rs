@@ -84,6 +84,14 @@ impl JoinedRequestHandle {
             .unwrap_or(false)
     }
 
+    /// One sample of [`Self::peer_online`] and, for a connected link that is
+    /// not ready, the fixed public reason. For display only.
+    pub fn peer_link(&self, alias: &str) -> (bool, Option<&'static str>) {
+        self.owner
+            .admit(|owner| owner.facade.link_shown(alias))
+            .unwrap_or((false, None))
+    }
+
     /// Open the served owner's launch log, and register a batch if requested.
     pub fn open_launch(
         &self,

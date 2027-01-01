@@ -213,8 +213,8 @@ impl Runtime for HandleRuntime {
         self.handle.follow_events(caller)
     }
 
-    fn peer_online(&self, alias: &str) -> bool {
-        self.handle.peer_online(alias)
+    fn peer_link(&self, alias: &str) -> (bool, Option<&'static str>) {
+        self.handle.peer_link(alias)
     }
 
     fn peer_listener(&self) -> Option<PeerListenerSnapshot> {

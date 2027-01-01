@@ -16188,6 +16188,18 @@ mod persisted_remote_tests {
 
         aliases.link_gone(&ticket);
         assert!(!online(&reads.observe().await.expect("observe")));
+
+        // A claim that selected this link before its status save failed is
+        // refused at its last fence, and admitted again after the next save.
+        let number = reads.numbers().get("w1").copied().unwrap_or(0);
+        let ticket = aliases.link_begin(&config, number).expect("registered");
+        aliases.link_ready(&ticket, &status);
+        aliases.link_unsaved(&ticket);
+        assert!(!reads.unchanged("w1", number));
+        assert!(!online(&reads.observe().await.expect("observe")));
+        aliases.link_ready(&ticket, &status);
+        assert!(reads.unchanged("w1", number));
+        assert!(online(&reads.observe().await.expect("observe")));
     }
 }
 
@@ -16428,6 +16440,19 @@ mod request_handle_peer_online {
         assert!(!handle.peer_online(&config.alias), "no link yet");
         let ticket = ready().await;
         assert!(handle.peer_online(&config.alias));
+        assert_eq!(handle.peer_link(&config.alias), (true, None));
+        links.link_unsaved(&ticket);
+        assert!(!handle.peer_online(&config.alias), "unsaved status");
+        assert_eq!(
+            handle.peer_link(&config.alias),
+            (
+                false,
+                Some("Peer status could not be saved; no new work is dispatched until it is saved")
+            )
+        );
+        links.link_ready(&ticket, &status);
+        assert!(handle.peer_online(&config.alias), "saved again");
+        assert_eq!(handle.peer_link(&config.alias), (true, None));
         assert!(!paths.lock_path().exists(), "no 1.0 lock stands in");
         links.link_gone(&ticket);
         assert!(!handle.peer_online(&config.alias), "the link ended");
@@ -16574,6 +16599,12 @@ pub(crate) mod native_facade {
         /// Whether `alias` has a live link. For display only; it authorizes nothing.
         pub(super) fn link_online(&self, alias: &str) -> bool {
             self.aliases.online(alias)
+        }
+
+        /// One sample of [`Self::link_online`] and, for a connected link that
+        /// is not ready, the reason. For display only.
+        pub(super) fn link_shown(&self, alias: &str) -> (bool, Option<&'static str>) {
+            self.aliases.shown(alias)
         }
 
         /// The typed failures of every transport cleanup this owner retained.
@@ -16843,6 +16874,9 @@ pub(crate) mod native_facade {
         }
         fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus) {
             self.aliases.link_ready(ticket, status);
+        }
+        fn link_unsaved(&self, ticket: &LinkTicket) {
+            self.aliases.link_unsaved(ticket);
         }
         fn link_gone(&self, ticket: &LinkTicket) {
             self.aliases.link_gone(ticket);
