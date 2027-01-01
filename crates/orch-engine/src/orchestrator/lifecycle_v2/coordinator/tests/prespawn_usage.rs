@@ -121,6 +121,7 @@ async fn settle_on(
         cause: Box::new(cause()),
         cleanup: None,
         delivery_cleanup: None,
+        cleanup_outcome: None,
     });
     let result = settle_failed_start(
         &runtime.deps,
@@ -422,6 +423,7 @@ async fn settle_unsettled(
         cause: Box::new(refused()),
         cleanup: None,
         delivery_cleanup: None,
+        cleanup_outcome: None,
     });
     let result = settle_failed_start(
         &runtime.deps,

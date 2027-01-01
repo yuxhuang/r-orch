@@ -164,12 +164,17 @@ pub(crate) fn json<T: serde::Serialize>(value: &T, what: &str) -> ToolResult {
     serde_json::to_value(value).map_err(|_| ToolError::Text(format!("serialize {what}")))
 }
 
+/// Opens one daemon session for a call, on the protocol it speaks: the
+/// connector's 1.0 session in production, a scripted peer in the tests.
+type SessionSource =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Connection, ClientError>> + Send + Sync>;
+
 /// What a handler receives: the server's fixed launch settings and this
 /// call's daemon session, opened by the first request and closed when the
 /// call ends. A session is never shared between calls, so a lost reply
 /// poisons only the call that lost it.
 pub(crate) struct CallContext {
-    connector: Connector,
+    connector: SessionSource,
     session: OnceCell<Mutex<Connection>>,
     pub(crate) project_root: PathBuf,
     pub(crate) identity: Identity,
@@ -179,6 +184,25 @@ pub(crate) struct CallContext {
 impl CallContext {
     pub(crate) fn new(
         connector: Connector,
+        project_root: PathBuf,
+        identity: Identity,
+        agent_context: bool,
+    ) -> CallContext {
+        Self::on_session(
+            Arc::new(move || {
+                let client = connector();
+                Box::pin(async move { client.await.map(Connection::from_v2) })
+            }),
+            project_root,
+            identity,
+            agent_context,
+        )
+    }
+
+    /// A call whose sessions `connector` opens as they are: the bridge hands
+    /// in its connector's session, a test a scripted peer.
+    fn on_session(
+        connector: SessionSource,
         project_root: PathBuf,
         identity: Identity,
         agent_context: bool,
@@ -833,11 +857,11 @@ mod tests {
     {
         let (root, lane, script) = scripted_lane::<A>(protocol, reply).await;
         let lane = std::sync::Mutex::new(Some(lane));
-        let connector: Connector = Arc::new(move || {
+        let connector: SessionSource = Arc::new(move || {
             let lane = lane.lock().expect("the one session").take();
             Box::pin(async move { Ok(lane.expect("one session per call")) })
         });
-        let cx = CallContext::new(
+        let cx = CallContext::on_session(
             connector,
             root.path().to_path_buf(),
             Identity::of(None),

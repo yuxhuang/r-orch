@@ -73,7 +73,9 @@ use crate::{
     disk_floor::FilesystemSpace,
     events::{EventBus, EventSubscription},
     joined_controls::{BookLines, SetRefusal, Setting},
-    orchestrator::lifecycle_v2::assembly::{Lifecycle, Receipts, Report, TrustedNormalSource},
+    orchestrator::lifecycle_v2::assembly::{
+        Lifecycle, MergeMarkers, PromptStaging, Receipts, Report, StagedPrompt, TrustedNormalSource,
+    },
     peer_facade::alias::AliasTable,
     scheduler::metrics::TickSample,
 };
@@ -127,6 +129,20 @@ impl Receipts for SqliteStorage {
         now_ms: i64,
     ) -> orch_core::store::Result<KeyCheck> {
         self.request_receipt(caller, scope, op, req_sha256, now_ms)
+            .await
+    }
+}
+
+/// A worktree merge stores its warning here before Git runs.
+#[async_trait::async_trait]
+impl MergeMarkers for SqliteStorage {
+    async fn write_synced(
+        &self,
+        caller: Caller,
+        work: orch_core::store::WriteWork,
+        evidence: Arc<dyn orch_core::store::CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.write_daemon_owned_synced(caller, orch_core::store::Lane::Entities, work, evidence)
             .await
     }
 }
@@ -338,6 +354,34 @@ impl RequestOwner {
             };
             begin(&view)
         })
+    }
+}
+
+struct SqlitePromptStaging {
+    storage: Arc<SqliteStorage>,
+    deletion_exclusion: DeletionExclusion,
+}
+
+impl StagedPrompt for orch_infra::sqlite::StagedRunPrompt {
+    fn matches(&self, prompt: &str) -> bool {
+        self.matches(prompt)
+    }
+}
+
+#[async_trait::async_trait]
+impl PromptStaging for SqlitePromptStaging {
+    async fn stage(
+        &self,
+        prompt: String,
+    ) -> orch_core::store::Result<(String, Box<dyn StagedPrompt>)> {
+        let storage = self.storage.clone();
+        let exclusion = self.deletion_exclusion.clone();
+        tokio::task::spawn_blocking(move || {
+            let staged = storage.stage_run_prompt(&prompt, &exclusion)?;
+            Ok((prompt, Box::new(staged) as Box<dyn StagedPrompt>))
+        })
+        .await
+        .map_err(|_| StoreError::Backend(Error::other("run prompt publication lost")))?
     }
 }
 
@@ -3470,10 +3514,32 @@ pub(crate) use orch_infra::sqlite::test_support::{CommitControl, CommitFault};
 /// reach `orch-infra`.
 #[cfg(test)]
 pub(crate) mod test_storage {
+    use super::{Arc, Caller, MergeMarkers};
+    use orch_core::store::{self, CommitEvidence, WriteWork};
     pub(crate) use orch_infra::{
         data_dir::{DataDir, Holder, LockKind},
         sqlite::{SqliteStorage, StorageOptions},
     };
+
+    pub(crate) fn merge_markers_without_settlement(
+        storage: Arc<SqliteStorage>,
+    ) -> Arc<dyn MergeMarkers> {
+        Arc::new(MarkersWithoutSettlement(storage))
+    }
+
+    struct MarkersWithoutSettlement(Arc<SqliteStorage>);
+
+    #[async_trait::async_trait]
+    impl MergeMarkers for MarkersWithoutSettlement {
+        async fn write_synced(
+            &self,
+            caller: Caller,
+            work: WriteWork,
+            evidence: Arc<dyn CommitEvidence>,
+        ) -> store::Result<()> {
+            SqliteStorage::losing_settlement(self.0.write_synced(caller, work, evidence)).await
+        }
+    }
 }
 
 /// What a test adds to the one assembly body: a barrier that holds each
@@ -3737,6 +3803,7 @@ async fn build_gated(
     #[cfg(not(test))]
     let lifecycle_process = held.clone();
     let earlier_survivors = EarlierSurvivors::register(&authority);
+    let deletion_exclusion = DeletionExclusion::default();
     let lifecycle = Arc::new(
         Lifecycle::assemble(
             storage.clone(),
@@ -3759,10 +3826,15 @@ async fn build_gated(
             spool,
             authority.clone(),
             Some(Arc::downgrade(&inbound)),
+            Some(Arc::new(SqlitePromptStaging {
+                storage: storage.clone(),
+                deletion_exclusion: deletion_exclusion.clone(),
+            })),
         )
         .await?,
     );
     lifecycle.receipts_from(storage.clone());
+    lifecycle.mark_merges(storage.clone());
     inbound.bind(lifecycle.clone());
     let peer = Arc::new(
         crate::peer_facade::runtime::PeerRuns::new(
@@ -3850,7 +3922,7 @@ async fn build_gated(
         switch: Default::default(),
         outstanding_save: Default::default(),
         switch_book: Default::default(),
-        deletion_exclusion: DeletionExclusion::default(),
+        deletion_exclusion,
         clock,
         ids: seams.ids,
         backup_failure: Default::default(),
@@ -4087,6 +4159,7 @@ pub(crate) async fn build_file_native(
             spool,
             authority.clone(),
             Some(Arc::downgrade(&inbound)),
+            None,
         )
         .await?,
     );
@@ -5231,6 +5304,159 @@ mod tests {
                 .await
                 .expect("seed one leased cancellation and its retry");
             (root, NativeRuntime::over(engine), control)
+        }
+
+        /// A read-back that finds the row, as it would after an unsynced COMMIT.
+        struct ReadBack;
+
+        #[async_trait::async_trait]
+        impl orch_core::store::CommitEvidence for ReadBack {
+            async fn committed(
+                &self,
+                _: &dyn orch_core::store::ReadSnapshot,
+            ) -> orch_core::store::Result<bool> {
+                Ok(true)
+            }
+        }
+
+        /// The composed warning write is the synced one: a row that is merely
+        /// read back admits no merge.
+        #[tokio::test]
+        async fn an_unknown_commit_of_the_merge_warning_is_refused() {
+            let (_root, runtime, faults) = fixture().await;
+            faults
+                .arm(CommitFault::CommittedUnknown)
+                .expect("arm the COMMIT");
+            let result = crate::orchestrator::lifecycle_v2::assembly::MergeMarkers::write_synced(
+                runtime.inner.storage.as_ref(),
+                caller(),
+                Box::new(|unit| {
+                    let row = unit.get(EntityKind::Run, RUN)?.expect("the run");
+                    unit.update(row.entity, row.revision).map(drop)
+                }),
+                Arc::new(ReadBack),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(orch_core::store::StoreError::Backend(_))),
+                "{result:?}"
+            );
+        }
+
+        /// #1591: the refusal is committed under the key, its reply is lost with
+        /// the daemon, and the next daemon answers the same key from the row.
+        /// The owner dispatches nothing: the cancel is told what it saw.
+        #[tokio::test]
+        async fn a_committed_merge_refusal_replays_after_daemon_restart() {
+            let (root, runtime, _faults) = fixture().await;
+            let warning = format!("{}invented", orch_domain::Run::MERGE_STARTED_PREFIX);
+            let settled = warning.clone();
+            runtime
+                .inner
+                .storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let mut task = unit.get(EntityKind::Task, TASK)?.expect("the task");
+                    let Entity::Task(value) = &mut task.entity else {
+                        panic!("a task row");
+                    };
+                    value.status = TaskStatus::Review;
+                    unit.update(task.entity, task.revision)?;
+
+                    let mut agent = unit.get(EntityKind::Agent, AGENT)?.expect("the agent");
+                    let Entity::Agent(value) = &mut agent.entity else {
+                        panic!("an agent row");
+                    };
+                    value.status = AgentStatus::Idle;
+                    value.current_task = None;
+                    unit.update(agent.entity, agent.revision)?;
+
+                    let mut run = unit.get(EntityKind::Run, RUN)?.expect("the run");
+                    let Entity::Run(value) = &mut run.entity else {
+                        panic!("a run row");
+                    };
+                    value.status = RunStatus::Failed;
+                    value.finished_at = Some(value.started_at.clone());
+                    value.error = Some(settled);
+                    unit.update(run.entity, run.revision)?;
+
+                    let lease = unit.get_lease(TASK)?.expect("the lease");
+                    unit.release_lease(TASK, &lease.lineage, lease.epoch)?;
+                    unit.delete_retry(TASK)?;
+                    Ok(())
+                })
+                .await
+                .expect("settle the run that kept its merge warning");
+
+            let body =
+                serde_json::to_vec(&(TASK, Some(Revision::ONE))).expect("encode the R37 key input");
+            let mut order = Order::from(standalone_request());
+            order.hash = Some(crate::container::held_launch::request_hash(&body));
+            order.caller = Some(caller());
+            order.seen.observed(RUN);
+            let refusal = Box::pin(runtime.inner.lifecycle.cancel_unleased(order))
+                .await
+                .expect("the waiting cancel is refused");
+            let Outcome::MergeConflict(conflict) = refusal else {
+                panic!("the waiting cancel must be refused: {refusal:?}");
+            };
+            assert_eq!(conflict, format!("Task is review; {warning}"));
+            // The reply goes no further than the daemon that committed it.
+
+            let mut stop = runtime.stop();
+            assert_eq!(
+                stop.wait().await.as_ref().expect("the owner stops").failed,
+                0
+            );
+            let data = Arc::new(
+                DataDir::acquire(&root.path().join("data"), &holder())
+                    .expect("reopen the stopped fixture"),
+            );
+            let engine = Box::pin(build_with_seam(
+                root.path().into(),
+                data,
+                caller(),
+                image(root.path()),
+                environment(root.path()),
+                super::super::super::EngineSeams {
+                    clock: Arc::new(FixedClock::at(NOW)),
+                    ..seams(root.path())
+                },
+                ElapsedSeam::default(),
+                TestSeam::default(),
+            ))
+            .await
+            .expect("assemble the next owner");
+            let restarted = NativeRuntime::over(engine);
+            let TaskCancelled::MergeConflict(replayed) = Box::pin(joined(&restarted, None)).await
+            else {
+                panic!("the same key must replay the refusal");
+            };
+            assert_eq!(replayed, conflict);
+
+            let view = restarted
+                .inner
+                .storage
+                .read(caller())
+                .await
+                .expect("read after the replay");
+            let task = view
+                .get(EntityKind::Task, TASK)
+                .await
+                .expect("read task")
+                .expect("task remains");
+            assert!(
+                matches!(&task.entity, Entity::Task(task) if task.status == TaskStatus::Review)
+            );
+            drop(view);
+            let mut stop = restarted.stop();
+            assert_eq!(
+                stop.wait()
+                    .await
+                    .as_ref()
+                    .expect("the next owner stops")
+                    .failed,
+                0
+            );
         }
 
         fn standalone_request() -> Request {
@@ -15693,6 +15919,7 @@ pub(crate) mod native_facade {
         dead_code,
         reason = "private inactive runtime; FULL acceptance remains held"
     )]
+    use crate::agent_service::project_local_capability;
     use crate::peer_facade::{
         LinkTicket, PeerController, PeerFacade, PeerStartup, PeerWorker, PeerWorkerCleanup,
         PeerWorkerCleanupFailure, PeerWorkerReply, PeerWorkerRequest, alias::AliasTable,
@@ -16036,7 +16263,7 @@ pub(crate) mod native_facade {
                 .read(self.caller.clone())
                 .await
                 .map_err(store_error)?;
-            let agents = rows(view.as_ref(), Filter::Agents)
+            let mut agents = rows(view.as_ref(), Filter::Agents)
                 .await
                 .map_err(store_error)?
                 .into_iter()
@@ -16048,6 +16275,8 @@ pub(crate) mod native_facade {
                     }
                 })
                 .collect::<Vec<_>>();
+            // Derived on read, as the file store does; the rows keep what was saved.
+            agents.iter_mut().for_each(project_local_capability);
             validate_snapshot(&agents)?;
             Ok(public_snapshot::project(&agents))
         }
@@ -16633,6 +16862,54 @@ pub(crate) mod native_facade {
             assert_eq!(first.instance_id, second.instance_id);
             assert_eq!(first.name, "synthetic");
             assert!(first.recovered.is_empty());
+        }
+        #[tokio::test]
+        async fn native_facade_advertises_host_capability_without_rewriting_rows() {
+            let (_temp, facade) = fixture().await;
+            facade
+                .storage
+                .transaction(facade.caller.clone(), Lane::Entities, |unit| {
+                    for (id, capabilities, remote) in [
+                        ("agt_empty", vec![], None),
+                        ("agt_stale", vec!["stale-os", "gpu"], None),
+                        (
+                            "agt_remote",
+                            vec!["remote-os"],
+                            Some(orch_domain::RemoteRef {
+                                alias: "worker".into(),
+                                online: true,
+                            }),
+                        ),
+                    ] {
+                        let mut agent = orch_core::test_support::make_agent();
+                        agent.id = id.into();
+                        agent.capabilities = capabilities.into_iter().map(Into::into).collect();
+                        agent.remote = remote;
+                        agent.config.command = Some("secret command".into());
+                        agent.config.env = Some([("SECRET".into(), "private".into())].into());
+                        unit.create(Entity::Agent(Box::new(agent)))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let before = stored_agents(&facade).await;
+
+            let advertised = facade.local_agents().await.unwrap();
+
+            let mut ids: Vec<&str> = advertised.iter().map(|agent| agent.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, ["agt_empty", "agt_stale"]);
+            for agent in &advertised {
+                assert_eq!(agent.capabilities, [std::env::consts::OS], "{}", agent.id);
+                assert!(agent.config.command.is_none());
+                assert!(agent.config.env.is_none());
+            }
+            assert_eq!(stored_agents(&facade).await, before);
+        }
+        async fn stored_agents(facade: &NativeFacade) -> Vec<Record> {
+            let view = facade.storage.read(facade.caller.clone()).await.unwrap();
+            rows(view.as_ref(), Filter::Agents).await.unwrap()
         }
         #[tokio::test]
         async fn native_facade_retains_admitted_phase_after_waiter_loss_and_repeated_drain() {

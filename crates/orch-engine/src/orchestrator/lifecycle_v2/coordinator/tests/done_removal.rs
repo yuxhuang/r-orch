@@ -9,8 +9,10 @@
 
 use super::file_native::{self, Built, NativeFixture, Store};
 use super::*;
+use crate::container::assembly::test_storage::merge_markers_without_settlement;
 use crate::container::finish_spool::port::FinishRecord;
 use crate::orchestrator::lifecycle_v2::finish::owner::{FinishEvent, Report as Recovery};
+use orch_core::process::{EnvInheritance, SpawnOptions, StdioMode};
 use orch_core::store::{
     Filter, PageRequest,
     intents::{Intent, IntentPayload},
@@ -923,3 +925,2071 @@ async fn memory_control_holds_only_a_pending_removal() {
         assert_eq!(rows(storage.as_ref(), Some(id)).await, before);
     }
 }
+
+/// Where the daemon dies around the merge warning (#1591).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeCut {
+    /// The last workspace call before the warning.
+    BeforeWarning,
+    /// The warning is stored and Git has not run.
+    BeforeGit,
+    /// Git merged and no finish is saved.
+    AfterGit,
+    /// A finish that ends the task Done is spooled and not applied.
+    SavedDone,
+    /// A finish that sends the task to review is spooled and not applied.
+    SavedReview,
+    /// The finish is applied.
+    Applied,
+}
+
+impl MergeCut {
+    /// Where no finish exists, recovery closes the run.
+    fn open(self) -> bool {
+        matches!(self, Self::BeforeWarning | Self::BeforeGit | Self::AfterGit)
+    }
+}
+
+struct CutMerge {
+    inner: Arc<dyn TaskWorkspaceManager>,
+    cut: MergeCut,
+    stored: Arc<OnceLock<Arc<dyn Storage>>>,
+    /// Holds the completion under its gate until a cancel waits on it.
+    waiting: Option<Arc<Hold>>,
+    /// Where the merge is noted for the process that reads after the exit.
+    root: PathBuf,
+}
+
+/// The tips of `main` and of the run's branch before any merge, one per line.
+const TIPS: &str = ".orchestry/merge-tips";
+/// One line for every merge the runtime asks Git for.
+const GIT_CALLS: &str = ".orchestry/git-calls";
+
+/// Git through the gated process manager: a test may not build a process of its
+/// own (the daemon's spawn gate). `env -i` closes the inherited environment.
+async fn git_line(root: &Path, args: &[&str]) -> String {
+    let closed = [
+        "-i",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "/usr/bin/git",
+    ];
+    let args: Vec<String> = closed.iter().chain(args).map(ToString::to_string).collect();
+    let options = SpawnOptions {
+        cwd: root.to_owned(),
+        env: Default::default(),
+        stdin: StdioMode::Ignore,
+        inherit_env: EnvInheritance::Full,
+    };
+    let child = gated_processes()
+        .spawn("/usr/bin/env", &args, options)
+        .expect("run git");
+    let mut stdout = child.stdout.expect("piped stdout");
+    let mut stderr = child.stderr.expect("piped stderr");
+    let (mut output, mut error) = (String::new(), String::new());
+    let (read, logged, exit) = tokio::time::timeout(HANG_GUARD, async {
+        tokio::join!(
+            stdout.read_to_string(&mut output),
+            stderr.read_to_string(&mut error),
+            child.exit.wait(),
+        )
+    })
+    .await
+    .expect("git finishes");
+    read.expect("read git output");
+    logged.expect("read git errors");
+    assert!(exit.success(), "{args:?}: {error}");
+    output.trim().to_owned()
+}
+
+fn git_calls(root: &Path) -> usize {
+    match std::fs::read_to_string(root.join(GIT_CALLS)) {
+        Ok(calls) => calls.lines().count(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+impl CutMerge {
+    fn exit_at(&self, cut: MergeCut) {
+        if self.cut == cut {
+            std::process::exit(CUT_EXIT);
+        }
+    }
+
+    /// Before the warning is the one cut that never reaches the merge call.
+    async fn hold_if(&self, before_warning: bool) {
+        if let Some(hold) = &self.waiting
+            && (self.cut == MergeCut::BeforeWarning) == before_warning
+        {
+            hold.here().await;
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TaskWorkspaceManager for CutMerge {
+    async fn prepare_for_task(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        config: &OrchestratorConfig,
+    ) -> orch_core::Result<LocalWorkspace> {
+        self.inner.prepare_for_task(task, agent, config).await
+    }
+
+    async fn changed_files_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<Vec<String>> {
+        self.hold_if(true).await;
+        let main = git_line(&self.root, &["rev-parse", "main"]).await;
+        let tip = git_line(&self.root, &["rev-parse", branch]).await;
+        std::fs::write(self.root.join(TIPS), format!("{main}\n{tip}\n")).expect("note the tips");
+        self.exit_at(MergeCut::BeforeWarning);
+        self.inner.changed_files_for_task(task, branch).await
+    }
+
+    async fn merge_back_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<MergeResult> {
+        self.hold_if(false).await;
+        self.exit_at(MergeCut::BeforeGit);
+        std::io::Write::write_all(
+            &mut std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.root.join(GIT_CALLS))
+                .expect("open the call log"),
+            b"merge\n",
+        )
+        .expect("note the call");
+        let merged = self.inner.merge_back_for_task(task, branch).await?;
+        assert!(merged.success(), "{:?}", merged.conflict_info());
+        self.exit_at(MergeCut::AfterGit);
+        if self.cut == MergeCut::SavedReview {
+            require_lint(self.stored.get().unwrap().as_ref()).await;
+        }
+        Ok(merged)
+    }
+
+    async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        self.inner.cleanup_for_task(task, branch).await
+    }
+}
+
+/// The one run of the fixture, as stored.
+fn only_run(rows: &Rows) -> &orch_domain::Run {
+    let [row] = rows.runs.as_slice() else {
+        panic!("exactly one attempt: {:?}", rows.runs);
+    };
+    let Entity::Run(run) = &row.entity else {
+        unreachable!()
+    };
+    run
+}
+
+/// The merge runs, and the finish still sends the task to review.
+async fn require_lint(storage: &dyn Storage) {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let row = unit.get(EntityKind::Task, ORIGINAL_TASK)?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.review_criteria = Some(vec![orch_domain::ReviewCriterion::Lint]);
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// What the store holds, read between two runtimes.
+async fn cold_rows(store: Store, fixture: &NativeFixture) -> Rows {
+    let data = fixture.acquire();
+    let cold = file_native::cold_storage(store, &data, &fixture.file_root()).await;
+    let found = rows(cold.storage(), None).await;
+    cold.close().await;
+    found
+}
+
+async fn reassign(store: Store, fixture: &NativeFixture, agent: String) {
+    let data = fixture.acquire();
+    let cold = file_native::cold_storage(store, &data, &fixture.file_root()).await;
+    cold.storage()
+        .transaction(caller(), Lane::Entities, move |unit| {
+            let row = unit.get(EntityKind::Task, ORIGINAL_TASK)?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.assignee = Some(agent);
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    cold.close().await;
+}
+
+async fn verify_merge_cut(store: Store, cut: MergeCut, moved: bool, fixture: &NativeFixture) {
+    let prefix = orch_domain::Run::MERGE_STARTED_PREFIX;
+    let root = fixture.root_path();
+    let ran = !matches!(cut, MergeCut::BeforeWarning | MergeCut::BeforeGit);
+    assert_eq!(git_calls(root), usize::from(ran), "the original attempt");
+    let tips = std::fs::read_to_string(root.join(TIPS)).expect("the noted tips");
+    let [original, branch] = tips.lines().collect::<Vec<_>>()[..] else {
+        panic!("two tips: {tips}");
+    };
+    assert_ne!(original, branch, "the run committed on its branch");
+    let head = git_line(root, &["rev-parse", "main"]).await;
+    if ran {
+        // `--no-ff`: exactly one merge of that branch onto the original tip.
+        assert_eq!(
+            git_line(root, &["log", "-1", "--format=%P", "main"]).await,
+            format!("{original} {branch}")
+        );
+    } else {
+        assert_eq!(head, original);
+    }
+    assert_eq!(root.join("child-output").exists(), ran);
+
+    let before = cold_rows(store, fixture).await;
+    let left = only_run(&before);
+    let warning = match cut {
+        MergeCut::BeforeWarning => None,
+        // Nothing replaced the warning yet.
+        MergeCut::BeforeGit | MergeCut::AfterGit | MergeCut::SavedDone | MergeCut::SavedReview => {
+            let warning = left.error.clone().expect("warned before Git");
+            assert!(warning.starts_with(prefix), "{warning}");
+            Some(warning)
+        }
+        MergeCut::Applied => left.error.clone(),
+    };
+    assert_eq!(left.status == RunStatus::Running, cut != MergeCut::Applied);
+    let mut assignee = task(&before, ORIGINAL_TASK).assignee.clone();
+    if moved {
+        let other = child_request(BYSTANDER).agent;
+        assignee = Some(other.clone());
+        reassign(store, fixture, other).await;
+    }
+
+    let mut closed = None;
+    for round in ["first restart", "second restart"] {
+        let restarted = restart(fixture, store, &left.id).await;
+        assert_eq!(restarted.calls.counts()[..2], [0, 0], "{round}");
+        restarted.built.close().await;
+        let after = cold_rows(store, fixture).await;
+        let run = only_run(&after);
+        let task = task(&after, ORIGINAL_TASK);
+        assert_eq!(task.assignee, assignee, "{round}");
+        if cut.open() {
+            assert_eq!(run.status, RunStatus::Cancelled, "{round}");
+            assert_eq!(
+                run.error.as_deref(),
+                Some(
+                    warning
+                        .as_deref()
+                        .unwrap_or("supervised process ended; finish requires recovery")
+                ),
+                "{round}"
+            );
+            // Only an unwarned run frees a task for its new assignee.
+            let expected = if moved && cut == MergeCut::BeforeWarning {
+                TaskStatus::Todo
+            } else {
+                TaskStatus::Cancelled
+            };
+            assert_eq!(task.status, expected, "{round}");
+        } else {
+            assert_eq!(run.status, RunStatus::Succeeded, "{round}");
+            // A finish never ends a reassigned task Done, so it keeps the warning.
+            if cut == MergeCut::SavedReview || (cut == MergeCut::SavedDone && moved) {
+                assert_eq!(task.status, TaskStatus::Review, "{round}");
+                let kept = run.error.as_deref().expect("the warning stays");
+                assert!(kept.starts_with(warning.as_deref().unwrap()), "{kept}");
+            } else {
+                assert_eq!(task.status, TaskStatus::Done, "{round}");
+                assert_eq!(run.error, None, "{round}");
+            }
+        }
+        assert_eq!(after.retries, [None, None], "{round}");
+        assert!(after.leases.is_empty(), "{round}");
+        assert_eq!(
+            git_line(root, &["rev-parse", "main"]).await,
+            head,
+            "{round}"
+        );
+        assert_eq!(git_calls(root), usize::from(ran), "{round}");
+        if let Some(closed) = &closed {
+            assert_eq!(&after.runs, closed, "a second restart changes no run");
+        }
+        closed = Some(after.runs);
+    }
+}
+
+/// A cancel of the original task that names no revision, as the CLI sends it.
+fn unrevised_cancel(key: &str) -> crate::orchestrator::lifecycle_v2::cancel::Order {
+    use crate::orchestrator::lifecycle_v2::cancel;
+
+    let mut order = cancel::Order::from(cancel::Request {
+        task: ORIGINAL_TASK.into(),
+        revision: orch_core::store::Revision::ONE,
+        key: key.into(),
+    });
+    order.revision = None;
+    order
+}
+
+async fn merge_cut_case(store: Store, cut: MergeCut, moved: bool, waiting: bool, test: &str) {
+    if let (Some(root), Some(_)) = (std::env::var_os(ROOT), std::env::var_os(OUT)) {
+        let root = PathBuf::from(root);
+        let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+        let installed = stored.clone();
+        let seen = stored.clone();
+        let hold = waiting.then(|| Arc::new(Hold::default()));
+        let held = hold.clone();
+        let merge_root = root.clone();
+        let probe = BoundProbe::installing(
+            move |deps, spool| {
+                assert!(installed.set(deps.storage.clone()).is_ok());
+                deps.workspace = Arc::new(CutMerge {
+                    inner: deps.workspace.clone(),
+                    cut,
+                    stored: seen,
+                    waiting: held,
+                    root: merge_root,
+                });
+                spool
+            },
+            move |runtime| {
+                *runtime.finish.finish_observer.lock().unwrap() = Some(Box::new(move |event| {
+                    let reached = match event {
+                        FinishEvent::Published(_) => {
+                            matches!(cut, MergeCut::SavedDone | MergeCut::SavedReview)
+                        }
+                        FinishEvent::CoordinatorReturn(_, Ok(Disposition::Committed)) => {
+                            cut == MergeCut::Applied
+                        }
+                        _ => false,
+                    };
+                    if reached {
+                        std::process::exit(CUT_EXIT);
+                    }
+                }));
+            },
+        );
+        let data = NativeFixture::acquire_at(&root);
+        let built = NativeFixture::build_at(&root, store, data, probe, None).await;
+        seed(stored.get().unwrap().as_ref()).await;
+        let job = built
+            .lifecycle()
+            .dispatch(child_request(ORIGINAL_TASK))
+            .await
+            .unwrap();
+        if let Some(hold) = hold {
+            hold.entered.notified().await;
+            let mut cancel = Box::pin(
+                built
+                    .lifecycle()
+                    .cancel_unleased(unrevised_cancel("synthetic-exit-cancel")),
+            );
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(500), &mut cancel)
+                    .await
+                    .is_err(),
+                "the cancel waits for the completion gate"
+            );
+            hold.release.notify_one();
+            let _ = tokio::join!(cancel, job.wait());
+        } else {
+            let _ = job.wait().await;
+        }
+        panic!("the {cut:?} boundary was never reached");
+    }
+    let fixture = NativeFixture::new();
+    let out = tempfile::tempdir().unwrap();
+    run_child(fixture.root_path(), out.path(), test).await;
+    tokio::time::timeout(HANG_GUARD, verify_merge_cut(store, cut, moved, &fixture))
+        .await
+        .expect("restart verification finishes");
+}
+
+macro_rules! merge_cut_test {
+    ($name:ident, $store:ident, $cut:ident, $moved:literal) => {
+        merge_cut_test!($name, $store, $cut, $moved, false);
+    };
+    ($name:ident, $store:ident, $cut:ident, $moved:literal, $waiting:literal) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            let test = stringify!($name);
+            merge_cut_case(Store::$store, MergeCut::$cut, $moved, $waiting, test).await;
+        }
+    };
+}
+
+merge_cut_test!(
+    file_exit_before_the_merge_warning,
+    File,
+    BeforeWarning,
+    false
+);
+merge_cut_test!(
+    file_exit_before_the_merge_warning_and_reassignment,
+    File,
+    BeforeWarning,
+    true
+);
+merge_cut_test!(
+    file_exit_between_the_warning_and_git,
+    File,
+    BeforeGit,
+    false
+);
+merge_cut_test!(
+    file_exit_between_the_warning_and_git_and_reassignment,
+    File,
+    BeforeGit,
+    true
+);
+merge_cut_test!(file_exit_after_git_before_the_finish, File, AfterGit, false);
+merge_cut_test!(
+    file_exit_after_git_before_the_finish_and_reassignment,
+    File,
+    AfterGit,
+    true
+);
+merge_cut_test!(file_exit_with_a_done_finish_saved, File, SavedDone, false);
+merge_cut_test!(
+    file_exit_with_a_done_finish_saved_and_reassignment,
+    File,
+    SavedDone,
+    true
+);
+merge_cut_test!(
+    file_exit_with_a_review_finish_saved,
+    File,
+    SavedReview,
+    false
+);
+merge_cut_test!(
+    file_exit_with_a_review_finish_saved_and_reassignment,
+    File,
+    SavedReview,
+    true
+);
+merge_cut_test!(file_exit_after_the_finish, File, Applied, false);
+merge_cut_test!(
+    file_exit_after_the_finish_and_reassignment,
+    File,
+    Applied,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_before_the_merge_warning,
+    Sqlite,
+    BeforeWarning,
+    false
+);
+merge_cut_test!(
+    sqlite_exit_before_the_merge_warning_and_reassignment,
+    Sqlite,
+    BeforeWarning,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_between_the_warning_and_git,
+    Sqlite,
+    BeforeGit,
+    false
+);
+merge_cut_test!(
+    sqlite_exit_between_the_warning_and_git_and_reassignment,
+    Sqlite,
+    BeforeGit,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_after_git_before_the_finish,
+    Sqlite,
+    AfterGit,
+    false
+);
+merge_cut_test!(
+    sqlite_exit_after_git_before_the_finish_and_reassignment,
+    Sqlite,
+    AfterGit,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_with_a_done_finish_saved,
+    Sqlite,
+    SavedDone,
+    false
+);
+merge_cut_test!(
+    sqlite_exit_with_a_done_finish_saved_and_reassignment,
+    Sqlite,
+    SavedDone,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_with_a_review_finish_saved,
+    Sqlite,
+    SavedReview,
+    false
+);
+merge_cut_test!(
+    sqlite_exit_with_a_review_finish_saved_and_reassignment,
+    Sqlite,
+    SavedReview,
+    true
+);
+merge_cut_test!(sqlite_exit_after_the_finish, Sqlite, Applied, false);
+merge_cut_test!(
+    sqlite_exit_after_the_finish_and_reassignment,
+    Sqlite,
+    Applied,
+    true
+);
+
+merge_cut_test!(
+    file_exit_before_the_merge_warning_with_a_waiting_cancel,
+    File,
+    BeforeWarning,
+    false,
+    true
+);
+merge_cut_test!(
+    file_exit_before_the_merge_warning_with_a_waiting_cancel_and_reassignment,
+    File,
+    BeforeWarning,
+    true,
+    true
+);
+merge_cut_test!(
+    file_exit_between_the_warning_and_git_with_a_waiting_cancel,
+    File,
+    BeforeGit,
+    false,
+    true
+);
+merge_cut_test!(
+    file_exit_between_the_warning_and_git_with_a_waiting_cancel_and_reassignment,
+    File,
+    BeforeGit,
+    true,
+    true
+);
+merge_cut_test!(
+    file_exit_after_git_before_the_finish_with_a_waiting_cancel,
+    File,
+    AfterGit,
+    false,
+    true
+);
+merge_cut_test!(
+    file_exit_after_git_before_the_finish_with_a_waiting_cancel_and_reassignment,
+    File,
+    AfterGit,
+    true,
+    true
+);
+merge_cut_test!(
+    file_exit_with_a_done_finish_saved_with_a_waiting_cancel,
+    File,
+    SavedDone,
+    false,
+    true
+);
+merge_cut_test!(
+    file_exit_with_a_done_finish_saved_with_a_waiting_cancel_and_reassignment,
+    File,
+    SavedDone,
+    true,
+    true
+);
+merge_cut_test!(
+    file_exit_with_a_review_finish_saved_with_a_waiting_cancel,
+    File,
+    SavedReview,
+    false,
+    true
+);
+merge_cut_test!(
+    file_exit_with_a_review_finish_saved_with_a_waiting_cancel_and_reassignment,
+    File,
+    SavedReview,
+    true,
+    true
+);
+merge_cut_test!(
+    file_exit_after_the_finish_with_a_waiting_cancel,
+    File,
+    Applied,
+    false,
+    true
+);
+merge_cut_test!(
+    file_exit_after_the_finish_with_a_waiting_cancel_and_reassignment,
+    File,
+    Applied,
+    true,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_before_the_merge_warning_with_a_waiting_cancel,
+    Sqlite,
+    BeforeWarning,
+    false,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_before_the_merge_warning_with_a_waiting_cancel_and_reassignment,
+    Sqlite,
+    BeforeWarning,
+    true,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_between_the_warning_and_git_with_a_waiting_cancel,
+    Sqlite,
+    BeforeGit,
+    false,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_between_the_warning_and_git_with_a_waiting_cancel_and_reassignment,
+    Sqlite,
+    BeforeGit,
+    true,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_after_git_before_the_finish_with_a_waiting_cancel,
+    Sqlite,
+    AfterGit,
+    false,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_after_git_before_the_finish_with_a_waiting_cancel_and_reassignment,
+    Sqlite,
+    AfterGit,
+    true,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_with_a_done_finish_saved_with_a_waiting_cancel,
+    Sqlite,
+    SavedDone,
+    false,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_with_a_done_finish_saved_with_a_waiting_cancel_and_reassignment,
+    Sqlite,
+    SavedDone,
+    true,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_with_a_review_finish_saved_with_a_waiting_cancel,
+    Sqlite,
+    SavedReview,
+    false,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_with_a_review_finish_saved_with_a_waiting_cancel_and_reassignment,
+    Sqlite,
+    SavedReview,
+    true,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_after_the_finish_with_a_waiting_cancel,
+    Sqlite,
+    Applied,
+    false,
+    true
+);
+merge_cut_test!(
+    sqlite_exit_after_the_finish_with_a_waiting_cancel_and_reassignment,
+    Sqlite,
+    Applied,
+    true,
+    true
+);
+
+/// Run the real task to its end with one seam of its completion set.
+async fn merge_with(store: Store, seam: fn(&Control)) -> (usize, TaskStatus, Option<String>) {
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let calls = Arc::new(Calls::default());
+    let watched = calls.clone();
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(Watched {
+                inner: deps.workspace.clone(),
+                calls: watched,
+                boundary: None,
+            });
+            spool
+        },
+        |_| {},
+    );
+    probe.controls.lock().unwrap().insert(
+        ORIGINAL_TASK.into(),
+        Box::new(move |control: &Arc<Control>| seam(control)),
+    );
+    let data = fixture.acquire();
+    let built = fixture.build(store, data, probe, None).await;
+    let storage = stored.get().unwrap().clone();
+    seed(storage.as_ref()).await;
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .unwrap();
+    let _ = job.wait().await;
+    let after = rows(storage.as_ref(), None).await;
+    let status = task(&after, ORIGINAL_TASK).status;
+    let error = only_run(&after).error.clone();
+    let merges = calls.counts()[1];
+    built.close().await;
+    (merges, status, error)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_without_the_warning_write_refuses_the_worktree_merge() {
+    let (merges, status, error) = merge_with(Store::File, without_the_fallback).await;
+    assert_eq!((merges, status), (0, TaskStatus::Review), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sqlite_composition_installs_the_synced_warning_write() {
+    let (merges, status, error) = merge_with(Store::Sqlite, without_the_fallback).await;
+    assert_eq!((merges, status), (1, TaskStatus::Done), "{error:?}");
+    assert_eq!(error, None, "the finish replaces the warning");
+}
+
+/// Takes the test fallback of the warning write away, so that only a
+/// composition's own seam can admit the merge.
+fn without_the_fallback(control: &Control) {
+    control
+        .seams
+        .merge_markers_absent
+        .store(true, Ordering::SeqCst);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completion_without_the_gate_makes_no_merge() {
+    let (merges, status, error) = merge_with(Store::Sqlite, |control| {
+        control
+            .seams
+            .completion_ungated
+            .store(true, Ordering::SeqCst);
+    })
+    .await;
+    assert_eq!((merges, status), (0, TaskStatus::Review), "{error:?}");
+    assert_eq!(error, None, "no warning without the gate");
+}
+
+/// Git that is held until the test lets it run.
+struct ParkedMerge {
+    inner: Arc<dyn TaskWorkspaceManager>,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    fails: Option<GitFailure>,
+}
+
+/// How a released merge fails, if it does.
+#[derive(Clone, Copy, Debug)]
+enum GitFailure {
+    Error,
+    Conflict,
+}
+
+#[async_trait::async_trait]
+impl TaskWorkspaceManager for ParkedMerge {
+    async fn prepare_for_task(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        config: &OrchestratorConfig,
+    ) -> orch_core::Result<LocalWorkspace> {
+        self.inner.prepare_for_task(task, agent, config).await
+    }
+
+    async fn changed_files_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<Vec<String>> {
+        self.inner.changed_files_for_task(task, branch).await
+    }
+
+    async fn merge_back_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<MergeResult> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        match self.fails {
+            Some(GitFailure::Error) => Err(orch_core::Error::other("synthetic Git failure")),
+            Some(GitFailure::Conflict) => Ok(MergeResult::Conflict {
+                conflict_info: "synthetic Git conflict".into(),
+            }),
+            None => self.inner.merge_back_for_task(task, branch).await,
+        }
+    }
+
+    async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        self.inner.cleanup_for_task(task, branch).await
+    }
+}
+
+/// #1591 condition b: a cancel that waits out a merge is told what happened and
+/// does not cancel. A renewed one does, and the warning stays on the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_waiting_on_a_merge_is_answered_with_the_warning() {
+    use crate::orchestrator::lifecycle_v2::cancel;
+
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (git_entered, git_release) = (entered.clone(), release.clone());
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(ParkedMerge {
+                inner: deps.workspace.clone(),
+                entered: git_entered,
+                release: git_release,
+                fails: None,
+            });
+            spool
+        },
+        |_| {},
+    );
+    let data = fixture.acquire();
+    let built = fixture.build(Store::Sqlite, data, probe, None).await;
+    let storage = stored.get().unwrap().clone();
+    seed(storage.as_ref()).await;
+    let order = |key: &str| {
+        let mut order = cancel::Order::from(cancel::Request {
+            task: ORIGINAL_TASK.into(),
+            revision: orch_core::store::Revision::ONE,
+            key: key.into(),
+        });
+        order.revision = None;
+        order
+    };
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .expect("Git is entered");
+    let warned = rows(storage.as_ref(), None).await;
+    let warning = only_run(&warned).error.clone().expect("warned before Git");
+
+    require_lint(storage.as_ref()).await;
+
+    let mut waiting = Box::pin(
+        built
+            .lifecycle()
+            .cancel_unleased(order("synthetic-waiting-cancel")),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut waiting)
+            .await
+            .is_err(),
+        "the cancel waits for the completion gate"
+    );
+    release.notify_one();
+    let (answer, _) = tokio::time::timeout(HANG_GUARD, async { tokio::join!(waiting, job.wait()) })
+        .await
+        .expect("both settle");
+    let expected = cancel::Outcome::MergeConflict(format!("Task is review; {warning}"));
+    assert_eq!(answer.unwrap(), expected);
+    let after = rows(storage.as_ref(), None).await;
+    assert_eq!(task(&after, ORIGINAL_TASK).status, TaskStatus::Review);
+    let kept = only_run(&after).error.clone().expect("the warning stays");
+    assert!(kept.starts_with(&warning), "{kept}");
+
+    let resent = built
+        .lifecycle()
+        .cancel_unleased(order("synthetic-waiting-cancel"))
+        .await
+        .unwrap();
+    assert_eq!(resent, expected, "the same key is the same request");
+    let renewed = built
+        .lifecycle()
+        .cancel_unleased(order("synthetic-renewed-cancel"))
+        .await
+        .unwrap();
+    assert_eq!(renewed, cancel::Outcome::Cancelled);
+    let cancelled = rows(storage.as_ref(), None).await;
+    assert_eq!(
+        task(&cancelled, ORIGINAL_TASK).status,
+        TaskStatus::Cancelled
+    );
+    assert_eq!(only_run(&cancelled).error.as_deref(), Some(kept.as_str()));
+    built.close().await;
+}
+
+/// A warning write that fails as any unproven COMMIT does, with or without
+/// its row having reached the store.
+struct UnprovenMarkers(Option<Arc<dyn Storage>>);
+
+#[async_trait::async_trait]
+impl crate::orchestrator::lifecycle_v2::completion::MergeMarkers for UnprovenMarkers {
+    async fn write_synced(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+        _: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        if let Some(storage) = &self.0 {
+            storage
+                .transaction(caller, Lane::Entities, move |unit| work(unit))
+                .await?;
+        }
+        Err(StoreError::Unrepresentable)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unproven_merge_warning_makes_no_git_call() {
+    for stored_row in [false, true] {
+        let fixture = NativeFixture::new();
+        let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+        let installed = stored.clone();
+        let calls = Arc::new(Calls::default());
+        let watched = calls.clone();
+        let probe = BoundProbe::installing(
+            move |deps, spool| {
+                assert!(installed.set(deps.storage.clone()).is_ok());
+                deps.workspace = Arc::new(Watched {
+                    inner: deps.workspace.clone(),
+                    calls: watched,
+                    boundary: None,
+                });
+                spool
+            },
+            |_| {},
+        );
+        let data = fixture.acquire();
+        let built = fixture.build(Store::File, data, probe, None).await;
+        let storage = stored.get().expect("the stored storage handle").clone();
+        built.lifecycle().mark_merges(Arc::new(UnprovenMarkers(
+            stored_row.then(|| storage.clone()),
+        )));
+        seed(storage.as_ref()).await;
+        let job = built
+            .lifecycle()
+            .dispatch(child_request(ORIGINAL_TASK))
+            .await
+            .expect("the step succeeds");
+        let _ = job.wait().await;
+        let after = rows(storage.as_ref(), None).await;
+        // No merge, and the workspace is not removed.
+        assert_eq!(calls.counts()[1..], [0, 0], "stored: {stored_row}");
+        assert_eq!(task(&after, ORIGINAL_TASK).status, TaskStatus::Review);
+        let error = only_run(&after).error.as_deref();
+        assert_eq!(
+            error.is_some_and(|e| e.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX)),
+            stored_row,
+            "a stored row keeps its warning: {error:?}"
+        );
+        built.close().await;
+    }
+}
+
+/// #1591: a warning that SQLite commits without a receipt admits no merge. The
+/// workspace is kept and the task goes to Review. With its receipt the same
+/// write lets the merge run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sqlite_merge_warning_without_its_settlement_makes_no_git_call() {
+    for lost in [true, false] {
+        let fixture = NativeFixture::new();
+        let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+        let installed = stored.clone();
+        let calls = Arc::new(Calls::default());
+        let watched = calls.clone();
+        let probe = BoundProbe::installing(
+            move |deps, spool| {
+                assert!(installed.set(deps.storage.clone()).is_ok());
+                deps.workspace = Arc::new(Watched {
+                    inner: deps.workspace.clone(),
+                    calls: watched,
+                    boundary: None,
+                });
+                spool
+            },
+            |_| {},
+        );
+        let built = fixture
+            .build(Store::Sqlite, fixture.acquire(), probe.clone(), None)
+            .await;
+        let storage = stored.get().expect("the stored storage handle").clone();
+        let Built::Sqlite(sqlite) = &built else {
+            panic!("a SQLite composition");
+        };
+        let markers = if lost {
+            merge_markers_without_settlement(sqlite.storage.clone())
+        } else {
+            sqlite.storage.clone()
+        };
+        probe.controls.lock().expect("the controls").insert(
+            ORIGINAL_TASK.into(),
+            Box::new(move |control: &Arc<Control>| {
+                assert!(control.seams.merge_markers_held.set(markers).is_ok());
+            }),
+        );
+        seed(storage.as_ref()).await;
+        let job = built
+            .lifecycle()
+            .dispatch(child_request(ORIGINAL_TASK))
+            .await
+            .expect("the step succeeds");
+        let _ = job.wait().await;
+        let after = rows(storage.as_ref(), None).await;
+        let run = only_run(&after);
+        let status = task(&after, ORIGINAL_TASK).status;
+        let kept = Path::new(&run.workspace_path).is_dir();
+        // Merge and removal.
+        let git = [calls.counts()[1], calls.counts()[2]];
+        if lost {
+            assert_eq!((git, status, kept), ([0, 0], TaskStatus::Review, true));
+            assert!(
+                run.error.as_deref().is_some_and(|error| {
+                    error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX)
+                }),
+                "the committed warning stays: {:?}",
+                run.error
+            );
+        } else {
+            assert_eq!((git, status, kept), ([1, 1], TaskStatus::Done, false));
+            assert_eq!(run.error, None, "the finish replaces the warning");
+        }
+        built.close().await;
+    }
+}
+
+/// Where the completion is held while something else asks to end the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldAt {
+    /// The child still runs, so the completion holds no gate.
+    Child,
+    /// Before the completion admits the merge.
+    Admission,
+    /// The merge is admitted and the warning is not stored.
+    Warning,
+    /// The warning is stored and Git has not run.
+    Git,
+}
+
+#[derive(Default)]
+struct Hold {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Hold {
+    async fn here(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+}
+
+struct HeldChanges {
+    inner: Arc<dyn TaskWorkspaceManager>,
+    hold: Option<Arc<Hold>>,
+    git: Option<Arc<Hold>>,
+    merges: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl TaskWorkspaceManager for HeldChanges {
+    async fn prepare_for_task(
+        &self,
+        task: &Task,
+        agent: &Agent,
+        config: &OrchestratorConfig,
+    ) -> orch_core::Result<LocalWorkspace> {
+        self.inner.prepare_for_task(task, agent, config).await
+    }
+
+    async fn changed_files_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<Vec<String>> {
+        if let Some(hold) = &self.hold {
+            hold.here().await;
+        }
+        self.inner.changed_files_for_task(task, branch).await
+    }
+
+    async fn merge_back_for_task(
+        &self,
+        task: &str,
+        branch: &str,
+    ) -> orch_core::Result<MergeResult> {
+        self.merges.fetch_add(1, Ordering::SeqCst);
+        if let Some(hold) = &self.git {
+            hold.here().await;
+        }
+        self.inner.merge_back_for_task(task, branch).await
+    }
+
+    async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
+        self.inner.cleanup_for_task(task, branch).await
+    }
+}
+
+struct HeldMarkers {
+    inner: Arc<dyn crate::orchestrator::lifecycle_v2::completion::MergeMarkers>,
+    hold: Arc<Hold>,
+}
+
+#[async_trait::async_trait]
+impl crate::orchestrator::lifecycle_v2::completion::MergeMarkers for HeldMarkers {
+    async fn write_synced(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.hold.here().await;
+        self.inner.write_synced(caller, work, evidence).await
+    }
+}
+
+/// The write of a composition that has no synced one, as the File store.
+struct DaemonWrite(Arc<dyn Storage>);
+
+#[async_trait::async_trait]
+impl crate::orchestrator::lifecycle_v2::completion::MergeMarkers for DaemonWrite {
+    async fn write_synced(
+        &self,
+        caller: Caller,
+        work: WriteWork,
+        evidence: Arc<dyn CommitEvidence>,
+    ) -> orch_core::store::Result<()> {
+        self.0
+            .write_daemon_owned(caller, Lane::Entities, work, evidence)
+            .await
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ender {
+    Cancel,
+    /// A cancel whose merge ends the task Done.
+    CancelDone,
+    Shutdown,
+    AgentStop,
+    Pause,
+    Expiry,
+}
+
+/// What the ending request answered.
+#[derive(Debug)]
+enum Ended {
+    Cancel(crate::orchestrator::lifecycle_v2::cancel::Outcome),
+    Shutdown,
+    AgentStop(bool),
+    Pause(crate::orchestrator::lifecycle_v2::pause::Outcome),
+    Expiry(std::result::Result<(), String>),
+}
+
+const ORDER_GOAL: &str = "gol_synthetic_order";
+
+/// Put the task under a goal of its agent, so that the goal can be paused.
+async fn own_by_goal(storage: &dyn Storage) {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            unit.create(Entity::Goal(Box::new(orch_domain::Goal {
+                id: ORDER_GOAL.into(),
+                title: "synthetic".into(),
+                description: String::new(),
+                status: orch_domain::GoalStatus::Active,
+                assignee: Some(child_request(ORIGINAL_TASK).agent),
+                created_at: "2026-01-01T00:00:00.000Z".into(),
+                updated_at: None,
+            })))?;
+            let row = unit.get(EntityKind::Task, ORIGINAL_TASK)?.unwrap();
+            let Entity::Task(mut task) = row.entity else {
+                unreachable!()
+            };
+            task.goal_id = Some(ORDER_GOAL.into());
+            unit.update(Entity::Task(task), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Keep the child running until the test makes `go` in its home.
+async fn hold_the_child(storage: &dyn Storage) {
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let id = child_request(ORIGINAL_TASK).agent;
+            let row = unit.get(EntityKind::Agent, &id)?.unwrap();
+            let Entity::Agent(mut agent) = row.entity else {
+                unreachable!()
+            };
+            let command = agent.config.command.take().unwrap();
+            agent.config.command = Some(format!(
+                "while [ ! -f \"$HOME/go\" ]; do /bin/sleep 0.04; done\n{command}"
+            ));
+            unit.update(Entity::Agent(agent), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The one run is Running with its process recorded.
+async fn child_running(storage: &dyn Storage) {
+    tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            let found = rows(storage, None).await;
+            if let [row] = found.runs.as_slice()
+                && let Entity::Run(run) = &row.entity
+                && run.status == RunStatus::Running
+                && run.pid.is_some()
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the child runs");
+}
+
+/// A lease that has run out, so that expiry judges it.
+async fn expire_the_lease(storage: &dyn Storage) {
+    storage
+        .transaction(caller(), Lane::Claims, |unit| {
+            let lease = unit.get_lease(ORIGINAL_TASK)?.expect("the lease");
+            unit.renew_lease(ORIGINAL_TASK, &lease.lineage, lease.epoch, 0)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A request that ends the run while the child still runs wins and no Git runs.
+/// Once the completion holds the gate, a cancel, an agent stop and a pause wait
+/// behind it and expiry leaves the run to its worker, so the merge runs and its
+/// finish decides the task. A shutdown stops only a merge not yet admitted.
+async fn end_while_completing(store: Store, at: HeldAt, ender: Ender) {
+    use crate::maintenance::handlers::LeaseExpiry;
+    use crate::orchestrator::lifecycle_v2::{cancel, pause};
+
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let hold = Arc::new(Hold::default());
+    let merges = Arc::new(AtomicUsize::new(0));
+    let (changes, git, counted) = (
+        (at == HeldAt::Admission).then(|| hold.clone()),
+        (at == HeldAt::Git).then(|| hold.clone()),
+        merges.clone(),
+    );
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(HeldChanges {
+                inner: deps.workspace.clone(),
+                hold: changes,
+                git,
+                merges: counted,
+            });
+            spool
+        },
+        |_| {},
+    );
+    let data = fixture.acquire();
+    let built = fixture.build(store, data, probe.clone(), None).await;
+    let storage = stored.get().unwrap().clone();
+    let sqlite = match &built {
+        Built::Sqlite(sqlite) => Some(sqlite.storage.clone()),
+        Built::File(_) => None,
+    };
+    if at == HeldAt::Warning {
+        let held = Arc::new(HeldMarkers {
+            inner: match &sqlite {
+                Some(sqlite) => sqlite.clone(),
+                None => Arc::new(DaemonWrite(storage.clone())),
+            },
+            hold: hold.clone(),
+        });
+        probe.controls.lock().unwrap().insert(
+            ORIGINAL_TASK.into(),
+            Box::new(move |control: &Arc<Control>| {
+                assert!(control.seams.merge_markers_held.set(held).is_ok());
+            }),
+        );
+    }
+    seed(storage.as_ref()).await;
+    // A criterion added once they were evaluated sends the finish to review.
+    // Added while the child runs it would itself be evaluated.
+    // Added before the merge is admitted it would stop the merge instead.
+    let reviewed = matches!(at, HeldAt::Warning | HeldAt::Git)
+        && !matches!(ender, Ender::CancelDone | Ender::Shutdown);
+    if ender == Ender::Pause {
+        own_by_goal(storage.as_ref()).await;
+    }
+    if at == HeldAt::Child {
+        hold_the_child(storage.as_ref()).await;
+    }
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .unwrap();
+    if at == HeldAt::Child {
+        child_running(storage.as_ref()).await;
+    } else {
+        tokio::time::timeout(HANG_GUARD, hold.entered.notified())
+            .await
+            .expect("the completion is held");
+    }
+    if reviewed {
+        require_lint(storage.as_ref()).await;
+    }
+    let mut ending = Box::pin(async {
+        match ender {
+            Ender::Cancel | Ender::CancelDone => Ended::Cancel(
+                built
+                    .lifecycle()
+                    .cancel_unleased(unrevised_cancel("synthetic-ordered-cancel"))
+                    .await
+                    .unwrap(),
+            ),
+            Ender::Shutdown => {
+                built.lifecycle().shutdown().await;
+                Ended::Shutdown
+            }
+            Ender::AgentStop => {
+                let attempt = built
+                    .lifecycle()
+                    .stop_agent(
+                        sqlite.clone().expect("agent stop needs SQLite"),
+                        caller(),
+                        child_request(ORIGINAL_TASK).agent,
+                        Box::new(|_| Ok(())),
+                    )
+                    .await;
+                Ended::AgentStop(attempt.is_ok_and(|attempt| attempt.result.is_ok()))
+            }
+            Ender::Pause => Ended::Pause(
+                built
+                    .lifecycle()
+                    .pause_goal(pause::Request {
+                        goal: ORDER_GOAL.into(),
+                        revision: orch_core::store::Revision::ONE,
+                        key: "synthetic-ordered-pause".into(),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            Ender::Expiry => {
+                expire_the_lease(storage.as_ref()).await;
+                let expiry = built
+                    .lifecycle()
+                    .timer_expiry(
+                        sqlite.clone().expect("expiry needs SQLite"),
+                        tokio_util::sync::CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap();
+                Ended::Expiry(expiry.pass().await.map(drop).map_err(|e| format!("{e:?}")))
+            }
+        }
+    });
+    let early = tokio::time::timeout(std::time::Duration::from_millis(2_000), &mut ending)
+        .await
+        .ok();
+    // Behind the completion gate every request waits. With a running child it
+    // is answered at once.
+    assert_eq!(
+        early.is_none(),
+        at != HeldAt::Child,
+        "{at:?}/{ender:?}: {early:?}"
+    );
+    if at == HeldAt::Child {
+        // A request that left the child alone lets it finish and merge.
+        std::fs::write(fixture.root_path().join("go"), "go").unwrap();
+    } else {
+        hold.release.notify_one();
+    }
+    let answer = tokio::time::timeout(HANG_GUARD, async {
+        let answer = match early {
+            Some(answer) => answer,
+            None => ending.await,
+        };
+        let _ = job.wait().await;
+        answer
+    })
+    .await
+    .expect("both settle");
+    let after = rows(storage.as_ref(), None).await;
+    let run = only_run(&after);
+    let status = task(&after, ORIGINAL_TASK).status;
+    let label = format!("{at:?}/{ender:?}: {status:?} {:?} {answer:?}", run.error);
+    let warned = run
+        .error
+        .as_deref()
+        .is_some_and(|error| error.starts_with(orch_domain::Run::MERGE_STARTED_PREFIX));
+    // Before the gate, only a request that ends the run keeps Git from running.
+    let stopped = at == HeldAt::Child
+        && matches!(
+            ender,
+            Ender::Cancel | Ender::CancelDone | Ender::AgentStop | Ender::Shutdown
+        )
+        || at == HeldAt::Admission && ender == Ender::Shutdown;
+    assert_eq!(
+        merges.load(Ordering::SeqCst),
+        usize::from(!stopped),
+        "{label}"
+    );
+    assert_eq!(warned, !stopped && status != TaskStatus::Done, "{label}");
+    if !stopped {
+        assert_ne!(status, TaskStatus::Cancelled, "{label}");
+        assert_ne!(run.status, RunStatus::Cancelled, "{label}");
+    }
+    let merged_into = if at == HeldAt::Child {
+        TaskStatus::Done
+    } else {
+        TaskStatus::Review
+    };
+    match &answer {
+        Ended::Cancel(outcome) if stopped => {
+            assert_eq!(*outcome, cancel::Outcome::Cancelled, "{label}");
+            assert_eq!(status, TaskStatus::Cancelled, "{label}");
+        }
+        // With no criterion added the merge ends the task Done.
+        Ended::Cancel(outcome) if ender == Ender::CancelDone || at == HeldAt::Admission => {
+            assert_eq!(status, TaskStatus::Done, "{label}");
+            assert_eq!(*outcome, cancel::Outcome::NotCancellable, "{label}");
+        }
+        Ended::Cancel(outcome) => {
+            let warning = run.error.as_deref().and_then(|error| error.lines().next());
+            let warning = warning.expect("the warning stays");
+            assert_eq!(
+                *outcome,
+                cancel::Outcome::MergeConflict(format!("Task is review; {warning}")),
+                "{label}"
+            );
+        }
+        Ended::AgentStop(done) => {
+            assert!(*done, "{label}");
+            let expected = if stopped {
+                TaskStatus::Failed
+            } else {
+                merged_into
+            };
+            assert_eq!(status, expected, "{label}");
+        }
+        Ended::Pause(outcome) => {
+            assert_eq!(*outcome, pause::Outcome::Paused, "{label}");
+            assert_eq!(status, merged_into, "{label}");
+        }
+        // The pass renews a live worker's lease first, so it fails closed on
+        // one that ran out under a child that still runs.
+        Ended::Expiry(pass) => {
+            assert_eq!(pass.is_err(), at == HeldAt::Child, "{label}");
+            assert_eq!(status, merged_into, "{label}");
+        }
+        Ended::Shutdown => {
+            assert_eq!(status == TaskStatus::Done, !stopped, "{label}");
+        }
+    }
+    built.close().await;
+}
+
+macro_rules! order_test {
+    ($name:ident, $store:ident, $at:ident, $ender:ident) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            end_while_completing(Store::$store, HeldAt::$at, Ender::$ender).await;
+        }
+    };
+}
+
+order_test!(a_cancel_before_the_gate_stops_git, Sqlite, Child, Cancel);
+order_test!(
+    a_shutdown_before_the_gate_stops_git,
+    Sqlite,
+    Child,
+    Shutdown
+);
+order_test!(
+    an_agent_stop_before_the_gate_stops_git,
+    Sqlite,
+    Child,
+    AgentStop
+);
+order_test!(
+    a_pause_before_the_gate_leaves_the_run_to_merge,
+    Sqlite,
+    Child,
+    Pause
+);
+order_test!(
+    expiry_before_the_gate_leaves_a_supervised_run,
+    Sqlite,
+    Child,
+    Expiry
+);
+order_test!(
+    an_agent_stop_before_the_warning_waits_for_the_merge,
+    Sqlite,
+    Warning,
+    AgentStop
+);
+order_test!(
+    a_pause_before_the_warning_waits_for_the_merge,
+    Sqlite,
+    Warning,
+    Pause
+);
+order_test!(
+    expiry_before_the_warning_leaves_a_supervised_run,
+    Sqlite,
+    Warning,
+    Expiry
+);
+order_test!(
+    a_cancel_after_the_warning_waits_for_the_merge,
+    Sqlite,
+    Git,
+    Cancel
+);
+order_test!(
+    a_shutdown_after_the_warning_waits_for_the_merge,
+    Sqlite,
+    Git,
+    Shutdown
+);
+order_test!(
+    an_agent_stop_after_the_warning_waits_for_the_merge,
+    Sqlite,
+    Git,
+    AgentStop
+);
+order_test!(
+    a_pause_after_the_warning_waits_for_the_merge,
+    Sqlite,
+    Git,
+    Pause
+);
+order_test!(
+    expiry_after_the_warning_leaves_a_supervised_run,
+    Sqlite,
+    Git,
+    Expiry
+);
+
+order_test!(
+    a_cancel_waiting_on_a_done_merge_is_not_cancellable,
+    Sqlite,
+    Git,
+    CancelDone
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_under_the_completion_gate_waits_for_the_merge() {
+    end_while_completing(Store::File, HeldAt::Admission, Ender::Cancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_between_admission_and_the_warning_waits_for_the_merge() {
+    end_while_completing(Store::File, HeldAt::Warning, Ender::Cancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_before_the_merge_is_admitted_stops_git() {
+    end_while_completing(Store::File, HeldAt::Admission, Ender::Shutdown).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_between_admission_and_the_warning_waits_for_the_merge() {
+    end_while_completing(Store::File, HeldAt::Warning, Ender::Shutdown).await;
+}
+
+/// E861: a resend while the first cancel still waits, with or without its
+/// reply, and a resend after a daemon restart, all get the same refusal. Only a
+/// new key cancels.
+async fn resend_a_refused_cancel(store: Store, reply_lost: bool) {
+    use crate::orchestrator::lifecycle_v2::cancel;
+
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (git_entered, git_release) = (entered.clone(), release.clone());
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(ParkedMerge {
+                inner: deps.workspace.clone(),
+                entered: git_entered,
+                release: git_release,
+                fails: None,
+            });
+            spool
+        },
+        |_| {},
+    );
+    let built = fixture.build(store, fixture.acquire(), probe, None).await;
+    let storage = stored.get().unwrap().clone();
+    seed(storage.as_ref()).await;
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .unwrap();
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .expect("Git is entered");
+    let warning = only_run(&rows(storage.as_ref(), None).await)
+        .error
+        .clone()
+        .expect("warned before Git");
+    require_lint(storage.as_ref()).await;
+
+    let send = || {
+        Box::pin(
+            built
+                .lifecycle()
+                .cancel_unleased(unrevised_cancel("synthetic-resent-cancel")),
+        )
+    };
+    let brief = std::time::Duration::from_millis(500);
+    let mut first = send();
+    assert!(tokio::time::timeout(brief, &mut first).await.is_err());
+    let first = (!reply_lost).then_some(first);
+    let mut second = send();
+    assert!(tokio::time::timeout(brief, &mut second).await.is_err());
+    release.notify_one();
+    let expected = cancel::Outcome::MergeConflict(format!("Task is review; {warning}"));
+    tokio::time::timeout(HANG_GUARD, async {
+        if let Some(first) = first {
+            let (first, second, _) = tokio::join!(first, second, job.wait());
+            assert_eq!(first.unwrap(), expected);
+            assert_eq!(second.unwrap(), expected);
+        } else {
+            let (second, _) = tokio::join!(second, job.wait());
+            assert_eq!(second.unwrap(), expected);
+        }
+    })
+    .await
+    .expect("every cancel settles");
+    let refused = rows(storage.as_ref(), None).await;
+    assert_eq!(task(&refused, ORIGINAL_TASK).status, TaskStatus::Review);
+    built.close().await;
+    drop((storage, stored));
+
+    let restarted = restart(&fixture, store, &only_run(&refused).id).await;
+    assert_eq!(restarted.calls.counts()[..2], [0, 0]);
+    let answer = |key: &str| {
+        restarted
+            .built
+            .lifecycle()
+            .cancel_unleased(unrevised_cancel(key))
+    };
+    assert_eq!(
+        answer("synthetic-resent-cancel").await.unwrap(),
+        expected,
+        "the stored refusal survives the restart"
+    );
+    assert_eq!(
+        answer("synthetic-cancel-of-review").await.unwrap(),
+        cancel::Outcome::Cancelled
+    );
+    restarted.built.close().await;
+    let after = cold_rows(store, &fixture).await;
+    assert_eq!(task(&after, ORIGINAL_TASK).status, TaskStatus::Cancelled);
+    assert_eq!(only_run(&after).error, only_run(&refused).error);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_concurrent_resends_of_a_refused_cancel_agree_across_a_restart() {
+    resend_a_refused_cancel(Store::File, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_concurrent_resends_of_a_refused_cancel_agree_across_a_restart() {
+    resend_a_refused_cancel(Store::Sqlite, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sqlite_a_resend_after_a_dropped_waiting_cancel_gets_the_refusal() {
+    resend_a_refused_cancel(Store::Sqlite, true).await;
+}
+
+/// A reaped worker takes a Cancelled row as its task's cancel only without an
+/// error, so a run closed with the merge warning is never read as one.
+#[test]
+fn a_closed_run_with_the_merge_warning_is_not_a_task_cancel() {
+    let lease = Lease {
+        task: "task".into(),
+        agent: "agent".into(),
+        run: "run".into(),
+        lineage: "synthetic".into(),
+        epoch: 1,
+        expires_at: 0,
+    };
+    let read = |error: Option<String>| {
+        let mut run = orch_core::test_support::make_run();
+        run.task_id = "task".into();
+        run.agent_id = "agent".into();
+        run.status = RunStatus::Cancelled;
+        run.error = error;
+        let row = Record {
+            entity: Entity::Run(Box::new(run)),
+            revision: orch_core::store::Revision::ONE,
+            position: 0,
+        };
+        super::super::is_cancelled_run(Some(row), &lease)
+    };
+    assert!(read(None));
+    assert!(!read(Some(format!(
+        "{}branch synthetic",
+        orch_domain::Run::MERGE_STARTED_PREFIX
+    ))));
+}
+
+/// Long enough for an answer that waits for nothing.
+const PROMPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// #1591: the exception for a waiting cancel is not one for every cancel that
+/// sees a run. One that arrives after admission closed is refused though the
+/// gate is held, also while its task's run is live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_cancel_of_a_live_run_is_refused_without_the_gate() {
+    use crate::orchestrator::lifecycle_v2::cancel;
+
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            spool
+        },
+        |_| {},
+    );
+    let built = fixture
+        .build(Store::Sqlite, fixture.acquire(), probe, None)
+        .await;
+    let storage = stored.get().expect("the stored storage handle").clone();
+    seed(storage.as_ref()).await;
+    hold_the_child(storage.as_ref()).await;
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("the step succeeds");
+    child_running(storage.as_ref()).await;
+
+    let gate = built.lifecycle().switch_gate().await;
+    built.lifecycle().fail_admission();
+    let order = unrevised_cancel("synthetic-fresh-cancel");
+    let seen = order.seen.clone();
+    let fresh = tokio::time::timeout(PROMPT, built.lifecycle().cancel_unleased(order))
+        .await
+        .expect("a fresh cancel does not wait for the gate");
+    assert!(
+        matches!(fresh, Err(cancel::Error::Admission(_))),
+        "{fresh:?}"
+    );
+    assert!(seen.waiting_run.get().is_some(), "the cancel saw the run");
+
+    drop(gate);
+    std::fs::write(fixture.root_path().join("go"), "go").expect("release the child");
+    tokio::time::timeout(HANG_GUARD, job.wait())
+        .await
+        .expect("the worker returns")
+        .expect("the completion");
+    built.close().await;
+}
+
+/// What happens to the waiting cancel once Git has failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailedMerge {
+    Answered,
+    /// Its refusal commits and the answer never arrives.
+    ReplyLost,
+    /// Stop arrives while it still waits.
+    StopWhileWaiting,
+    /// Stop arrives after its refusal is stored.
+    StopAfterRefusal,
+}
+
+/// A writer that commits the cancel's unit and then loses its answer.
+fn losing_writer(storage: Arc<dyn Storage>) -> crate::orchestrator::lifecycle_v2::cancel::Writer {
+    Arc::new(move |caller, work| {
+        let storage = storage.clone();
+        Box::pin(async move {
+            storage
+                .transaction(caller, Lane::Entities, move |unit| work(unit))
+                .await?;
+            Err(StoreError::Backend(orch_core::Error::other(
+                "synthetic lost reply",
+            )))
+        })
+    })
+}
+
+/// #1591: a failed Git closes admission for good. The cancel that was already
+/// waiting is still refused with the warning, and its key keeps that refusal.
+/// A test holder queued ahead of it keeps it off the gate until the worker has
+/// returned, so the closed admission is what it meets.
+async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, then: FailedMerge) {
+    use crate::orchestrator::lifecycle_v2::cancel;
+
+    const KEY: &str = "synthetic-failed-merge-cancel";
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (git_entered, git_release) = (entered.clone(), release.clone());
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(ParkedMerge {
+                inner: deps.workspace.clone(),
+                entered: git_entered,
+                release: git_release,
+                fails: Some(git),
+            });
+            spool
+        },
+        |_| {},
+    );
+    let built = fixture.build(store, fixture.acquire(), probe, None).await;
+    let storage = stored.get().expect("the stored storage handle").clone();
+    seed(storage.as_ref()).await;
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("the step succeeds");
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .expect("Git is entered");
+    let warning = only_run(&rows(storage.as_ref(), None).await)
+        .error
+        .clone()
+        .expect("warned before Git");
+    let order = |key: Option<&str>| {
+        let mut order = unrevised_cancel(key.unwrap_or("unused"));
+        if key.is_none() {
+            order.key = None;
+        }
+        order
+    };
+
+    let brief = std::time::Duration::from_millis(500);
+    let mut holder = Box::pin(built.lifecycle().switch_gate());
+    assert!(tokio::time::timeout(brief, &mut holder).await.is_err());
+    let mut first = order(keyed.then_some(KEY));
+    if then == FailedMerge::ReplyLost {
+        first.writer = Some(losing_writer(storage.clone()));
+    }
+    let mut waiting = Box::pin(built.lifecycle().cancel_unleased(first));
+    assert!(tokio::time::timeout(brief, &mut waiting).await.is_err());
+
+    release.notify_one();
+    let gate = tokio::time::timeout(HANG_GUARD, holder)
+        .await
+        .expect("the finish gives the gate back");
+    let ended = tokio::time::timeout(HANG_GUARD, job.wait())
+        .await
+        .expect("the worker returns");
+    assert!(
+        ended.expect("the completion").failed(),
+        "{git:?} is the worker's failure"
+    );
+
+    // The gate is still held. A cancel that arrives now did not wait through
+    // the failure, so it is refused without waiting for the gate.
+    let fresh = tokio::time::timeout(
+        PROMPT,
+        built
+            .lifecycle()
+            .cancel_unleased(order(Some("synthetic-fresh-cancel"))),
+    )
+    .await
+    .expect("a fresh cancel does not wait for the gate");
+    assert!(
+        matches!(fresh, Err(cancel::Error::Admission(_))),
+        "{fresh:?}"
+    );
+
+    let mut stopping =
+        (then == FailedMerge::StopWhileWaiting).then(|| Box::pin(built.lifecycle().shutdown()));
+    // Poll Stop once so that it has closed before the cancel gets the gate.
+    if let Some(stop) = &mut stopping
+        && tokio::time::timeout(brief, stop).await.is_ok()
+    {
+        stopping = None;
+    }
+    drop(gate);
+    let answer = tokio::time::timeout(HANG_GUARD, waiting)
+        .await
+        .expect("the waiting cancel is answered");
+    let expected = cancel::Outcome::MergeConflict(format!("Task is review; {warning}"));
+    match then {
+        FailedMerge::Answered | FailedMerge::StopAfterRefusal => {
+            assert_eq!(answer.expect("an answer"), expected);
+        }
+        FailedMerge::ReplyLost => {
+            assert!(matches!(answer, Err(cancel::Error::Store(_))), "{answer:?}");
+        }
+        FailedMerge::StopWhileWaiting => assert!(
+            matches!(answer, Err(cancel::Error::Admission(_))),
+            "Stop keeps its own answer: {answer:?}"
+        ),
+    }
+    if let Some(stopping) = stopping.as_mut() {
+        tokio::time::timeout(HANG_GUARD, stopping)
+            .await
+            .expect("Stop settles");
+    }
+    drop(stopping);
+    if then == FailedMerge::StopAfterRefusal {
+        tokio::time::timeout(HANG_GUARD, built.lifecycle().shutdown())
+            .await
+            .expect("Stop settles");
+    } else if then != FailedMerge::StopWhileWaiting {
+        // The fence is closed to everything else.
+        let later = built
+            .lifecycle()
+            .cancel_unleased(order(Some("synthetic-later-cancel")))
+            .await;
+        assert!(
+            matches!(later, Err(cancel::Error::Admission(_))),
+            "{later:?}"
+        );
+    }
+    let refused = rows(storage.as_ref(), None).await;
+    assert_eq!(task(&refused, ORIGINAL_TASK).status, TaskStatus::Review);
+    assert!(refused.leases.is_empty());
+    assert_eq!(refused.retries, [None, None]);
+    let kept = only_run(&refused).error.clone().expect("the warning stays");
+    assert!(kept.starts_with(&warning), "{kept}");
+    built.close().await;
+    drop((storage, stored));
+
+    let restarted = restart(&fixture, store, &only_run(&refused).id).await;
+    assert_eq!(restarted.calls.counts()[..2], [0, 0]);
+    let cancel = |key: Option<&str>| restarted.built.lifecycle().cancel_unleased(order(key));
+    if keyed && then != FailedMerge::StopWhileWaiting {
+        assert_eq!(
+            cancel(Some(KEY)).await.expect("the cancel is answered"),
+            expected,
+            "the same key is the same request"
+        );
+        assert_eq!(
+            cancel(Some("synthetic-renewed-cancel"))
+                .await
+                .expect("the cancel is answered"),
+            cancel::Outcome::Cancelled
+        );
+    } else {
+        // Nothing was stored, so this request is the renewed intent.
+        assert_eq!(
+            cancel(keyed.then_some(KEY))
+                .await
+                .expect("the cancel is answered"),
+            cancel::Outcome::Cancelled
+        );
+    }
+    restarted.built.close().await;
+    let after = cold_rows(store, &fixture).await;
+    assert_eq!(task(&after, ORIGINAL_TASK).status, TaskStatus::Cancelled);
+    assert_eq!(only_run(&after).error, only_run(&refused).error);
+}
+
+macro_rules! failed_merge_test {
+    ($name:ident, $store:ident, $git:ident, $keyed:literal, $then:ident) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            refuse_after_failed_git(Store::$store, GitFailure::$git, $keyed, FailedMerge::$then)
+                .await;
+        }
+    };
+}
+
+failed_merge_test!(
+    keyed_waiting_cancel_gets_the_warning_after_git_error,
+    Sqlite,
+    Error,
+    true,
+    Answered
+);
+failed_merge_test!(
+    unkeyed_waiting_cancel_gets_the_warning_after_git_error,
+    Sqlite,
+    Error,
+    false,
+    Answered
+);
+failed_merge_test!(
+    keyed_waiting_cancel_gets_the_warning_after_git_conflict,
+    Sqlite,
+    Conflict,
+    true,
+    Answered
+);
+failed_merge_test!(
+    unkeyed_waiting_cancel_gets_the_warning_after_git_conflict,
+    File,
+    Conflict,
+    false,
+    Answered
+);
+failed_merge_test!(
+    a_lost_waiting_cancel_reply_replays_after_restart,
+    Sqlite,
+    Error,
+    true,
+    ReplyLost
+);
+failed_merge_test!(
+    stop_preserves_a_committed_waiting_cancel_refusal,
+    File,
+    Error,
+    true,
+    StopAfterRefusal
+);
+failed_merge_test!(
+    stop_during_the_wait_keeps_its_own_answer,
+    Sqlite,
+    Conflict,
+    true,
+    StopWhileWaiting
+);

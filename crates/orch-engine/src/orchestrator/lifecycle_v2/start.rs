@@ -103,6 +103,12 @@ pub(super) enum StartPhase {
     RunningConfirmed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CleanupOutcome {
+    Reaped,
+    Identified(orch_core::process::IdentifiedStop),
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{phase:?}: {cause}; cleanup failure: {cleanup:?}; delivery cleanup failure: {delivery_cleanup:?}"
@@ -114,6 +120,7 @@ pub(super) struct ClaimFailure {
     pub(super) cause: Box<StartError>,
     pub(super) cleanup: Option<orch_core::Error>,
     pub(super) delivery_cleanup: Option<orch_core::Error>,
+    pub(super) cleanup_outcome: Option<CleanupOutcome>,
 }
 
 /// Keeps the original launch's evidence available after preparation drops.
@@ -204,12 +211,23 @@ impl StartError {
         phase: StartPhase,
         cleanup: Option<orch_core::Error>,
     ) -> Self {
+        self.after_child_cleanup(claim, phase, None, cleanup)
+    }
+
+    fn after_child_cleanup(
+        self,
+        claim: &ClaimedStart,
+        phase: StartPhase,
+        outcome: Option<CleanupOutcome>,
+        cleanup: Option<orch_core::Error>,
+    ) -> Self {
         Self::AfterClaim(Box::new(ClaimFailure {
             claim: claim.clone(),
             phase,
             cause: Box::new(self),
             cleanup,
             delivery_cleanup: None,
+            cleanup_outcome: outcome,
         }))
     }
 }
@@ -220,8 +238,11 @@ async fn abort_held(
     phase: StartPhase,
     cause: StartError,
 ) -> StartError {
-    let cleanup = child.abort().await.err();
-    cause.after_claim(claim, phase, cleanup)
+    let (outcome, cleanup) = match child.abort().await {
+        Ok(()) => (Some(CleanupOutcome::Reaped), None),
+        Err(error) => (None, Some(error)),
+    };
+    cause.after_child_cleanup(claim, phase, outcome, cleanup)
 }
 
 /// Trusted dispatcher inputs. The hash is of its canonical request body, as
@@ -239,6 +260,11 @@ pub(super) struct RestartStart {
     pub evidence: orch_core::store::leases::restart::ExecutionIdentity,
 }
 
+/// An already-durable prompt, held against deletion until TX2 takes custody.
+pub(crate) trait StagedPrompt: Send + Sync {
+    fn matches(&self, prompt: &str) -> bool;
+}
+
 pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
@@ -251,6 +277,7 @@ pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     launch_record: Arc<Mutex<Option<LaunchRecord>>>,
     delivery_owns_cleanup: bool,
+    pub(super) staged_prompt: Option<Box<dyn StagedPrompt>>,
     pub(super) task: Record,
     pub(super) agent: Record,
     pub(super) run: Record,
@@ -704,6 +731,7 @@ async fn prepare_start_gated(
                 #[cfg(target_os = "linux")]
                 launch_record: Arc::new(Mutex::new(None)),
                 delivery_owns_cleanup: false,
+                staged_prompt: None,
                 task,
                 agent,
                 run,
@@ -809,12 +837,18 @@ fn fence(unit: &dyn UnitOfWork, lease: &Lease) -> orch_core::store::Result<()> {
     let leases = unit.list_leases()?;
     // Do not emit even an empty event batch until duplicate run leases have
     // been rejected. A corrupt row cannot choose which fence to honor (#449).
-    if leases.iter().filter(|l| l.run == lease.run).count() != 1
-        || !leases.iter().any(|l| same_lease(l, lease))
-    {
+    if !unique_run_lease(&leases, lease) {
         return Err(StoreError::StaleEpoch);
     }
     Ok(())
+}
+
+fn unique_run_lease(leases: &[Lease], expected: &Lease) -> bool {
+    let mut matching = leases.iter().filter(|lease| lease.run == expected.run);
+    matching
+        .next()
+        .is_some_and(|lease| same_lease(lease, expected))
+        && matching.next().is_none()
 }
 
 pub(super) struct ReleasedStart {
@@ -865,7 +899,7 @@ pub(super) async fn commit_held_start(
 pub(super) async fn commit_held_start_mode(
     storage: &dyn Storage,
     caller: Caller,
-    prepared: PreparedStart,
+    mut prepared: PreparedStart,
     child: HeldChild,
     process: Arc<dyn HeldProcessManager>,
     publication: HeldPublication,
@@ -924,6 +958,22 @@ pub(super) async fn commit_held_start_mode(
             &claim,
             StartPhase::Preparing,
             StoreError::StaleEpoch.into(),
+        )
+        .await);
+    }
+    let staged_prompt = prepared.staged_prompt.take();
+    if staged_prompt
+        .as_ref()
+        .is_some_and(|staged| !staged.matches(&publication.prompt))
+    {
+        return Err(abort_held(
+            child,
+            &claim,
+            StartPhase::Preparing,
+            StoreError::Backend(orch_core::Error::other(
+                "staged run prompt does not match TX2",
+            ))
+            .into(),
         )
         .await);
     }
@@ -996,6 +1046,9 @@ pub(super) async fn commit_held_start_mode(
         )
     });
     let publish = move |unit: &mut dyn UnitOfWork| -> orch_core::store::Result<Record> {
+        // A dropped receipt does not end custody of an admitted write. The
+        // writer's reservation protects the objects through settlement.
+        let _staged_prompt = staged_prompt;
         #[cfg(test)]
         if let Some((x6, selected, preparing, _, _)) = &x6_writer {
             assert_eq!(x6.claim, lease);
@@ -1351,18 +1404,22 @@ pub(super) async fn commit_held_start_mode(
         Err(error) => {
             // The adapter continuation already owns the original child.
             // Return the release failure so it can drive definitive cleanup.
-            let cleanup = if prepared.delivery_owns_cleanup {
-                None
+            let (outcome, cleanup) = if prepared.delivery_owns_cleanup {
+                (None, None)
             } else {
                 const FAILED_RELEASE_GRACE: Duration = Duration::from_secs(3);
-                process
+                match process
                     .stop_identified(&identity, FAILED_RELEASE_GRACE)
                     .await
-                    .err()
+                {
+                    Ok(outcome) => (Some(CleanupOutcome::Identified(outcome)), None),
+                    Err(error) => (None, Some(error)),
+                }
             };
-            return Err(StartError::Process(error).after_claim(
+            return Err(StartError::Process(error).after_child_cleanup(
                 &claim,
                 StartPhase::RunningConfirmed,
+                outcome,
                 cleanup,
             ));
         }
@@ -1476,19 +1533,22 @@ where
     match result {
         Err(mut error) => {
             if let Some((delivery, _)) = continuation {
-                let cleanup = delivery.abort().await.err();
+                let cleanup = delivery.abort().await;
                 // The start entry has already retained the original primary
                 // and held-child cleanup. Keep delivery cleanup separately.
                 if let StartError::AfterClaim(failure) = &mut error {
-                    if cleanup.is_none()
-                        && failure.cleanup.as_ref().is_some_and(|error| {
-                            crate::container::held_launch::ReapUnresolved::of(error).is_some()
-                        })
-                    {
-                        // The continuation has now proved the original reap.
-                        failure.cleanup = None;
+                    match cleanup {
+                        Ok(()) => {
+                            failure.cleanup_outcome = Some(CleanupOutcome::Reaped);
+                            if failure.cleanup.as_ref().is_some_and(|error| {
+                                crate::container::held_launch::ReapUnresolved::of(error).is_some()
+                            }) {
+                                // The continuation has now proved the original reap.
+                                failure.cleanup = None;
+                            }
+                        }
+                        Err(error) => failure.delivery_cleanup = Some(error),
                     }
-                    failure.delivery_cleanup = cleanup;
                 }
             }
             Err(error)
@@ -1509,7 +1569,10 @@ where
                     None,
                 );
                 if let StartError::AfterClaim(claim) = &mut failure {
-                    claim.delivery_cleanup = error.cleanup;
+                    match error.cleanup {
+                        None => claim.cleanup_outcome = Some(CleanupOutcome::Reaped),
+                        Some(error) => claim.delivery_cleanup = Some(error),
+                    }
                 }
                 failure
             })?;
@@ -2110,8 +2173,11 @@ impl Publication {
         &self,
         view: &dyn orch_core::store::ReadSnapshot,
     ) -> orch_core::store::Result<bool> {
+        if view.caller() != &self.caller {
+            return Err(StoreError::StaleEpoch);
+        }
         let run = view.get(EntityKind::Run, &self.lease.run).await?;
-        let lease = view.read_lease(&self.lease.task).await?;
+        let leases = view.read_leases().await?;
         let done = view.read_intent(self.intent.id).await?;
         let task = view.get(EntityKind::Task, &self.lease.task).await?;
         let agent = view.get(EntityKind::Agent, &self.lease.agent).await?;
@@ -2119,7 +2185,7 @@ impl Publication {
             return Ok(false);
         };
         Ok(run.as_ref() == Some(&self.running)
-            && lease.is_some_and(|lease| same_lease(&lease, &self.lease))
+            && unique_run_lease(&leases, &self.lease)
             && done.is_some_and(|done| {
                 done.id == self.intent.id
                     && done.payload == self.intent.payload
@@ -2136,9 +2202,6 @@ impl orch_core::store::CommitEvidence for Publication {
         &self,
         view: &dyn orch_core::store::ReadSnapshot,
     ) -> orch_core::store::Result<bool> {
-        if view.caller() != &self.caller {
-            return Err(StoreError::StaleEpoch);
-        }
         if self.stored(view).await? {
             return Ok(true);
         }
@@ -2331,10 +2394,6 @@ async fn preparing_matches(
         && view.get(EntityKind::Task, &lease.task).await?.as_ref() == Some(task)
         && view.get(EntityKind::Run, &lease.run).await?.as_ref() == Some(run)
         && view.get(EntityKind::Agent, &lease.agent).await?.as_ref() == Some(agent)
-        && view
-            .read_lease(&lease.task)
-            .await?
-            .as_ref()
-            .is_some_and(|actual| same_lease(actual, lease))
+        && unique_run_lease(&view.read_leases().await?, lease)
         && view.read_intent(intent.id).await?.as_ref() == Some(intent))
 }

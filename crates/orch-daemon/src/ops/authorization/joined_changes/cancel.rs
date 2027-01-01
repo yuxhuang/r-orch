@@ -75,6 +75,9 @@ impl AdmittedChange {
                     ErrorCode::Conflict,
                     "this request key was used with a different request",
                 )),
+                Ok(TaskCancelled::MergeConflict(message)) => {
+                    Err(not_done(ErrorCode::Conflict, &message))
+                }
                 Ok(TaskCancelled::NotFound) => Err(ErrorBody::from_domain(
                     &DomainError::TaskNotFound(task),
                     Execution::NotExecuted,

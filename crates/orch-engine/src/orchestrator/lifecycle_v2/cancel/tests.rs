@@ -205,6 +205,104 @@ async fn cancel_clears_retry_and_keyed_repeat_does_not_write_again() {
 }
 
 #[tokio::test]
+async fn a_waiting_cancel_replays_its_merge_conflict_and_a_new_key_cancels() {
+    let fixture = Fixture::new(true).await;
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    let stored_warning = warning.clone();
+    fixture
+        .storage
+        .transaction(caller(), Lane::Entities, move |unit| {
+            break_task(unit, TaskStatus::Review)?;
+            let mut run = orch_core::test_support::make_run();
+            run.id = RUN.into();
+            run.task_id = TASK.into();
+            run.agent_id = AGENT.into();
+            run.status = RunStatus::Succeeded;
+            run.finished_at = Some(iso_from_epoch_ms(NOW));
+            run.error = Some(stored_warning);
+            unit.create(Entity::Run(Box::new(run)))?;
+            Ok(())
+        })
+        .await
+        .expect("seed the settled run and review task");
+    let view = fixture.view().await;
+    let original_task = view
+        .get(EntityKind::Task, TASK)
+        .await
+        .expect("read review task");
+    let original_run = view
+        .get(EntityKind::Run, RUN)
+        .await
+        .expect("read settled run");
+    drop(view);
+
+    let expected = Outcome::MergeConflict(format!("Task is review; {warning}"));
+    let waiting = Order::from(request());
+    waiting
+        .seen
+        .waiting_run
+        .set(RUN.into())
+        .expect("sample the in-flight run");
+    // The original reply is discarded; the same key comes back without
+    // any running worker to observe.
+    assert_eq!(
+        fixture.cancel.apply(waiting).await.expect("record refusal"),
+        expected
+    );
+    let resent = Order::from(request());
+    assert_eq!(
+        fixture
+            .cancel
+            .answered(&resent)
+            .await
+            .expect("look up refusal"),
+        Some(expected)
+    );
+    let view = fixture.view().await;
+    assert_eq!(
+        view.get(EntityKind::Task, TASK).await.expect("read task"),
+        original_task
+    );
+    assert_eq!(
+        view.get(EntityKind::Run, RUN).await.expect("read run"),
+        original_run
+    );
+    drop(view);
+
+    let revision = original_task.expect("task is present").revision;
+    assert_eq!(
+        fixture
+            .cancel
+            .apply(Request {
+                revision,
+                ..request()
+            })
+            .await
+            .expect("check request body"),
+        Outcome::KeyConflict
+    );
+    assert_eq!(
+        fixture
+            .cancel
+            .apply(Request {
+                revision,
+                key: "synthetic-renewed-cancel".into(),
+                ..request()
+            })
+            .await
+            .expect("renew cancellation"),
+        Outcome::Cancelled
+    );
+    let view = fixture.view().await;
+    assert_eq!(
+        view.get(EntityKind::Run, RUN)
+            .await
+            .expect("warning remains"),
+        original_run
+    );
+}
+
+#[tokio::test]
 async fn sqlite_commit_rollback_keeps_task_retry_and_key_unspent() {
     let f = Fixture::new(true).await;
     let view = f.view().await;
@@ -1235,5 +1333,118 @@ async fn finish_and_cancel_of_one_execution_have_one_winner() {
             }
             assert!(answered, "every contest was refused admission");
         }
+    }
+}
+
+/// #1591: a run that may be merging can only be ended by its finish or by a
+/// closure. A cancel finds it active and writes nothing.
+#[tokio::test]
+async fn a_running_run_with_the_merge_warning_refuses_a_cancel() {
+    for sqlite in [true, false] {
+        let f = Fixture::launched(sqlite, Some(START)).await;
+        f.storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                break_run(unit, |run| {
+                    run.error = Some(format!(
+                        "{}branch synthetic",
+                        orch_domain::Run::MERGE_STARTED_PREFIX
+                    ));
+                })
+            })
+            .await
+            .unwrap();
+        let before = f.state().await;
+        let request = f.current().await;
+        assert_eq!(
+            f.cancel.apply(request.clone()).await.unwrap(),
+            Outcome::ActiveExecution,
+            "sqlite={sqlite}"
+        );
+        assert_eq!(f.state().await, before, "sqlite={sqlite}");
+        assert_eq!(f.key(&request).await, KeyCheck::New);
+        // R38's pause reads the same execution, and agent stop refuses it.
+        f.storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let lease = unit.get_lease(TASK)?.expect("the lease");
+                let records = [
+                    unit.get(EntityKind::Task, &lease.task)?,
+                    unit.get(EntityKind::Run, &lease.run)?,
+                    unit.get(EntityKind::Agent, &lease.agent)?,
+                ];
+                assert!(Execution::of(unit, lease.clone())?.is_none(), "pause");
+                let refused = StopExecution::validate(&lease, records)
+                    .err()
+                    .expect("agent stop");
+                assert_eq!(refused.to_string(), agent_stop_unverified().to_string());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+/// The stored refusal lasts as long as every request key. Afterwards the same
+/// key is a new request, and it cancels the task out of review.
+#[tokio::test]
+async fn a_stored_merge_refusal_expires_with_its_request_key() {
+    use orch_core::store::request_keys::KEY_TTL_MS;
+
+    for sqlite in [true, false] {
+        let mut fixture = Fixture::new(sqlite).await;
+        let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+        let stored_warning = warning.clone();
+        fixture
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                break_task(unit, TaskStatus::Review)?;
+                let mut run = orch_core::test_support::make_run();
+                run.id = RUN.into();
+                run.task_id = TASK.into();
+                run.agent_id = AGENT.into();
+                run.status = RunStatus::Succeeded;
+                run.finished_at = Some(iso_from_epoch_ms(NOW));
+                run.error = Some(stored_warning);
+                unit.create(Entity::Run(Box::new(run)))?;
+                Ok(())
+            })
+            .await
+            .expect("seed the settled run and review task");
+        let revision = fixture
+            .view()
+            .await
+            .get(EntityKind::Task, TASK)
+            .await
+            .expect("read review task")
+            .expect("task is present")
+            .revision;
+        let same = || Request {
+            revision,
+            ..request()
+        };
+        let expected = Outcome::MergeConflict(format!("Task is review; {warning}"));
+        let waiting = Order::from(same());
+        waiting
+            .seen
+            .waiting_run
+            .set(RUN.into())
+            .expect("sample the in-flight run");
+        assert_eq!(
+            fixture.cancel.apply(waiting).await.expect("record refusal"),
+            expected,
+            "sqlite={sqlite}"
+        );
+
+        fixture.cancel.clock = Arc::new(FixedClock::at(NOW + KEY_TTL_MS - 1));
+        assert_eq!(
+            fixture.cancel.apply(same()).await.expect("still stored"),
+            expected,
+            "sqlite={sqlite}"
+        );
+        fixture.cancel.clock = Arc::new(FixedClock::at(NOW + KEY_TTL_MS));
+        assert_eq!(
+            fixture.cancel.apply(same()).await.expect("expired"),
+            Outcome::Cancelled,
+            "sqlite={sqlite}"
+        );
     }
 }

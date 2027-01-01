@@ -90,20 +90,8 @@ fn encode(store: &DiskBlobStore, family: Family, entity: &impl Serialize) -> Res
             .as_bytes();
         let prompt = family == Family::Run && locator == "/prompt";
         if bytes.len() > INLINE_TEXT_MAX_BYTES || prompt {
-            let (reference, chunks) = if prompt && bytes.len() <= INLINE_TEXT_MAX_BYTES {
-                let hash = store.put(bytes).map_err(TextError::from)?;
-                (
-                    Reference {
-                        sha256: hash.to_string(),
-                        bytes: bytes.len() as u64,
-                        chunks: 1,
-                    },
-                    vec![Chunk {
-                        ordinal: 0,
-                        sha256: hash.to_string(),
-                        size: bytes.len() as u64,
-                    }],
-                )
+            let (reference, chunks) = if prompt {
+                publish_run_prompt(store, bytes)?
             } else {
                 text::publish(store, bytes)?
             };
@@ -127,6 +115,29 @@ fn encode(store: &DiskBlobStore, family: Family, entity: &impl Serialize) -> Res
         sha256,
         refs,
     })
+}
+
+/// The native Run always references its prompt, even when it is empty.
+pub(super) fn publish_run_prompt(
+    store: &DiskBlobStore,
+    bytes: &[u8],
+) -> Result<(Reference, Vec<Chunk>)> {
+    if bytes.len() > INLINE_TEXT_MAX_BYTES {
+        return Ok(text::publish(store, bytes)?);
+    }
+    let hash = store.put(bytes).map_err(TextError::from)?.to_string();
+    Ok((
+        Reference {
+            sha256: hash.clone(),
+            bytes: bytes.len() as u64,
+            chunks: 1,
+        },
+        vec![Chunk {
+            ordinal: 0,
+            sha256: hash,
+            size: bytes.len() as u64,
+        }],
+    ))
 }
 
 fn read_detail_root(store: &DiskBlobStore, detail: &Detail) -> Result<Vec<u8>> {

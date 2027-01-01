@@ -711,7 +711,7 @@ fn settle(
         Some(Entity::Task(task)) if task.status == TaskStatus::InProgress
     );
     close_recovered(unit, &current.run, Some(lease), &iso_from_epoch_ms(now_ms))?;
-    if in_progress {
+    if in_progress && current.run.pending_workspace_merge().is_none() {
         let after = unit.get(EntityKind::Task, &current.run.task_id)?;
         if let Some(after) = after
             && let Entity::Task(mut task) = after.entity

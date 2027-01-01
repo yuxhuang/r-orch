@@ -903,3 +903,139 @@ async fn a_finish_that_fails_dependents_reports_their_unproved_retries() {
         }
     }
 }
+
+/// Store the merge warning on the seeded run, as the completion does before Git.
+async fn mark_merge(storage: &dyn Storage) -> String {
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    let stored = warning.clone();
+    storage
+        .transaction(caller(), Lane::Entities, move |u| {
+            let row = u.get(EntityKind::Run, "run")?.expect("the seeded run");
+            let Entity::Run(mut run) = row.entity else {
+                panic!("expected run");
+            };
+            run.error = Some(stored);
+            u.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    warning
+}
+
+async fn stored_run_and_task(storage: &dyn Storage) -> (orch_domain::Run, orch_domain::Task) {
+    let view = storage.read(caller()).await.unwrap();
+    let Entity::Run(run) = view
+        .get(EntityKind::Run, "run")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        panic!("expected run");
+    };
+    let Entity::Task(task) = view
+        .get(EntityKind::Task, "task")
+        .await
+        .unwrap()
+        .unwrap()
+        .entity
+    else {
+        panic!("expected task");
+    };
+    (*run, *task)
+}
+
+#[tokio::test]
+async fn a_closed_run_keeps_its_merge_warning_on_three_adapters() {
+    for kind in ["memory", "file", "sqlite"] {
+        let f = Fixture::new(kind).await;
+        let s = f.storage.as_ref();
+        let r = seed(s).await;
+        let warning = mark_merge(s).await;
+        for _ in 0..2 {
+            close_ended(s, caller(), r.clone()).await.unwrap();
+            let (run, task) = stored_run_and_task(s).await;
+            assert_eq!(run.status, RunStatus::Cancelled, "{kind}");
+            assert_eq!(run.error.as_deref(), Some(warning.as_str()), "{kind}");
+            assert_eq!(task.status, TaskStatus::Cancelled, "{kind}");
+        }
+        if let Some(sql) = &f.sqlite {
+            sql.close().await.unwrap();
+        }
+    }
+}
+
+/// The finish replaces the warning only when its task becomes Done.
+#[tokio::test]
+async fn a_finish_keeps_the_merge_warning_unless_the_task_is_done() {
+    for kind in ["memory", "file", "sqlite"] {
+        for decided in [TaskStatus::Done, TaskStatus::Review] {
+            let f = Fixture::new(kind).await;
+            let s = f.storage.as_ref();
+            let mut r = seed(s).await;
+            let warning = mark_merge(s).await;
+            r.outcome.status = RunStatus::Succeeded;
+            r.outcome.error = None;
+            r.outcome.error_kind = None;
+            r.policy.retry = None;
+            r.policy.decision = Some(DecisionContext::ExplicitOverride);
+            r.policy.completion_override = Some(decided);
+            let out = finish_once(s, caller(), r).await.unwrap();
+            assert!(matches!(out, FinishOutcome::Finished(_)), "{out:?}");
+            let (run, task) = stored_run_and_task(s).await;
+            assert_eq!(task.status, decided, "{kind}");
+            assert_eq!(
+                run.error.as_deref(),
+                (decided != TaskStatus::Done).then_some(warning.as_str()),
+                "{kind}/{decided}"
+            );
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+/// A proven transfer would free the task for its new assignee to run at once.
+/// With the merge warning it is cancelled instead, and keeps the assignee.
+#[tokio::test]
+async fn a_merge_warning_stops_a_proven_transfer_on_three_adapters() {
+    for kind in ["memory", "file", "sqlite"] {
+        for marked in [false, true] {
+            let f = Fixture::new(kind).await;
+            let s = f.storage.as_ref();
+            let r = seed(s).await;
+            if marked {
+                mark_merge(s).await;
+            }
+            s.transaction(caller(), Lane::Entities, |u| {
+                let mut other = orch_core::test_support::make_agent();
+                other.id = "replacement".into();
+                other.name = "Replacement".into();
+                u.create(Entity::Agent(Box::new(other)))?;
+                let row = u.get(EntityKind::Task, "task")?.expect("the task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("expected task");
+                };
+                task.assignee = Some("replacement".into());
+                u.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+            close_ended(s, caller(), r).await.unwrap();
+            let (_, task) = stored_run_and_task(s).await;
+            let expected = if marked {
+                TaskStatus::Cancelled
+            } else {
+                TaskStatus::Todo
+            };
+            assert_eq!(task.status, expected, "{kind}/{marked}");
+            assert_eq!(task.assignee.as_deref(), Some("replacement"), "{kind}");
+            if let Some(sql) = &f.sqlite {
+                sql.close().await.unwrap();
+            }
+        }
+    }
+}

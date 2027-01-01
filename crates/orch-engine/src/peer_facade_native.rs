@@ -1541,7 +1541,9 @@ async fn item(
 fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOutcome> {
     if task.status == TaskStatus::Cancelled {
         return Some(RemoteOutcome::Cancelled {
+            // A Running run's merge warning is not its reason yet (#1591).
             reason: run
+                .filter(|run| run.pending_workspace_merge().is_none())
                 .and_then(|run| run.error.clone())
                 .or_else(|| task.feedback.clone())
                 .unwrap_or_else(|| "Worker task cancelled".into()),
@@ -3331,5 +3333,82 @@ mod tests {
             .unwrap();
         assert!(!inbound.dispatchable("controller-1"));
         assert!(!second.admission.is_open());
+    }
+
+    /// #1591: the merge warning of a Running run never reaches a controller.
+    /// Once the run is closed, the reason of its cancellation carries it.
+    #[tokio::test]
+    async fn a_controller_is_not_told_the_warning_of_a_running_run() {
+        use orch_core::store::{Entity, Lane, Storage, StorageExt};
+
+        let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "daemon".into(),
+            },
+        };
+        let told = |item: Item| {
+            format!(
+                "{:?} {:?} {}",
+                item.reason,
+                item.worker_task_id,
+                serde_json::to_string(&item.outcome).unwrap()
+            )
+        };
+        for (run_status, task_status) in [
+            (RunStatus::Running, TaskStatus::InProgress),
+            (RunStatus::Running, TaskStatus::Review),
+            (RunStatus::Running, TaskStatus::Done),
+            (RunStatus::Running, TaskStatus::Failed),
+            (RunStatus::Running, TaskStatus::Todo),
+            (RunStatus::Cancelled, TaskStatus::Cancelled),
+        ] {
+            let storage = orch_core::store::fake::FakeStorage::default();
+            let mut task = orch_core::test_support::make_task();
+            task.status = task_status;
+            let mut run = orch_core::test_support::make_run();
+            run.task_id = task.id.clone();
+            run.status = run_status;
+            run.error = Some(warning.clone());
+            storage
+                .transaction(caller.clone(), Lane::Entities, move |unit| {
+                    unit.create(Entity::Run(Box::new(run)))?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let view = storage.read(caller.clone()).await.unwrap();
+            let item = item(view.as_ref(), Some(&task), &[]).await.unwrap();
+            let text = told(item);
+            assert_eq!(
+                text.contains(orch_domain::Run::MERGE_STARTED_PREFIX),
+                run_status != RunStatus::Running,
+                "{run_status:?}/{task_status:?}: {text}"
+            );
+        }
+    }
+
+    /// #1591: a Cancelled task whose run still says Running, with no lease,
+    /// gives its own reason and never that run's merge warning.
+    #[tokio::test]
+    async fn a_cancelled_task_without_a_lease_hides_the_running_merge_warning() {
+        let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+        for (feedback, reason) in [
+            (None, "Worker task cancelled"),
+            (Some("synthetic feedback"), "synthetic feedback"),
+        ] {
+            let mut task = orch_core::test_support::make_task();
+            task.status = TaskStatus::Cancelled;
+            task.feedback = feedback.map(str::to_owned);
+            let mut run = orch_core::test_support::make_run();
+            run.task_id = task.id.clone();
+            run.status = RunStatus::Running;
+            run.error = Some(warning.clone());
+            assert!(matches!(
+                derive_outcome(&task, Some(&run)),
+                Some(RemoteOutcome::Cancelled { reason: told }) if told == reason
+            ));
+        }
     }
 }

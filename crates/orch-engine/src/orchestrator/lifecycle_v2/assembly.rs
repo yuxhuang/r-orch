@@ -24,7 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod admission;
 
-pub(crate) use super::coordinator::TimerExpiry;
+pub(crate) use super::completion::MergeMarkers;
+pub(crate) use super::coordinator::{PromptStaging, TimerExpiry};
+pub(crate) use super::start::StagedPrompt;
 /// How long past the worker cutoff a stop waits for the reapers (R139, E868).
 pub(crate) const STOP_REAP_WINDOW: std::time::Duration = super::coordinator::STOP_REAP_WINDOW;
 use super::coordinator::{self, Dependencies};
@@ -961,6 +963,7 @@ impl Lifecycle {
         spool: Arc<dyn FinishSpool>,
         authority: Arc<Authority>,
         inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
+        prompt_staging: Option<Arc<dyn PromptStaging>>,
     ) -> orch_core::Result<Self> {
         let cancellation = Arc::new(cancel::Transaction::new(
             authority.clone(),
@@ -990,6 +993,9 @@ impl Lifecycle {
         let inner = coordinator::Runtime::new_bound_r41(deps, spool, authority)
             .await
             .map_err(|e| orch_core::Error::other(e.to_string()))?;
+        if let Some(staging) = prompt_staging {
+            inner.stage_prompts_with(staging);
+        }
         Ok(Self {
             inner: Arc::new(inner),
             cancellation,
@@ -1051,14 +1057,32 @@ impl Lifecycle {
         &self,
         request: impl Into<cancel::Order>,
     ) -> Result<cancel::Outcome, cancel::Error> {
-        let gate = match self.inner.admit_transition().await {
+        let order = request.into();
+        if let Some(run) = self.inner.cancel_observed_run(&order.task).await? {
+            let _ = order.seen.waiting_run.set(run);
+        }
+        let mut waited = false;
+        let gate = match self.inner.admit_transition_noting(&mut waited).await {
             Ok(Ok(gate)) => gate,
             Ok(Err(_)) => return Ok(cancel::Outcome::RecoveryPending),
-            Err(error) => return Err(cancel::Error::Admission(error.into())),
+            Err(error) => {
+                // A request refused on arrival is answered at once.
+                let refusal = if waited {
+                    self.inner
+                        .refuse_waiting_cancel(&self.cancellation, order)
+                        .await?
+                } else {
+                    None
+                };
+                return match refusal {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(cancel::Error::Admission(error.into())),
+                };
+            }
         };
         Ok(self
             .inner
-            .cancel_retained(gate, self.cancellation.clone(), request)
+            .cancel_retained(gate, self.cancellation.clone(), order)
             .await?)
     }
     /// The stored answer for `order`'s key, asked before `cancel_unleased` so
@@ -1239,6 +1263,10 @@ impl Lifecycle {
     pub(crate) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
         self.inner.ask_switch(switch);
     }
+    /// Record the warning of every worktree merge through `markers`.
+    pub(crate) fn mark_merges(&self, markers: Arc<dyn MergeMarkers>) {
+        self.inner.mark_merges(markers);
+    }
     /// Serve stored receipts from `storage` past its writer's drain cutoff.
     pub(crate) fn receipts_from(&self, storage: Arc<dyn Receipts>) {
         self.inner.receipts_from(storage);
@@ -1381,6 +1409,11 @@ impl Lifecycle {
         coordinator::WORKER_GATE_PENDING
             .scope(std::cell::Cell::new(Some(pending)), start)
             .await
+    }
+    /// See the coordinator's `fail_admission`.
+    #[cfg(test)]
+    pub(crate) fn fail_admission(&self) {
+        self.inner.fail_admission();
     }
     /// See the coordinator's `hold_claims`.
     #[cfg(test)]

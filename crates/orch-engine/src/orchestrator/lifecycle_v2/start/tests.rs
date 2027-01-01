@@ -1117,6 +1117,215 @@ async fn duplicate_key_replays_without_another_lease_and_mismatch_keeps_every_ro
     }
 }
 
+// Only the fresh receipt sees the synthetic discrepancy. The writer and
+// independent durable readback still use the real backend.
+struct ReceiptView {
+    inner: Box<dyn ReadSnapshot>,
+    caller: Caller,
+    mode: usize,
+}
+
+#[async_trait::async_trait]
+impl orch_core::store::finish::FinishRead for ReceiptView {
+    async fn read_run_usage(
+        &self,
+        run: &str,
+    ) -> orch_core::store::Result<Option<orch_core::RunUsage>> {
+        self.inner.read_run_usage(run).await
+    }
+    async fn read_run_result(
+        &self,
+        run: &str,
+    ) -> orch_core::store::Result<Option<orch_core::store::finish::RunResult>> {
+        self.inner.read_run_result(run).await
+    }
+    async fn read_totals(
+        &self,
+    ) -> orch_core::store::Result<orch_core::store::finish::ProjectTotals> {
+        self.inner.read_totals().await
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::retries::stream::RetryTextRead for ReceiptView {
+    async fn read_retry_text(
+        &self,
+        after: Option<&orch_core::store::retries::RetryCursor>,
+        limit: usize,
+        sink: Box<dyn orch_core::store::retries::stream::RetryTextSink>,
+        cancellation: CancellationToken,
+    ) -> std::result::Result<
+        orch_core::store::retries::stream::RetryTextPage,
+        orch_core::store::retries::stream::RetryStreamError,
+    > {
+        self.inner
+            .read_retry_text(after, limit, sink, cancellation)
+            .await
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::attention::AttentionRead for ReceiptView {
+    async fn read_attention(
+        &self,
+        id: u64,
+    ) -> orch_core::store::Result<Option<orch_core::store::attention::Attention>> {
+        self.inner.read_attention(id).await
+    }
+    async fn read_attention_page(
+        &self,
+        filter: orch_core::store::attention::AttentionFilter,
+        after: Option<&orch_core::store::attention::AttentionCursor>,
+        limit: usize,
+    ) -> orch_core::store::Result<orch_core::store::attention::AttentionPage> {
+        self.inner.read_attention_page(filter, after, limit).await
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::events::EventRead for ReceiptView {
+    async fn read_events(
+        &self,
+        run: &str,
+        after_seq: u64,
+        limit: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::events::SequencedEvent>> {
+        self.inner.read_events(run, after_seq, limit).await
+    }
+    async fn read_events_tail(
+        &self,
+        run: &str,
+        count: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::events::SequencedEvent>> {
+        self.inner.read_events_tail(run, count).await
+    }
+    async fn read_event_gaps(
+        &self,
+        run: &str,
+    ) -> orch_core::store::Result<Vec<orch_core::store::events::EventGap>> {
+        self.inner.read_event_gaps(run).await
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::intents::IntentRead for ReceiptView {
+    async fn read_intent(
+        &self,
+        id: u64,
+    ) -> orch_core::store::Result<Option<orch_core::store::intents::Intent>> {
+        self.inner.read_intent(id).await
+    }
+    async fn read_pending_intents(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::intents::Intent>> {
+        self.inner.read_pending_intents(after, limit).await
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::leases::LeaseRead for ReceiptView {
+    async fn read_lease(&self, task: &str) -> orch_core::store::Result<Option<Lease>> {
+        if self.mode == 12 {
+            return self.inner.read_lease(task).await;
+        }
+        Ok(self
+            .read_leases()
+            .await?
+            .into_iter()
+            .find(|lease| lease.task == task))
+    }
+    async fn read_agent_lease(&self, agent: &str) -> orch_core::store::Result<Option<Lease>> {
+        self.inner.read_agent_lease(agent).await
+    }
+    async fn read_leases(&self) -> orch_core::store::Result<Vec<Lease>> {
+        if self.mode == 12 {
+            return Err(StoreError::Backend(orch_core::Error::other(
+                "unreadable lease inventory",
+            )));
+        }
+        let mut leases = self.inner.read_leases().await?;
+        if matches!(self.mode, 10 | 11 | 13) {
+            let lease = leases
+                .iter_mut()
+                .find(|lease| lease.run == "run")
+                .expect("original receipt lease");
+            if self.mode == 13 {
+                lease.epoch += 1;
+            } else {
+                let mut other = lease.clone();
+                other.task = "other-task".into();
+                if self.mode == 10 {
+                    leases.push(other);
+                } else {
+                    *lease = other;
+                }
+            }
+        }
+        Ok(leases)
+    }
+}
+#[async_trait::async_trait]
+impl orch_core::store::retries::RetryRead for ReceiptView {
+    async fn read_retry(
+        &self,
+        task: &str,
+    ) -> orch_core::store::Result<Option<orch_core::store::retries::Retry>> {
+        self.inner.read_retry(task).await
+    }
+    async fn read_due_retries(
+        &self,
+        now_ms: i64,
+        limit: usize,
+    ) -> orch_core::store::Result<Vec<orch_core::store::retries::Retry>> {
+        self.inner.read_due_retries(now_ms, limit).await
+    }
+    async fn read_retries(
+        &self,
+        after: Option<&orch_core::store::retries::RetryCursor>,
+        limit: usize,
+    ) -> orch_core::store::Result<orch_core::store::retries::RetryPage> {
+        self.inner.read_retries(after, limit).await
+    }
+}
+
+impl orch_core::store::expiry::ExpiryRead for ReceiptView {}
+
+#[async_trait]
+impl ReadSnapshot for ReceiptView {
+    fn caller(&self) -> &Caller {
+        &self.caller
+    }
+
+    async fn get(&self, kind: EntityKind, id: &str) -> orch_core::store::Result<Option<Record>> {
+        let mut row = self.inner.get(kind, id).await?;
+        if kind == EntityKind::Run && id == "run" && matches!(self.mode, 14..=19) {
+            let record = row.as_mut().expect("committed run");
+            let Entity::Run(run) = &mut record.entity else {
+                panic!("run record")
+            };
+            match self.mode {
+                14 => run.process_start = None,
+                15 => run.process_start = Some("linux:other:1".into()),
+                16 => run
+                    .process_start
+                    .as_mut()
+                    .expect("committed identity")
+                    .push('1'),
+                17 => *run.pid.as_mut().expect("committed pid") += 1,
+                18 => record.revision = record.revision.next().expect("next revision"),
+                19 => run.prompt = "different prompt".into(),
+                _ => unreachable!("matched a run discrepancy"),
+            }
+        }
+        Ok(row)
+    }
+
+    async fn list(
+        &self,
+        filter: &orch_core::store::Filter,
+        page: &orch_core::store::PageRequest,
+    ) -> orch_core::store::Result<orch_core::store::Page<Record>> {
+        self.inner.list(filter, page).await
+    }
+}
+
 /// Return an error after the underlying backend commits, or roll it back after
 /// the real callback. This exercises the actual receipt boundary, not a mock UoW.
 struct FaultStorage {
@@ -1134,7 +1343,19 @@ impl Storage for FaultStorage {
                 "unreadable fresh snapshot",
             )));
         }
-        self.inner.read(caller).await
+        let view = self.inner.read(caller).await?;
+        if matches!(self.mode, 10..=20) {
+            let mut caller = view.caller().clone();
+            if self.mode == 20 {
+                caller.project = "other-project".into();
+            }
+            return Ok(Box::new(ReceiptView {
+                inner: view,
+                caller,
+                mode: self.mode,
+            }));
+        }
+        Ok(view)
     }
     async fn write_daemon_owned(
         &self,
@@ -1231,7 +1452,7 @@ impl FaultStorage {
 #[tokio::test]
 async fn lost_receipt_releases_only_after_exact_fresh_snapshot_and_never_retries() {
     for kind in ["memory", "file", "sqlite"] {
-        for mode in [1, 2, 3, 4, 5] {
+        for mode in [1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] {
             let fixture = Fixture::new(kind).await;
             seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
             let PrepareOutcome::Prepared(mut prepared) =
@@ -1275,6 +1496,41 @@ async fn lost_receipt_releases_only_after_exact_fresh_snapshot_and_never_retries
             }
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tx2_aborts_a_held_child_when_the_staged_prompt_differs() {
+    let fixture = Fixture::new("sqlite").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let PrepareOutcome::Prepared(mut prepared) = prepare(fixture.storage.as_ref(), request()).await
+    else {
+        panic!("prepare")
+    };
+    let sql = fixture.sqlite.as_ref().expect("native storage");
+    prepared.staged_prompt = Some(Box::new(
+        sql.stage_run_prompt(
+            "different bytes",
+            &orch_infra::sqlite::DeletionExclusion::default(),
+        )
+        .expect("stage a deliberately mismatched prompt"),
+    ));
+    let manager = Arc::new(FakeHeldProcessManager::new());
+    let child = held(&mut prepared, &manager).await;
+    let before = state(fixture.storage.as_ref()).await;
+    let result = complete(fixture.storage.as_ref(), *prepared, child, manager.clone()).await;
+    let StartError::AfterClaim(failure) = result.err().expect("TX2 must refuse") else {
+        panic!("claim handoff")
+    };
+    assert_eq!(failure.phase, StartPhase::Preparing);
+    assert!(
+        matches!(*failure.cause, StartError::Store(StoreError::Backend(ref error))
+        if error.to_string() == "staged run prompt does not match TX2")
+    );
+    assert_eq!(manager.counts(), (1, 0, 1, 1));
+    assert!(manager.markers().is_empty());
+    assert_eq!(state(fixture.storage.as_ref()).await, before);
+    sql.close().await.expect("close invented storage");
 }
 
 #[tokio::test]
@@ -2130,7 +2386,7 @@ async fn automatic_and_explicit_start_rollback_restores_retry_key_and_epoch() {
 
 #[tokio::test]
 async fn failed_release_preserves_exact_postclaim_identity() {
-    use orch_core::process::ExitOutcome;
+    use orch_core::process::{ExitOutcome, IdentifiedStop};
     for kind in ["memory", "file", "sqlite"] {
         let fixture = Fixture::new(kind).await;
         seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
@@ -2161,6 +2417,10 @@ async fn failed_release_preserves_exact_postclaim_identity() {
         assert_eq!(failure.claim.lease.run, "run");
         assert!(failure.claim.process.is_some());
         assert!(matches!(*failure.cause, StartError::Process(_)));
+        assert_eq!(
+            failure.cleanup_outcome,
+            Some(CleanupOutcome::Identified(IdentifiedStop::NotRunning)),
+        );
         assert!(manager.markers().is_empty());
         let durable = state(fixture.storage.as_ref()).await;
         assert_eq!(durable.1.len(), 1);
@@ -2612,6 +2872,7 @@ async fn failed_release_keeps_original_error_and_exact_identified_cleanup_failur
         failure.cleanup.unwrap().to_string(),
         "identified cleanup failed"
     );
+    assert_eq!(failure.cleanup_outcome, None);
     assert_eq!(failure.claim.process, Some(identity.clone()));
     assert_eq!(*process.0.lock().unwrap(), [identity]);
 }
@@ -2918,6 +3179,7 @@ async fn native_adapter_receipt_faults_release_only_the_exact_confirmed_child() 
                 );
                 assert!(failure.cleanup.is_none());
                 assert!(failure.delivery_cleanup.is_none());
+                assert_eq!(failure.cleanup_outcome, Some(CleanupOutcome::Reaped));
                 assert_eq!(failure.claim.process.as_ref(), Some(&identity));
                 assert!(!path.join("marker").exists());
             }
@@ -2929,6 +3191,198 @@ async fn native_adapter_receipt_faults_release_only_the_exact_confirmed_child() 
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_failed_release_reports_the_original_reap() {
+    use crate::container::held_launch::tests::{factory_for, params, real};
+    use orch_core::process::{IdentifiedStop, ProcessIdentity, ProcessStart};
+
+    let fixture = Fixture::new("sqlite").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let root = tempfile::tempdir().expect("synthetic launch directory");
+    let path = root.path();
+    let (manager, work, _seal) = real(path);
+    let factory = factory_for(
+        Arc::new(orch_infra::process::SystemProcessManager),
+        manager.clone(),
+        1,
+    );
+    let mut input = params(path);
+    input.config.command = Some("printf unexpected > marker".into());
+    let held_work = work.clone();
+    let held_manager = manager.clone();
+    let preparation = AtomicUsize::new(0);
+    let entered = &preparation;
+    let outcome = start_adapter_lifecycle(
+        StartContext {
+            owned: false,
+            storage: fixture.storage.as_ref(),
+            caller: caller(),
+            scratch: fixture.scratch.clone(),
+            diagnostic_limit: 2,
+            cancellation: CancellationToken::new(),
+        },
+        request(),
+        NoopSpawnAdmission.reserve().await,
+        |_| Ok(()),
+        move |mut prepared| async move {
+            entered.fetch_add(1, Ordering::SeqCst);
+            let launch = factory
+                .start("shell", input, prepared.admission.take().expect("admitted"))?
+                .hold(HeldEntry::SharedRoot(path))
+                .await?;
+            let actual = launch.child().identity();
+            let wrong = ProcessIdentity {
+                pid: actual.pid,
+                start: ProcessStart::from_recorded("synthetic-wrong-start")
+                    .expect("valid different start identity"),
+            };
+            let signals = held_manager.reap_faults().signals_sent();
+            assert_eq!(
+                held_manager.stop_identified(&wrong, Duration::ZERO).await?,
+                IdentifiedStop::Replaced,
+            );
+            assert_eq!(held_manager.reap_faults().signals_sent(), signals);
+            assert_eq!(
+                held_manager.observe(actual.pid)?.as_ref(),
+                Some(&actual.start)
+            );
+            held_work.seal();
+            Ok(PreparedAdapterLaunch {
+                prepared,
+                launch,
+                publication: HeldPublication {
+                    branch: None,
+                    prompt: "prompt".into(),
+                    workspace_display: "display".into(),
+                    events: vec![],
+                },
+            })
+        },
+        manager.clone(),
+    )
+    .await;
+    let Err(StartError::AfterClaim(failure)) = outcome else {
+        panic!("expected the original child release to fail");
+    };
+    assert_eq!(failure.phase, StartPhase::RunningConfirmed);
+    assert!(matches!(
+        *failure.cause,
+        StartError::Process(ref error) if error.to_string() == "held child unavailable"
+    ));
+    assert_eq!(failure.cleanup_outcome, Some(CleanupOutcome::Reaped));
+    assert!(failure.cleanup.is_none());
+    assert!(failure.delivery_cleanup.is_none());
+    assert_eq!(preparation.load(Ordering::SeqCst), 1);
+    assert!(manager.reap_faults().release_frames().is_empty());
+    let identity = failure.claim.process.expect("original held identity");
+    assert!(
+        manager
+            .observe(identity.pid)
+            .expect("observe original child")
+            .is_none()
+    );
+    let signals = manager.reap_faults().signals_sent();
+    assert_eq!(
+        manager
+            .stop_identified(&identity, Duration::ZERO)
+            .await
+            .expect("gone original"),
+        IdentifiedStop::NotRunning,
+    );
+    assert_eq!(manager.reap_faults().signals_sent(), signals);
+    assert!(work.is_idle());
+    assert!(!path.join("marker").exists());
+    let (rows, leases, intents, _, _) = state(fixture.storage.as_ref()).await;
+    assert!(rows.iter().any(|row| matches!(&row.entity,
+        Entity::Run(run) if run.status == RunStatus::Running
+            && run.pid == Some(identity.pid)
+            && run.process_start.as_deref() == Some(identity.start.as_str())
+    )));
+    assert_eq!(leases, [failure.claim.lease]);
+    assert!(intents.is_empty());
+    fixture
+        .sqlite
+        .expect("SQLite fixture")
+        .close()
+        .await
+        .expect("close SQLite");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_adapter_cancellation_keeps_signals_with_the_bound_supervisor() {
+    use crate::container::held_launch::tests::{factory_for, params, real};
+    use futures::StreamExt;
+    use orch_core::test_support::process::FakeProcessManager;
+
+    let fixture = Fixture::new("memory").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let root = tempfile::tempdir().expect("synthetic launch directory");
+    let path = root.path();
+    let (manager, work, _seal) = real(path);
+    let ordinary = Arc::new(FakeProcessManager::new());
+    let factory = factory_for(ordinary.clone(), manager.clone(), 1);
+    let mut input = params(path);
+    input.config.command = Some("printf 'ready\\n'; exec /bin/sleep 30".into());
+    let cancel = input.cancel.clone();
+    let outcome = start_adapter_lifecycle(
+        StartContext {
+            owned: false,
+            storage: fixture.storage.as_ref(),
+            caller: caller(),
+            scratch: fixture.scratch.clone(),
+            diagnostic_limit: 2,
+            cancellation: CancellationToken::new(),
+        },
+        request(),
+        NoopSpawnAdmission.reserve().await,
+        |_| Ok(()),
+        move |mut prepared| async move {
+            let launch = factory
+                .start("shell", input, prepared.admission.take().expect("admitted"))?
+                .hold(HeldEntry::SharedRoot(path))
+                .await?;
+            Ok(PreparedAdapterLaunch {
+                prepared,
+                launch,
+                publication: HeldPublication {
+                    branch: None,
+                    prompt: "prompt".into(),
+                    workspace_display: "display".into(),
+                    events: vec![],
+                },
+            })
+        },
+        manager.clone(),
+    )
+    .await
+    .expect("start the synthetic adapter");
+    let AdapterLifecycleOutcome::Released(started) = outcome else {
+        panic!("expected a released original child");
+    };
+    let mut supervised = started.supervised;
+    tokio::time::timeout(Duration::from_secs(5), supervised.handle.events.next())
+        .await
+        .expect("adapter entered the synthetic command")
+        .expect("synthetic event")
+        .expect("read synthetic event");
+    cancel.cancel();
+    let exit = supervised
+        .wait_for_original_completion(Duration::from_secs(8))
+        .await
+        .expect("the bound supervisor reaped the original after cancellation");
+    assert!(exit.is_affirmed());
+    assert!(ordinary.spawned().is_empty());
+    assert!(ordinary.killed().is_empty());
+    assert!(ordinary.killed_with_grace().is_empty());
+    supervised
+        .reap()
+        .await
+        .expect("finish original supervision");
+    assert!(work.is_idle());
 }
 
 #[tokio::test]
@@ -3144,7 +3598,7 @@ async fn sqlite_claim_expires_after_enqueue_without_entering_its_callback() {
 #[tokio::test]
 async fn owned_preparing_recovery_orders_readback_and_does_not_replay_the_claim() {
     for kind in ["memory", "file", "sqlite"] {
-        for mode in [1, 2, 3] {
+        for mode in [1, 2, 3, 10, 11, 12, 13, 20] {
             let fixture = Fixture::new(kind).await;
             seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, true).await;
             let before = state(fixture.storage.as_ref()).await;
@@ -3206,10 +3660,115 @@ async fn owned_preparing_recovery_orders_readback_and_does_not_replay_the_claim(
                     assert_eq!(durable.1.len(), 1);
                     assert_eq!(receipt, Some(Some("run".into())));
                 }
+                (
+                    10..=13 | 20,
+                    Err(StartError::PrepareUnknown {
+                        primary,
+                        settlement,
+                        ..
+                    }),
+                ) => {
+                    assert_eq!(primary.to_string(), "exact lost commit receipt");
+                    assert_eq!(
+                        settlement.as_ref().map(ToString::to_string).as_deref(),
+                        (mode == 12).then_some("unreadable lease inventory")
+                    );
+                    assert_eq!(durable.1.len(), 1);
+                    assert_eq!(receipt, Some(Some("run".into())));
+                }
                 (_, outcome) => panic!("{kind}/{mode}: {:?}", outcome.err()),
             }
             if let Some(sql) = fixture.sqlite {
                 sql.close().await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_preparing_receipt_needs_a_unique_run_lease_before_creating_a_child() {
+    for kind in ["memory", "file", "sqlite"] {
+        for (mode, unique) in [(1, true), (10, false)] {
+            let fixture = Fixture::new(kind).await;
+            seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+            let storage = FaultStorage {
+                inner: fixture.storage.clone(),
+                mode,
+                writes: AtomicUsize::new(0),
+                reads: AtomicUsize::new(0),
+            };
+            let manager = Arc::new(FakeHeldProcessManager::new());
+            let process = manager.clone();
+            let preparation = AtomicUsize::new(0);
+            let entered = &preparation;
+            let answer = start_lifecycle(
+                StartContext {
+                    owned: true,
+                    storage: &storage,
+                    caller: caller(),
+                    scratch: fixture.scratch.clone(),
+                    diagnostic_limit: 2,
+                    cancellation: CancellationToken::new(),
+                },
+                request(),
+                NoopSpawnAdmission.reserve().await,
+                |_| Ok(()),
+                move |mut prepared| async move {
+                    entered.fetch_add(1, Ordering::SeqCst);
+                    let child = held(&mut prepared, &process).await;
+                    Ok(PreparedLaunch {
+                        prepared,
+                        child,
+                        publication: HeldPublication {
+                            branch: None,
+                            prompt: "one held child".into(),
+                            workspace_display: "display".into(),
+                            events: vec![],
+                        },
+                    })
+                },
+                manager.clone(),
+            )
+            .await;
+
+            assert_eq!(
+                preparation.load(Ordering::SeqCst),
+                usize::from(unique),
+                "{kind}"
+            );
+            assert_eq!(
+                storage.writes.load(Ordering::SeqCst),
+                1 + usize::from(unique),
+                "{kind}"
+            );
+            // Initial diagnostics, TX1's fresh snapshot, and TX2's fresh
+            // snapshot only if TX1 allowed preparation to begin.
+            assert_eq!(
+                storage.reads.load(Ordering::SeqCst),
+                2 + usize::from(unique),
+                "{kind}"
+            );
+            if unique {
+                assert!(
+                    matches!(answer, Ok(LifecycleOutcome::Released(_))),
+                    "{kind}"
+                );
+                assert_eq!(manager.counts(), (1, 1, 0, 1), "{kind}");
+            } else {
+                let Err(StartError::PrepareUnknown {
+                    primary,
+                    settlement: None,
+                    ..
+                }) = answer
+                else {
+                    panic!("{kind}: expected an unknown TX1 outcome");
+                };
+                assert_eq!(primary.to_string(), "exact lost commit receipt");
+                assert_eq!(manager.counts(), (0, 0, 0, 0), "{kind}");
+                assert!(manager.markers().is_empty(), "{kind}");
+            }
+            if let Some(sqlite) = fixture.sqlite {
+                sqlite.close().await.expect("close synthetic SQLite");
             }
         }
     }
@@ -4690,6 +5249,7 @@ mod reconciliation {
                     events.clone(),
                     finish_spool::open(data.clone()).await.unwrap(),
                     authority.clone(),
+                    None,
                     None,
                 )
                 .await

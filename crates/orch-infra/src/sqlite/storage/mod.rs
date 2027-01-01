@@ -68,7 +68,7 @@ mod wal_tests;
 pub(in crate::sqlite) use retained::UnitWork;
 pub use retained::{
     AttachedWork, MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_WRITE_BYTES, PublishedAttachments,
-    RetainedWrite, WriteAttempt,
+    RetainedWrite, StagedRunPrompt, WriteAttempt,
 };
 
 #[cfg(test)]

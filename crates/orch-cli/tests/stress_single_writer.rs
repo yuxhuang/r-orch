@@ -2799,6 +2799,181 @@ fn only_a_tool_error_that_is_the_admission_refusal_counts_as_a_refused_call() {
     }
 }
 
+/// A refused call as `orch mcp` writes it on stdout.
+fn refused_call(message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "content": [{"type": "text", "text": message}],
+            "structuredContent": {"exit_code": 7},
+            "isError": true,
+        },
+    })
+}
+
+/// The queue refusal as `orch mcp` writes it, with `change` made to it.
+fn altered(change: impl FnOnce(&mut Value)) -> Value {
+    let mut reply = refused_call(admission::NOT_ADMITTED);
+    change(&mut reply);
+    reply
+}
+
+/// The names of the `replies` that a client would send again.
+fn sent_again<'a>(replies: &[(&'a str, Value)]) -> Vec<&'a str> {
+    replies
+        .iter()
+        .filter(|(_, reply)| admission::mcp_not_admitted(reply))
+        .map(|(name, _)| *name)
+        .collect()
+}
+
+#[test]
+fn both_admission_refusals_as_orch_mcp_writes_them_count_as_refused_calls() {
+    for message in [admission::NOT_ADMITTED, admission::JOINED_NOT_ADMITTED] {
+        let older_peer = refused_call(message);
+        let mut newer_peer = older_peer.clone();
+        newer_peer["result"]["resultType"] = json!("complete");
+        let replies = [("older peer", older_peer), ("newer peer", newer_peer)];
+        assert_eq!(
+            sent_again(&replies),
+            ["older peer", "newer peer"],
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn a_reply_that_also_carries_an_error_is_not_a_refused_call() {
+    let error = json!({"code": -32603, "message": "internal error"});
+    let replies = [
+        (
+            "an error beside the result",
+            altered(|reply| reply["error"] = error.clone()),
+        ),
+        (
+            "a null error beside the result",
+            altered(|reply| reply["error"] = Value::Null),
+        ),
+        (
+            "an error inside the result",
+            altered(|reply| reply["result"]["error"] = error.clone()),
+        ),
+        (
+            "a null error inside the result",
+            altered(|reply| reply["result"]["error"] = Value::Null),
+        ),
+    ];
+    assert_eq!(sent_again(&replies), Vec::<&str>::new());
+}
+
+#[test]
+fn a_refusal_that_is_not_one_plain_text_block_is_not_a_refused_call() {
+    let block = json!({"type": "text", "text": admission::NOT_ADMITTED});
+    let replies = [
+        (
+            "a block without a type",
+            altered(|reply| {
+                reply["result"]["content"][0] = json!({"text": admission::NOT_ADMITTED});
+            }),
+        ),
+        (
+            "an image block",
+            altered(|reply| reply["result"]["content"][0]["type"] = json!("image")),
+        ),
+        (
+            "a block whose type is null",
+            altered(|reply| reply["result"]["content"][0]["type"] = Value::Null),
+        ),
+        (
+            "a text that is not a string",
+            altered(|reply| {
+                reply["result"]["content"][0]["text"] = json!([admission::NOT_ADMITTED]);
+            }),
+        ),
+        (
+            "a block with another member",
+            altered(|reply| reply["result"]["content"][0]["data"] = json!("more")),
+        ),
+        (
+            "the same block twice",
+            altered(|reply| reply["result"]["content"] = json!([block, block])),
+        ),
+        (
+            "no block",
+            altered(|reply| reply["result"]["content"] = json!([])),
+        ),
+        (
+            "a block outside an array",
+            altered(|reply| reply["result"]["content"] = block.clone()),
+        ),
+    ];
+    assert_eq!(sent_again(&replies), Vec::<&str>::new());
+}
+
+#[test]
+fn a_malformed_or_padded_reply_is_not_a_refused_call() {
+    let replies = [
+        (
+            "an unknown member beside the result",
+            altered(|reply| reply["method"] = json!("tools/call")),
+        ),
+        (
+            "an unknown member inside the result",
+            altered(|reply| reply["result"]["more"] = json!(true)),
+        ),
+        (
+            "a result type that is not complete",
+            altered(|reply| reply["result"]["resultType"] = json!("input_required")),
+        ),
+        (
+            "a second member in the structured content",
+            altered(|reply| reply["result"]["structuredContent"]["retry"] = json!(false)),
+        ),
+        (
+            "an exit code that is a string",
+            altered(|reply| reply["result"]["structuredContent"]["exit_code"] = json!("7")),
+        ),
+        (
+            "an exit code that is not an integer",
+            altered(|reply| reply["result"]["structuredContent"]["exit_code"] = json!(7.0)),
+        ),
+        (
+            "an error flag that is a string",
+            altered(|reply| reply["result"]["isError"] = json!("true")),
+        ),
+        (
+            "a result that is an array",
+            altered(|reply| reply["result"] = json!([reply["result"].clone()])),
+        ),
+        (
+            "a reply that is an array",
+            json!([refused_call(admission::NOT_ADMITTED)]),
+        ),
+        ("no reply", Value::Null),
+    ];
+    assert_eq!(sent_again(&replies), Vec::<&str>::new());
+}
+
+#[test]
+fn a_message_that_only_contains_an_admission_refusal_is_not_a_refused_call() {
+    let queue = admission::NOT_ADMITTED;
+    let joined = admission::JOINED_NOT_ADMITTED;
+    let replies = [
+        ("a trailing newline", refused_call(&format!("{queue}\n"))),
+        ("a leading space", refused_call(&format!(" {joined}"))),
+        (
+            "a hint",
+            refused_call(&format!("{joined}\nHint: try again")),
+        ),
+        ("a prefix", refused_call(&format!("store: {queue}"))),
+        ("both refusals", refused_call(&format!("{queue}\n{joined}"))),
+        ("another case", refused_call(&queue.to_uppercase())),
+        ("an empty text", refused_call("")),
+    ];
+    assert_eq!(sent_again(&replies), Vec::<&str>::new());
+}
+
 /// Refused twice, then admitted, against a resend deadline of `until`: the
 /// last answer and the number of resends.
 fn admitted_on_third_send(until: Instant) -> (u32, u64) {
