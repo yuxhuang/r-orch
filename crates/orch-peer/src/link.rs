@@ -1374,11 +1374,16 @@ async fn manage_links(ctx: LinkContext, hub: Arc<LinkHub>, mut links: Links) -> 
                 let stop = link_ctx.stop.clone();
                 let held = number(&alias);
                 let admitted = {
-                    // Order admission of the spawn against the watch write in
-                    // Shutdown::stop. The borrow covers only the spawn.
+                    // Native admission revocation holds the watch write lock.
+                    // Keep this borrow only through the spawn and guard.
                     let stopping = ctx.stop.0.borrow();
                     (!*stopping).then(|| {
-                        tokio::spawn(run_link(link_ctx, hub.clone(), config.clone(), held))
+                        AbortOnDrop(tokio::spawn(run_link(
+                            link_ctx,
+                            hub.clone(),
+                            config.clone(),
+                            held,
+                        )))
                     })
                 };
                 let Some(task) = admitted else {
@@ -1403,9 +1408,7 @@ async fn manage_links(ctx: LinkContext, hub: Arc<LinkHub>, mut links: Links) -> 
                         ),
                     );
                 }
-                links
-                    .0
-                    .insert(alias, ((config, held), stop, AbortOnDrop(task)));
+                links.0.insert(alias, ((config, held), stop, task));
             }
         }
     }
@@ -4655,7 +4658,7 @@ mod tests {
         use super::*;
         use orch_core::store::leases::restart::PeerReservationRecord;
         use orch_core::store::leases::{Lease, restart::PeerReservation};
-        use orch_engine::peer_facade::{PeerFacade, PeerStartup};
+        use orch_engine::peer_facade::{PeerFacade, PeerStartup, PeerWorkerAdmission};
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
         #[derive(Default)]
@@ -4666,6 +4669,8 @@ mod tests {
             refuse_publish: AtomicBool,
             revoke_publish: AtomicBool,
             panic_publish: AtomicBool,
+            panic_restart_report: bool,
+            hold_status_read: bool,
             events: Mutex<Vec<String>>,
             observed_lookup: Notify,
             hold_closed_lookup: AtomicBool,
@@ -5258,6 +5263,9 @@ mod tests {
                 Ok(vec![])
             }
             async fn read_status(&self, _: &str) -> Result<Option<RemoteStatus>> {
+                if self.hold_status_read {
+                    std::future::pending().await
+                }
                 Ok(None)
             }
             async fn publish_status(&self, _: &RemoteConfig, _: &RemoteStatus) -> Result<bool> {
@@ -5276,6 +5284,7 @@ mod tests {
                 0
             }
             fn report_error(&self, error: &str, _: &str) {
+                assert!(!self.panic_restart_report, "scripted restart report panic");
                 self.note(format!("error {error}"));
             }
             async fn outbox(&self, _: &str) -> Result<Vec<Message>> {
@@ -5519,7 +5528,14 @@ mod tests {
                     result = &mut manager => panic!("manager exited before Stop: {result}"),
                 }
 
-                stop.stop();
+                let admission = PeerWorkerAdmission::default();
+                let session = admission.session();
+                assert!(session.is_open());
+                // Run the revocation shared by native shutdown and Drop,
+                // leaving the later hub shutdown out of the ordering proof.
+                crate::native::revoke_admission(&stop, &admission);
+                assert!(!session.is_open());
+                assert!(hub.admit().is_ok());
                 fail.send(()).expect("B is still retained");
                 while !failed_handle.is_finished() {
                     tokio::task::yield_now().await;
@@ -5549,6 +5565,47 @@ mod tests {
             })
             .await
             .expect("manager completes the scripted drain");
+        }
+
+        #[tokio::test]
+        async fn panicking_restart_report_aborts_the_replacement_link() {
+            let config = RemoteConfig {
+                alias: "w1".into(),
+                addr: "127.0.0.1:0".into(),
+                added_at: String::new(),
+            };
+            let owner = Arc::new(Owner {
+                config: Mutex::new(Some(config.clone())),
+                panic_restart_report: true,
+                hold_status_read: true,
+                ..Owner::default()
+            });
+            let retained = Arc::downgrade(&owner);
+            let ctx = LinkContext::native(
+                owner.clone(),
+                crate::Shutdown::default(),
+                "controller-id".into(),
+                "controller".into(),
+            );
+            let hub = Arc::new(LinkHub::native(owner));
+            let finished = tokio::spawn(async {});
+            until("original link exits", || finished.is_finished()).await;
+            let links = Links(BTreeMap::from([(
+                config.alias.clone(),
+                (
+                    (config, 0),
+                    crate::Shutdown::default(),
+                    AbortOnDrop(finished),
+                ),
+            )]));
+            let error = tokio::spawn(manage_links(ctx, hub, links))
+                .await
+                .expect_err("restart reporting panics");
+            assert!(error.is_panic());
+            until("replacement releases the owner after unwind", || {
+                retained.strong_count() == 0
+            })
+            .await;
         }
 
         #[tokio::test]
