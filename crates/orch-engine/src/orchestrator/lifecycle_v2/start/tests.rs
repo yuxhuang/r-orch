@@ -2351,7 +2351,7 @@ async fn automatic_and_explicit_start_rollback_restores_retry_key_and_epoch() {
 
 #[tokio::test]
 async fn failed_release_preserves_exact_postclaim_identity() {
-    use orch_core::process::ExitOutcome;
+    use orch_core::process::{ExitOutcome, IdentifiedStop};
     for kind in ["memory", "file", "sqlite"] {
         let fixture = Fixture::new(kind).await;
         seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
@@ -2382,6 +2382,10 @@ async fn failed_release_preserves_exact_postclaim_identity() {
         assert_eq!(failure.claim.lease.run, "run");
         assert!(failure.claim.process.is_some());
         assert!(matches!(*failure.cause, StartError::Process(_)));
+        assert_eq!(
+            failure.cleanup_outcome,
+            Some(CleanupOutcome::Identified(IdentifiedStop::NotRunning)),
+        );
         assert!(manager.markers().is_empty());
         let durable = state(fixture.storage.as_ref()).await;
         assert_eq!(durable.1.len(), 1);
@@ -2833,6 +2837,7 @@ async fn failed_release_keeps_original_error_and_exact_identified_cleanup_failur
         failure.cleanup.unwrap().to_string(),
         "identified cleanup failed"
     );
+    assert_eq!(failure.cleanup_outcome, None);
     assert_eq!(failure.claim.process, Some(identity.clone()));
     assert_eq!(*process.0.lock().unwrap(), [identity]);
 }
@@ -3139,6 +3144,7 @@ async fn native_adapter_receipt_faults_release_only_the_exact_confirmed_child() 
                 );
                 assert!(failure.cleanup.is_none());
                 assert!(failure.delivery_cleanup.is_none());
+                assert_eq!(failure.cleanup_outcome, Some(CleanupOutcome::Reaped));
                 assert_eq!(failure.claim.process.as_ref(), Some(&identity));
                 assert!(!path.join("marker").exists());
             }
@@ -3150,6 +3156,198 @@ async fn native_adapter_receipt_faults_release_only_the_exact_confirmed_child() 
             );
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_failed_release_reports_the_original_reap() {
+    use crate::container::held_launch::tests::{factory_for, params, real};
+    use orch_core::process::{IdentifiedStop, ProcessIdentity, ProcessStart};
+
+    let fixture = Fixture::new("sqlite").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let root = tempfile::tempdir().expect("synthetic launch directory");
+    let path = root.path();
+    let (manager, work, _seal) = real(path);
+    let factory = factory_for(
+        Arc::new(orch_infra::process::SystemProcessManager),
+        manager.clone(),
+        1,
+    );
+    let mut input = params(path);
+    input.config.command = Some("printf unexpected > marker".into());
+    let held_work = work.clone();
+    let held_manager = manager.clone();
+    let preparation = AtomicUsize::new(0);
+    let entered = &preparation;
+    let outcome = start_adapter_lifecycle(
+        StartContext {
+            owned: false,
+            storage: fixture.storage.as_ref(),
+            caller: caller(),
+            scratch: fixture.scratch.clone(),
+            diagnostic_limit: 2,
+            cancellation: CancellationToken::new(),
+        },
+        request(),
+        NoopSpawnAdmission.reserve().await,
+        |_| Ok(()),
+        move |mut prepared| async move {
+            entered.fetch_add(1, Ordering::SeqCst);
+            let launch = factory
+                .start("shell", input, prepared.admission.take().expect("admitted"))?
+                .hold(HeldEntry::SharedRoot(path))
+                .await?;
+            let actual = launch.child().identity();
+            let wrong = ProcessIdentity {
+                pid: actual.pid,
+                start: ProcessStart::from_recorded("synthetic-wrong-start")
+                    .expect("valid different start identity"),
+            };
+            let signals = held_manager.reap_faults().signals_sent();
+            assert_eq!(
+                held_manager.stop_identified(&wrong, Duration::ZERO).await?,
+                IdentifiedStop::Replaced,
+            );
+            assert_eq!(held_manager.reap_faults().signals_sent(), signals);
+            assert_eq!(
+                held_manager.observe(actual.pid)?.as_ref(),
+                Some(&actual.start)
+            );
+            held_work.seal();
+            Ok(PreparedAdapterLaunch {
+                prepared,
+                launch,
+                publication: HeldPublication {
+                    branch: None,
+                    prompt: "prompt".into(),
+                    workspace_display: "display".into(),
+                    events: vec![],
+                },
+            })
+        },
+        manager.clone(),
+    )
+    .await;
+    let Err(StartError::AfterClaim(failure)) = outcome else {
+        panic!("expected the original child release to fail");
+    };
+    assert_eq!(failure.phase, StartPhase::RunningConfirmed);
+    assert!(matches!(
+        *failure.cause,
+        StartError::Process(ref error) if error.to_string() == "held child unavailable"
+    ));
+    assert_eq!(failure.cleanup_outcome, Some(CleanupOutcome::Reaped));
+    assert!(failure.cleanup.is_none());
+    assert!(failure.delivery_cleanup.is_none());
+    assert_eq!(preparation.load(Ordering::SeqCst), 1);
+    assert!(manager.reap_faults().release_frames().is_empty());
+    let identity = failure.claim.process.expect("original held identity");
+    assert!(
+        manager
+            .observe(identity.pid)
+            .expect("observe original child")
+            .is_none()
+    );
+    let signals = manager.reap_faults().signals_sent();
+    assert_eq!(
+        manager
+            .stop_identified(&identity, Duration::ZERO)
+            .await
+            .expect("gone original"),
+        IdentifiedStop::NotRunning,
+    );
+    assert_eq!(manager.reap_faults().signals_sent(), signals);
+    assert!(work.is_idle());
+    assert!(!path.join("marker").exists());
+    let (rows, leases, intents, _, _) = state(fixture.storage.as_ref()).await;
+    assert!(rows.iter().any(|row| matches!(&row.entity,
+        Entity::Run(run) if run.status == RunStatus::Running
+            && run.pid == Some(identity.pid)
+            && run.process_start.as_deref() == Some(identity.start.as_str())
+    )));
+    assert_eq!(leases, [failure.claim.lease]);
+    assert!(intents.is_empty());
+    fixture
+        .sqlite
+        .expect("SQLite fixture")
+        .close()
+        .await
+        .expect("close SQLite");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_adapter_cancellation_keeps_signals_with_the_bound_supervisor() {
+    use crate::container::held_launch::tests::{factory_for, params, real};
+    use futures::StreamExt;
+    use orch_core::test_support::process::FakeProcessManager;
+
+    let fixture = Fixture::new("memory").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let root = tempfile::tempdir().expect("synthetic launch directory");
+    let path = root.path();
+    let (manager, work, _seal) = real(path);
+    let ordinary = Arc::new(FakeProcessManager::new());
+    let factory = factory_for(ordinary.clone(), manager.clone(), 1);
+    let mut input = params(path);
+    input.config.command = Some("printf 'ready\\n'; exec /bin/sleep 30".into());
+    let cancel = input.cancel.clone();
+    let outcome = start_adapter_lifecycle(
+        StartContext {
+            owned: false,
+            storage: fixture.storage.as_ref(),
+            caller: caller(),
+            scratch: fixture.scratch.clone(),
+            diagnostic_limit: 2,
+            cancellation: CancellationToken::new(),
+        },
+        request(),
+        NoopSpawnAdmission.reserve().await,
+        |_| Ok(()),
+        move |mut prepared| async move {
+            let launch = factory
+                .start("shell", input, prepared.admission.take().expect("admitted"))?
+                .hold(HeldEntry::SharedRoot(path))
+                .await?;
+            Ok(PreparedAdapterLaunch {
+                prepared,
+                launch,
+                publication: HeldPublication {
+                    branch: None,
+                    prompt: "prompt".into(),
+                    workspace_display: "display".into(),
+                    events: vec![],
+                },
+            })
+        },
+        manager.clone(),
+    )
+    .await
+    .expect("start the synthetic adapter");
+    let AdapterLifecycleOutcome::Released(started) = outcome else {
+        panic!("expected a released original child");
+    };
+    let mut supervised = started.supervised;
+    tokio::time::timeout(Duration::from_secs(5), supervised.handle.events.next())
+        .await
+        .expect("adapter entered the synthetic command")
+        .expect("synthetic event")
+        .expect("read synthetic event");
+    cancel.cancel();
+    let exit = supervised
+        .wait_for_original_completion(Duration::from_secs(8))
+        .await
+        .expect("the bound supervisor reaped the original after cancellation");
+    assert!(exit.is_affirmed());
+    assert!(ordinary.spawned().is_empty());
+    assert!(ordinary.killed().is_empty());
+    assert!(ordinary.killed_with_grace().is_empty());
+    supervised
+        .reap()
+        .await
+        .expect("finish original supervision");
+    assert!(work.is_idle());
 }
 
 #[tokio::test]

@@ -628,6 +628,7 @@ fn assert_start_reap_precedence(observed: &start::ClaimFailure, unresolved: &Rea
                 .cloned()
                 .map(start::unconfirmed_launch),
             delivery_cleanup: Some(unresolved.clone().into()),
+            cleanup_outcome: None,
         })
     };
     let stopped = Error::elapsed_stopped_start(failure(StartError::Cancelled));
