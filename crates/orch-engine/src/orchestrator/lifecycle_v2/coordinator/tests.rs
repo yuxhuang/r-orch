@@ -7128,7 +7128,10 @@ mod disk_floor_route {
 mod peer_contest {
     use super::*;
     use crate::{
-        orchestrator::lifecycle_v2::outbound::{Dispatched, Request},
+        orchestrator::lifecycle_v2::{
+            assembly,
+            outbound::{Dispatched, Request},
+        },
         peer_facade::runtime::{Error as PeerError, Phase},
     };
     use futures::FutureExt;
@@ -7156,6 +7159,7 @@ mod peer_contest {
         pin: StdMutex<Option<String>>,
         submitted: StdMutex<Vec<RemoteSubmit>>,
         events: StdMutex<Option<mpsc::UnboundedSender<RemoteRunEvent>>>,
+        event_binding: StdMutex<Option<Arc<Notify>>>,
         crossed: AtomicBool,
         attached: Notify,
         attach_release: Semaphore,
@@ -7169,6 +7173,27 @@ mod peer_contest {
         // The E903 tests arm the corresponding queue on the scripted bridge.
         cancel_queue: StdMutex<Option<Vec<String>>>,
         terminal_outcome: StdMutex<Option<RemoteOutcome>>,
+    }
+
+    impl Transport {
+        fn buffer_event(&self) {
+            use orch_core::adapter::{AgentEvent, AgentEventKind};
+
+            self.events
+                .lock()
+                .expect("stream sender")
+                .as_ref()
+                .expect("live event sender")
+                .send(RemoteRunEvent::Numbered {
+                    seq: 1,
+                    event: AgentEvent::new(
+                        AgentEventKind::Output,
+                        "2027-01-01T00:00:00.000Z",
+                        serde_json::json!({"text": "buffered output"}),
+                    ),
+                })
+                .expect("buffer one event");
+        }
     }
 
     #[async_trait::async_trait]
@@ -7231,6 +7256,14 @@ mod peer_contest {
         fn original_binding(&self, alias: &str, key: &str) -> orch_core::Result<ExecutionIdentity> {
             assert_eq!(alias, ALIAS);
             assert_eq!(self.pin.lock().unwrap().as_deref(), Some(key));
+            if let Some(binding) = self
+                .event_binding
+                .lock()
+                .expect("event binding witness")
+                .take()
+            {
+                binding.notify_one();
+            }
             Ok(ExecutionIdentity::PeerV2 {
                 controller_id: self.controller.clone(),
                 alias: alias.into(),
@@ -7327,6 +7360,7 @@ mod peer_contest {
             pin: Default::default(),
             submitted: Default::default(),
             events: Default::default(),
+            event_binding: Default::default(),
             crossed: Default::default(),
             attached: Default::default(),
             attach_release: Semaphore::new(0),
@@ -7522,11 +7556,18 @@ mod peer_contest {
         }
 
         async fn close(self) {
-            self.owner.peer.shutdown().await;
-            self.owner.lifecycle.shutdown().await;
+            let report = self.close_with_report().await;
+            assert_eq!(report.failed(), 0, "{report:?}");
+        }
+
+        async fn close_with_report(self) -> assembly::Report {
+            let peer = self.owner.peer.shutdown().await;
+            let mut report = self.owner.lifecycle.shutdown().await;
+            report.include_peer(peer);
             drop(self.transport);
             self.directory.close().await;
             self.fixture.close(self.owner).await;
+            report
         }
     }
 
@@ -7588,6 +7629,99 @@ mod peer_contest {
             && row.attempts == 1)
         );
         (task, run, view.read_totals().await.expect("totals").runs)
+    }
+
+    #[tokio::test]
+    async fn e903_buffered_event_after_owner_close_shuts_down_cleanly() {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let transport = case.transport.clone();
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, transport) = (store.clone(), transport.clone());
+            Box::pin(async move {
+                store.transaction(caller, Lane::Entities, work).await?;
+                // Deliver between the durable close and eviction. The binding
+                // lookup proves the reader took the frame and entered append
+                // before the writer returns and Stop can cut off the read.
+                let reached = Arc::new(Notify::new());
+                *transport.event_binding.lock().expect("arm event witness") = Some(reached.clone());
+                transport.buffer_event();
+                tokio::time::timeout(HANG_GUARD, reached.notified())
+                    .await
+                    .expect("reader takes buffered event");
+                Ok(())
+            })
+        }));
+        assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
+        e903_closed(&case.owner, &case.reservation).await;
+        let expected = case.reservation.clone();
+        let transport = case.transport.clone();
+        case.close().await;
+        assert_eq!(
+            transport
+                .acknowledgements
+                .lock()
+                .expect("acknowledgements")
+                .as_slice(),
+            std::slice::from_ref(&expected),
+        );
+        assert_eq!(
+            transport
+                .cancel_queue
+                .lock()
+                .expect("surviving Cancel")
+                .as_deref(),
+            Some(std::slice::from_ref(&expected.execution_key)),
+        );
+    }
+
+    #[tokio::test]
+    async fn e903_buffered_event_with_wrong_run_attempt_stays_failed() {
+        use super::super::super::cancel::Outcome;
+
+        let case = OwnerCancel::open().await;
+        let mut order = OwnerCancel::order();
+        let store = case.owner.storage.clone();
+        let transport = case.transport.clone();
+        let peer = case.owner.peer.clone();
+        let run = case.reservation.lease.run.clone();
+        order.writer = Some(Arc::new(move |caller, work| {
+            let (store, transport, peer, run) =
+                (store.clone(), transport.clone(), peer.clone(), run.clone());
+            Box::pin(async move {
+                store
+                    .transaction(caller.clone(), Lane::Entities, work)
+                    .await?;
+                store
+                    .transaction(caller, Lane::Entities, move |unit| {
+                        let record = unit.get(EntityKind::Run, &run)?.expect("closed run");
+                        let Entity::Run(mut changed) = record.entity else {
+                            panic!("run row");
+                        };
+                        changed.attempt += 1;
+                        unit.update(Entity::Run(changed), record.revision)?;
+                        Ok(())
+                    })
+                    .await?;
+                transport.buffer_event();
+                tokio::time::timeout(HANG_GUARD, peer.consumer_failed.notified())
+                    .await
+                    .expect("wrong run attempt fails the consumer");
+                Ok(())
+            })
+        }));
+        assert!(matches!(case.cancel(order).await, Ok(Outcome::Cancelled)));
+        assert!(case.owner.peer.shutdown().await.iter().any(|joined| {
+            matches!(
+                joined,
+                Ok(phase) if matches!(phase.as_ref(), Err(PeerError::Store(StoreError::StaleEpoch)))
+            )
+        }));
+        let report = case.close_with_report().await;
+        assert_eq!(report.failed(), 1, "{report:?}");
     }
 
     #[tokio::test]
