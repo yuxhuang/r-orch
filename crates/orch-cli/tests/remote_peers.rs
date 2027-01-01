@@ -4201,6 +4201,113 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
     assert_eq!(controller.runs(&task).len(), 1);
 }
 
+/// E897: the link to the worker is lost for good while its run is in flight.
+/// The owner ends the run with `task cancel`, then removes the remote with
+/// `--assume-stopped`. orch never learns what the worker did, so the only
+/// attempt ends as outcome unknown and is never run again. This is the joined
+/// form of `removed_peer_fails_unknown_outcome_without_retry`.
+#[test]
+fn s24_permanent_link_loss_owner_cancel_and_removal_end_one_attempt_as_outcome_unknown() {
+    let worker = Peer::new("worker-one");
+    let controller = Peer::new("controller");
+    assert!(
+        controller.joined(),
+        "the joined daemon's removal is under test"
+    );
+    let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
+    let peers = [&controller, &worker];
+    let task = controller.task(
+        "lose the link for good",
+        Some(&remote_id(&agent, "w1")),
+        &[],
+    );
+    wait("worker shell started", &peers, || {
+        worker.path("started").exists()
+    });
+    wait("the controller reports the run running", &peers, || {
+        controller.runs(&task)[0]["status"] == "running"
+    });
+    let run = controller.runs(&task)[0]["id"]
+        .as_str()
+        .expect("the controller run ID")
+        .to_owned();
+
+    // Never lifted: the controller cannot reach the worker again.
+    fs::write(controller.path("peer-block"), "block").unwrap();
+    wait("the link is lost", &peers, || {
+        controller.status("w1")["online"] == false
+    });
+    controller.stop(Signal::SIGTERM);
+    controller.start(None);
+    remains(
+        "a restart during the outage keeps the one open attempt",
+        Duration::from_secs(2),
+        || {
+            let value = controller.task_value(&task);
+            let runs = controller.runs(&task);
+            value["status"] == "in_progress"
+                && value["attempts"] == 1
+                && runs.len() == 1
+                && runs[0]["id"] == run.as_str()
+        },
+    );
+
+    // Asserted here, not through `ok()`, so that a failure names its step.
+    let cancelled = controller.cli(&["task", "cancel", &task]);
+    assert!(
+        cancelled.status.success(),
+        "the owner could not cancel the lost run: {}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    let removed = controller.cli(&["remote", "remove", "w1", "--assume-stopped"]);
+    assert!(
+        removed.status.success(),
+        "the owner could not remove the lost remote: {}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    let said = String::from_utf8_lossy(&removed.stdout);
+    assert!(said.contains("orch could not check"), "{said}");
+    // The cut-off worker still finishes. The controller must not take that as
+    // the outcome of the run its owner ended.
+    release(&worker);
+    wait("the cut-off worker finishes", &peers, || {
+        text(worker.path("effect")) == "effect\n"
+    });
+
+    controller.stop(Signal::SIGTERM);
+    controller.start(None);
+    remains(
+        "the ended attempt is never run again",
+        Duration::from_secs(2),
+        || {
+            let value = controller.task_value(&task);
+            value["status"] == "cancelled"
+                && value["attempts"] == 1
+                && controller.runs(&task).len() == 1
+        },
+    );
+    let runs = controller.runs(&task);
+    assert_eq!(runs[0]["id"], run.as_str());
+    assert_eq!(runs[0]["status"], "cancelled");
+    assert!(
+        runs[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("outcome unknown")),
+        "the ended run must say its outcome is unknown: {}",
+        runs[0]
+    );
+    assert!(
+        controller
+            .json(&["remote", "list"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(worker.tasks().len(), 1);
+    assert_eq!(text(worker.path("effect")), "effect\n");
+}
+
 #[test]
 fn s12_listening_defaults_off_and_tui_has_no_listen_option() {
     let peer = Peer::new("default-off");
