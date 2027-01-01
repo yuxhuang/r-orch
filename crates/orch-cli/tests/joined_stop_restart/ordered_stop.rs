@@ -21,6 +21,11 @@ use orch_infra::data_dir::DataDirError;
 const GATE_SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/stop_record_gate.c");
 const REACHED: &str = "gate-reached";
 const RELEASE: &str = "gate-release";
+/// The gate's mode that holds before the rename and then again after it, and
+/// the markers of the second hold.
+const BOTH: &str = "both";
+const REACHED_SECOND: &str = "gate-reached-after";
+const RELEASE_SECOND: &str = "gate-release-after";
 const RECORD_NAME: &str = "events-at-stop";
 const SCRATCH_PREFIX: &str = "events-at-stop.tmp-";
 /// A release of the write lock that is well inside the 11 s drain.
@@ -203,27 +208,40 @@ fn clean_refuses_each_loss_report_even_with_a_zero_exit() {
 
 // ── the gate ──────────────────────────────────────────────────────────────
 
-/// Compile the gate into `dir`.
-fn build_gate(dir: &Path) -> PathBuf {
+/// Compile the gate into `dir` with `compiler`. It runs in a group of its own,
+/// which is gone when this returns, and is ended where it outlasts `within`.
+pub(super) fn compile_gate(
+    mut compiler: Command,
+    dir: &Path,
+    within: Duration,
+) -> Result<PathBuf, String> {
     let library = dir.join("stop_record_gate.so");
-    let mut compile = Command::new("cc");
-    compile
+    let errors = dir.join("stop_record_gate.err");
+    compiler
         .args(["-shared", "-fPIC", "-Wall", "-Wextra", "-Werror", "-o"])
         .arg(&library)
         .arg(GATE_SOURCE)
-        .arg("-ldl");
-    let out = output_with_deadline(compile, CALL);
-    assert!(
-        out.status.success(),
-        "compile the gate: {}",
-        text(&out.stderr)
-    );
-    library
+        .arg("-ldl")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&errors).expect("the compiler's error file"));
+    match OwnedGroup::start(compiler).finish(within) {
+        None => Err(format!("the compiler did not end in {within:?}")),
+        Some(status) if !status.success() => Err(format!(
+            "{status}: {}",
+            fs::read_to_string(&errors).unwrap_or_default()
+        )),
+        Some(_) => Ok(library),
+    }
+}
+
+fn build_gate(dir: &Path) -> PathBuf {
+    compile_gate(Command::new("cc"), dir, CALL).expect("compile the gate")
 }
 
 /// A helper that makes one `renameat` of `from` to `to` in `dir` under the
 /// gate. It is a script of its own and not a daemon.
-fn gated_rename(dir: &Path, library: &Path, side: Side, from: &str, to: &str) -> Command {
+fn gated_rename(dir: &Path, library: &Path, mode: &str, from: &str, to: &str) -> Command {
     let script = r#"
 import os, sys
 d = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY)
@@ -236,70 +254,75 @@ os.rename(sys.argv[2], sys.argv[3], src_dir_fd=d, dst_dir_fd=d)
         .env("TMPDIR", dir)
         .env("LD_PRELOAD", library)
         .env("STOP_GATE_DIR", dir)
-        .env("STOP_GATE_SIDE", side.name())
+        .env("STOP_GATE_SIDE", mode)
         .args(["-I", "-c", script])
         .arg(dir)
-        .args([from, to]);
+        .args([from, to])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
     command
 }
 
-struct Helper(Child);
-
-impl Drop for Helper {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-/// Which of the two names exist while the gate holds a publication on `side`,
-/// and once it has been released.
-fn names_at_the_gate(side: Side) -> ((bool, bool), (bool, bool)) {
+/// Which of the two names exist at each hold of a publication that the gate
+/// holds in `mode`, and once the helper has ended. `holds` names the markers of
+/// each hold.
+fn names_at_the_gate(mode: &str, holds: &[(&str, &str)]) -> Vec<(bool, bool)> {
     let dir = native::scratch("gate-");
     let library = build_gate(dir.path());
     let scratch = dir.path().join("events-at-stop.tmp-synthetic");
     let record = dir.path().join(RECORD_NAME);
     fs::write(&scratch, "synthetic").expect("write the scratch file");
-    let mut command = gated_rename(
+    let helper = OwnedGroup::start(gated_rename(
         dir.path(),
         &library,
-        side,
+        mode,
         "events-at-stop.tmp-synthetic",
         RECORD_NAME,
-    );
-    let mut helper = Helper(command.spawn().expect("start the renaming helper"));
-    wait_for(CALL, "the rename to reach the gate", || {
-        dir.path().join(REACHED).exists().then_some(())
-    });
-    // Long enough for an unheld rename and exit to have happened.
-    std::thread::sleep(Duration::from_millis(200));
+    ));
     assert_eq!(
-        helper.0.try_wait().expect("look at the helper"),
-        None,
-        "the gate did not hold"
+        getpgid(Some(helper.pid())),
+        Ok(helper.pid()),
+        "the helper has no group of its own"
     );
-    let held = (scratch.exists(), record.exists());
-    fs::write(dir.path().join(RELEASE), "").expect("release the gate");
-    let status = wait_for(CALL, "the released helper to end", || {
-        helper.0.try_wait().expect("wait for the helper")
-    });
+    let mut names = Vec::new();
+    for (reached, release) in holds {
+        wait_for(CALL, "the rename to reach the gate", || {
+            dir.path().join(reached).exists().then_some(())
+        });
+        // Long enough for an unheld rename and exit to have happened.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(helper.running(), "the gate did not hold");
+        names.push((scratch.exists(), record.exists()));
+        fs::write(dir.path().join(release), "").expect("release the gate");
+    }
+    let status = helper.finish(CALL).expect("the released helper to end");
     assert!(status.success(), "the helper failed: {status}");
-    (held, (scratch.exists(), record.exists()))
+    names.push((scratch.exists(), record.exists()));
+    names
 }
 
 #[test]
 fn gate_holds_a_publication_before_the_record_has_its_name() {
     assert_eq!(
-        names_at_the_gate(Side::Before),
-        ((true, false), (false, true))
+        names_at_the_gate(Side::Before.name(), &[(REACHED, RELEASE)]),
+        [(true, false), (false, true)]
     );
 }
 
 #[test]
 fn gate_holds_a_publication_after_the_record_has_its_name() {
     assert_eq!(
-        names_at_the_gate(Side::After),
-        ((false, true), (false, true))
+        names_at_the_gate(Side::After.name(), &[(REACHED, RELEASE)]),
+        [(false, true), (false, true)]
+    );
+}
+
+#[test]
+fn gate_holds_a_publication_on_each_side_in_turn() {
+    let holds = [(REACHED, RELEASE), (REACHED_SECOND, RELEASE_SECOND)];
+    assert_eq!(
+        names_at_the_gate(BOTH, &holds),
+        [(true, false), (false, true), (false, true)]
     );
 }
 
@@ -313,8 +336,9 @@ fn gate_passes_every_rename_that_is_not_a_publication() {
     ]
     .map(|(from, to)| {
         fs::write(dir.path().join(from), "synthetic").expect("write the source");
-        let command = gated_rename(dir.path(), &library, Side::Before, from, to);
-        output_with_deadline(command, CALL).status.success() && dir.path().join(to).exists()
+        let command = gated_rename(dir.path(), &library, Side::Before.name(), from, to);
+        let ended = OwnedGroup::start(command).finish(CALL);
+        ended.is_some_and(|status| status.success()) && dir.path().join(to).exists()
     });
     assert_eq!(
         (passed, dir.path().join(REACHED).exists()),
@@ -357,12 +381,17 @@ fn data_lock_held(root: &Path) -> bool {
 
 impl AtPublication {
     fn stop(side: Side) -> AtPublication {
+        AtPublication::stop_in(side.name(), side)
+    }
+
+    /// Stop under the gate in `mode`, whose first hold is on `side`.
+    fn stop_in(mode: &str, side: Side) -> AtPublication {
         let scene = Scene::start_with(|sandbox, start| {
             let library = build_gate(sandbox.short_dir());
             start
                 .env("LD_PRELOAD", library)
                 .env("STOP_GATE_DIR", sandbox.short_dir())
-                .env("STOP_GATE_SIDE", side.name());
+                .env("STOP_GATE_SIDE", mode);
         });
         let (lineage, project) = scene.identity();
         assert_eq!(scene.record(), None, "a record is there before the stop");
@@ -443,6 +472,8 @@ impl AtPublication {
             Some(Signal::SIGKILL as i32),
             "the daemon had ended before the kill: {status}"
         );
+        // Before any later start can tidy it: the kill left what the gate held.
+        published_on(self.side, &self.spool()).expect("the spool the kill left");
         self.lock.release();
         (self.scene, spans)
     }
@@ -484,7 +515,7 @@ fn a_kill_after_the_record_is_renamed_writes_each_gap_once() {
 
 #[test]
 fn a_new_request_is_refused_and_the_lock_is_free_only_after_the_record() {
-    let mut held = AtPublication::stop(Side::Before);
+    let mut held = AtPublication::stop_in(BOTH, Side::Before);
     let root = held.scene.sandbox.root();
 
     let late = held.scene.sandbox.run(&["task", "add", "late request"]);
@@ -499,14 +530,27 @@ fn a_new_request_is_refused_and_the_lock_is_free_only_after_the_record() {
         text(&late.stderr)
     );
 
-    fs::write(held.scene.sandbox.short_dir().join(RELEASE), "").expect("release the gate");
+    // The record has its name and the daemon is held again: the lock is kept.
+    let short = held.scene.sandbox.short_dir().to_owned();
+    fs::write(short.join(RELEASE), "").expect("release the first hold");
+    wait_for(CALL, "the published record to reach the gate", || {
+        short.join(REACHED_SECOND).exists().then_some(())
+    });
+    let spans = held.lost_spans(Side::After);
+    assert!(
+        data_lock_held(&root),
+        "the data lock was given up before the record was published, ranges {spans:?}"
+    );
+
+    fs::write(short.join(RELEASE_SECOND), "").expect("release the second hold");
     let status = exit_of_stop(&mut held.scene.daemon, held.asked);
     println!("SP-5: daemon {status}");
     let locked = data_lock_held(&root);
-    let spans = held.lost_spans(Side::After);
-    assert!(
-        !locked,
-        "the data lock is kept after the exit, ranges {spans:?}"
+    let left = held.lost_spans(Side::After);
+    assert_eq!(
+        (locked, left),
+        (false, spans),
+        "the data lock and the record after the exit"
     );
 }
 

@@ -14,11 +14,17 @@
 //! and `limit_*` tests judge the checks alone and start no process. Every other
 //! test runs in hosted CI only: the stop and kill cases start a daemon with
 //! dispatch on, on their own new invented project, and the `agent_group_*`
-//! cases start scripts of their own.
+//! cases start scripts of their own. The controls of `teardown` judge who may
+//! signal a process group, on scripts of their own, and run anywhere on Linux.
+
+// The preloaded gate, `flock(1)` and `waitid` are Linux only.
+#![cfg(target_os = "linux")]
 
 mod daemon_support;
 #[path = "joined_stop_restart/ordered_stop.rs"]
 mod ordered_stop;
+#[path = "joined_stop_restart/teardown.rs"]
+mod teardown;
 
 use daemon_support::*;
 use nix::errno::Errno;
@@ -34,6 +40,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+use teardown::OwnedGroup;
 
 /// The whole stop of a process, from the request to the exit (R139).
 const STOP_LIMIT: Duration = Duration::from_secs(20);
@@ -1142,10 +1149,10 @@ fn agent_group_with_a_free_lock_is_not_signalled() {
     let dir = native::scratch("group-");
     let lock = dir.path().join("alive.lock");
     fs::write(&lock, "").expect("a lock file that nobody holds");
-    let mut bystander = quiet("/bin/sleep", dir.path())
-        .arg("120")
-        .spawn()
-        .expect("start the bystander");
+    // Owned, so that a failed assertion cannot leave it running.
+    let mut sleeper = quiet("/bin/sleep", dir.path());
+    sleeper.arg("120");
+    let bystander = OwnedGroup::start(sleeper);
     let group = AgentGroup {
         dir: dir.path().to_owned(),
     };
@@ -1156,8 +1163,8 @@ fn agent_group_with_a_free_lock_is_not_signalled() {
         "a group with a free lock was asked to end"
     );
     // Had the group been killed, that signal would have ended it, not this one.
-    signal(bystander.id(), Signal::SIGTERM);
-    let ended_by = bystander.wait().expect("reap the bystander").signal();
+    nix::sys::signal::kill(bystander.pid(), Signal::SIGTERM).expect("end the bystander");
+    let ended_by = bystander.finish(READY).and_then(|status| status.signal());
 
     assert_eq!((found, ended_by), (false, Some(Signal::SIGTERM as i32)));
 }

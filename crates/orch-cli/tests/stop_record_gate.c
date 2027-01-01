@@ -9,6 +9,8 @@
 //                   test creates `gate-release`, or at most 30 s.
 //   STOP_GATE_SIDE  "before": wait before the rename is made.
 //                   "after":  wait after the rename has succeeded.
+//                   "both":   wait before it, then again after it. The second
+//                   wait uses `gate-reached-after` and `gate-release-after`.
 // Only the first publication that finds no `gate-reached` is held.
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -27,10 +29,10 @@ __attribute__((constructor)) static void initialize(void) {
     next_renameat = dlsym(RTLD_NEXT, "renameat");
 }
 
-static void hold(const char *dir) {
+static void hold(const char *dir, const char *suffix) {
     char reached[PATH_MAX], release[PATH_MAX];
-    snprintf(reached, sizeof reached, "%s/gate-reached", dir);
-    snprintf(release, sizeof release, "%s/gate-release", dir);
+    snprintf(reached, sizeof reached, "%s/gate-reached%s", dir, suffix);
+    snprintf(release, sizeof release, "%s/gate-release%s", dir, suffix);
     int fd = open(reached, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (fd < 0) return;
     close(fd);
@@ -48,10 +50,11 @@ int renameat(int from_dir, const char *from, int to_dir, const char *to) {
     const char *side = getenv("STOP_GATE_SIDE");
     if (!dir || !side || !publishes_the_record(from, to))
         return next_renameat(from_dir, from, to_dir, to);
-    if (strcmp(side, "before") == 0) hold(dir);
+    int both = strcmp(side, "both") == 0;
+    if (both || strcmp(side, "before") == 0) hold(dir, "");
     int result = next_renameat(from_dir, from, to_dir, to);
     int saved = errno;
-    if (result == 0 && strcmp(side, "after") == 0) hold(dir);
+    if (result == 0 && (both || strcmp(side, "after") == 0)) hold(dir, both ? "-after" : "");
     errno = saved;
     return result;
 }

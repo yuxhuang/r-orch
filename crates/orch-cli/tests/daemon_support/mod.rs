@@ -494,9 +494,12 @@ pub enum Outcome {
 }
 
 /// A foreground `orch daemon start` child: readiness by its `listening`
-/// line, process group killed on drop.
+/// line, process group killed on drop unless the daemon has been reaped.
 pub struct DaemonChild {
     child: Child,
+    /// The daemon has been reaped, or cannot be waited for. Its number may then
+    /// name another process, so no group is signalled by it again.
+    released: bool,
     lines: Receiver<Option<String>>,
     stderr_path: PathBuf,
     pub pid: u32,
@@ -508,7 +511,13 @@ impl DaemonChild {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&stderr_file).unwrap());
-        let mut child = cmd.spawn().unwrap();
+        DaemonChild::adopt(cmd.spawn().unwrap(), stderr_file)
+    }
+
+    /// Take over a running child that leads its own group and has its stdout
+    /// piped. It starts nothing; [`spawn`](DaemonChild::spawn) is how a daemon
+    /// is started.
+    pub fn adopt(mut child: Child, stderr_path: PathBuf) -> DaemonChild {
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -527,10 +536,19 @@ impl DaemonChild {
         });
         DaemonChild {
             child,
+            released: false,
             lines,
-            stderr_path: stderr_file,
+            stderr_path,
             pid,
         }
+    }
+
+    /// The one place the daemon is reaped.
+    fn try_reap(&mut self) -> Option<ExitStatus> {
+        let looked = self.child.try_wait();
+        // An error leaves the number in doubt, so it counts as given up.
+        self.released |= !matches!(looked, Ok(None));
+        looked.expect("wait for the daemon child")
     }
 
     /// Block until `listening ...` or exit, under a deadline.
@@ -551,7 +569,7 @@ impl DaemonChild {
                     return Outcome::Exited(self.wait_exit(left.max(CALL)));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(status) = self.child.try_wait().unwrap() {
+                    if let Some(status) = self.try_reap() {
                         // Exited. A readiness line printed just before exit may
                         // still be queued: prefer it over the exit.
                         while let Ok(Some(line)) = self.lines.recv_timeout(EXIT_POLL) {
@@ -581,7 +599,7 @@ impl DaemonChild {
     pub fn wait_exit(&mut self, within: Duration) -> ExitStatus {
         let deadline = Instant::now() + within;
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.try_reap() {
                 return status;
             }
             assert!(
@@ -610,8 +628,13 @@ impl DaemonChild {
 
 impl Drop for DaemonChild {
     fn drop(&mut self) {
-        // Own process group (`process_group(0)` in `Sandbox::orch`).
-        if let Ok(pgid) = i32::try_from(self.pid) {
+        // Own process group (`process_group(0)` in `Sandbox::orch`). The number
+        // is ours only until the daemon is reaped. What a reaped daemon left
+        // behind is for the sandbox's watchdog, which selects each process by
+        // what it runs and where it works.
+        if !self.released
+            && let Ok(pgid) = i32::try_from(self.pid)
+        {
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(pgid),
                 nix::sys::signal::Signal::SIGKILL,
