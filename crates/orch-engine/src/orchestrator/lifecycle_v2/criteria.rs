@@ -147,6 +147,20 @@ fn criterion_params(
         cancel,
     }
 }
+
+/// The variable that carries the daemon's `PATH` past the login profile.
+const CRITERION_PATH: &str = "ORCH_CRITERION_PATH";
+
+/// The shell adapter starts a login shell, whose profile replaces `PATH`. 1.0
+/// runs completion commands directly, on the daemon's own `PATH`, so put that
+/// one back once the profile has run.
+fn restore_path(params: &mut ExecuteParams, path: String) {
+    params.env.insert(CRITERION_PATH.into(), path);
+    if let Some(command) = &mut params.config.command {
+        *command = format!("export PATH=\"${CRITERION_PATH}\"; unset {CRITERION_PATH}; {command}");
+    }
+}
+
 pub(super) async fn run(
     deps: &Dependencies,
     run: &Record,
@@ -200,7 +214,14 @@ pub(super) async fn run(
             ReviewCriterion::TestPass => "npm test",
         };
         let cancel = token.child_token();
-        let params = criterion_params(task, &lease.agent, workspace, command, cancel.clone());
+        let mut params = criterion_params(task, &lease.agent, workspace, command, cancel.clone());
+        #[cfg(not(test))]
+        let path = std::env::var("PATH").ok();
+        #[cfg(test)]
+        let path = control.criterion_path();
+        if let Some(path) = path {
+            restore_path(&mut params, path);
+        }
         #[cfg(test)]
         {
             control.before_criterion_hold().await;

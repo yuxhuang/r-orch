@@ -1504,7 +1504,10 @@ pub(super) async fn prepare(
     workspace: &str,
     agents: &[Agent],
 ) -> Result<Prepared, super::start::StartError> {
-    let Some(normal) = &deps.normal else {
+    let mirror = super::super::dispatch::mirror_peer(task).is_some();
+    // A mirror reads nothing of this project: no context, mail, goal or
+    // history, and no eco mode.
+    let Some(normal) = deps.normal.as_ref().filter(|_| !mirror) else {
         let (prompt, system_prompt) = super::super::dispatch::render_local_prompt(
             deps.templates.as_ref(),
             deps.skills.as_ref(),
@@ -1518,7 +1521,14 @@ pub(super) async fn prepare(
         return Ok(Prepared {
             prompt,
             system_prompt,
-            config: agent.config.clone(),
+            config: if deps.normal.is_some() {
+                AgentConfig {
+                    prompt_mode: agent.config.prompt_mode,
+                    ..effective_agent_config(agent, &deps.config)
+                }
+            } else {
+                agent.config.clone()
+            },
             mail: vec![],
         });
     };
