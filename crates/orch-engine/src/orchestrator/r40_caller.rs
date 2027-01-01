@@ -896,9 +896,7 @@ async fn prove_retry_renewal(backend: Backend) {
     let first_finish = finished_at(0);
     site.clock.set_ms(first_finish);
     owner.fail(0).await;
-    // The inactive caller uses the completed attempt as the exponent, so
-    // failure one waits twice the base and failure two hits the cap.
-    let first_due = first_finish + 2 * BASE_MS;
+    let first_due = first_finish + 17_000;
     assert_eq!(
         owner.retries().await,
         [Retry {
@@ -920,7 +918,7 @@ async fn prove_retry_renewal(backend: Backend) {
     held.proceed();
     assert_eq!(settle(wait).await, Settled::Finished(Finish::Committed));
 
-    let renewed_due = second_finish + CAP_MS;
+    let renewed_due = second_finish + 34_000;
     let renewed = owner.world().await;
     assert_eq!(
         renewed.retries,
@@ -1074,6 +1072,55 @@ async fn the_second_failure_renews_the_retry_for_one_exact_due_third_attempt_on_
 async fn the_second_failure_renews_the_retry_for_one_exact_due_third_attempt_on_the_file_reference()
 {
     prove_retry_renewal(Backend::File).await;
+}
+
+async fn prove_retry_cap(backend: Backend) {
+    let site = Site::new(17_000, 25_000, "{{ task.description }}");
+    let mut owner = site.open(backend).await;
+    owner.seed(1, 3).await;
+    let id = task_id(0);
+    let error = expected(0).error;
+    let first_finish = finished_at(0);
+    site.clock.set_ms(first_finish);
+    owner.fail(0).await;
+    let first_due = first_finish + 17_000;
+    assert_eq!(
+        owner.retries().await,
+        [Retry {
+            task: id.clone(),
+            attempt: 2,
+            due_at: first_due,
+            error: error.clone(),
+        }]
+    );
+
+    site.clock.set_ms(first_due);
+    let (wait, held) = owner.tick(&id, "cap-second-attempt").await.started();
+    let second_finish = first_due + STEP_MS;
+    site.clock.set_ms(second_finish);
+    held.proceed();
+    assert_eq!(settle(wait).await, Settled::Finished(Finish::Committed));
+    assert_eq!(
+        owner.retries().await,
+        [Retry {
+            task: id,
+            attempt: 3,
+            due_at: second_finish + 25_000,
+            error,
+        }],
+        "the second backoff exceeds the configured cap before clamping"
+    );
+    owner.close().await;
+}
+
+#[tokio::test]
+async fn the_second_failure_caps_the_retry_delay_on_sqlite() {
+    prove_retry_cap(Backend::Sqlite).await;
+}
+
+#[tokio::test]
+async fn the_second_failure_caps_the_retry_delay_on_the_file_reference() {
+    prove_retry_cap(Backend::File).await;
 }
 
 mod snapshot_controls {
