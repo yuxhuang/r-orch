@@ -264,10 +264,12 @@ pub(super) struct CriterionAbort {
     pub continuation: Option<orch_core::Error>,
 }
 
-/// Worker exits that retain native custody do not consume the coordinator's
-/// failure budget. A retained error can still carry an independent fatal cause.
+/// A refusal before a claim and an exit that retains native custody both
+/// leave admission open. A retained error can still carry an independent
+/// fatal cause.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WorkerFailure {
+    RequestRefused,
     CustodyOnly,
     ParkedDisposal,
     Fatal,
@@ -305,19 +307,52 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
                 None => typed_reap(cleanup) || start::retained_launch(cleanup).is_some(),
             }
         }
-        Error::Start(start) if let StartError::AfterClaim(failure) = start.as_ref() => {
-            let native_only = match failure.cause.as_ref() {
-                StartError::Cancelled => true,
-                // These RunningConfirmed process errors come from release or
-                // delivery. Storage and authority failures keep their own variants.
-                StartError::Process(cause) => {
-                    typed_reap(cause)
-                        || failure.launch_unconfirmed()
-                        || failure.phase == StartPhase::RunningConfirmed
+        Error::Start(start) => {
+            use orch_core::store::retries::stream::RetryStreamError;
+
+            match start.as_ref() {
+                // The key mismatch changes no rows. The typed selection and
+                // input refusals abort the unit before a claim can commit.
+                // Cancellation and diagnostics here precede the claim; the
+                // same errors after a claim are wrapped in AfterClaim.
+                StartError::RequestKeyConflict
+                | StartError::Store(
+                    StoreError::StaleRevision { .. }
+                    | StoreError::InvalidRequestKey(_)
+                    | StoreError::LeaseIdTooLong { .. },
+                )
+                | StartError::Cancelled
+                | StartError::Diagnostics(
+                    RetryStreamError::Cancelled | RetryStreamError::Resource,
+                ) => {
+                    return WorkerFailure::RequestRefused;
                 }
-                _ => false,
-            };
-            native_only && (failure.launch_unconfirmed() || failure.native_errors().any(typed_reap))
+                StartError::AfterClaim(failure) => {
+                    let native_only = match failure.cause.as_ref() {
+                        StartError::Cancelled => true,
+                        // These RunningConfirmed process errors come from release
+                        // or delivery. Authority and storage have their own variants.
+                        StartError::Process(cause) => {
+                            typed_reap(cause)
+                                || failure.launch_unconfirmed()
+                                || failure.phase == StartPhase::RunningConfirmed
+                        }
+                        _ => false,
+                    };
+                    native_only
+                        && (failure.launch_unconfirmed() || failure.native_errors().any(typed_reap))
+                }
+                // Missing authority, unknown writes and damaged state cannot
+                // establish that the refusal is confined to this request.
+                StartError::Store(_)
+                | StartError::PrepareUnknown { .. }
+                | StartError::Admission
+                | StartError::ReleaseRefused
+                | StartError::Process(_)
+                | StartError::Diagnostics(RetryStreamError::Corrupt | RetryStreamError::Store(_)) => {
+                    false
+                }
+            }
         }
         // Each wrapper has its own primary. A native cleanup error cannot
         // override a renewal, authority stop or failed mail acknowledgement.
@@ -325,7 +360,6 @@ fn classify_worker_failure(error: &Error, disposal_parked: bool) -> WorkerFailur
         | Error::ElapsedStopped(_)
         | Error::Mail { .. }
         | Error::Store(_)
-        | Error::Start(_)
         | Error::Finish { .. }
         | Error::Completion { .. }
         | Error::UnconfirmedStart { .. }
@@ -1894,7 +1928,7 @@ impl Runtime {
                 .is_some_and(|decision| decision.borrow().is_none());
             if let Some(decision) = &decision
                 && undecided
-                && result.is_ok()
+                && (result.is_ok() || failure == Some(WorkerFailure::RequestRefused))
             {
                 match &result {
                     Ok(Outcome::Exhausted(_) | Outcome::Replay(Some(_)) | Outcome::Finished(_)) => {
@@ -1972,9 +2006,10 @@ impl Runtime {
                     Err(_) if failure == Some(WorkerFailure::Fatal) => workers.report.failed += 1,
                     Err(_) => {}
                 }
-                // Preserve typed primary and secondary errors even when the
-                // response receiver disappeared. The owner drains this inventory.
-                if result.is_err() {
+                // Keep unexpected errors for the owner even if the response
+                // receiver disappeared. A refusal before a claim has no
+                // custody or runtime failure for the owner to settle.
+                if result.is_err() && failure != Some(WorkerFailure::RequestRefused) {
                     workers.retained.push(result);
                 }
             }
