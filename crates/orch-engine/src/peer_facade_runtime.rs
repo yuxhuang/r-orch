@@ -1210,6 +1210,7 @@ impl PeerRuns {
         else {
             return Err(Error::Association);
         };
+        // Local custody ends at the known close, even if removal prevents a send.
         self.evict(closure.reservation());
         let transport = {
             let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
@@ -1218,7 +1219,6 @@ impl PeerRuns {
             }
             work.transport.clone().ok_or(Error::Stopped)?
         };
-        transport.authority.acknowledge_closed(&closure)?;
         if number.is_none()
             && let Some(registry) = &self.registry
         {
@@ -1237,6 +1237,7 @@ impl PeerRuns {
         let Some(_registration) = registration else {
             return Ok(());
         };
+        transport.authority.acknowledge_closed(&closure)?;
         transport
             .bridge
             .cancel(&reservation.alias, &reservation.execution_key)
