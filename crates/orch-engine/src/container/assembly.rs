@@ -15425,6 +15425,7 @@ pub(crate) mod native_facade {
         dead_code,
         reason = "private inactive runtime; FULL acceptance remains held"
     )]
+    use crate::agent_service::project_local_capability;
     use crate::peer_facade::{
         LinkTicket, PeerController, PeerFacade, PeerStartup, PeerWorker, PeerWorkerCleanup,
         PeerWorkerCleanupFailure, PeerWorkerReply, PeerWorkerRequest, alias::AliasTable,
@@ -15763,7 +15764,7 @@ pub(crate) mod native_facade {
                 .read(self.caller.clone())
                 .await
                 .map_err(store_error)?;
-            let agents = rows(view.as_ref(), Filter::Agents)
+            let mut agents = rows(view.as_ref(), Filter::Agents)
                 .await
                 .map_err(store_error)?
                 .into_iter()
@@ -15775,6 +15776,8 @@ pub(crate) mod native_facade {
                     }
                 })
                 .collect::<Vec<_>>();
+            // Derived on read, as the file store does; the rows keep what was saved.
+            agents.iter_mut().for_each(project_local_capability);
             validate_snapshot(&agents)?;
             Ok(public_snapshot::project(&agents))
         }
@@ -16360,6 +16363,54 @@ pub(crate) mod native_facade {
             assert_eq!(first.instance_id, second.instance_id);
             assert_eq!(first.name, "synthetic");
             assert!(first.recovered.is_empty());
+        }
+        #[tokio::test]
+        async fn native_facade_advertises_host_capability_without_rewriting_rows() {
+            let (_temp, facade) = fixture().await;
+            facade
+                .storage
+                .transaction(facade.caller.clone(), Lane::Entities, |unit| {
+                    for (id, capabilities, remote) in [
+                        ("agt_empty", vec![], None),
+                        ("agt_stale", vec!["stale-os", "gpu"], None),
+                        (
+                            "agt_remote",
+                            vec!["remote-os"],
+                            Some(orch_domain::RemoteRef {
+                                alias: "worker".into(),
+                                online: true,
+                            }),
+                        ),
+                    ] {
+                        let mut agent = orch_core::test_support::make_agent();
+                        agent.id = id.into();
+                        agent.capabilities = capabilities.into_iter().map(Into::into).collect();
+                        agent.remote = remote;
+                        agent.config.command = Some("secret command".into());
+                        agent.config.env = Some([("SECRET".into(), "private".into())].into());
+                        unit.create(Entity::Agent(Box::new(agent)))?;
+                    }
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let before = stored_agents(&facade).await;
+
+            let advertised = facade.local_agents().await.unwrap();
+
+            let mut ids: Vec<&str> = advertised.iter().map(|agent| agent.id.as_str()).collect();
+            ids.sort();
+            assert_eq!(ids, ["agt_empty", "agt_stale"]);
+            for agent in &advertised {
+                assert_eq!(agent.capabilities, [std::env::consts::OS], "{}", agent.id);
+                assert!(agent.config.command.is_none());
+                assert!(agent.config.env.is_none());
+            }
+            assert_eq!(stored_agents(&facade).await, before);
+        }
+        async fn stored_agents(facade: &NativeFacade) -> Vec<Record> {
+            let view = facade.storage.read(facade.caller.clone()).await.unwrap();
+            rows(view.as_ref(), Filter::Agents).await.unwrap()
         }
         #[tokio::test]
         async fn native_facade_retains_admitted_phase_after_waiter_loss_and_repeated_drain() {
