@@ -33,7 +33,9 @@ const CRITERION_ORDER: [ReviewCriterion; 3] = [
 ];
 
 /// argv per criterion.
-fn criterion_command(criterion: ReviewCriterion) -> (&'static str, &'static [&'static str]) {
+pub(crate) fn criterion_command(
+    criterion: ReviewCriterion,
+) -> (&'static str, &'static [&'static str]) {
     match criterion {
         ReviewCriterion::TestPass => ("npm", &["test"]),
         ReviewCriterion::Typecheck => ("npx", &["tsc", "--noEmit"]),

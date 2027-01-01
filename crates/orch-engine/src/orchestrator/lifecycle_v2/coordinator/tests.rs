@@ -823,45 +823,84 @@ fn caller() -> Caller {
     }
 }
 
-/// A completion command runs the `npm` of the daemon's `PATH`, as
-/// 1.0 does, although the shell adapter starts a login shell whose profile
-/// puts its own directories first. The invented home stands in for any host
-/// profile, so no installed `npm` is reached either way.
+/// Both completion routes resolve fixed argv on the daemon's PATH, even when
+/// the same launcher's login profile changes PATH and defines command functions.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn criterion_command_resolves_on_the_daemon_path_behind_a_login_profile() {
+async fn local_and_mirror_criteria_use_direct_daemon_argv() {
+    for mirrored in [false, true] {
+        assert_direct_criterion_route(mirrored).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_direct_criterion_route(mirrored: bool) {
+    use crate::peer_facade::{PeerController, PeerWorker, PeerWorkerAdmission};
+    use orch_domain::ReviewCriterion::{Lint, TestPass, Typecheck};
     use std::os::unix::fs::PermissionsExt;
 
     let f = Fixture::new("sqlite").await;
-    let root = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().expect("invented criterion project");
     let [bin, home, login] = ["bin", "home", "home/login-bin"].map(|name| {
         let dir = root.path().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).expect("create fixture directory");
         dir
     });
-    std::fs::create_dir(root.path().join(".orchestry")).unwrap();
-    std::fs::write(home.join(".profile"), "PATH=\"$HOME/login-bin:$PATH\"\n").unwrap();
-    for (dir, body) in [
+    std::fs::create_dir(root.path().join(".orchestry")).expect("create project marker");
+    std::fs::write(
+        home.join(".profile"),
+        r#"
+printf p >> "$HOME/profile-runs"
+export PATH="$HOME/login-bin:$PATH"
+npm() { printf 'profile npm function\n'; }
+"#,
+    )
+    .expect("write fixture profile");
+    for (target, body) in [
         (
-            &bin,
-            "echo worker-review-failure-marker\necho worker-stderr-marker >&2\n\
-             echo \"carrier=${ORCH_CRITERION_PATH:-unset}\"\nexit 1",
+            bin.join("bash"),
+            r#"exec /bin/bash -c '. "$HOME/.profile"; eval "$1"' -- "$2""#,
         ),
-        (&login, "echo login-profile-npm\nexit 1"),
+        (
+            bin.join("npm"),
+            r#"printf 'npm (%s) %s\n' "$#" "$*"
+if [ "$1" = test ]; then
+    printf 'worker-stderr-marker\n' >&2
+    exit 1
+fi"#,
+        ),
+        (
+            bin.join("npx"),
+            r#"printf 'npx (%s) %s\n' "$#" "$*"
+printf 'inherited=%s\n' "${SYNTHETIC_CRITERION_TOKEN:+yes}"
+printf 'task=%s agent=%s\n' "$ORCH_TASK_ID" "$ORCH_AGENT_ID"
+printf 'inherited-prompt=%s\n' "${ORCHESTRY_TASK_PROMPT:+yes}""#,
+        ),
+        (login.join("npx"), "printf 'profile decoy npx\\n'"),
     ] {
-        let npm = dir.join("npm");
-        std::fs::write(&npm, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(npm, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&target, format!("#!/bin/sh\n{body}\n"))
+            .expect("write synthetic executable");
+        std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o700))
+            .expect("make fixture executable");
     }
     let lineage = f
         .storage
-        .transaction(caller(), Lane::Entities, |u| {
+        .transaction(caller(), Lane::Entities, move |u| {
             let mut task = orch_core::test_support::make_task();
             task.id = "tsk_rt00001".into();
             task.status = TaskStatus::Todo;
             task.assignee = None;
             task.attempts = 0;
-            task.review_criteria = Some(vec![orch_domain::ReviewCriterion::TestPass]);
+            task.review_criteria = Some(vec![TestPass, Lint, Typecheck]);
+            if mirrored {
+                task.labels = [
+                    "remote:controller",
+                    "remote-ctl:controller-1",
+                    "exec:execution-1",
+                ]
+                .map(String::from)
+                .into();
+            }
             task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
             u.create(Entity::Task(Box::new(task)))?;
             let mut agent = orch_core::test_support::make_agent();
@@ -869,11 +908,7 @@ async fn criterion_command_resolves_on_the_daemon_path_behind_a_login_profile() 
             agent.adapter = "shell".into();
             agent.status = orch_domain::AgentStatus::Idle;
             agent.current_task = None;
-            agent.config.command = Some(
-                "n=0; while [ ! -e go ] && [ $n -lt 1000 ]; do sleep 0.01; n=$((n+1)); done; \
-                 echo produced"
-                    .into(),
-            );
+            agent.config.command = Some("echo produced".into());
             u.create(Entity::Agent(Box::new(agent)))?;
             let ClaimOutcome::Granted(lease) = u.claim_lease(
                 &NewLease {
@@ -890,29 +925,53 @@ async fn criterion_command_resolves_on_the_daemon_path_behind_a_login_profile() 
             Ok(lease.lineage)
         })
         .await
-        .unwrap();
-    let daemon_path = format!("{}:/usr/bin:/bin", bin.display());
+        .expect("criterion route fixture");
+    let daemon_path = bin.to_str().expect("UTF-8 fixture path").to_owned();
     let work = Arc::new(SpawnWork::default());
     let manager = Arc::new(
         LinuxHeldProcessManager::new(
             &crate::container::held_image::shared(),
             Some(orch_infra::process::EnvSnapshot {
                 base: vec![
-                    ("PATH".into(), daemon_path.clone().into()),
+                    ("PATH".into(), daemon_path.into()),
                     ("HOME".into(), home.clone().into()),
+                    ("SYNTHETIC_CRITERION_TOKEN".into(), "fixture".into()),
+                    ("ORCHESTRY_TASK_PROMPT".into(), "previous prompt".into()),
                 ],
                 forced: Vec::new(),
             }),
             work.clone(),
             2,
         )
-        .unwrap(),
+        .expect("criterion route fixture"),
     );
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+    let config = orch_domain::default_config();
+    let clock = Arc::new(FixedClock::new());
+    let ids = Arc::new(SeqIdGenerator::new());
+    let events = Arc::new(crate::events::EventBus::new());
+    let inbound = Arc::new(crate::peer_facade::inbound::Inbound::new(
+        f.storage.clone(),
+        caller(),
+        ids.clone(),
+        clock.clone(),
+        config.clone(),
+        events.clone(),
+    ));
+    if mirrored {
+        inbound
+            .connected(&PeerController {
+                instance_id: "controller-1".into(),
+                name: "controller".into(),
+                admission: PeerWorkerAdmission::default(),
+            })
+            .await
+            .expect("admit synthetic mirror");
+    }
     let runtime = Runtime::new(
         Dependencies {
             normal: None,
-            inbound: None,
+            inbound: mirrored.then(|| Arc::downgrade(&inbound)),
             storage: f.storage.clone(),
             caller: caller(),
             scratch: f.scratch.clone(),
@@ -920,20 +979,18 @@ async fn criterion_command_resolves_on_the_daemon_path_behind_a_login_profile() 
             factory: Arc::new(factory_for(ports.process, manager, 2)),
             workspace: ports.workspace,
             admission: Arc::new(orch_core::process::NoopSpawnAdmission),
-            config: orch_domain::default_config(),
+            config,
             templates: ports.templates,
             skills: Arc::new(FakeSkillLoader::new()),
-            clock: Arc::new(FixedClock::new()),
-            ids: Arc::new(SeqIdGenerator::new()),
-            events: Arc::new(crate::events::EventBus::new()),
+            clock,
+            ids,
+            events,
             drop_completion_workspace: false,
         },
         ports.spool,
         lineage,
     )
-    .unwrap();
-    // The control exists once the dispatch is accepted; the agent waits for
-    // `go`, so the stand-in path is set before any criterion can start.
+    .expect("criterion route fixture");
     let job = runtime
         .dispatch(Dispatch {
             task: "tsk_rt00001".into(),
@@ -942,39 +999,51 @@ async fn criterion_command_resolves_on_the_daemon_path_behind_a_login_profile() 
             explicit: false,
         })
         .await
-        .unwrap();
-    let control = runtime
-        .cancels
-        .lock()
-        .unwrap()
-        .get("tsk_rt00001")
-        .expect("the started run keeps its control")
-        .clone();
-    *control.seams.criterion_path.lock().unwrap() = Some(daemon_path);
-    std::fs::write(root.path().join("go"), b"").unwrap();
+        .expect("criterion route fixture");
     drop(job);
     let report = tokio::time::timeout(std::time::Duration::from_secs(30), runtime.drain())
         .await
-        .unwrap();
+        .expect("criterion route fixture");
     assert_eq!((report.failed, report.completed), (0, 1), "{report:?}");
     assert!(work.is_idle());
 
-    let view = f.storage.read(caller()).await.unwrap();
+    let view = f
+        .storage
+        .read(caller())
+        .await
+        .expect("criterion route fixture");
     let row = view
         .get(EntityKind::Task, "tsk_rt00001")
         .await
-        .unwrap()
-        .unwrap();
+        .expect("criterion route fixture")
+        .expect("criterion route fixture");
     let Entity::Task(task) = row.entity else {
         panic!("task")
     };
-    let results = task.review_results.expect("the criterion started");
-    assert_eq!(results.len(), 1);
-    assert!(!results[0].passed);
+    assert_eq!(task.status, TaskStatus::Review, "mirror={mirrored}");
+    let results = task.review_results.expect("criteria started");
+    assert_eq!(results.len(), 3, "mirror={mirrored}, results={results:?}");
+    let inherited = if mirrored { "" } else { "yes" };
+    assert_eq!(results[0].criterion, Typecheck);
+    assert!(results[0].passed);
     assert_eq!(
         results[0].output,
-        "worker-review-failure-marker\ncarrier=unset\n\nworker-stderr-marker\n\
-         Shell command exited with code 1"
+        format!(
+            "npx (2) tsc --noEmit\ninherited={inherited}\ntask=tsk_rt00001 agent=agent\ninherited-prompt="
+        ),
+    );
+    assert_eq!(results[1].criterion, Lint);
+    assert!(results[1].passed);
+    assert_eq!(results[1].output, "npm (2) run lint");
+    assert_eq!(results[2].criterion, TestPass);
+    assert!(!results[2].passed);
+    assert_eq!(
+        results[2].output,
+        "npm (1) test\n\nworker-stderr-marker\nShell command exited with code 1",
+    );
+    assert_eq!(
+        std::fs::read(home.join("profile-runs")).expect("the agent exercised the profile"),
+        b"p",
     );
 }
 

@@ -3415,11 +3415,11 @@ pub(crate) mod held_launch {
     use orch_core::process::HeldProcessManager;
     use orch_core::process::{
         HeldChild, HeldEntry, HeldSpawn, ProcessManager, Signal, SpawnOptions, SpawnReservation,
-        SpawnedChild,
+        SpawnedChild, StdioMode,
     };
     use orch_core::usage::{RunUsage, UsageFeed};
-    use orch_infra::adapters::registry::AdapterRegistryFactory;
     pub(crate) use orch_infra::adapters::shell::exit_failure as classify_shell_exit;
+    use orch_infra::adapters::{registry::AdapterRegistryFactory, shell::ShellAdapter};
     use orch_infra::process::held::{
         LaunchEvidence, LinuxHeldProcessManager, OriginalCompletion, ReleasedChildGuard,
     };
@@ -3964,7 +3964,31 @@ pub(crate) mod held_launch {
             &self,
             kind: &str,
             params: ExecuteParams,
+            admission: Box<dyn SpawnReservation>,
+        ) -> Result<Pending> {
+            self.start_command(kind, params, admission, None)
+        }
+
+        pub(crate) fn start_criterion(
+            &self,
+            criterion: orch_domain::ReviewCriterion,
+            params: ExecuteParams,
+            admission: Box<dyn SpawnReservation>,
+        ) -> Result<Pending> {
+            self.start_command(
+                "shell",
+                params,
+                admission,
+                Some(crate::review_runner::criterion_command(criterion)),
+            )
+        }
+
+        fn start_command(
+            &self,
+            kind: &str,
+            params: ExecuteParams,
             mut admission: Box<dyn SpawnReservation>,
+            argv: Option<(&'static str, &'static [&'static str])>,
         ) -> Result<Pending> {
             if self.manager.is_closed() || !admission.try_admit() {
                 return Err(Error::other("held execute admission closed"));
@@ -3997,6 +4021,7 @@ pub(crate) mod held_launch {
             let context = tokio::runtime::Handle::current();
             #[cfg(test)]
             let probe = attempt_probe.clone();
+            let launch_manager = manager.clone();
             let worker = tokio::task::spawn_blocking(move || {
                 // Declared first, so it ends last: the permit is back before
                 // the worker is seen to have ended.
@@ -4007,7 +4032,23 @@ pub(crate) mod held_launch {
                 // Keep the complete registry alive through execute, including
                 // adapter-owned prompt files and the one-shot request sender.
                 let _registry = registry;
-                launched.execute(adapter.as_ref(), params)
+                if let Some((program, args)) = argv {
+                    // Use the same rendezvous and stream as an agent launch, but
+                    // send the fixed program and argv to the held bootstrap.
+                    Ok(ShellAdapter::new(launch_manager).execute_argv(
+                        program,
+                        &args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+                        SpawnOptions {
+                            cwd: params.workspace,
+                            env: params.env,
+                            stdin: StdioMode::Ignore,
+                            inherit_env: params.inherit_env,
+                        },
+                        params.cancel,
+                    )?)
+                } else {
+                    launched.execute(adapter.as_ref(), params)
+                }
             });
             Ok(Pending {
                 request,
