@@ -371,7 +371,7 @@ pub(super) fn version(bytes: &[u8]) -> Result<Option<u64>, SpoolError> {
 pub(super) fn oversized_version(bytes: &[u8]) -> Result<u64, SpoolError> {
     oversized_version_for(bytes, 2)
 }
-fn oversized_version_for(bytes: &[u8], latest: u64) -> Result<u64, SpoolError> {
+pub(super) fn oversized_version_for(bytes: &[u8], latest: u64) -> Result<u64, SpoolError> {
     struct Probe<'a>(&'a mut Option<u64>);
     impl<'de> serde::de::Visitor<'de> for Probe<'_> {
         type Value = ();
@@ -858,43 +858,12 @@ impl FinishSpool {
                 stamp,
             }));
         }
-        let finish = match version(&bytes)? {
-            Some(1) => match serde_json::from_slice::<Envelope>(&bytes) {
-                Ok(e)
-                    if e.finish.valid()
-                        && finish_file_name(&e.finish.project, &e.finish.run) == name
-                        && checksum(&e.finish)? == e.checksum =>
-                {
-                    StoredFinish::Legacy(Box::new(e.finish))
-                }
-                _ => StoredFinish::Damaged,
-            },
-            Some(2) => match serde_json::from_slice::<EnvelopeV2>(&bytes) {
-                Ok(e)
-                    if e.finish.valid()
-                        && finish_file_name(&e.finish.project, &e.finish.run) == name
-                        && digest(&e.finish)? == e.checksum =>
-                {
-                    self.verify_error(&e.finish)?;
-                    StoredFinish::V2(Box::new(e.finish))
-                }
-                _ => StoredFinish::Damaged,
-            },
-            Some(3) => match serde_json::from_slice::<EnvelopeV3>(&bytes) {
-                Ok(e)
-                    if e.finish.valid()
-                        && finish_file_name(&e.finish.facts.project, &e.finish.facts.run)
-                            == name
-                        && digest(&e.finish)? == e.checksum =>
-                {
-                    self.verify_error(&e.finish.facts)?;
-                    StoredFinish::V3(Box::new(e.finish))
-                }
-                _ => StoredFinish::Damaged,
-            },
-            Some(_) => return Err(SpoolError::UnsupportedVersion),
-            None => StoredFinish::Damaged,
-        };
+        let finish = decode(name, &bytes)?;
+        match &finish {
+            StoredFinish::V2(finish) => self.verify_error(finish)?,
+            StoredFinish::V3(finish) => self.verify_error(&finish.facts)?,
+            StoredFinish::Legacy(_) | StoredFinish::Damaged => {}
+        }
         Ok(Loaded::Ready(SelectedFinish {
             name: name.to_owned(),
             content_hash: BlobHash::of(&bytes).to_string(),
@@ -961,11 +930,50 @@ impl FinishSpool {
     }
 }
 
+/// R129's check of one record that is within the ceiling: name, version, form
+/// and checksum. The referenced error object is the caller's to verify.
+pub(super) fn decode(name: &str, bytes: &[u8]) -> Result<StoredFinish, SpoolError> {
+    Ok(match version(bytes)? {
+        Some(1) => match serde_json::from_slice::<Envelope>(bytes) {
+            Ok(e)
+                if e.finish.valid()
+                    && finish_file_name(&e.finish.project, &e.finish.run) == name
+                    && checksum(&e.finish)? == e.checksum =>
+            {
+                StoredFinish::Legacy(Box::new(e.finish))
+            }
+            _ => StoredFinish::Damaged,
+        },
+        Some(2) => match serde_json::from_slice::<EnvelopeV2>(bytes) {
+            Ok(e)
+                if e.finish.valid()
+                    && finish_file_name(&e.finish.project, &e.finish.run) == name
+                    && digest(&e.finish)? == e.checksum =>
+            {
+                StoredFinish::V2(Box::new(e.finish))
+            }
+            _ => StoredFinish::Damaged,
+        },
+        Some(3) => match serde_json::from_slice::<EnvelopeV3>(bytes) {
+            Ok(e)
+                if e.finish.valid()
+                    && finish_file_name(&e.finish.facts.project, &e.finish.facts.run) == name
+                    && digest(&e.finish)? == e.checksum =>
+            {
+                StoredFinish::V3(Box::new(e.finish))
+            }
+            _ => StoredFinish::Damaged,
+        },
+        Some(_) => return Err(SpoolError::UnsupportedVersion),
+        None => StoredFinish::Damaged,
+    })
+}
+
 /// Streaming UTF-8 verification keeps selection bounded even for full errors
 /// larger than one blob adapter object. Preserve an incomplete codepoint across
 /// reads. Hand-rolled framing is required by the existing confined-file contract;
 /// serde and std supply the actual parsing/encoding and UTF-8 validation.
-fn verify_text(file: &mut File, blob: &ErrorBlob) -> Result<(), SpoolError> {
+pub(super) fn verify_text(file: &mut File, blob: &ErrorBlob) -> Result<(), SpoolError> {
     if file.metadata()?.len() != blob.bytes {
         return Err(SpoolError::InvalidBlob);
     }
@@ -1003,7 +1011,7 @@ fn verify_text(file: &mut File, blob: &ErrorBlob) -> Result<(), SpoolError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     pub(super) fn fixture() -> (tempfile::TempDir, ConfinedDir, FinishSpool) {
@@ -1018,7 +1026,7 @@ mod tests {
         let spool = FinishSpool::open(&root).unwrap();
         (temp, root, spool)
     }
-    pub(super) fn record() -> FinishRecordV2 {
+    pub(in crate::data_dir) fn record() -> FinishRecordV2 {
         FinishRecordV2 {
             project: "project".into(),
             run: "run".into(),

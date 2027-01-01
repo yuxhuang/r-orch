@@ -47,6 +47,7 @@ pub(crate) mod confirm;
 pub(crate) mod continue_restore;
 pub(crate) mod facade;
 pub(crate) mod finish;
+pub(crate) mod held;
 mod layout;
 mod marker;
 mod process_check;
