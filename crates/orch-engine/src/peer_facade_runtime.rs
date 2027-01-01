@@ -19,6 +19,7 @@ use orch_core::{
     },
     store::{
         Caller, Lane, Record, Storage, StorageExt, StoreError, UnitOfWork,
+        events::SequencedEvent,
         leases::{Lease, restart::*},
     },
 };
@@ -33,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 
 #[path = "peer_facade_runtime/consumer.rs"]
 mod consumer;
-pub(crate) use consumer::Consumer;
+use consumer::Recovered;
+pub(crate) use consumer::{Consumer, RecoveryPolicy};
 
 #[cfg(test)]
 pub(crate) struct ClaimHandoffBarrier {
@@ -100,6 +102,8 @@ pub(crate) enum Error {
     Association,
     #[error("native peer outcome is not settled")]
     Unknown,
+    #[error("could not persist terminal peer replay: {0}")]
+    ReplayAppend(StoreError),
     /// The elapsed observation stopped at the claim's sample: a stop, not a
     /// replaced or missing session. Nothing was pinned, written or sent.
     #[error("elapsed observation stopped")]
@@ -314,7 +318,13 @@ struct Transport {
     bridge: Arc<dyn RemoteBridge>,
     authority: Arc<dyn RemoteExecutionAuthority>,
     acceptance: Option<Arc<dyn Acceptance>>,
+    same_event: fn(SequencedEvent, &SequencedEvent) -> bool,
 }
+struct Discovery {
+    row: PeerDiscovery,
+    consumer: Option<Arc<Recovered>>,
+}
+
 struct Work {
     stopped: bool,
     transport: Option<Arc<Transport>>,
@@ -330,7 +340,7 @@ pub(crate) struct PeerRuns {
     caller: Caller,
     authority: Arc<Authority>,
     issuer: Mutex<Option<Box<dyn PeerAuthority>>>,
-    discovery: Mutex<Option<Vec<PeerDiscovery>>>,
+    discovery: Mutex<Option<Vec<Arc<Discovery>>>>,
     prepare_gate: tokio::sync::Mutex<()>,
     attempted: Mutex<BTreeMap<(String, String), PeerReservation>>,
     /// Keys admitted to a claim whose reservation is not yet known.
@@ -342,6 +352,8 @@ pub(crate) struct PeerRuns {
     work: Mutex<Work>,
     shutdown_gate: tokio::sync::Mutex<()>,
     stop_consumers: CancellationToken,
+    #[cfg(test)]
+    pub(crate) consumer_failed: tokio::sync::Notify,
 }
 #[allow(
     dead_code,
@@ -370,6 +382,8 @@ impl PeerRuns {
             streams: Mutex::new(BTreeMap::new()),
             shutdown_gate: tokio::sync::Mutex::new(()),
             stop_consumers: CancellationToken::new(),
+            #[cfg(test)]
+            consumer_failed: Default::default(),
             work: Mutex::new(Work {
                 stopped: false,
                 transport: None,
@@ -403,20 +417,31 @@ impl PeerRuns {
         let discovery = match existing {
             Some(discovery) => discovery,
             None => {
-                let discovery = self
-                    .storage
-                    .read(self.caller.clone())
-                    .await?
-                    .read_peer_discovery()
-                    .await?;
+                let view = self.storage.read(self.caller.clone()).await?;
+                let mut discovery = Vec::new();
+                for row in view.read_peer_discovery().await? {
+                    let consumer = match &row {
+                        PeerDiscovery::Bound(binding) => {
+                            Recovered::read(view.as_ref(), binding).await?.map(Arc::new)
+                        }
+                        PeerDiscovery::Uncertain(_) => None,
+                    };
+                    discovery.push(Arc::new(Discovery { row, consumer }));
+                }
                 *self.discovery.lock().unwrap_or_else(|e| e.into_inner()) = Some(discovery.clone());
                 discovery
             }
         };
         Ok(discovery
             .iter()
-            .map(|row| match row {
-                PeerDiscovery::Bound(binding) => RemoteRecovery::Bound(binding.evidence.clone()),
+            .map(|entry| match &entry.row {
+                PeerDiscovery::Bound(binding) => RemoteRecovery::Bound(
+                    binding.evidence.clone(),
+                    entry
+                        .consumer
+                        .as_ref()
+                        .map_or(0, |consumer| consumer.cursor),
+                ),
                 PeerDiscovery::Uncertain(r) => RemoteRecovery::Uncertain {
                     alias: r.alias.clone(),
                     exec_key: r.execution_key.clone(),
@@ -426,21 +451,26 @@ impl PeerRuns {
     }
     /// Install once before transport starts; every recovered stream is retained
     /// in the complete discovery order. Failure leaves admission closed.
+    #[cfg(test)]
     pub(crate) fn install(
-        &self,
+        self: &Arc<Self>,
         bridge: Arc<dyn RemoteBridge>,
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
     ) -> Result<()> {
-        self.install_with_acceptance(bridge, authority, recovered, None)
+        self.install_with_acceptance(bridge, authority, recovered, None, None, |event, stored| {
+            &event == stored
+        })
     }
 
     pub(crate) fn install_with_acceptance(
-        &self,
+        self: &Arc<Self>,
         bridge: Arc<dyn RemoteBridge>,
         authority: Arc<dyn RemoteExecutionAuthority>,
         recovered: Vec<RemoteExecuteHandle>,
         acceptance: Option<Arc<dyn Acceptance>>,
+        policy: Option<RecoveryPolicy>,
+        same_event: fn(SequencedEvent, &SequencedEvent) -> bool,
     ) -> Result<()> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         let discovery = self.discovery.lock().unwrap_or_else(|e| e.into_inner());
@@ -449,11 +479,12 @@ impl PeerRuns {
             return Err(Error::Association);
         }
         let mut streams = BTreeMap::new();
-        for (row, handle) in discovery.iter().zip(recovered) {
+        let mut consumers = Vec::new();
+        for (entry, handle) in discovery.iter().zip(recovered) {
             if handle.pid != 0 {
                 return Err(Error::Association);
             }
-            let key = match row {
+            let key = match &entry.row {
                 PeerDiscovery::Bound(RestartBinding {
                     evidence:
                         ExecutionIdentity::PeerV2 {
@@ -466,6 +497,13 @@ impl PeerRuns {
                 PeerDiscovery::Uncertain(r) => (r.alias.clone(), r.execution_key.clone()),
                 _ => return Err(Error::Association),
             };
+            if let Some(consumer) = &entry.consumer {
+                let policy = policy.as_ref().ok_or(Error::Stopped)?;
+                if authority.original_binding(&key.0, &key.1)? != consumer.binding.evidence {
+                    return Err(Error::Association);
+                }
+                consumers.push((consumer.clone(), policy.clone()));
+            }
             if streams
                 .insert(
                     key,
@@ -479,12 +517,22 @@ impl PeerRuns {
                 return Err(Error::Association);
             }
         }
-        *self.streams.lock().unwrap_or_else(|e| e.into_inner()) = streams;
-        work.transport = Some(Arc::new(Transport {
+        if !consumers.is_empty() && tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::Stopped);
+        }
+        let transport = Arc::new(Transport {
             bridge,
             authority,
             acceptance,
-        }));
+            same_event,
+        });
+        *self.streams.lock().unwrap_or_else(|e| e.into_inner()) = streams;
+        // Install all handles first, then attach their readers under the same
+        // admission as transport publication. There is no partial install.
+        for (consumer, policy) in consumers {
+            self.attach_recovered(transport.clone(), &mut work.tasks, consumer, policy);
+        }
+        work.transport = Some(transport);
         Ok(())
     }
     pub(crate) fn acceptance(&self) -> Option<Arc<dyn Acceptance>> {
@@ -1218,7 +1266,7 @@ impl PeerRuns {
         self.phase(move |owner, transport| {
             Box::pin(async move {
                 owner
-                    .settle_stream(&transport, &reservation, record, &scheduling)
+                    .settle_stream(&transport, &reservation, record, &scheduling, None)
                     .await
             })
         })
@@ -1230,15 +1278,20 @@ impl PeerRuns {
         reservation: &PeerReservation,
         record: FinishRecord,
         scheduling: &SchedulingConfig,
+        replay: Option<&mut consumer::EventCursor<'_>>,
     ) -> Result<Phase> {
         let (phase, closure) = self
-            .finish_terminal(transport, reservation, record, scheduling)
+            .finish_terminal(transport, reservation, record, scheduling, replay)
             .await?;
+        self.acknowledge_closure(transport, &closure);
+        Ok(phase)
+    }
+
+    fn acknowledge_closure(&self, transport: &Transport, closure: &KnownPeerClosure) {
         self.evict(closure.reservation());
-        if let Err(error) = transport.authority.acknowledge_closed(&closure) {
+        if let Err(error) = transport.authority.acknowledge_closed(closure) {
             tracing::debug!(%error, "Peer closure acknowledgement deferred");
         }
-        Ok(phase)
     }
 
     async fn finish_terminal(
@@ -1247,6 +1300,7 @@ impl PeerRuns {
         reservation: &PeerReservation,
         mut record: FinishRecord,
         scheduling: &SchedulingConfig,
+        replay: Option<&mut consumer::EventCursor<'_>>,
     ) -> Result<(Phase, KnownPeerClosure)> {
         self.authority.sample()?;
         let current = self.authority.session.clone();
@@ -1262,9 +1316,13 @@ impl PeerRuns {
         let evidence = transport
             .authority
             .original_binding(&reservation.alias, &reservation.execution_key)?;
-        if !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
-            if controller_id == &reservation.controller_id && alias == &reservation.alias
-                && execution_key == &reservation.execution_key)
+        if replay
+            .as_ref()
+            .and_then(|cursor| cursor.recovered_evidence())
+            .is_some_and(|expected| expected != &evidence)
+            || !matches!(&evidence, ExecutionIdentity::PeerV2 { controller_id, alias, execution_key, .. }
+                if controller_id == &reservation.controller_id && alias == &reservation.alias
+                    && execution_key == &reservation.execution_key)
         {
             return Err(Error::Association);
         }
@@ -1278,7 +1336,16 @@ impl PeerRuns {
                 evidence: evidence.clone(),
                 action: PeerAction::Terminal,
             })
-            .await?;
+            .await;
+        if let Some(replay) = replay {
+            // Drain even when the challenge was refused. Its offered events
+            // remain progress, and make room for the next bounded challenge.
+            let mut reader = stream.lock().await;
+            record.last_event_number = replay
+                .drain(self, &mut reader, reservation, &evidence)
+                .await?;
+        }
+        let outcome = outcome?;
         apply_terminal_outcome(&reservation.alias, &mut record, &outcome, scheduling)?;
         let (closure, close) = KnownPeerClosure::commit(
             self.storage.as_ref(),
@@ -1330,7 +1397,7 @@ impl PeerRuns {
             .unwrap_or_else(|e| e.into_inner())
             .as_mut()
         {
-            discovery.retain(|row| match row {
+            discovery.retain(|entry| match &entry.row {
                 PeerDiscovery::Bound(binding) => !matches!(&binding.evidence,
                     ExecutionIdentity::PeerV2 { alias, execution_key, .. } if alias == &key.0 && execution_key == &key.1),
                 PeerDiscovery::Uncertain(held) => held.alias != key.0 || held.execution_key != key.1,
@@ -1492,7 +1559,7 @@ fn apply_terminal_outcome(
     } else if changed_status || policy.retry.is_none() {
         let base = scheduling.retry_base_delay_ms;
         let max = scheduling.retry_max_delay_ms;
-        let delay = orch_domain::calculate_retry_delay(policy.attempt, base, max);
+        let delay = orch_domain::calculate_retry_delay(policy.attempt.saturating_sub(1), base, max);
         let next_attempt = policy
             .attempt
             .checked_add(1)

@@ -370,12 +370,15 @@ impl NativePeerRuntime {
         let mut recovered = Vec::with_capacity(startup.recovered.len());
         for recovery in startup.recovered {
             let (alias, key) = match &recovery {
-                RemoteRecovery::Bound(ExecutionIdentity::PeerV2 {
-                    alias,
-                    execution_key,
-                    ..
-                }) => (alias, execution_key),
-                RemoteRecovery::Bound(_) => {
+                RemoteRecovery::Bound(
+                    ExecutionIdentity::PeerV2 {
+                        alias,
+                        execution_key,
+                        ..
+                    },
+                    _,
+                ) => (alias, execution_key),
+                RemoteRecovery::Bound(..) => {
                     return Err(Error::invalid_arguments("Expected native peer binding"));
                 }
                 RemoteRecovery::Uncertain { alias, exec_key } => (alias, exec_key),
@@ -389,7 +392,9 @@ impl NativePeerRuntime {
                 ));
             }
             recovered.push(match recovery {
-                RemoteRecovery::Bound(binding) => hub.rehydrate_original(binding)?,
+                RemoteRecovery::Bound(binding, after_seq) => {
+                    hub.rehydrate_numbered(binding, after_seq)?
+                }
                 RemoteRecovery::Uncertain { alias, exec_key } => {
                     hub.rehydrate_uncertain(&alias, &exec_key)?
                 }
