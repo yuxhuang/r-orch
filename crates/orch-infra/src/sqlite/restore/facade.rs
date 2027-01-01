@@ -73,7 +73,8 @@ const RECORD_BYTES: i64 = 65_536;
 
 #[cfg(test)]
 thread_local! {
-    /// Runs in each pass of the checks, between the backup's verification and the read by name.
+    /// Runs between the backup's verification and the read by name, in each pass
+    /// of the checks and in each recomputation.
     static VERIFIED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
     /// Times a recomputed listing went to the backup to be judged.
     static REJUDGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -1023,19 +1024,26 @@ fn recomputed(
     // Only a valid finish has an effect to judge.
     if matches!(&held, HeldFinishes::Listed { finishes, .. } if !finishes.is_empty()) {
         // Left unjudged, which the report says of each finish.
-        let _ = judge_again(
-            &mut held,
-            &data_dir.join("backups").join(backup),
-            manifest_sha256,
-        );
+        let _ = judge_again(&mut held, root, data_dir, backup, manifest_sha256);
     }
     held
 }
 
-fn judge_again(held: &mut HeldFinishes, backup: &Path, manifest_sha256: &str) -> Result<()> {
+/// The database is read once to verify it and again, by name, to judge. The
+/// effects are taken only where that name and the folders above it stand as
+/// they did before the first read.
+fn judge_again(
+    held: &mut HeldFinishes,
+    data: &ConfinedDir,
+    data_dir: &Path,
+    backup: &str,
+    manifest_sha256: &str,
+) -> Result<()> {
     #[cfg(test)]
     REJUDGED.set(REJUDGED.get() + 1);
-    let root = ConfinedDir::open(backup)?;
+    let before = backup_record(data, backup)?;
+    let backup_dir = data_dir.join("backups").join(backup);
+    let root = ConfinedDir::open(&backup_dir)?;
     if manifest_digest(&root)? != manifest_sha256 {
         return Err(refused("the backup is not the one that was restored"));
     }
@@ -1054,10 +1062,31 @@ fn judge_again(held: &mut HeldFinishes, backup: &Path, manifest_sha256: &str) ->
     {
         return Err(refused("the backup's database changed"));
     }
-    let database = confirm::open_alone(&backup.join("orch.db"))?;
+    #[cfg(test)]
+    VERIFIED.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+    let database = confirm::open_alone(&backup_dir.join("orch.db"))?;
     let transaction = database.unchecked_transaction()?;
-    held::judge(held, &transaction);
+    let mut judged = held.clone();
+    held::judge(&mut judged, &transaction);
+    if backup_record(data, backup)? != before {
+        return Err(refused("the backup changed while it was read"));
+    }
+    *held = judged;
     Ok(())
+}
+
+/// A write, a rename or a replacement changes what one of these names records.
+fn backup_record(data: &ConfinedDir, backup: &str) -> Result<[Option<[i128; 7]>; 3]> {
+    let folder = format!("backups/{backup}");
+    Ok([
+        named(data, "backups")?,
+        named(data, &folder)?,
+        named(data, &format!("{folder}/orch.db"))?,
+    ])
 }
 
 /// The database holds exactly this project, at this directory.

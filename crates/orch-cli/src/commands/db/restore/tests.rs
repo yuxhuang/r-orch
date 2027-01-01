@@ -465,8 +465,7 @@ fn only_a_continuation_labels_its_held_finishes_as_recomputed() {
 #[test]
 fn held_finishes_are_listed_with_their_effects_and_counts_in_both_places() {
     let (prompt, report) = prompt_and_report(&several(), None);
-    let listing = "5 held finishes, held and not applied: each is a refused finish, one \
-                   awaiting its commit, or one already committed\n  \
+    let listing = "5 held finishes; the restore applies none of them\n  \
                    run \"run_one\" of project \"demo\": unfinished in the backup; the run \
                    is cancelled and its lease ends; task \"tsk_one\" will be cancelled, no cascade\n  \
                    run \"run\\\\u{1b}two\" of project \"demo\": absent in the backup\n  \
@@ -481,6 +480,35 @@ fn held_finishes_are_listed_with_their_effects_and_counts_in_both_places() {
     let listing = "Held finishes could not be listed: \"synthetic reason\"\n";
     assert!(prompt.ends_with(listing), "{prompt}");
     assert!(report.contains(listing), "{report}");
+}
+
+/// D-1: an entry that failed a check or could not be read is counted and said
+/// to be nothing else, alone as much as beside checked finishes.
+#[test]
+fn unchecked_entries_alone_are_counted_and_not_classified() {
+    for (failed_check, unreadable, listing) in [
+        (
+            1,
+            0,
+            "1 held finish; the restore applies none of them\n  failed a check: 1\n",
+        ),
+        (
+            0,
+            1,
+            "1 held finish; the restore applies none of them\n  could not be read: 1\n",
+        ),
+        (
+            2,
+            3,
+            "5 held finishes; the restore applies none of them\n  failed a check: 2\n  \
+             could not be read: 3\n",
+        ),
+    ] {
+        let (prompt, report) = prompt_and_report(&held(Vec::new(), failed_check, unreadable), None);
+        let listing = format!("\n{listing}");
+        assert!(prompt.ends_with(&listing), "{prompt}");
+        assert!(report.ends_with(&listing), "{report}");
+    }
 }
 
 #[test]

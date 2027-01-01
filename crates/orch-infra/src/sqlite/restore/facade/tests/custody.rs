@@ -488,6 +488,61 @@ async fn a_recomputation_reads_the_backup_only_for_a_valid_finish() {
     }
 }
 
+/// The bytes that are judged have to be the bytes that were verified. A backup
+/// that is written or replaced in between judges nothing, even where it holds
+/// the same bytes again.
+#[tokio::test]
+async fn a_recomputation_from_a_backup_that_changes_while_it_is_read_judges_nothing() {
+    for change_kind in ["rewritten", "touched", "file replaced", "folder replaced"] {
+        let fixture = held().await;
+        let (disclosed, result, _) = disclose(&fixture, true);
+        let done = result.expect("a restore");
+        let root = ConfinedDir::open(&fixture.data_dir).expect("the data directory");
+        let name = fixture
+            .backup
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("a name");
+        let manifest = manifest_digest(&ConfinedDir::open(&fixture.backup).expect("the backup"))
+            .expect("its digest");
+        let again = || recomputed(&root, &fixture.data_dir, &done.pre_restore, name, &manifest);
+        assert_eq!(disclosed, [again()], "{change_kind}");
+
+        let database = fixture.backup.join("orch.db");
+        let stated = fs::read(&database).expect("the backup's database");
+        change(&database, "DELETE FROM leases");
+        let other = fs::read(&database).expect("the other bytes");
+        write_file(&database, &stated);
+        let backup = fixture.backup.clone();
+        let aside = fixture.temp.path().join("aside");
+        VERIFIED.set(Some(Box::new(move || match change_kind {
+            "rewritten" => write_file(&database, &other),
+            "touched" => fs::File::options()
+                .write(true)
+                .open(&database)
+                .and_then(|file| file.set_modified(std::time::UNIX_EPOCH))
+                .expect("another time"),
+            "file replaced" => {
+                fs::rename(&database, &aside).expect("aside");
+                write_file(&database, &other);
+            }
+            _ => {
+                fs::rename(&backup, &aside).expect("aside");
+                fs::create_dir(&backup).expect("another folder");
+                write_file(&database, &other);
+            }
+        })));
+        let found = again();
+        VERIFIED.set(None);
+
+        assert_eq!(
+            found,
+            listed("run_test1", held::HeldEffect::NotJudged),
+            "{change_kind}"
+        );
+    }
+}
+
 /// Gives a directory mode 0700 back, on a failed assertion too.
 struct PrivateAgain(PathBuf);
 

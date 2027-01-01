@@ -350,8 +350,7 @@ fn show_held(output: &mut dyn Write, held: &HeldFinishes) -> io::Result<()> {
     let noun = if count == 1 { "finish" } else { "finishes" };
     writeln!(
         output,
-        "{count} held {noun}, held and not applied: each is a refused finish, one awaiting \
-         its commit, or one already committed"
+        "{count} held {noun}; the restore applies none of them"
     )?;
     for finish in finishes {
         write!(
