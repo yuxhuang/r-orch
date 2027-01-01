@@ -169,6 +169,20 @@ fn signal_group(pid: u32, signal: Signal) {
     }
 }
 
+/// Whether a signal-0 probe proves that its process has ended. Only `ESRCH`
+/// does. Any other error leaves the end unproven, so it fails the test.
+fn proves_end(probe: nix::Result<()>) -> bool {
+    match probe {
+        Ok(()) => false,
+        Err(nix::errno::Errno::ESRCH) => true,
+        Err(error) => panic!("liveness probe failed: {error}"),
+    }
+}
+
+/// The program of a decoy that no timer ends: started with
+/// [`Process::spawn_held`], it reads its pipe until its holder kills it.
+const HELD_DECOY: &str = "/bin/cat";
+
 struct Process {
     child: Child,
     stdout: PathBuf,
@@ -177,10 +191,26 @@ struct Process {
 }
 
 impl Process {
-    fn spawn(mut command: Command, stdout: PathBuf, stderr: PathBuf) -> Self {
+    fn spawn(command: Command, stdout: PathBuf, stderr: PathBuf) -> Self {
+        Self::spawn_with_stdin(command, Stdio::null(), stdout, stderr)
+    }
+
+    /// [`Process::spawn`] with a stdin pipe that stays open in the returned
+    /// value, so a child reading it lives until that value is dropped, on a
+    /// return or a panic.
+    fn spawn_held(command: Command, stdout: PathBuf, stderr: PathBuf) -> Self {
+        Self::spawn_with_stdin(command, Stdio::piped(), stdout, stderr)
+    }
+
+    fn spawn_with_stdin(
+        mut command: Command,
+        stdin: Stdio,
+        stdout: PathBuf,
+        stderr: PathBuf,
+    ) -> Self {
         command
             .process_group(0)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(File::create(&stdout).expect("create stdout capture"))
             .stderr(File::create(&stderr).expect("create stderr capture"));
         Self {
@@ -1202,10 +1232,21 @@ impl Peer {
 
     fn spawn(&self, command: Command, label: &str) -> Process {
         switch_fixture::check_launch(&command);
+        let (stdout, stderr) = self.captures(label);
+        Process::spawn(command, stdout, stderr)
+    }
+
+    /// A [`HELD_DECOY`] of this fixture. It is never an `orch`.
+    fn spawn_decoy(&self) -> Process {
+        let (stdout, stderr) = self.captures("unrelated");
+        Process::spawn_held(self.command(HELD_DECOY), stdout, stderr)
+    }
+
+    /// Fresh capture paths for one child.
+    fn captures(&self, label: &str) -> (PathBuf, PathBuf) {
         let id = self.serial.get();
         self.serial.set(id + 1);
-        Process::spawn(
-            command,
+        (
             self.path(&format!("{label}-{id}.stdout")),
             self.path(&format!("{label}-{id}.stderr")),
         )
@@ -3679,9 +3720,17 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     for peer in [&worker, &controller] {
         fs::copy(env!("CARGO_BIN_EXE_orch"), peer.home.join("orch-copy")).unwrap();
     }
-    let mut unrelated_command = worker.command("/bin/sleep");
-    unrelated_command.arg("60");
-    let mut unrelated = worker.spawn(unrelated_command, "unrelated");
+    // s17 and s17b on a joined worker follow R41, not the 1.0 quarantine.
+    let joined = worker.joined() && persistence == "complete";
+    // A joined survivor keeps its lease for `LEASE_MS`, past the end of a
+    // timed decoy, so that one lives for as long as the test holds it.
+    let mut unrelated = if joined {
+        worker.spawn_decoy()
+    } else {
+        let mut command = worker.command("/bin/sleep");
+        command.arg("60");
+        worker.spawn(command, "unrelated")
+    };
     // No stdout after the owner dies: a broken pipe must not prevent the
     // original shell's side effect and hide the lost-collector regression.
     let body = format!(
@@ -3709,8 +3758,6 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     });
     let pid = pid.expect("readiness validated a positive shell PID");
     let mirror = worker.tasks()[0]["id"].as_str().unwrap().to_owned();
-    // s17 and s17b on a joined worker follow R41, not the 1.0 quarantine.
-    let joined = worker.joined() && persistence == "complete";
     let original = joined.then(|| {
         wait("the worker reported the run running", &peers, || {
             controller.runs(&task)[0]["status"] == "running"
@@ -3725,7 +3772,12 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     if exit_before_restart {
         release(&worker);
         wait("original shell exits before restart", &peers, || {
-            kill(Pid::from_raw(pid), None).is_err()
+            let probe = kill(Pid::from_raw(pid), None);
+            if joined {
+                proves_end(probe)
+            } else {
+                probe.is_err()
+            }
         });
     }
     if let Some(run) = original {
@@ -4072,7 +4124,7 @@ impl LostCollector<'_> {
             let daemon = self.worker.foreground_pid().expect("worker daemon");
             release(self.worker);
             wait("surviving shell exits", &peers, || {
-                kill(Pid::from_raw(self.pid), None).is_err()
+                proves_end(kill(Pid::from_raw(self.pid), None))
             });
             // The same daemon judges the exit: no restart stands in for it.
             wait_for(
@@ -4127,6 +4179,46 @@ impl LostCollector<'_> {
             "controller run error"
         );
     }
+}
+
+/// The control for [`Process::spawn_held`]. It starts no `orch`.
+#[test]
+fn a_held_decoy_lives_until_a_panic_drops_its_holder() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let echoed = scratch.path().join("stdout");
+    let mut pid = 0;
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut command = Command::new(HELD_DECOY);
+        command.env_clear().current_dir(scratch.path());
+        let mut decoy = Process::spawn_held(command, echoed.clone(), scratch.path().join("stderr"));
+        pid = i32::try_from(decoy.child.id()).expect("decoy PID");
+        // The echo shows it is reading this pipe, not just not yet reaped.
+        decoy
+            .child
+            .stdin
+            .as_mut()
+            .expect("held pipe")
+            .write_all(b"held\n")
+            .expect("write to the decoy");
+        wait("the decoy echoes", &[], || text(&echoed) == "held\n");
+        assert!(decoy.running(), "the decoy ended while held");
+        panic::resume_unwind(Box::new("invented failure"));
+    }));
+    let payload = unwound.expect_err("the invented failure unwinds");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"invented failure"));
+    assert!(
+        proves_end(kill(Pid::from_raw(pid), None)),
+        "the decoy outlived its holder"
+    );
+}
+
+/// The control for [`proves_end`]. It starts no process.
+#[test]
+fn only_esrch_proves_that_a_process_has_ended() {
+    assert!(proves_end(Err(nix::errno::Errno::ESRCH)));
+    assert!(!proves_end(Ok(())));
+    let refused = panic::catch_unwind(|| proves_end(Err(nix::errno::Errno::EPERM)));
+    assert!(refused.is_err(), "EPERM passed for an end");
 }
 
 #[test]
