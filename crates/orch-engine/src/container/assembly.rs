@@ -9950,6 +9950,37 @@ mod remote_entry {
     }
 
     #[tokio::test]
+    async fn outbound_entry_submits_ordinary_work_with_an_admitted_inbound_controller() {
+        use crate::peer_facade::{PeerController, PeerWorker, PeerWorkerAdmission};
+
+        let served = served().await;
+        served.seed(|_| {}).await;
+        served.save(false).await;
+        let facade = &served.runtime.inner.facade;
+        PeerWorker::prepare(facade.as_ref())
+            .await
+            .expect("prepare the inbound owner");
+        let controller = PeerController {
+            instance_id: "inbound-controller".into(),
+            name: "controller".into(),
+            admission: PeerWorkerAdmission::default(),
+        };
+        facade
+            .connected(&controller)
+            .await
+            .expect("admit the inbound controller");
+        assert!(facade.inbound().dispatchable(&controller.instance_id));
+
+        let started = served.launched("with-inbound", Origin::Owner).await;
+        assert!(
+            matches!(started, Dispatched::Submitted { .. }),
+            "{started:?}"
+        );
+        assert_eq!(served.link.count("submit"), 1);
+        assert_eq!(served.runtime.shutdown().await.failed, 0);
+    }
+
+    #[tokio::test]
     async fn a_damaged_state_refuses_every_origin_and_a_missing_one_is_off() {
         let served = served().await;
         served.seed(|_| {}).await;
@@ -12955,6 +12986,7 @@ mod inbound_tests {
             .storage
             .transaction(caller(), Lane::Entities, move |u| {
                 let mut agent = orch_core::test_support::make_agent();
+                agent.name = id.clone();
                 agent.id = id;
                 agent.adapter = "shell".into();
                 agent.status = AgentStatus::Idle;
@@ -13269,6 +13301,108 @@ mod inbound_tests {
                 replies => panic!("{replies:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn launch_round_starts_admitted_mirror_and_local_task_only() {
+        struct Ample;
+        #[async_trait::async_trait]
+        impl DiskProbe for Ample {
+            async fn space(&self, _: &Path) -> io::Result<FilesystemSpace> {
+                Ok(FilesystemSpace {
+                    available_bytes: 8 * 1024 * 1024 * 1024,
+                    total_bytes: 16 * 1024 * 1024 * 1024,
+                })
+            }
+        }
+
+        let fixture = Fixture::new(ApprovalPolicy::Auto).await;
+        let (departed, _) = fixture.submitted("departed").await;
+        let previous = fixture.current();
+        let active = controller_id("controller-2");
+        fixture
+            .engine
+            .facade
+            .connected(&active)
+            .await
+            .expect("admit the active controller");
+        fixture
+            .engine
+            .facade
+            .disconnected(&previous)
+            .await
+            .expect("the old controller disconnects after takeover");
+        let replies = fixture
+            .handle_from(&active, submit("active"))
+            .await
+            .expect("active controller submits");
+        let [Reply::Submitted { worker_task_id, .. }] = replies.as_slice() else {
+            panic!("expected the active mirror: {replies:?}");
+        };
+        create(
+            &fixture.engine,
+            mirror("tsk_foreign", "never-admitted", "foreign"),
+        )
+        .await;
+        seed_agent(&fixture.engine, "local-agent", ApprovalPolicy::Auto).await;
+        let mut local = orch_core::test_support::make_task();
+        local.id = "tsk_ordinary".into();
+        local.assignee = Some("local-agent".into());
+        create(&fixture.engine, local).await;
+
+        let Fixture { _root, engine, .. } = fixture;
+        let runtime = NativeRuntime::over(engine);
+        let controls = Arc::new(crate::joined_controls::Controls::new(
+            std::time::Instant::now,
+        ));
+        runtime
+            .serve_dispatch(controls.clone(), false, Some(true), None)
+            .await
+            .expect("serve the launch switch");
+        runtime
+            .install_launches(Arc::new(Ample))
+            .expect("install the planner");
+        controls.step(|book, seen| book.activate(seen));
+        let handle = runtime.joined_request_handle();
+        let ticket = handle
+            .open_launch(caller(), LaunchKind::Owner)
+            .await
+            .expect("open a round");
+        let round = handle
+            .launch_round(&ticket, Round::Tick)
+            .await
+            .expect("plan a round while the controller is admitted");
+        assert_eq!(round.ended_by, None);
+        let mut launched: Vec<_> = round
+            .launched
+            .iter()
+            .map(|entry| entry.task.as_str())
+            .collect();
+        launched.sort();
+        let mut expected = [worker_task_id.as_str(), "tsk_ordinary"];
+        expected.sort();
+        assert_eq!(launched, expected);
+
+        let view = runtime
+            .inner
+            .storage
+            .read(caller())
+            .await
+            .expect("read tasks");
+        for id in [departed.as_str(), "tsk_foreign"] {
+            let record = view
+                .get(EntityKind::Task, id)
+                .await
+                .expect("read the unstarted mirror")
+                .expect("the mirror remains in storage");
+            let Entity::Task(task) = record.entity else {
+                panic!("expected a task");
+            };
+            assert_eq!(task.status, TaskStatus::Todo, "{id}");
+            assert_eq!(task.attempts, 0, "{id}");
+        }
+        drop((ticket, view));
+        assert_eq!(runtime.shutdown().await.failed, 0);
     }
 
     #[tokio::test]
@@ -15706,6 +15840,10 @@ pub(crate) mod native_facade {
         drain: tokio::sync::Mutex<()>,
     }
     impl NativeFacade {
+        pub(super) fn inbound(&self) -> &Arc<crate::peer_facade::inbound::Inbound> {
+            &self.inbound
+        }
+
         /// Whether `alias` has a live link. For display only; it authorizes nothing.
         pub(super) fn link_online(&self, alias: &str) -> bool {
             self.aliases.online(alias)

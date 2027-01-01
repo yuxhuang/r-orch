@@ -394,11 +394,21 @@ impl Inbound {
     /// stay available with it off.
     pub(crate) fn dispatchable(&self, controller: &str) -> bool {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state
-                .session
-                .as_ref()
-                .is_some_and(|session| session.id == controller && session.admission.is_open())
+        Self::dispatchable_session(&state).is_some_and(|session| session.id == controller)
+    }
+
+    /// Snapshot the sole controller eligible for mirror selection. The
+    /// lifecycle rechecks this admission before claiming the selected task.
+    pub(crate) fn dispatchable_controller(&self) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::dispatchable_session(&state).map(|session| session.id.clone())
+    }
+
+    fn dispatchable_session(state: &State) -> Option<&Session> {
+        state
+            .session
+            .as_ref()
+            .filter(|session| !state.stopped && session.admission.is_open())
     }
 
     /// Whether `controller` is the admitted session: the identity it names is
