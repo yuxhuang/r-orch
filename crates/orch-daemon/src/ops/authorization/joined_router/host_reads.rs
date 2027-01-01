@@ -10,19 +10,21 @@
 //! tolerating 1.1-only stored settings.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use orch_core::store::ReadSnapshot;
 use orch_domain::OrchestratorConfig;
 use orch_engine::NativeReadError;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+use orch_proto::ops::Request;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::super::joined_reads::native_error;
 use super::super::session::enter;
 use super::super::{Authority, Subject};
+use super::runtime::{when_pinned, with_snapshot_sequence};
 use super::{Call, Host, ReadReply, Runtime};
 use crate::ops::get_reply::{self, config};
 use crate::ops::peripheral_reply;
@@ -64,7 +66,9 @@ pub(super) async fn catalogue(
     runtime: &impl Runtime,
     host: &impl Host,
 ) -> Result<ReadReply, ErrorBody> {
-    let commit = call.boundary.current_commit_seq();
+    let commit = AtomicU64::new(call.boundary.current_commit_seq());
+    let commit = &commit;
+    let resolved = matches!(&call.request.req, Request::OrgTemplateShow(args) if args.resolved);
     let ctx = call.context();
     let authority = admit(call)?;
     if ctx.is_cancelled() {
@@ -81,7 +85,7 @@ pub(super) async fn catalogue(
     let work = peripheral_reply::host::reply(
         &authority,
         &call.request,
-        commit,
+        || commit.load(Ordering::Relaxed),
         discovery,
         move || async move {
             if work_for_config
@@ -90,28 +94,40 @@ pub(super) async fn catalogue(
             {
                 return Err(shutting_down());
             }
-            if cancelled_for_config.load(Ordering::SeqCst) {
-                return Err(cancelled_during_execution());
-            }
-            runtime
-                .read(caller, |snapshot| Box::pin(project_config(snapshot)))
-                .await
-                .map_err(read_native_error)?
+            with_snapshot_sequence(
+                call.boundary,
+                cancelled_for_config.clone(),
+                |ordinal, pin| async move {
+                    if cancelled_for_config.load(Ordering::SeqCst) {
+                        return Err(cancelled_before_execution());
+                    }
+                    commit.store(ordinal, Ordering::Relaxed);
+                    runtime
+                        .read(
+                            caller,
+                            when_pinned(pin, |snapshot| Box::pin(project_config(snapshot))),
+                        )
+                        .await
+                        .map_err(read_native_error)?
+                },
+            )
+            .await
         },
     );
+    // Resolved templates use their lazy SQLite pin as the cancellation point.
     let reply = match discovery_work.as_ref() {
         Some(spawn_work) => {
             tokio::select! {
                 biased;
                 () = spawn_work.cancelled() => Err(shutting_down()),
-                () = called_off(Arc::clone(&ctx.cancelled)) => Err(cancelled_during_execution()),
+                () = called_off(Arc::clone(&ctx.cancelled)), if !resolved => Err(cancelled_during_execution()),
                 reply = work => reply,
             }
         }
         None => {
             tokio::select! {
                 biased;
-                () = called_off(Arc::clone(&ctx.cancelled)) => Err(cancelled_during_execution()),
+                () = called_off(Arc::clone(&ctx.cancelled)), if !resolved => Err(cancelled_during_execution()),
                 reply = work => reply,
             }
         }
@@ -119,7 +135,7 @@ pub(super) async fn catalogue(
     if discovery_work.as_ref().is_some_and(|work| work.is_sealed()) {
         return Err(shutting_down());
     }
-    if ctx.is_cancelled() {
+    if !resolved && ctx.is_cancelled() {
         return Err(cancelled_during_execution());
     }
     Ok(reply)

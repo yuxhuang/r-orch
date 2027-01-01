@@ -28,7 +28,7 @@ use std::sync::Arc;
 pub(in crate::ops) async fn reply<F>(
     authority: &Authority<'_>,
     request: &RequestFrame3,
-    observed_commit_seq: u64,
+    observed_commit_seq: impl FnOnce() -> u64,
     runtime: Arc<dyn DiscoveryRuntime>,
     read_config: impl FnOnce() -> F,
 ) -> OpResult<ReadReply>
@@ -57,7 +57,7 @@ where
         }
     };
     ReadReply::new(
-        OkFrame3::applied(request.id, body, observed_commit_seq),
+        OkFrame3::applied(request.id, body, observed_commit_seq()),
         || op.into(),
     )
 }

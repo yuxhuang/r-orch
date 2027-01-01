@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use super::super::session::{Authenticated, Served, enter};
 use super::super::{Subject, refusal};
-use super::{disclosed_health, is_owner_cli_session, native_error};
+use super::{RetiredRead, disclosed_health, is_owner_cli_session, native_error};
 use crate::ops::OpContext;
 use crate::ops::protocol3::refuse;
 use crate::ops::read_reply::{ReadReply, too_large};
@@ -244,6 +244,7 @@ pub(super) fn read_failure(error: NativeReadError) -> ErrorBody {
         NativeReadError::NotPermitted
         | NativeReadError::Stopping
         | NativeReadError::Store(StoreError::StaleEpoch) => native_error(error),
+        NativeReadError::Store(ref source) if RetiredRead::caused(source) => native_error(error),
         NativeReadError::Store(_) => unknown(native_error(error)),
     }
 }

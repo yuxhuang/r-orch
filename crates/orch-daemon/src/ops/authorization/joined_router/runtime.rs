@@ -8,7 +8,7 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use orch_core::clock::Clock;
@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use super::super::db_query::reply::{Encoding, query_error};
-use super::super::joined_reads::native_error;
+use super::super::joined_reads::{RetiredRead, native_error};
 use super::Runtime;
 use super::host::{DispatchRequests, Front, HostFacts, JoinedHost};
 use crate::hub::Hub;
@@ -41,29 +41,39 @@ use crate::session::JoinedSessions;
 pub(super) struct SnapshotPin {
     pinned: oneshot::Sender<()>,
     released: oneshot::Receiver<()>,
+    cancelled: Arc<AtomicBool>,
 }
 
-/// Pause the read at the pin until the boundary has actually been released.
+/// Signal the actual pin, then check retirement before touching project rows.
+/// A later retirement cannot change the pinned answer.
 pub(super) async fn hand_off_pin(pin: Option<SnapshotPin>) -> Result<(), StoreError> {
-    wait_for_release(announce_pin(pin)).await
+    check_at_pin(pin).await
 }
 
-fn announce_pin(pin: Option<SnapshotPin>) -> Option<oneshot::Receiver<()>> {
-    pin.map(|pin| {
+fn check_at_pin(
+    pin: Option<SnapshotPin>,
+) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
+    let release = pin.map(|pin| {
         let _ = pin.pinned.send(());
-        pin.released
-    })
-}
-
-async fn wait_for_release(released: Option<oneshot::Receiver<()>>) -> Result<(), StoreError> {
-    if let Some(released) = released {
-        released.await.map_err(|_| {
-            StoreError::Backend(orch_core::Error::other(
-                "snapshot boundary handoff abandoned",
-            ))
-        })?;
+        (pin.released, pin.cancelled)
+    });
+    async move {
+        if let Some((released, cancelled)) = release {
+            released.await.map_err(|_| {
+                StoreError::Backend(orch_core::Error::other(
+                    "snapshot boundary handoff abandoned",
+                ))
+            })?;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(StoreError::Backend(orch_core::Error::Io {
+                    context: RetiredRead.to_string(),
+                    path: None,
+                    source: std::io::Error::other(RetiredRead),
+                }));
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 pub(super) fn when_pinned<T>(
@@ -73,9 +83,9 @@ pub(super) fn when_pinned<T>(
     + 'static,
 ) -> impl for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, Result<T, ErrorBody>> {
     move |snapshot| {
-        let released = announce_pin(pin);
+        let checked = check_at_pin(pin);
         Box::pin(async move {
-            wait_for_release(released)
+            checked
                 .await
                 .map_err(|error| native_error(NativeReadError::Store(error)))?;
             work(snapshot).await
@@ -89,6 +99,7 @@ pub(super) fn when_pinned<T>(
 /// only return an owned result hold the boundary until that result settles.
 pub(super) async fn with_snapshot_sequence<T, F>(
     boundary: &OperationBoundary,
+    cancelled: Arc<AtomicBool>,
     read: impl FnOnce(u64, Option<SnapshotPin>) -> F,
 ) -> T
 where
@@ -96,7 +107,11 @@ where
 {
     let (pinned, pin_answer) = oneshot::channel();
     let (release, released) = oneshot::channel();
-    let pin = SnapshotPin { pinned, released };
+    let pin = SnapshotPin {
+        pinned,
+        released,
+        cancelled,
+    };
     let mut work = None;
     let result = boundary
         .run(false, async {

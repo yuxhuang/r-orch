@@ -23,7 +23,7 @@ use serde_json::Value;
 use super::super::Subject;
 use super::super::session::{Authenticated, Served, enter};
 use super::status::check_task_claim;
-use super::{disclosed_health, is_owner_cli_session, native_error};
+use super::{RetiredRead, disclosed_health, is_owner_cli_session, native_error};
 use crate::ops::OpContext;
 use crate::ops::protocol3::refuse;
 use crate::ops::read_reply::ReadReply;
@@ -188,6 +188,9 @@ fn unread<T>(error: NativeReadError) -> Result<Option<T>, ErrorBody> {
         NativeReadError::NotPermitted
         | NativeReadError::Stopping
         | NativeReadError::Store(StoreError::StaleEpoch) => Err(native_error(error)),
+        NativeReadError::Store(ref source) if RetiredRead::caused(source) => {
+            Err(native_error(error))
+        }
         NativeReadError::Store(_) => Ok(None),
     }
 }
