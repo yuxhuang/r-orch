@@ -1,5 +1,6 @@
 mod claims;
 mod custody;
+mod mirror;
 mod pagination;
 
 use super::*;

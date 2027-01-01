@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use orch_client::{Project, protocol3::call::Session};
+use orch_infra::data_dir::{DataDir, DataDirError, Holder, ImportGuard, LockKind};
 use orch_proto::{
     error::ErrorCode,
     handshake::{Caller, CallerKind, SessionMode},
@@ -1536,13 +1537,19 @@ impl Peer {
         self.path(".orch-project").is_file()
     }
 
+    fn data_dir(&self, project: &str) -> PathBuf {
+        orch_client::resolve_data_dir(None, &switch_fixture::data_home(self.dir.path()), project)
+            .expect("fixture data directory")
+    }
+
+    fn project_id(&self) -> String {
+        let pointer =
+            fs::read_to_string(self.path(".orch-project")).expect("fixture project pointer");
+        pointer.trim_end_matches('\n').into()
+    }
+
     fn detach_rows(&self, project: &str, task: &str, stage: &str) -> Value {
-        let data = orch_client::resolve_data_dir(
-            None,
-            &switch_fixture::data_home(self.dir.path()),
-            project,
-        )
-        .expect("fixture data directory");
+        let data = self.data_dir(project);
         let mut command = self.command("/usr/bin/python3");
         command
             .args(["-I", "-c", DETACH_ROWS])
@@ -1557,10 +1564,8 @@ impl Peer {
         if !self.joined() {
             return None;
         }
-        let pointer =
-            fs::read_to_string(self.path(".orch-project")).expect("fixture project pointer");
-        let project = pointer.trim_end_matches('\n');
-        let snapshot = self.detach_rows(project, task, "before");
+        let project = self.project_id();
+        let snapshot = self.detach_rows(&project, task, "before");
         let lease = single_row(&snapshot["leases"], "live lease");
         let lineage = snapshot["lineage"].as_str().expect("live daemon lineage");
         let epoch = lease["epoch"].as_u64().expect("live lease epoch");
@@ -1568,7 +1573,7 @@ impl Peer {
         assert_eq!(lease["lineage"], lineage);
         assert_eq!(lease["run_id"], run);
         Some(DetachIdentity {
-            project: project.into(),
+            project,
             task: task.into(),
             run: run.into(),
             lineage: lineage.into(),
@@ -3395,8 +3400,39 @@ fn sigterm_owner_within(peer: &Peer, limit: Duration) -> Output {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    assert!(!peer.path(".orchestry/orchestry.lock").exists());
+    if peer.joined() {
+        retake_data_directory(&peer.data_dir(&peer.project_id()))
+            .expect("the exited owner still holds its data directory");
+    } else {
+        assert!(!peer.path(".orchestry/orchestry.lock").exists());
+    }
     output
+}
+
+/// A joined owner keeps no lock file to remove. It holds its data directory by
+/// a kernel lock, so it has let go once the directory can be taken again. The
+/// hold is read-only and ends before this returns.
+fn retake_data_directory(data: &Path) -> Result<(), DataDirError> {
+    ImportGuard::acquire(data).map(drop)
+}
+
+/// The control for [`retake_data_directory`]. It starts no process.
+#[test]
+fn retaking_a_data_directory_is_refused_until_its_holder_lets_go() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let data = scratch.path().join("data");
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "2027-01-01T00:00:00.000Z".into(),
+        binary_version: "synthetic".into(),
+        executable: "synthetic".into(),
+    };
+    let held = DataDir::acquire(&data, &holder).expect("new data directory");
+    let refused = retake_data_directory(&data);
+    assert!(matches!(refused, Err(DataDirError::Held(_))), "{refused:?}");
+    drop(held);
+    retake_data_directory(&data).expect("a released data directory");
 }
 
 /// A graceful controller shutdown **detaches** a remote run: no cancel is
@@ -3673,6 +3709,14 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     });
     let pid = pid.expect("readiness validated a positive shell PID");
     let mirror = worker.tasks()[0]["id"].as_str().unwrap().to_owned();
+    // s17 and s17b on a joined worker follow R41, not the 1.0 quarantine.
+    let joined = worker.joined() && persistence == "complete";
+    let original = joined.then(|| {
+        wait("the worker reported the run running", &peers, || {
+            controller.runs(&task)[0]["status"] == "running"
+        });
+        worker.runs(&mirror)[0]["id"].clone()
+    });
     worker.crash_owner_only();
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
@@ -3684,13 +3728,30 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
             kill(Pid::from_raw(pid), None).is_err()
         });
     }
+    if let Some(run) = original {
+        return LostCollector {
+            worker: &worker,
+            controller: &controller,
+            agent: &agent,
+            task: &task,
+            mirror: &mirror,
+            run,
+            pid,
+            addr,
+        }
+        .settles_once(exit_before_restart, unrelated);
+    }
     // A joined worker keeps these facts in its store, and `state` serves them.
     // Its half-saved starts have no equivalent that this file can write, and an
     // unforged s17c, s17d or s17e would only be s17 under another name, so each
-    // is an expected red.
+    // is an expected red. Their replacements run in-process, in `orch-engine`
+    // `lifecycle_v2::coordinator::recovery::tests::mirror`:
+    // s17c `worker_mirror_without_lease_closes_once_without_pid_lookup`,
+    // s17d `worker_mirror_preparing_restart_releases_without_launch`,
+    // s17e `worker_mirror_reused_pid_does_not_signal_or_reserve`.
+    // These branches leave once their replacement has passed in hosted CI.
     if worker.joined() {
         match persistence {
-            "complete" => {}
             "missing-entry" => panic!(
                 "expected red (s17c): a joined `running` entry is the lease and the run row \
                  themselves, so a running run cannot be claimed without one"
@@ -3860,6 +3921,212 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.task_value(&mirror)["feedback"], diagnostic);
     assert_eq!(text(worker.path("effect")).lines().count(), 2);
+}
+
+/// The signed feedback and run error of a mirror whose collector is gone and
+/// whose child has ended. With the end proven, it names no PID (E906 item 2).
+const COLLECTOR_LOST: &str = "Worker execution collector lost; outcome unknown";
+
+/// A survivor keeps its lease until the lease term has passed and its process
+/// is gone (R41). The expiry timer then closes it within a 10 s pass; `WAIT`
+/// covers that pass and the controller hearing of it.
+const SURVIVOR_SETTLES_WITHIN: Duration =
+    Duration::from_millis(orch_core::store::leases::LEASE_MS as u64).saturating_add(WAIT);
+
+/// One joined worker execution whose daemon was killed under it.
+struct LostCollector<'a> {
+    worker: &'a Peer,
+    controller: &'a Peer,
+    agent: &'a str,
+    task: &'a str,
+    mirror: &'a str,
+    run: Value,
+    pid: i32,
+    addr: SocketAddr,
+}
+
+impl LostCollector<'_> {
+    fn restart(&self) {
+        self.worker.start(Some(self.addr));
+        self.controller
+            .online("w1", &[self.controller, self.worker]);
+    }
+
+    /// Queue a task that depends on the lost one. Nothing may ever release it,
+    /// since the lost task never finishes `done`.
+    fn dependent(&self) -> String {
+        self.controller.task(
+            "dependent of the lost task",
+            Some(&remote_id(self.agent, "w1")),
+            &["--depends-on", self.task],
+        )
+    }
+
+    /// R41: a live child keeps its run, task and lease through a restart.
+    fn assert_held(&self) {
+        let mirror = self.worker.task_value(self.mirror);
+        assert_eq!(mirror["status"], "in_progress", "{mirror}");
+        assert_eq!(mirror["attempts"], 1);
+        assert_eq!(self.worker.tasks().len(), 1, "a second submission");
+        let runs = self.worker.runs(self.mirror);
+        assert_eq!(runs.len(), 1, "a second execution");
+        assert_eq!(runs[0]["id"], self.run);
+        assert_eq!(runs[0]["status"], "running");
+        let state = self.worker.state();
+        assert!(state["claimed"].as_array().unwrap().is_empty(), "{state}");
+        assert!(state["running"].get(self.mirror).is_some(), "{state}");
+        assert!(
+            kill(Pid::from_raw(self.pid), None).is_ok(),
+            "the surviving shell was signalled"
+        );
+        let value = self.controller.task_value(self.task);
+        assert_eq!(value["status"], "in_progress", "{value}");
+        assert_eq!(value["attempts"], 1);
+        let runs = self.controller.runs(self.task);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "running");
+        assert_eq!(text(self.worker.path("effect")), "");
+    }
+
+    /// The closure: one cancelled run on each side, no lease, an idle agent.
+    fn assert_closed(&self) {
+        let mirror = self.worker.task_value(self.mirror);
+        assert_eq!(mirror["status"], "cancelled", "{mirror}");
+        assert_eq!(mirror["attempts"], 1);
+        let runs = self.worker.runs(self.mirror);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["id"], self.run);
+        assert_eq!(runs[0]["status"], "cancelled");
+        let state = self.worker.state();
+        // A queued replacement may already be claimed; the lost mirror may not.
+        let claimed = state["claimed"].as_array().unwrap();
+        assert!(!claimed.iter().any(|id| id == self.mirror), "{state}");
+        assert!(state["running"].get(self.mirror).is_none(), "{state}");
+    }
+
+    fn assert_controller_cancelled(&self) {
+        let value = self.controller.wait_task(
+            self.task,
+            "cancelled",
+            "lost collector task cancelled",
+            &[self.controller, self.worker],
+        );
+        assert_eq!(value["attempts"], 1);
+        let runs = self.controller.runs(self.task);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "cancelled");
+    }
+
+    fn agent_is_idle(&self) -> bool {
+        self.worker
+            .served_list(&["agent", "list"], "agent list")
+            .iter()
+            .any(|agent| agent["id"] == self.agent && agent["status"] == "idle")
+    }
+
+    fn effects_of_mirror(&self) -> usize {
+        text(self.worker.path("effect"))
+            .lines()
+            .filter(|line| *line == self.mirror)
+            .count()
+    }
+
+    /// s17 (`exit_before_restart` false) and s17b (true). The text assertions
+    /// come last, so that every custody fact is judged before them.
+    fn settles_once(self, exit_before_restart: bool, mut decoy: Process) {
+        let peers = [self.controller, self.worker];
+        self.restart();
+        let dependent;
+        let next;
+        if exit_before_restart {
+            // Startup recovery closes a dead child before the owner is ready.
+            self.assert_closed();
+            assert!(self.agent_is_idle(), "the closure left the agent held");
+            dependent = self.dependent();
+            next = self
+                .controller
+                .task("worker reusable", Some(&remote_id(self.agent, "w1")), &[]);
+        } else {
+            self.assert_held();
+            self.worker.crash_owner_only();
+            self.restart();
+            self.assert_held();
+            dependent = self.dependent();
+            next = self
+                .controller
+                .task("worker reusable", Some(&remote_id(self.agent, "w1")), &[]);
+            let started = text(self.worker.path("started"));
+            remains(
+                "the live survivor keeps its lease, so no start follows it",
+                Duration::from_millis(400),
+                || {
+                    text(self.worker.path("started")) == started
+                        && self.worker.tasks().iter().all(|task| {
+                            task["id"] == self.mirror || task["status"] != "in_progress"
+                        })
+                        && self.controller.task_value(&next)["status"] != "done"
+                        && self.controller.task_value(&dependent)["status"] == "todo"
+                },
+            );
+            assert!(decoy.running(), "recovery signalled an unrelated process");
+            let daemon = self.worker.foreground_pid().expect("worker daemon");
+            release(self.worker);
+            wait("surviving shell exits", &peers, || {
+                kill(Pid::from_raw(self.pid), None).is_err()
+            });
+            // The same daemon judges the exit: no restart stands in for it.
+            wait_for(
+                "the running daemon settles the exited survivor",
+                SURVIVOR_SETTLES_WITHIN,
+                &peers,
+                || self.worker.task_value(self.mirror)["status"] != "in_progress",
+            );
+            assert_eq!(self.worker.foreground_pid(), Some(daemon));
+            self.assert_closed();
+        }
+        self.assert_controller_cancelled();
+        self.controller.wait_task(
+            &next,
+            "done",
+            "replacement task done after the survivor's closure",
+            &peers,
+        );
+        wait("the worker agent is idle again", &peers, || {
+            self.agent_is_idle()
+        });
+        assert!(decoy.running(), "recovery signalled an unrelated process");
+        assert_eq!(self.effects_of_mirror(), 1);
+        let feedback = self.worker.task_value(self.mirror)["feedback"].clone();
+
+        // A further restart brings back no reservation, attempt or effect.
+        self.worker.crash_owner_only();
+        self.restart();
+        self.assert_closed();
+        self.assert_controller_cancelled();
+        assert!(
+            self.worker.state()["running"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(self.worker.task_value(self.mirror)["feedback"], feedback);
+        assert_eq!(self.controller.task_value(&dependent)["status"], "todo");
+        assert_eq!(self.effects_of_mirror(), 1);
+        assert_eq!(text(self.worker.path("effect")).lines().count(), 2);
+        assert!(decoy.running(), "recovery signalled an unrelated process");
+
+        assert_eq!(feedback, COLLECTOR_LOST, "worker feedback");
+        assert_eq!(
+            self.worker.runs(self.mirror)[0]["error"],
+            COLLECTOR_LOST,
+            "worker run error"
+        );
+        assert_eq!(
+            self.controller.runs(self.task)[0]["error"],
+            COLLECTOR_LOST,
+            "controller run error"
+        );
+    }
 }
 
 #[test]
