@@ -30,16 +30,50 @@ pub struct LinkTicket {
 enum Removing {
     /// One removal owns the alias until it settles.
     Owned,
-    /// Its result is unknown: held until a later registry read.
+    /// One removal owns it and first waits for the registry read that settles
+    /// an earlier edit. It has edited nothing.
+    Reconciling,
+    /// It ended before it settled: held until a later registry read.
     Unsettled,
+}
+
+/// Why a removal was not given the alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// Another removal owns it.
+    Removal,
+    /// A run is being started on it.
+    Claim,
+}
+
+/// One registration a removal selected. The number tells it from a later one
+/// that is equal in every byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Registration {
+    number: u64,
+    config: RemoteConfig,
+}
+
+impl Registration {
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
 }
 
 #[derive(Default)]
 struct Entry {
     /// Rises on every removal that may have happened and every seen change.
     number: u64,
+    /// Rises only when the alias is registered anew or seen to change, so an
+    /// unknown edit leaves it alone.
+    registration: u64,
     registered: Option<RemoteConfig>,
     removing: Option<Removing>,
+    /// The registration a removal selected, kept until a definite answer about
+    /// it has been handed to a caller.
+    unsettled: Option<Registration>,
+    /// Claims whose reservation is not yet known. No removal starts beside one.
+    claims: usize,
     generation: u64,
     /// What the ready link of the newest attempt last published.
     view: Option<RemoteStatus>,
@@ -47,10 +81,23 @@ struct Entry {
 
 impl Entry {
     /// Nothing captured or published before this stays usable.
-    fn supersede(&mut self, registered: Option<RemoteConfig>) {
+    fn invalidate(&mut self) {
         self.number += 1;
-        self.registered = registered;
         self.view = None;
+    }
+
+    /// The alias now names `registered`, which is not the earlier registration.
+    fn supersede(&mut self, registered: Option<RemoteConfig>) {
+        self.invalidate();
+        self.registration += 1;
+        self.registered = registered;
+    }
+
+    fn registration(&self) -> Option<Registration> {
+        self.registered.clone().map(|config| Registration {
+            number: self.registration,
+            config,
+        })
     }
 
     fn current(&self, ticket: &LinkTicket) -> bool {
@@ -75,6 +122,14 @@ impl AliasTable {
             .collect()
     }
 
+    /// The registration number of `alias`, to present to [`Self::enter_claim`].
+    /// Product code captures it through [`Self::numbers`], before its registry
+    /// read.
+    #[cfg(test)]
+    pub(crate) fn number(&self, alias: &str) -> u64 {
+        self.entries().get(alias).map_or(0, |entry| entry.number)
+    }
+
     /// Record one registry read that started after `captured` was taken. A
     /// value that differs from the one seen before supersedes the alias. A read
     /// that a removal or another change has overtaken says nothing about it.
@@ -87,9 +142,11 @@ impl AliasTable {
             if entry.number != captured.get(alias).copied().unwrap_or(0) {
                 continue;
             }
-            if entry.removing == Some(Removing::Unsettled) {
-                entry.removing = None;
-            }
+            entry.removing = match entry.removing {
+                Some(Removing::Unsettled) => None,
+                Some(Removing::Reconciling) => Some(Removing::Owned),
+                other => other,
+            };
             let listed = registry.iter().find(|config| config.alias == *alias);
             if entry.registered.is_none() {
                 entry.registered = listed.cloned();
@@ -97,6 +154,26 @@ impl AliasTable {
                 entry.supersede(listed.cloned());
             }
         }
+    }
+
+    /// The registry now names `config`, added by this process. It is a new
+    /// registration even if it equals an earlier one in every byte. Called
+    /// under the registry lock, so a removal's edit sees it.
+    pub(crate) fn added(&self, config: &RemoteConfig) {
+        self.entries()
+            .entry(config.alias.clone())
+            .or_default()
+            .supersede(Some(config.clone()));
+    }
+
+    /// Whether `listed`, read from the registry under its lock, is the
+    /// registration a removal selected.
+    pub(crate) fn still(&self, selected: &Registration, listed: &RemoteConfig) -> bool {
+        selected.config == *listed
+            && self
+                .entries()
+                .get(&listed.alias)
+                .is_some_and(|entry| entry.registration == selected.number)
     }
 
     /// Whether an attempt that captured `number` may still use `alias`.
@@ -179,17 +256,42 @@ impl AliasTable {
             .is_some_and(|entry| entry.view.is_some())
     }
 
-    /// Take sole ownership of removing `alias`, or `None` while another removal
-    /// holds it. Until it settles no link and no claim is given.
-    #[allow(dead_code, reason = "inactive until 8c-3 gives remote.remove to it")]
-    pub(crate) fn begin_removal(self: &Arc<Self>, alias: &str) -> Option<Removal> {
+    /// Enter one claim on the registration captured as `number`. Refused once
+    /// that registration is gone, changed or being removed.
+    pub(crate) fn enter_claim(&self, alias: &str, number: u64) -> bool {
         let mut entries = self.entries();
         let entry = entries.entry(alias.into()).or_default();
-        if entry.removing.is_some() {
-            return None;
+        if entry.removing.is_some() || entry.number != number {
+            return false;
         }
-        entry.removing = Some(Removing::Owned);
-        Some(Removal {
+        entry.claims += 1;
+        true
+    }
+
+    /// The claim's reservation is committed, or definitely never will be. A
+    /// claim that cannot say which never leaves.
+    pub(crate) fn leave_claim(&self, alias: &str) {
+        if let Some(entry) = self.entries().get_mut(alias) {
+            entry.claims = entry.claims.saturating_sub(1);
+        }
+    }
+
+    /// Take sole ownership of removing `alias`. Until it settles no link and no
+    /// claim is given. While a registration is kept from an earlier removal, or a
+    /// removal ended without settling, the owner must see a later registry read
+    /// first: see [`Removal::awaits_read`].
+    pub(crate) fn begin_removal(self: &Arc<Self>, alias: &str) -> Result<Removal, Held> {
+        let mut entries = self.entries();
+        let entry = entries.entry(alias.into()).or_default();
+        entry.removing = Some(match entry.removing {
+            Some(Removing::Owned | Removing::Reconciling) => return Err(Held::Removal),
+            None if entry.claims > 0 => return Err(Held::Claim),
+            None if entry.unsettled.is_none() => Removing::Owned,
+            // Another read may have lifted the hold; a kept registration is
+            // still settled only by this removal's own read.
+            None | Some(Removing::Unsettled) => Removing::Reconciling,
+        });
+        Ok(Removal {
             table: self.clone(),
             alias: alias.into(),
             settled: false,
@@ -199,26 +301,92 @@ impl AliasTable {
 
 /// The one owner of an alias removal. Dropping it unsettled, by a panic or a
 /// lost job, counts as an unknown result.
-#[allow(dead_code, reason = "inactive until 8c-3 gives remote.remove to it")]
 pub(crate) struct Removal {
     table: Arc<AliasTable>,
     alias: String,
     settled: bool,
 }
 
-#[allow(dead_code, reason = "inactive until 8c-3 gives remote.remove to it")]
 impl Removal {
-    /// The registry was definitely not edited.
-    pub(crate) fn refused(mut self) {
-        self.settle(|entry| entry.removing = None);
+    /// Whether this removal's own registry read is still due. Such a removal
+    /// may only be dropped, which leaves the earlier one unsettled.
+    pub(crate) fn awaits_read(&self) -> bool {
+        self.table
+            .entries()
+            .get(&self.alias)
+            .is_some_and(|entry| entry.removing == Some(Removing::Reconciling))
     }
 
-    /// The registry edit is known to have happened.
-    pub(crate) fn ended(mut self) {
+    /// The registration an earlier removal left unsettled.
+    pub(crate) fn kept(&self) -> Option<Registration> {
+        self.table
+            .entries()
+            .get(&self.alias)
+            .and_then(|entry| entry.unsettled.clone())
+    }
+
+    /// What the alias names now, or `None` while [`Self::awaits_read`].
+    pub(crate) fn listed(&self) -> Option<Option<Registration>> {
+        if self.awaits_read() {
+            return None;
+        }
+        Some(
+            self.table
+                .entries()
+                .get(&self.alias)
+                .and_then(Entry::registration),
+        )
+    }
+
+    /// The removal selected `selected`. The alias keeps that registration,
+    /// however this removal ends, until [`Self::hand_over`] delivers.
+    pub(crate) fn selects(&self, selected: Option<Registration>) {
+        if let Some(entry) = self.table.entries().get_mut(&self.alias) {
+            entry.unsettled = selected;
+        }
+    }
+
+    /// The edit's result is unknown. The removal keeps the alias and now waits
+    /// for a registry read that starts after this.
+    pub(crate) fn unknown(&self) {
+        if let Some(entry) = self.table.entries().get_mut(&self.alias) {
+            entry.invalidate();
+            entry.removing = Some(Removing::Reconciling);
+        }
+    }
+
+    /// Give the definite answer of this removal to its caller with `send`, and
+    /// release the kept registration only if that succeeds. `removed` says the
+    /// edit is known to have happened. The table stays locked from before the
+    /// send until retention is settled, so no other removal selects in
+    /// between; `send` must not use the table.
+    pub(crate) fn hand_over(mut self, removed: bool, send: impl FnOnce() -> bool) {
         self.settle(|entry| {
-            entry.supersede(None);
+            if removed {
+                // A registration added since the edit stays.
+                if entry.registration() == entry.unsettled {
+                    entry.supersede(None);
+                } else {
+                    entry.invalidate();
+                }
+            }
+            if send() {
+                entry.unsettled = None;
+            }
             entry.removing = None;
         });
+    }
+
+    /// A delivered answer that removed nothing.
+    #[cfg(test)]
+    pub(crate) fn released(self) {
+        self.hand_over(false, || true);
+    }
+
+    /// A delivered answer for an edit that happened.
+    #[cfg(test)]
+    pub(crate) fn ended(self) {
+        self.hand_over(true, || true);
     }
 
     fn settle(&mut self, change: impl FnOnce(&mut Entry)) {
@@ -233,7 +401,9 @@ impl Drop for Removal {
     fn drop(&mut self) {
         if !self.settled {
             self.settle(|entry| {
-                entry.supersede(None);
+                if entry.removing != Some(Removing::Reconciling) {
+                    entry.invalidate();
+                }
                 entry.removing = Some(Removing::Unsettled);
             });
         }
@@ -337,14 +507,34 @@ mod tests {
         table.link_ready(&ticket, &status("w1"));
 
         let removal = table.begin_removal("w1").expect("free");
-        assert!(table.begin_removal("w1").is_none(), "one owner");
+        assert_eq!(
+            table.begin_removal("w1").err(),
+            Some(Held::Removal),
+            "one owner"
+        );
         assert!(attempt(&table, "w1").is_none(), "no new link");
         assert!(!table.unchanged("w1", 0), "no claim");
 
-        removal.refused();
+        removal.released();
         assert!(table.unchanged("w1", 0), "a refusal changes no number");
         assert!(table.online("w1"), "nor the link");
-        assert!(table.begin_removal("w1").is_some());
+        assert!(table.begin_removal("w1").is_ok());
+    }
+
+    #[test]
+    fn a_claim_and_a_removal_exclude_each_other() {
+        let table = Arc::new(AliasTable::default());
+        assert!(table.enter_claim("w1", table.number("w1")));
+        assert!(table.enter_claim("w1", 0), "claims do not exclude claims");
+        table.leave_claim("w1");
+        assert_eq!(table.begin_removal("w1").err(), Some(Held::Claim));
+        table.leave_claim("w1");
+
+        let removal = table.begin_removal("w1").expect("free");
+        assert!(!table.enter_claim("w1", 0), "no claim beside a removal");
+        removal.ended();
+        assert!(!table.enter_claim("w1", 0), "nor one captured before it");
+        assert!(table.enter_claim("w1", table.number("w1")));
     }
 
     #[test]
@@ -358,9 +548,70 @@ mod tests {
         assert!(!table.online("w1"));
         // A read that began before the removal cannot settle it.
         table.observe(&before, &[config("w1")]);
-        assert!(table.begin_removal("w1").is_none());
+        assert!(!table.unchanged("w1", table.number("w1")));
+        assert!(table.begin_removal("w1").expect("free").awaits_read());
         assert!(attempt(&table, "w1").is_some(), "a later read settles it");
-        assert!(table.begin_removal("w1").is_some(), "the user may repeat");
+        let repeat = table.begin_removal("w1").expect("the user may repeat");
+        assert!(!repeat.awaits_read());
+    }
+
+    #[test]
+    fn an_unknown_edit_keeps_its_registration_through_drops_and_reads() {
+        let table = Arc::new(AliasTable::default());
+        let read = |listed: &[RemoteConfig]| table.observe(&table.numbers(), listed);
+        read(&[config("w1")]);
+        let removal = table.begin_removal("w1").expect("free");
+        let original = removal
+            .listed()
+            .flatten()
+            .expect("a registered alias is selected");
+        removal.selects(Some(original.clone()));
+        drop(removal);
+
+        // A reconciler that is lost before its read changes nothing.
+        drop(table.begin_removal("w1").expect("free"));
+        // A read by someone else lifts the hold, not the need for an own read.
+        read(&[config("w1")]);
+        let removal = table.begin_removal("w1").expect("free");
+        assert_eq!(removal.kept(), Some(original.clone()));
+        assert_eq!(removal.listed(), None, "its own read is still due");
+        read(&[config("w1")]);
+        assert_eq!(removal.listed(), Some(Some(original.clone())));
+        assert!(table.still(&original, &config("w1")));
+
+        table.added(&config("w1"));
+        let replacement = removal.listed().flatten().expect("listed");
+        assert_ne!(replacement.number(), original.number());
+        assert!(!table.still(&original, &config("w1")), "equal is not same");
+        drop(removal);
+        read(&[]);
+        let removal = table.begin_removal("w1").expect("free");
+        read(&[]);
+        assert_eq!(removal.listed(), Some(None));
+        assert_eq!(removal.kept(), Some(original), "kept until settled");
+    }
+
+    #[test]
+    fn a_removal_waiting_for_its_read_is_the_only_one() {
+        let table = Arc::new(AliasTable::default());
+        attempt(&table, "w1").expect("registered");
+        drop(table.begin_removal("w1").expect("free"));
+        let number = table.number("w1");
+
+        let waiting = table.begin_removal("w1").expect("the one reconciler");
+        assert!(waiting.awaits_read());
+        assert_eq!(table.begin_removal("w1").err(), Some(Held::Removal));
+        assert!(!table.enter_claim("w1", number), "no claim beside it");
+        drop(waiting);
+        assert_eq!(table.number("w1"), number, "it edited nothing");
+
+        let next = table.begin_removal("w1").expect("free again");
+        assert!(next.awaits_read(), "still unsettled");
+        table.observe(&table.numbers(), &[config("w1")]);
+        assert!(!next.awaits_read());
+        assert_eq!(table.begin_removal("w1").err(), Some(Held::Removal));
+        next.released();
+        assert!(table.enter_claim("w1", number), "settled");
     }
 
     #[test]

@@ -23,7 +23,9 @@ use orch_engine::container::{
 };
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::events::EventBus;
-use orch_engine::peer_facade::PeerListenerSnapshot;
+use orch_engine::peer_facade::{
+    PeerListenerSnapshot, RegistrationNote, RegistryEdit, RemoveAnswer,
+};
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::models::DiscoveryRuntime;
@@ -674,16 +676,19 @@ pub(super) trait Host: Sync {
     fn stop(&self) -> impl Future<Output = Result<StopOutcome, ErrorBody>> + Send;
     /// The peer registry files of the served project.
     fn remote_registry(&self) -> FileRemoteStore;
+    /// What the served runtime is told of the next peer added.
+    fn registration_note(&self) -> RegistrationNote;
     fn peer_paths(&self) -> Paths {
         Paths::new(self.status().project_root.as_path())
     }
-    /// Whether unfinished peer work still names `alias`. The composed host
-    /// answers from the served runtime's admitted read.
-    fn peer_alias_in_use(
+    /// Remove the peer `alias` by running `edit` once, if the served runtime's
+    /// record of it allows that.
+    fn remove_remote(
         &self,
         caller: Caller,
         alias: String,
-    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send;
+        edit: RegistryEdit,
+    ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send;
     /// Live authority facts sampled before emitting each `logs.follow` part.
     fn log_authority(&self, authenticated: &Authenticated, served: &Served<'_>) -> LogAuthority;
 

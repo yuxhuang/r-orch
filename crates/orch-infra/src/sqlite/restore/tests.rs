@@ -2185,3 +2185,47 @@ async fn export_import_keeps_a_running_warning_without_the_leased_agent_row() {
         );
     }
 }
+
+/// E877: a restore deletes every binding and closes every reservation. The
+/// runs of a remote stay named, whether they were open or closed in the
+/// backup.
+#[tokio::test]
+async fn a_restore_keeps_the_runs_of_a_remote_on_record() {
+    const OPEN: &str = "
+        INSERT INTO restart_sessions(identity,lineage,previous)
+            SELECT lower(hex(randomblob(16))),value,NULL
+            FROM daemon_config WHERE key='lineage';
+        INSERT INTO restart_head(singleton,session)
+            SELECT 1,max(sequence) FROM restart_sessions;
+        INSERT INTO peer_reservations(project_id,task_id,agent_id,run_id,lineage,epoch,
+                expires_at,session,controller_id,alias,execution_key,state)
+            SELECT project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,
+                (SELECT session FROM restart_head),'controller','alias','key','uncertain'
+            FROM leases WHERE project_id='p';";
+    const CLOSED: &str = "
+        UPDATE peer_reservations SET state='closed';
+        DELETE FROM leases WHERE project_id='p';";
+    for closed_before_the_backup in [false, true] {
+        let mut fixture = Fixture::adjusted("p", transfer_case("pair-absent")).await;
+        fixture.tamper(OPEN);
+        if closed_before_the_backup {
+            fixture.tamper(CLOSED);
+        }
+        let backup = fixture.backup.join("orch.db");
+        let run = text(&backup, "SELECT run_id FROM peer_reservations");
+        let staged = fixture.run().expect("restore");
+        let restored = fixture.root().join(&staged.directory).join("orch.db");
+        assert_eq!(
+            text(&restored, "SELECT count(*) || '' FROM restart_bindings"),
+            "0"
+        );
+        let mut connection = rusqlite::Connection::open(&restored).expect("the staged database");
+        let tx = connection.transaction().expect("read the staged database");
+        assert_eq!(
+            crate::sqlite::leases::reservation::alias_runs(&tx, &caller("p"), "alias")
+                .expect("read the alias history"),
+            [run],
+            "closed before the backup: {closed_before_the_backup}"
+        );
+    }
+}

@@ -414,7 +414,8 @@ fn host_facts(
             })))
         }),
         task_ids: Arc::new(orch_infra::ids::NanoIdGenerator) as Arc<dyn IdGenerator>,
-        associations: Arc::new(|_, _| panic!("host reads do not query registry associations")),
+        peer_removal: Arc::new(|_, _, _| panic!("host reads do not remove a peer")),
+        peer_registration: Arc::new(|| panic!("host reads do not add a peer")),
         requests: None,
         stop: Arc::new(StopControl::new()),
     }

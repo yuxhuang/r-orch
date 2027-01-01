@@ -10,6 +10,7 @@ use crate::ops::authorization::tests::worker;
 use crate::ops::get_reply::config;
 use orch_core::store::ConfigEntry;
 use orch_engine::container::OperationBoundary;
+use orch_engine::peer_facade::{EditError, RemoveAnswer};
 use orch_infra::storage::remote::FileRemoteStore;
 use orch_proto::ops::{Request, results::RemoteStatusReport};
 
@@ -142,15 +143,21 @@ impl<'a> RegistryCall<'a> {
     async fn remove(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
         self.admit(frame)?
             .run_remote_remove(
-                |caller, alias| self.runtime.peer_alias_in_use(caller, alias),
-                || self.files.clone(),
+                |caller, alias, edit| self.runtime.remove_remote(caller, alias, edit),
+                {
+                    let files = self.files.clone();
+                    move || files
+                },
             )
             .await
     }
 
     async fn add(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
         self.admit(frame)?
-            .run_remote_add(|| self.files.clone())
+            .run_remote_add(
+                || self.files.clone(),
+                self.runtime.joined_peer_registration()(),
+            )
             .await
     }
 
@@ -514,11 +521,14 @@ async fn round_trip() {
     assert_eq!(duplicate.execution, Execution::NotExecuted);
 
     other_files
-        .add_bounded(orch_domain::RemoteConfig {
-            alias: "peer".into(),
-            addr: "other-node:7690".into(),
-            added_at: "synthetic".into(),
-        })
+        .add_bounded(
+            orch_domain::RemoteConfig {
+                alias: "peer".into(),
+                addr: "other-node:7690".into(),
+                added_at: "synthetic".into(),
+            },
+            |_| {},
+        )
         .await
         .expect("same alias in an unrelated project");
     let removed = remove("peer");
@@ -552,11 +562,9 @@ async fn round_trip() {
         .expect("seed a partial removal");
     std::fs::create_dir_all(paths.remotes_dir().join("partial.json"))
         .expect("status cleanup will find a directory");
-    let partial = call
-        .remove(&remove("partial"))
+    call.remove(&remove("partial"))
         .await
-        .expect_err("status cleanup fails");
-    assert_eq!(partial.execution, Execution::Unknown);
+        .expect("a leftover status file does not change the answer");
     let absent = call
         .remove(&remove("partial"))
         .await
@@ -568,7 +576,7 @@ async fn round_trip() {
         .admit(&remove("sealed"))
         .expect("admit before asking the owner")
         .run_remote_remove(
-            |_, _| std::future::ready(Err(NativeReadError::Stopping)),
+            |_, _, _| std::future::ready(Err(NativeReadError::Stopping)),
             || panic!("seal must refuse before a file operation"),
         )
         .await;
@@ -610,11 +618,29 @@ async fn hinted_changes() {
     std::fs::create_dir_all(paths.remotes_dir().join("partial.json"))
         .expect("status cleanup will find a directory");
     let partial = with_write_hints(&boundary, call.remove(&remove("partial"))).await;
+    partial
+        .value
+        .expect("a leftover status file does not change the answer");
+    assert_eq!(partial.commit_seq, 3);
+    let uncertain = with_write_hints(
+        &boundary,
+        call.admit(&remove("peer"))
+            .expect("admit before asking the owner")
+            .run_remote_remove(
+                |_, _, _| {
+                    std::future::ready(Ok(RemoveAnswer::Edit(EditError::Unknown(
+                        orch_core::Error::other("torn"),
+                    ))))
+                },
+                || panic!("the owner runs no edit here"),
+            ),
+    )
+    .await;
     assert_eq!(
-        partial.value.expect_err("status cleanup fails").execution,
+        uncertain.value.expect_err("an unknown edit").execution,
         Execution::Unknown
     );
-    assert_eq!(partial.commit_seq, 3, "an uncertain edit is reread");
+    assert_eq!(uncertain.commit_seq, 4, "an uncertain edit is reread");
 
     let before = std::fs::read(paths.remotes_path()).expect("the registry before a cancel");
     call.connection.cancelled.store(true, Ordering::SeqCst);
@@ -622,7 +648,7 @@ async fn hinted_changes() {
     let error = cancelled.value.expect_err("a cancelled edit never starts");
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(error.execution, Execution::NotExecuted);
-    assert_eq!(cancelled.commit_seq, 3);
+    assert_eq!(cancelled.commit_seq, 4);
     assert_eq!(
         std::fs::read(paths.remotes_path()).expect("the registry after a cancel"),
         before
@@ -726,7 +752,7 @@ async fn refused_writes() {
         };
         let reply = async {
             AdmittedChange::admit(&served, ctx, Some(&record), &add("peer", "node"))?
-                .run_remote_add(files)
+                .run_remote_add(files, Box::new(|_| {}))
                 .await
         }
         .await;
@@ -734,11 +760,11 @@ async fn refused_writes() {
         let reply = async {
             AdmittedChange::admit(&served, ctx, Some(&record), &remove("peer"))?
                 .run_remote_remove(
-                    |_, _| {
+                    |_, _, _| {
                         asked.set(asked.get() + 1);
-                        std::future::ready(Ok(false))
+                        std::future::ready(Ok(RemoveAnswer::Removed))
                     },
-                    files,
+                    || panic!("refused authority must not open the registry"),
                 )
                 .await
         }
@@ -838,21 +864,21 @@ async fn associated_removal() {
             .expect("register the invented peer");
     }
     let before = std::fs::read(paths.remotes_path()).expect("the registry before conflicts");
-    for alias in ["uncertain", "bound", "legacy"] {
+    // E877: a closed association used to be harmless; nothing shows that the
+    // other machine ended its run.
+    for alias in ["uncertain", "bound", "legacy", "closed"] {
         assert_error(call.remove(&remove(alias)).await, ErrorCode::Conflict);
         assert_eq!(
             std::fs::read(paths.remotes_path()).expect("registry after refusal"),
             before
         );
     }
-    for alias in ["closed", "outside"] {
-        assert_eq!(
-            call.remove(&remove(alias))
-                .await
-                .expect("historical and other-project rows are harmless"),
-            Executed::Applied("null".into())
-        );
-    }
+    assert_eq!(
+        call.remove(&remove("outside"))
+            .await
+            .expect("another project's rows are harmless"),
+        Executed::Applied("null".into())
+    );
     // The 1.0 route sees exactly the same file and removes the association-blind alias.
     let legacy = legacy_handler(root.path()).await;
     let frame = remove("uncertain");
@@ -907,7 +933,7 @@ async fn lock_wait_during_stop() {
         json!({"alias":"peer","addr":"node"}),
         false,
     ))
-    .run_remote_add(|| files.clone())
+    .run_remote_add(|| files.clone(), Box::new(|_| {}))
     .await
     .expect("seed the registry");
     let before = std::fs::read(paths.remotes_path()).expect("read seeded bytes");
@@ -925,10 +951,13 @@ async fn lock_wait_during_stop() {
     let (waiting, observed) = tokio::sync::oneshot::channel();
     let change = tokio::spawn(async move {
         admitted
-            .run_remote_add(|| {
-                waiting.send(()).expect("the stop test is still waiting");
-                files
-            })
+            .run_remote_add(
+                || {
+                    waiting.send(()).expect("the stop test is still waiting");
+                    files
+                },
+                Box::new(|_| {}),
+            )
             .await
     });
     observed.await.expect("the edit has entered the file route");
@@ -953,4 +982,75 @@ async fn lock_wait_during_stop() {
 #[test]
 fn joined_registry_lock_wait_times_out_without_delaying_stop() {
     within(lock_wait_during_stop);
+}
+
+/// E877: the joined counterpart of 1.0's removal of a remote that has runs.
+/// 1.0 removes it; here a stored run of that remote keeps it, also after a
+/// restart, since nothing stored shows that the other machine ended it.
+async fn a_remote_with_a_run() {
+    let root = tempfile::tempdir().expect("a fresh project");
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize the invented project");
+    let mut served = ServedProject::from_root(root.path());
+    let data = root.path().join("data");
+    let storage = open_storage(&data);
+    for (project, id, agent) in [
+        (served.key.as_str(), "run_done", "w-agent@peer"),
+        (OTHER, "run_elsewhere", "w-agent@spare"),
+    ] {
+        storage
+            .transaction(owner(project), Lane::Entities, move |unit| {
+                let mut run = orch_core::test_support::make_run();
+                run.id = id.into();
+                run.agent_id = agent.into();
+                run.status = orch_domain::RunStatus::Succeeded;
+                unit.create(Entity::Run(Box::new(run)))
+            })
+            .await
+            .expect("commit an invented finished run");
+    }
+    storage.close().await.expect("the seeding writer closes");
+    drop(storage);
+    let files = FileRemoteStore::new(paths.clone());
+    const REFUSAL: &str =
+        "Remote peer cannot be removed. The end of these runs is not confirmed: run_done.";
+
+    let mut runtime = start(root.path(), &data, &served).await;
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+    for alias in ["peer", "spare"] {
+        call.add(&add(alias, "node")).await.expect("add the remote");
+    }
+    let before = std::fs::read(paths.remotes_path()).expect("the registry");
+    for restarted in [false, true] {
+        if restarted {
+            stop_and_reopen(runtime, &data).await;
+            // The first start seeded the fixture project.
+            served.reopen_as = Some(owner(&served.key));
+            runtime = start(root.path(), &data, &served).await;
+        }
+        let error = RegistryCall::new(&served.key, &runtime, &files)
+            .remove(&remove("peer"))
+            .await
+            .expect_err("the run keeps its remote");
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.execution, Execution::NotExecuted);
+        assert_eq!(error.message.as_str(), REFUSAL, "restarted: {restarted}");
+        assert_eq!(
+            std::fs::read(paths.remotes_path()).expect("the registry"),
+            before
+        );
+    }
+    assert_eq!(
+        RegistryCall::new(&served.key, &runtime, &files)
+            .remove(&remove("spare"))
+            .await
+            .expect("another project's run does not hold this alias"),
+        Executed::Applied("null".into())
+    );
+    stop_and_reopen(runtime, &data).await;
+}
+
+#[test]
+fn joined_remove_keeps_a_remote_while_a_run_is_unconfirmed() {
+    within(|| Box::pin(a_remote_with_a_run()));
 }

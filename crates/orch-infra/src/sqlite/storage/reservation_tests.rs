@@ -1563,7 +1563,7 @@ async fn terminal_proof_instance_and_review_policy_are_fenced() {
 }
 
 #[tokio::test]
-async fn registry_alias_lookup_uses_project_and_current_attempt() {
+async fn registry_alias_runs_name_every_stored_association() {
     let (_temp, data) = crate::sqlite::test_data();
     let data = Arc::new(data);
     let storage = SqliteStorage::open(data.clone(), tests::without_admission_expiry())
@@ -1589,16 +1589,30 @@ async fn registry_alias_lookup_uses_project_and_current_attempt() {
                  ('foreign','u','a','u','lineage',1,100,1,'c','other','key','uncertain');
              INSERT INTO restart_bindings VALUES
                  ('project','legacy','a','r1','lineage',1,100,1,
-                  '{"kind":"peer","alias":"legacy"}'),
+                  '{"kind":"peer","alias":"legacy",
+                    "execution_key":"key","session":"session"}'),
                  ('project','stale','b','r2','lineage',1,100,1,
-                  '{"kind":"peer_v2","alias":"stale"}'),
+                  '{"kind":"peer_v2","controller_id":"c","alias":"stale",
+                    "execution_key":"key","worker_task_id":"t",
+                    "session":"w:0123456789abcdef0123456789abcdef"}'),
                  ('foreign','foreign','a','r1','lineage',1,100,1,
-                  '{"kind":"peer","alias":"foreign"}');
+                  '{"kind":"peer","alias":"foreign",
+                    "execution_key":"key","session":"session"}');
              INSERT INTO leases
                  (project_id,task_id,run_id,agent_id,worker_id,epoch,lineage,state,granted_at,renewed_at,expires_at)
              VALUES ('project','legacy','r1','a','w',1,'lineage','active',1,1,200),
                     ('project','stale','r2','b','w',2,'lineage','active',1,1,200),
-                    ('foreign','foreign','r1','a','w',1,'lineage','active',1,1,200);"#,
+                    ('foreign','foreign','r1','a','w',1,'lineage','active',1,1,200),
+                    ('project','held','r3','a@leased','w',1,'lineage','active',1,1,200);
+             INSERT INTO runs(project_id,id,task_id,agent_id,status,revision) VALUES
+                 ('project','c','c','a@closed','succeeded',1),
+                 ('project','imported','i','a@imported','succeeded',1),
+                 ('project','other','o','a@ximported','failed',1),
+                 ('project','local','l','imported','succeeded',1),
+                 ('foreign','elsewhere','e','a@imported','succeeded',1);
+             INSERT INTO runs(project_id,id,task_id,agent_id,agent_id_form,agent_id_sha256,
+                 agent_id_bytes,status,revision) VALUES
+                 ('hidden','long','h',printf('%064d',0),1,printf('%064d',0),65537,'succeeded',1);"#,
         )
         .expect("seed reservations and bindings without dispatch");
     }
@@ -1606,30 +1620,88 @@ async fn registry_alias_lookup_uses_project_and_current_attempt() {
         .expect("reopen the synthetic storage");
     let mut caller = owner();
     caller.project = "project".into();
+    // Before the complete snapshot, "closed" and "stale" did not protect
+    // their alias, and no run or lease of a remote agent did.
     for (alias, expected) in [
-        ("uncertain", true),
-        ("bound", true),
-        ("closed", false),
-        ("legacy", true),
-        ("stale", false),
-        ("other", false),
-        ("foreign", false),
+        ("uncertain", &["u"][..]),
+        ("bound", &["b"]),
+        ("closed", &["c"]),
+        ("legacy", &["r1"]),
+        ("stale", &["r2"]),
+        ("leased", &["r3"]),
+        ("imported", &["imported"]),
+        ("other", &[]),
+        ("foreign", &[]),
+        ("never", &[]),
     ] {
         assert_eq!(
             storage
-                .peer_alias_in_use(caller.clone(), alias.into())
+                .peer_alias_runs(caller.clone(), alias.into())
                 .await
-                .expect("read alias custody"),
+                .expect("read the alias history"),
             expected,
             "{alias}"
         );
     }
+    // A run whose agent cannot be read back counts against every alias.
+    let mut hidden = caller.clone();
+    hidden.project = "hidden".into();
+    assert_eq!(
+        storage
+            .peer_alias_runs(hidden, "never".into())
+            .await
+            .expect("read the alias history"),
+        ["long"]
+    );
     caller.principal = store::Principal::Worker {
         identity: "worker".into(),
     };
     assert!(matches!(
-        storage.peer_alias_in_use(caller, "legacy".into()).await,
+        storage.peer_alias_runs(caller, "legacy".into()).await,
         Err(StoreError::Unrepresentable)
     ));
     storage.close().await.expect("close the synthetic storage");
+}
+
+#[tokio::test]
+async fn registry_alias_runs_refuse_a_damaged_association() {
+    for damage in [
+        r#"INSERT INTO restart_bindings VALUES
+               ('project','t','a','r','lineage',1,100,1,'{"kind":"peer"}');"#,
+        "INSERT INTO peer_reservations VALUES
+             ('project','t','a','r','another-lineage',1,100,1,'c','w1','key','closed');",
+    ] {
+        let (_temp, data) = crate::sqlite::test_data();
+        let data = Arc::new(data);
+        let storage = SqliteStorage::open(data.clone(), tests::without_admission_expiry())
+            .expect("initialize the synthetic storage");
+        storage.close().await.expect("close before seeding");
+        {
+            let db = crate::sqlite::open_connection(
+                &data,
+                crate::sqlite::ConnectionRole::Writer,
+                crate::sqlite::Synchronous::Normal,
+            )
+            .expect("open the synthetic database for seeding");
+            db.execute_batch(
+                "INSERT INTO restart_sessions(sequence,identity,lineage)
+                 VALUES(1,'0123456789abcdef0123456789abcdef','lineage');",
+            )
+            .expect("seed a session");
+            db.execute_batch(damage).expect("seed the damaged row");
+        }
+        let storage = SqliteStorage::open(data, tests::without_admission_expiry())
+            .expect("reopen the synthetic storage");
+        let mut caller = owner();
+        caller.project = "project".into();
+        // Also for an alias the damaged row does not name.
+        assert!(
+            storage
+                .peer_alias_runs(caller, "elsewhere".into())
+                .await
+                .is_err(),
+            "{damage}"
+        );
+        storage.close().await.expect("close the synthetic storage");
+    }
 }

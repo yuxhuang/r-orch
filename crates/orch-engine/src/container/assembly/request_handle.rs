@@ -17,7 +17,7 @@ use std::time::Instant;
 use orch_core::store::wal::WalBacklog;
 
 use crate::joined_controls::{Answer, Sample, SetRefusal, Setting};
-use crate::peer_facade::PeerListenerSnapshot;
+use crate::peer_facade::{PeerListenerSnapshot, RegistryEdit, RemoveAnswer};
 
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::switch_writer::SwitchWriter;
@@ -276,16 +276,17 @@ impl JoinedRequestHandle {
         detached(self.owner.lend(|runtime| runtime.saved_dispatch(&caller)))
     }
 
-    /// Check the served project's association before the registry takes its
-    /// file lock. If the owner has stopped or gone away, refuse the read.
-    pub fn peer_alias_in_use(
+    /// Remove a peer while the gate lends the runtime. If the owner has
+    /// stopped or gone away, `edit` never runs.
+    pub fn remove_remote(
         &self,
         caller: Caller,
         alias: String,
-    ) -> impl Future<Output = Result<bool, NativeReadError>> + Send + 'static {
+        edit: RegistryEdit,
+    ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send + 'static {
         detached(
             self.owner
-                .lend(|runtime| runtime.peer_alias_in_use(caller, alias)),
+                .lend(|runtime| runtime.remove_remote(caller, alias, edit)),
         )
     }
 

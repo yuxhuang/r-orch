@@ -4002,6 +4002,7 @@ mod tests {
     use orch_engine::container::{EngineSeams, LaunchError, NativeReadError};
     use orch_engine::disk_floor::FilesystemSpace;
     use orch_engine::maintenance::dispatch::DispatchReason;
+    use orch_engine::peer_facade::RemoveAnswer;
     use orch_infra::{
         data_dir::{DataDirError, Holder, LockKind},
         process::EnvSnapshot,
@@ -12306,9 +12307,19 @@ mod tests {
             .expect("build the invented runtime");
         let control = StopControl::new();
         control.hold_seal(&owner);
-        let associations = owner.joined_peer_associations();
-        let lookup = |caller| associations(caller, "fixture-peer".into());
-        assert!(!within(lookup(caller())).await.expect("no association yet"));
+        let removal = owner.joined_peer_removal();
+        // The edit touches no file: only the runtime's decision is under test.
+        let lookup = |caller| {
+            removal(
+                caller,
+                "fixture-peer".into(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+            )
+        };
+        assert!(matches!(
+            within(lookup(caller())).await,
+            Ok(RemoveAnswer::Removed)
+        ));
 
         {
             let connection = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
@@ -12328,7 +12339,10 @@ mod tests {
             assert_eq!(inserted, 1);
         }
         drop(data);
-        assert!(within(lookup(caller())).await.expect("stored association"));
+        assert!(matches!(
+            within(lookup(caller())).await,
+            Ok(RemoveAnswer::Unconfirmed(runs)) if runs == ["fixture-run"]
+        ));
         assert!(matches!(
             within(lookup(Caller {
                 project: "another-project".into(),

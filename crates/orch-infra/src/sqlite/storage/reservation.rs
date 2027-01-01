@@ -7,34 +7,21 @@ use orch_core::store::leases::LeaseWrite;
 use orch_core::store::leases::restart::*;
 
 impl SqliteStorage {
-    /// Whether an unfinished peer reservation or a binding backed by a
-    /// current lease protects this registry alias in the caller's project.
-    pub async fn peer_alias_in_use(&self, caller: Caller, alias: String) -> store::Result<bool> {
+    /// Every run the store ties to this registry alias in the caller's
+    /// project, open or closed, from one snapshot. See [`sql::alias_runs`].
+    pub async fn peer_alias_runs(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> store::Result<Vec<String>> {
         if !matches!(caller.principal, store::Principal::Owner { .. }) {
             return Err(StoreError::Unrepresentable);
         }
         self.snapshot(caller)
             .await?
             .call(move |view| {
-                view.tx
-                    .query_row(
-                        "SELECT EXISTS (
-                             SELECT 1 FROM peer_reservations
-                             WHERE project_id = ?1 AND alias = ?2 AND state != 'closed'
-                         ) OR EXISTS (
-                             SELECT 1 FROM restart_bindings AS b
-                             JOIN leases AS l ON l.project_id = b.project_id
-                                 AND l.task_id = b.task_id AND l.run_id = b.run_id
-                                 AND l.agent_id = b.agent_id AND l.lineage = b.lineage
-                                 AND l.epoch = b.epoch
-                             WHERE b.project_id = ?1
-                                 AND json_extract(b.evidence, '$.kind') IN ('peer', 'peer_v2')
-                                 AND json_extract(b.evidence, '$.alias') = ?2
-                         )",
-                        rusqlite::params![view.caller.project, alias],
-                        |row| row.get(0),
-                    )
-                    .map_err(Into::into)
+                let result = sql::alias_runs(view.tx, view.caller, &alias).map_err(Into::into);
+                view.observed(result)
             })
             .await
     }

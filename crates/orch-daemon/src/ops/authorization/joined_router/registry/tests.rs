@@ -78,7 +78,7 @@ async fn registry_adds_lists_and_removes_over_the_host_registry() {
         Value::Null
     );
     assert!(aliases(&project, &refusing).await.is_empty());
-    assert_eq!(refusing.calls(), ["peer_alias_in_use"]);
+    assert_eq!(refusing.calls(), ["remove_remote"]);
 }
 
 #[tokio::test]
@@ -94,8 +94,14 @@ async fn registry_remove_keeps_an_alias_with_an_unfinished_association() {
         let error = change_error(call(&project, &refusing, "remote.remove", REMOVE).await);
         assert_eq!(error.code, code, "{associated:?}");
         assert_eq!(error.execution, Execution::NotExecuted, "{associated:?}");
-        assert_eq!(refusing.calls(), ["peer_alias_in_use"], "{associated:?}");
+        assert_eq!(refusing.calls(), ["remove_remote"], "{associated:?}");
         assert_eq!(aliases(&project, &refusing).await, ["peer"]);
+        if associated == Some(true) {
+            assert_eq!(
+                error.message.as_str(),
+                "Remote peer cannot be removed. The end of these runs is not confirmed: run_held."
+            );
+        }
     }
 }
 

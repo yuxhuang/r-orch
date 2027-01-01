@@ -67,6 +67,54 @@ fn validate_record(
     Ok(state)
 }
 
+/// Every run the store ties to `alias` in the caller's project, open or
+/// closed: by original reservation, by original binding, by the agent of a run
+/// and by the agent of a lease. A retry overwrites the binding, a restore
+/// deletes all of them and an imported run has no reservation, so any one of
+/// the four can be the only record left. A reservation or binding that cannot
+/// be read refuses the whole answer, whatever alias it may name.
+pub(crate) fn alias_runs(
+    tx: &Transaction<'_>,
+    caller: &Caller,
+    alias: &str,
+) -> Result<Vec<String>> {
+    let mut found: BTreeSet<String> = rows(tx, caller)?
+        .into_iter()
+        .filter(|(reservation, _)| reservation.alias == alias)
+        .map(|(reservation, _)| reservation.lease.run)
+        .collect();
+    let tasks = tx
+        .prepare("SELECT task_id FROM restart_bindings WHERE project_id=?1")?
+        .query_map([&caller.project], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for task in tasks {
+        let Some(binding) = restart::read_binding(tx, caller, &task)? else {
+            continue;
+        };
+        if matches!(
+            &binding.evidence,
+            ExecutionIdentity::Peer { alias: named, .. }
+                | ExecutionIdentity::PeerV2 { alias: named, .. } if named == alias
+        ) {
+            found.insert(binding.lease.run);
+        }
+    }
+    // A remote agent is `<id>@<alias>`. A run whose agent ID is stored only as
+    // a hash could name any alias, so it counts against every one.
+    let mut query = tx.prepare(
+        "SELECT id FROM runs
+             WHERE project_id=?1 AND (agent_id_form=1 OR substr(agent_id,-length(?2))=?2)
+         UNION
+         SELECT run_id FROM leases
+             WHERE project_id=?1 AND substr(agent_id,-length(?2))=?2",
+    )?;
+    let named = query.query_map([&caller.project, &format!("@{alias}")], |row| row.get(0))?;
+    for run in named {
+        found.insert(run?);
+    }
+    Ok(found.into_iter().collect())
+}
+
 pub(crate) fn stored(
     tx: &Transaction<'_>,
     caller: &Caller,
