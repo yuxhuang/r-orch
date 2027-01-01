@@ -336,12 +336,127 @@ mod tests {
             .await
             .expect_err("the peer dropped the reply");
         let typed = recover_client_error(&failure).expect("typed CLI error");
-        assert!(matches!(typed, ClientError::Remote(body) if body.execution == Execution::Unknown));
+        let ClientError::Connection(lost) = typed else {
+            panic!("a lost reply stays a transport failure: {typed:?}");
+        };
+        assert!(matches!(
+            lost,
+            NoDaemon::NoDaemon {
+                detail: NoDaemonDetail::RequestOutcomeUnknown,
+                ..
+            }
+        ));
+        assert!(matches!(
+            write_reconciliation::WriteOutcome::from_reply(Err(ClientError::Connection(
+                lost.clone()
+            ))),
+            write_reconciliation::WriteOutcome::Unknown(None)
+        ));
         assert_eq!(typed.exit_code(), 7);
+        let person = typed.render(false);
+        assert!(person.starts_with("  ✕ Cannot confirm the orch request outcome for "));
+        assert!(person.ends_with(
+            " (request outcome unknown)\n    the request may have been applied; inspect state before retrying."
+        ));
         assert_eq!(
-            typed.render(false),
-            "  ✕ Change outcome is unknown because no usable reply arrived."
+            typed.render(true),
+            format!("{person} Report this to the owner and stop.")
         );
+    }
+
+    /// The typed error a joined write reports for one daemon refusal.
+    async fn joined_refusal(code: ErrorCode, message: &'static str) -> ErrorBody {
+        let failure = scripted_request(Protocol::V3, context_write(), move |id| {
+            let body =
+                ErrorBody::new(code, message, Execution::NotExecuted).with_hint("invented hint");
+            Some(json!({"id": id, "err": body}))
+        })
+        .await
+        .expect_err("a refusal");
+        match recover_client_error(&failure).expect("typed CLI error") {
+            ClientError::Remote(body) => body.clone(),
+            other => panic!("a daemon refusal stays one: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proven_joined_refusal_keeps_the_daemon_message_and_hint() {
+        for (code, message) in [
+            (ErrorCode::InvalidArguments, "invalid title: it is empty"),
+            (ErrorCode::NotFound, "Task not found: tsk_invented"),
+            (ErrorCode::Conflict, "agent \"x\" inherits project eco"),
+            (
+                ErrorCode::StaleRevision,
+                "stale revision for task tsk_invented",
+            ),
+            (
+                ErrorCode::NotPermitted,
+                "operation is not permitted for this session",
+            ),
+            (ErrorCode::LockConflict, "storage lock conflict"),
+            (ErrorCode::General, "no agents configured"),
+        ] {
+            let body = joined_refusal(code, message).await;
+            assert_eq!(body.code, code);
+            assert_eq!(body.execution, Execution::NotExecuted);
+            assert_eq!(body.exit_code, code.exit_code());
+            assert_eq!(
+                ClientError::Remote(body).render(false),
+                format!("  ✕ {message}\n    invented hint")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_joined_refusal_without_a_clear_reason_says_the_change_did_not_run() {
+        for (code, message, expected, hint) in [
+            (
+                ErrorCode::Overloaded,
+                "storage overloaded",
+                "Change was not executed: daemon or storage overloaded.",
+                None,
+            ),
+            (
+                ErrorCode::Overloaded,
+                "a backup is already running",
+                "Change was not executed.",
+                None,
+            ),
+            (
+                ErrorCode::ShuttingDown,
+                "daemon is stopping",
+                "Change was not executed: the daemon is shutting down.",
+                None,
+            ),
+            (
+                ErrorCode::StorageUnavailable,
+                "storage unavailable",
+                "Change was not executed: storage unavailable.",
+                Some("restart the daemon"),
+            ),
+            (
+                ErrorCode::QuotaExceeded,
+                "free disk space is below the floor",
+                "Change was not executed: storage quota exceeded.",
+                None,
+            ),
+        ] {
+            let body = joined_refusal(code, message).await;
+            assert_eq!(body.code, code);
+            assert_eq!(body.execution, Execution::NotExecuted);
+            assert_eq!(body.exit_code, code.exit_code());
+            assert_eq!(body.message.as_str(), expected);
+            assert_eq!(body.hint.as_deref(), hint);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_joined_queue_refusal_keeps_its_1_0_wording() {
+        let queue = "daemon operation queue is full or admission timed out";
+        let body = joined_refusal(ErrorCode::Overloaded, queue).await;
+        assert_eq!(body.message.as_str(), queue);
+        assert_eq!(body.execution, Execution::NotExecuted);
+        assert_eq!(body.exit_code, 7);
     }
 
     #[tokio::test]

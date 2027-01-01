@@ -114,6 +114,15 @@ impl WriteOutcome {
             Self::NotExecuted(ErrorCode::StaleRevision) => {
                 "Change not executed because the expected revision is stale."
             }
+            Self::NotExecuted(ErrorCode::ShuttingDown) => {
+                "Change was not executed: the daemon is shutting down."
+            }
+            Self::NotExecuted(ErrorCode::StorageUnavailable) => {
+                "Change was not executed: storage unavailable."
+            }
+            Self::NotExecuted(ErrorCode::QuotaExceeded) => {
+                "Change was not executed: storage quota exceeded."
+            }
             Self::NotExecuted(_) => "Change was not executed.",
             Self::Unknown(Some(_)) => "The daemon could not establish whether the change ran.",
             Self::Unknown(None) => "Change outcome is unknown because no usable reply arrived.",
@@ -157,17 +166,49 @@ impl WriteOutcome {
     }
 }
 
-/// Present a joined write failure through the CLI's existing typed exit
-/// boundary. Keep the client's actual exit, which can differ from the code's
-/// default. The old message and hint never enter the presentation error.
+/// The daemon's two admission refusals. Matching a whole message selects the
+/// wording only: whether the write ran comes from the typed execution.
+const QUEUE_REFUSAL: &str = "daemon operation queue is full or admission timed out";
+const STORAGE_REFUSAL: &str = "storage overloaded";
+
+/// Present a joined write failure through the CLI's existing typed error.
+///
+/// A refusal that proves the write did not run keeps the daemon's message and
+/// hint, which say why. So does a transport failure, whose own text carries the
+/// inspect-before-retry and agent stop guidance. Fixed text replaces only the
+/// replies that do not tell the user what happened to the change.
 pub(super) fn joined_failure(error: ClientError) -> ClientError {
+    let ClientError::Remote(refused) = &error else {
+        return error;
+    };
     let outcome = WriteOutcome::from_failure(&error);
+    let message = match outcome {
+        // Overload also answers a busy backup, export or repeated key. Only an
+        // admission refusal may read as one a caller can send again.
+        WriteOutcome::NotExecuted(ErrorCode::Overloaded) => match refused.message.as_str() {
+            QUEUE_REFUSAL => return error,
+            STORAGE_REFUSAL => "Change was not executed: daemon or storage overloaded.",
+            _ => outcome.diagnostic(),
+        },
+        WriteOutcome::NotExecuted(
+            ErrorCode::ShuttingDown | ErrorCode::StorageUnavailable | ErrorCode::QuotaExceeded,
+        ) => outcome.diagnostic(),
+        WriteOutcome::NotExecuted(_) => return error,
+        _ => outcome.diagnostic(),
+    };
     let mut body = ErrorBody::new(
         outcome.code().unwrap_or(ErrorCode::General),
-        outcome.diagnostic(),
+        message,
         outcome.execution(),
     );
+    // Keep the client's actual exit, which can differ from the code's default.
     body.exit_code = error.exit_code();
+    if matches!(
+        outcome,
+        WriteOutcome::NotExecuted(ErrorCode::StorageUnavailable)
+    ) {
+        body = body.with_hint("restart the daemon");
+    }
     ClientError::Remote(body)
 }
 
