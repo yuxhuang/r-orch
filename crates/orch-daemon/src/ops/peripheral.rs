@@ -1339,6 +1339,7 @@ mod tests {
             &handler,
             &ctx,
             RemoteRemoveArgs {
+                assume_stopped: false,
                 alias: "worker".try_into().unwrap(),
             },
         )

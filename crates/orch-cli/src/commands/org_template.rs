@@ -1065,6 +1065,7 @@ mod rpc_tests {
             &styles,
             &crate::tree::RemoteSub::Remove {
                 alias: "worker".into(),
+                assume_stopped: false,
             },
         )
         .await

@@ -155,6 +155,15 @@ pub trait PeerChallenge: Send {
     }
 }
 
+/// One run the store ties to a registry alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AliasRun {
+    pub run: String,
+    /// A lease names the run, a reservation of it is not closed, or its run row
+    /// is not in a final status. A restart binding alone holds nothing open.
+    pub open: bool,
+}
+
 /// Original durable pre-ack association. Project scope comes from the caller.
 /// These values are discovery data and never grant custody or another Submit.
 #[derive(Debug, Clone, PartialEq, Eq)]

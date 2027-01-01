@@ -99,10 +99,22 @@ async fn registry_remove_keeps_an_alias_with_an_unfinished_association() {
         if associated == Some(true) {
             assert_eq!(
                 error.message.as_str(),
-                "Remote peer cannot be removed. The end of these runs is not confirmed: run_held."
+                "Remote peer cannot be removed. The end of these runs is not confirmed: run_held. \
+                 orch could not check whether they ended. Cancel any that are open. If they have \
+                 ended, repeat with --assume-stopped."
             );
         }
     }
+}
+
+#[tokio::test]
+async fn registry_remove_passes_the_owners_confirmation_to_the_custody_owner() {
+    let (root, project) = invented();
+    call(&project, &over(&root, None), "remote.add", ADD).await;
+    let refusing = over(&root, Some(true));
+    let args = r#"{"alias":"peer","assume_stopped":true}"#;
+    change_error(call(&project, &refusing, "remote.remove", args).await);
+    assert_eq!(refusing.calls(), ["remove_remote_assumed_stopped"]);
 }
 
 #[tokio::test]

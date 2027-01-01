@@ -1040,11 +1040,16 @@ impl Host for Refusing {
         &self,
         _caller: Caller,
         _alias: String,
+        assume_stopped: bool,
         edit: RegistryEdit,
     ) -> Result<RemoveAnswer, NativeReadError> {
         match self.associated {
             Some(associated) => {
-                self.note("remove_remote");
+                self.note(if assume_stopped {
+                    "remove_remote_assumed_stopped"
+                } else {
+                    "remove_remote"
+                });
                 if associated {
                     return Ok(RemoveAnswer::Unconfirmed(vec!["run_held".into()]));
                 }

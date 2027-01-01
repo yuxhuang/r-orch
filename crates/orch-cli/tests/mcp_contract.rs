@@ -310,6 +310,7 @@ LEAF remote add
   <addr> required
 LEAF remote remove
   <alias> required
+  --assume-stopped flag
 LEAF remote list
 LEAF remote status
 LEAF remote listen

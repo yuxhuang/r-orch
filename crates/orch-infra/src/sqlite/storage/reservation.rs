@@ -13,7 +13,7 @@ impl SqliteStorage {
         &self,
         caller: Caller,
         alias: String,
-    ) -> store::Result<Vec<String>> {
+    ) -> store::Result<Vec<AliasRun>> {
         if !matches!(caller.principal, store::Principal::Owner { .. }) {
             return Err(StoreError::Unrepresentable);
         }

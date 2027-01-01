@@ -100,6 +100,7 @@ fn start(f: &Fixture, edit: RegistryEdit) -> Reply {
     f.runs
         .remove_remote(
             ALIAS.into(),
+            false,
             f.storage.clone(),
             reread(f, &Arc::default()),
             edit,
@@ -278,6 +279,7 @@ async fn each_end_of_the_edit_settles_the_alias() {
             .runs
             .remove_remote(
                 ALIAS.into(),
+                false,
                 f.storage.clone(),
                 reread(&f, &reads),
                 edit(&ran, result),
@@ -317,6 +319,7 @@ async fn a_lost_caller_changes_nothing_and_a_stop_joins_the_removal() {
 
     let late = f.runs.remove_remote(
         ALIAS.into(),
+        false,
         f.storage.clone(),
         reread(&f, &Arc::default()),
         edit(&ran, ok),
@@ -351,7 +354,7 @@ fn failed_reread() -> Reread {
 
 fn start_with(f: &Fixture, reread: Reread, edit: RegistryEdit) -> Reply {
     f.runs
-        .remove_remote(ALIAS.into(), f.storage.clone(), reread, edit)
+        .remove_remote(ALIAS.into(), false, f.storage.clone(), reread, edit)
         .expect("admit the removal")
 }
 
@@ -503,6 +506,87 @@ async fn a_selection_made_before_a_removal_never_takes_the_re_added_registration
     assert_eq!(f.durable().await, before);
 }
 
+/// One removal whose owner confirms that the closed runs have ended.
+async fn remove_assumed(f: &Fixture, edit: RegistryEdit) -> RemoveAnswer {
+    f.runs
+        .remove_remote(
+            ALIAS.into(),
+            true,
+            f.storage.clone(),
+            reread(f, &Arc::default()),
+            edit,
+        )
+        .expect("admit the removal")
+        .await
+        .expect("the removal settles")
+}
+
+/// Claim `run` on a new task and leave it open.
+async fn open_run(f: &Fixture, task: &str, run: &str) -> PeerReservation {
+    let task = f.seed(task, |_| {}).await;
+    let phase = f.claim(f.input(&task, run, &format!("key-{run}"))).await;
+    created(&phase).reservation.clone()
+}
+
+/// End an open run with the worker's success.
+async fn close_run(f: &Fixture, reservation: &PeerReservation) {
+    bind(f, reservation).await;
+    hint(f, &reservation.lease.run).await;
+    f.link
+        .terminal
+        .lock()
+        .expect("terminal slot")
+        .replace(succeeded());
+    let done = settle(f, reservation, &finish_record(reservation, false)).await;
+    assert!(matches!(done.as_ref(), Ok(Phase::Settled)), "{done:?}");
+}
+
+#[tokio::test]
+async fn assumed_stopped_removes_closed_runs_and_a_re_added_alias_asks_again() {
+    let f = fixture().await;
+    let run = open_run(&f, "tsk_a", "run_a").await;
+    close_run(&f, &run).await;
+    let before = f.durable().await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    assert_unconfirmed(&remove(&f, edit(&ran, ok)).await, &["run_a"]);
+    assert_eq!(ran.load(SeqCst), 0);
+
+    let answer = remove_assumed(&f, edit(&ran, ok)).await;
+    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
+    assert_eq!(ran.load(SeqCst), 1);
+    assert_eq!(f.durable().await, before, "nothing is stored");
+
+    f.runs.aliases.added(&config());
+    assert_unconfirmed(&remove(&f, edit(&ran, ok)).await, &["run_a"]);
+    assert_eq!(ran.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn assumed_stopped_still_refuses_open_runs_and_rereads_the_set() {
+    let f = fixture().await;
+    online(&f.runs);
+    let first = open_run(&f, "tsk_a", "run_a").await;
+    close_run(&f, &first).await;
+    let ran = Arc::new(AtomicUsize::new(0));
+    assert_unconfirmed(&remove(&f, edit(&ran, ok)).await, &["run_a"]);
+
+    // A run started after that answer is named, not swept up.
+    let second = open_run(&f, "tsk_b", "run_b").await;
+    assert_unconfirmed(&remove(&f, edit(&ran, ok)).await, &["run_a", "run_b"]);
+    let answer = remove_assumed(&f, edit(&ran, ok)).await;
+    assert!(
+        matches!(&answer, RemoveAnswer::StillOpen(runs) if runs == &["run_b"]),
+        "{answer:?}"
+    );
+    assert_eq!(ran.load(SeqCst), 0, "no registry edit");
+    assert!(f.runs.aliases.online(ALIAS), "the link stays up");
+
+    close_run(&f, &second).await;
+    let answer = remove_assumed(&f, edit(&ran, ok)).await;
+    assert!(matches!(answer, RemoveAnswer::Removed), "{answer:?}");
+    assert_eq!(ran.load(SeqCst), 1);
+}
+
 struct Unreadable;
 #[async_trait]
 impl runtime::Associations for Unreadable {
@@ -510,7 +594,7 @@ impl runtime::Associations for Unreadable {
         &self,
         _: orch_core::store::Caller,
         _: String,
-    ) -> orch_core::store::Result<Vec<String>> {
+    ) -> orch_core::store::Result<Vec<orch_core::store::leases::restart::AliasRun>> {
         Err(StoreError::Unrepresentable)
     }
 }
@@ -523,6 +607,7 @@ async fn an_unreadable_history_refuses_without_an_edit() {
         .runs
         .remove_remote(
             ALIAS.into(),
+            false,
             Arc::new(Unreadable),
             reread(&f, &Arc::default()),
             edit(&ran, ok),

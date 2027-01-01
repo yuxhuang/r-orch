@@ -2,7 +2,10 @@
 use super::restart::{self, ExecutionIdentity, Session};
 use super::*;
 use crate::sqlite::storage::PeerRoute;
-use orch_core::store::leases::restart::{PeerDiscovery, PeerReservation, ReservationOutcome};
+use orch_core::store::leases::restart::{
+    AliasRun, PeerDiscovery, PeerReservation, ReservationOutcome,
+};
+use orch_domain::RunStatus;
 use std::collections::{BTreeMap, BTreeSet};
 
 const FIELDS: &str = "task_id,agent_id,run_id,lineage,epoch,expires_at,session,controller_id,alias,execution_key,state";
@@ -77,12 +80,17 @@ pub(crate) fn alias_runs(
     tx: &Transaction<'_>,
     caller: &Caller,
     alias: &str,
-) -> Result<Vec<String>> {
-    let mut found: BTreeSet<String> = rows(tx, caller)?
-        .into_iter()
-        .filter(|(reservation, _)| reservation.alias == alias)
-        .map(|(reservation, _)| reservation.lease.run)
-        .collect();
+) -> Result<Vec<AliasRun>> {
+    let mut found = BTreeSet::new();
+    let mut open = BTreeSet::new();
+    for (reservation, state) in rows(tx, caller)? {
+        if state != "closed" {
+            open.insert(reservation.lease.run.clone());
+        }
+        if reservation.alias == alias {
+            found.insert(reservation.lease.run);
+        }
+    }
     let tasks = tx
         .prepare("SELECT task_id FROM restart_bindings WHERE project_id=?1")?
         .query_map([&caller.project], |row| row.get::<_, String>(0))?
@@ -112,7 +120,32 @@ pub(crate) fn alias_runs(
     for run in named {
         found.insert(run?);
     }
-    Ok(found.into_iter().collect())
+    // A status that is not known to be final counts as open.
+    let mut query = tx.prepare(
+        "SELECT run_id FROM leases WHERE project_id=?1
+         UNION
+         SELECT id FROM runs WHERE project_id=?1 AND status NOT IN (?2,?3,?4,?5)",
+    )?;
+    let unfinished = query.query_map(
+        params![
+            caller.project,
+            RunStatus::Succeeded.to_string(),
+            RunStatus::Failed.to_string(),
+            RunStatus::TimedOut.to_string(),
+            RunStatus::Cancelled.to_string(),
+        ],
+        |row| row.get(0),
+    )?;
+    for run in unfinished {
+        open.insert(run?);
+    }
+    Ok(found
+        .into_iter()
+        .map(|run| AliasRun {
+            open: open.contains(&run),
+            run,
+        })
+        .collect())
 }
 
 pub(crate) fn stored(

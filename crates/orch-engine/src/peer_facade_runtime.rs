@@ -156,8 +156,11 @@ pub(crate) type ClaimBody = Box<
 #[async_trait::async_trait]
 pub(crate) trait Associations: Send + Sync {
     /// The runs ever tied to `alias`, open or closed, or an error; never a part.
-    async fn runs_of(&self, caller: Caller, alias: String)
-    -> orch_core::store::Result<Vec<String>>;
+    async fn runs_of(
+        &self,
+        caller: Caller,
+        alias: String,
+    ) -> orch_core::store::Result<Vec<AliasRun>>;
 }
 /// How a removal's registry edit failed.
 #[derive(Debug)]
@@ -187,6 +190,8 @@ pub enum RemoveAnswer {
     Removed,
     /// These runs have no confirmed end on the other machine.
     Unconfirmed(Vec<String>),
+    /// The closed runs were to be assumed stopped, and these are still open.
+    StillOpen(Vec<String>),
     /// A run is being started on the alias.
     Claiming,
     /// Another removal of the alias is not settled.
@@ -484,9 +489,10 @@ impl PeerRuns {
         Ok(Job(receiver))
     }
     /// Remove one registry alias, if no run tied to it may still live on the
-    /// other machine. This job owns the alias from before the snapshot until
-    /// the one edit has settled, so no claim and no second removal runs beside
-    /// it. A lost caller changes nothing about the edit, and the selected
+    /// other machine. `assume_stopped` is the owner's word, for this request
+    /// only, that the closed runs have ended; an open run still refuses.
+    /// This job owns the alias from before the snapshot until the one edit has
+    /// settled, so no claim and no second removal runs beside it. A lost caller changes nothing about the edit, and the selected
     /// number stays kept until a later removal's answer is handed over. It
     /// needs no transport. `reread` reads the registry into the alias table,
     /// which is what settles an edit whose result is unknown. The returned
@@ -494,6 +500,7 @@ impl PeerRuns {
     pub(crate) fn remove_remote(
         self: &Arc<Self>,
         alias: String,
+        assume_stopped: bool,
         associations: Arc<dyn Associations>,
         reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
         edit: RegistryEdit,
@@ -508,7 +515,7 @@ impl PeerRuns {
         let at_edit = reached.clone();
         work.tasks.spawn(async move {
             let (answer, definite) = owner
-                .removal(alias, associations, reread, edit, &at_edit)
+                .removal(alias, assume_stopped, associations, reread, edit, &at_edit)
                 .await;
             match definite {
                 Some((removal, removed)) => {
@@ -528,6 +535,7 @@ impl PeerRuns {
     async fn removal(
         &self,
         alias: String,
+        assume_stopped: bool,
         associations: Arc<dyn Associations>,
         reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
         edit: RegistryEdit,
@@ -574,9 +582,15 @@ impl PeerRuns {
             Ok(runs) => runs,
             Err(error) => return (Err(error.into()), Some((removal, false))),
         };
-        runs.retain(|run| !end_confirmed(run));
+        runs.retain(|run| run.open || !(assume_stopped || end_confirmed(&run.run)));
         if !runs.is_empty() {
-            return (Ok(RemoveAnswer::Unconfirmed(runs)), Some((removal, false)));
+            let runs = runs.into_iter().map(|run| run.run).collect();
+            let refused = if assume_stopped {
+                RemoveAnswer::StillOpen(runs)
+            } else {
+                RemoveAnswer::Unconfirmed(runs)
+            };
+            return (Ok(refused), Some((removal, false)));
         }
         let number = selected.as_ref().map(|selected| selected.number());
         let _ = reached.set(number);

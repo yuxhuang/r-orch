@@ -65,7 +65,9 @@ async fn change(
             let files = host.remote_registry();
             admitted
                 .run_remote_remove(
-                    |caller, alias, edit| host.remove_remote(caller, alias, edit),
+                    |caller, alias, assume_stopped, edit| {
+                        host.remove_remote(caller, alias, assume_stopped, edit)
+                    },
                     move || files,
                 )
                 .await
