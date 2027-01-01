@@ -1087,24 +1087,35 @@ fn caller() -> Caller {
 #[tokio::test]
 async fn local_and_mirror_criteria_use_direct_daemon_argv() {
     for mirrored in [false, true] {
-        assert_direct_criterion_route(mirrored).await;
+        assert_direct_criterion_route(mirrored, false).await;
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn assert_direct_criterion_route(mirrored: bool) {
+#[tokio::test]
+async fn failed_criteria_under_auto_keep_only_the_mirror_worktree() {
+    for mirrored in [false, true] {
+        assert_direct_criterion_route(mirrored, true).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_direct_criterion_route(mirrored: bool, auto: bool) {
     use crate::peer_facade::{PeerController, PeerWorker, PeerWorkerAdmission};
     use orch_domain::ReviewCriterion::{Lint, TestPass, Typecheck};
     use std::os::unix::fs::PermissionsExt;
 
     let f = Fixture::new("sqlite").await;
-    let root = tempfile::tempdir().expect("invented criterion project");
+    let project = BoundFixture::new();
+    if auto {
+        project.init_git();
+    }
+    let root = &project.root;
     let [bin, home, login] = ["bin", "home", "home/login-bin"].map(|name| {
         let dir = root.path().join(name);
         std::fs::create_dir_all(&dir).expect("create fixture directory");
         dir
     });
-    std::fs::create_dir(root.path().join(".orchestry")).expect("create project marker");
     std::fs::write(
         home.join(".profile"),
         r#"
@@ -1144,6 +1155,12 @@ printf 'inherited-prompt=%s\n' "${ORCHESTRY_TASK_PROMPT:+yes}""#,
     let lineage = f
         .storage
         .transaction(caller(), Lane::Entities, move |u| {
+            if auto {
+                u.create(Entity::Config(orch_core::store::ConfigEntry {
+                    key: "preapproval".into(),
+                    value: "true".into(),
+                }))?;
+            }
             let mut task = orch_core::test_support::make_task();
             task.id = "tsk_rt00001".into();
             task.status = TaskStatus::Todo;
@@ -1159,14 +1176,25 @@ printf 'inherited-prompt=%s\n' "${ORCHESTRY_TASK_PROMPT:+yes}""#,
                 .map(String::from)
                 .into();
             }
-            task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+            task.workspace_mode = Some(if auto {
+                orch_domain::WorkspaceMode::Worktree
+            } else {
+                orch_domain::WorkspaceMode::Shared
+            });
             u.create(Entity::Task(Box::new(task)))?;
             let mut agent = orch_core::test_support::make_agent();
             agent.id = "agent".into();
             agent.adapter = "shell".into();
             agent.status = orch_domain::AgentStatus::Idle;
             agent.current_task = None;
-            agent.config.command = Some("echo produced".into());
+            if auto {
+                agent.config.approval_policy = Some(ApprovalPolicy::Auto);
+            }
+            agent.config.command = Some(if auto {
+                "printf retained > marker\n/usr/bin/git add marker && /usr/bin/git commit -m produced"
+            } else {
+                "echo produced"
+            }.into());
             u.create(Entity::Agent(Box::new(agent)))?;
             let ClaimOutcome::Granted(lease) = u.claim_lease(
                 &NewLease {
@@ -1204,6 +1232,7 @@ printf 'inherited-prompt=%s\n' "${ORCHESTRY_TASK_PROMPT:+yes}""#,
         .expect("criterion route fixture"),
     );
     let ports = crate::container::diagnostic_fixture::native_runtime_ports(root.path()).await;
+    let spool = ports.spool.clone();
     let config = orch_domain::default_config();
     let clock = Arc::new(FixedClock::new());
     let ids = Arc::new(SeqIdGenerator::new());
@@ -1278,7 +1307,12 @@ printf 'inherited-prompt=%s\n' "${ORCHESTRY_TASK_PROMPT:+yes}""#,
     let Entity::Task(task) = row.entity else {
         panic!("task")
     };
-    assert_eq!(task.status, TaskStatus::Review, "mirror={mirrored}");
+    let expected = if auto && !mirrored {
+        TaskStatus::Done
+    } else {
+        TaskStatus::Review
+    };
+    assert_eq!(task.status, expected, "mirror={mirrored}, auto={auto}");
     let results = task.review_results.expect("criteria started");
     assert_eq!(results.len(), 3, "mirror={mirrored}, results={results:?}");
     let inherited = if mirrored { "" } else { "yes" };
@@ -1299,6 +1333,34 @@ printf 'inherited-prompt=%s\n' "${ORCHESTRY_TASK_PROMPT:+yes}""#,
         results[2].output,
         "npm (1) test\n\nworker-stderr-marker\nShell command exited with code 1",
     );
+    if auto {
+        let worktree = root.path().join(".orchestry/workspaces/tsk_rt00001");
+        assert_eq!(worktree.is_dir(), mirrored);
+        let marker = if mirrored {
+            worktree
+        } else {
+            root.path().into()
+        }
+        .join("marker");
+        assert_eq!(
+            std::fs::read(marker).expect("agent committed its work"),
+            b"retained"
+        );
+        assert!(
+            view.read_lease("tsk_rt00001")
+                .await
+                .expect("read lease")
+                .is_none()
+        );
+        assert!(
+            spool
+                .select()
+                .await
+                .expect("read acknowledged spool")
+                .selected
+                .is_none()
+        );
+    }
     assert_eq!(
         std::fs::read(home.join("profile-runs")).expect("the agent exercised the profile"),
         b"p",
