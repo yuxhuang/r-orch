@@ -1787,11 +1787,18 @@ exit 0
     .await
     .expect("read the first line before arming shutdown");
     assert!(!root.join("holder.done").exists());
-    let cutoff = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    owner.lifecycle.arm_worker_shutdown(cutoff, || {});
+    let admitted = tokio::time::Instant::now();
+    let drain = crate::container::assembly::STOP_DRAIN;
+    owner.lifecycle.arm_worker_shutdown(admitted + drain, || {});
     let report = tokio::time::timeout(HANG_GUARD, owner.lifecycle.shutdown())
         .await
         .expect("shutdown returns with the stream still open");
+    let after = admitted.elapsed();
+    eprintln!("T0-relative: lost collector: shutdown returned at +{after:?}");
+    assert!(
+        after < drain,
+        "a stream left open by an ended leader is given up before the deadline: +{after:?}"
+    );
     assert_eq!(report.completed(), 1);
     assert_eq!(report.failed(), 0);
     assert!(!job.wait().await.expect("worker settled").failed());
@@ -2268,6 +2275,7 @@ async fn stop_a_worker_with_drain(script: &str, drain: std::time::Duration) -> T
     // The native stop's own order (`join_stop`): the owners get until the drain
     // deadline, and a lifecycle that is still joining then has its open
     // collectors named as runs whose output may be missing.
+    let native = crate::container::assembly::TestStop::default();
     let (report, named_at_cutoff) = {
         let stop = owner.lifecycle.shutdown();
         tokio::pin!(stop);
@@ -2275,9 +2283,9 @@ async fn stop_a_worker_with_drain(script: &str, drain: std::time::Duration) -> T
         let report = match timeout_at(cutoff, &mut stop).await {
             Ok(report) => report,
             Err(_) => {
-                named_at_cutoff =
-                    crate::container::assembly::open_collectors_named(&owner.lifecycle)
-                        .map(|text| (at.elapsed(), text));
+                named_at_cutoff = native
+                    .drain_deadline(&owner.lifecycle)
+                    .map(|text| (at.elapsed(), text));
                 timeout_at(at + std::time::Duration::from_secs(19), &mut stop)
                     .await
                     .expect("Stop joins the worker inside its bound")
@@ -2294,10 +2302,7 @@ async fn stop_a_worker_with_drain(script: &str, drain: std::time::Duration) -> T
     let (_, collector) = control.retained().expect("collect the exact run");
     let output_may_be_lost = collector.output_may_be_lost_at_cutoff();
     drop(collector);
-    let answer = format!(
-        "{:?}",
-        crate::container::assembly::collector_stop_answer(&owner.lifecycle, report)
-    );
+    let answer = format!("{:?}", native.answer(&owner.lifecycle, report));
     let view = owner.storage.read(caller()).await.expect("read run output");
     let stored = view
         .read_events(&lease.run, 0, 1_000)
@@ -2307,9 +2312,16 @@ async fn stop_a_worker_with_drain(script: &str, drain: std::time::Duration) -> T
         .map(|row| row.event.data.as_str().expect("a text line").to_owned())
         .collect();
     drop(view);
+    // The last whole line: a kill between two writes leaves the earlier ones.
     let last_tick = std::fs::read_to_string(root.join("last"))
         .ok()
-        .and_then(|text| text.trim().parse().ok())
+        .and_then(|text| {
+            text.split_inclusive('\n')
+                .filter_map(|line| line.strip_suffix('\n'))
+                .next_back()?
+                .parse()
+                .ok()
+        })
         .unwrap_or(0);
     drop(control);
     fixture.close(owner).await;
@@ -2330,14 +2342,16 @@ async fn stop_a_worker_with_drain(script: &str, drain: std::time::Duration) -> T
     }
 }
 
-/// A worker that prints a numbered tick every 50 ms, then records the number
-/// after printing it, so the side file never runs ahead of the output.
+/// A worker that prints a numbered tick every 50 ms, then appends the number,
+/// so the side file never runs ahead of the output. It is ready once its first
+/// tick is recorded.
 const TICKS: &str = r#"
 n=0
 while :; do
     n=$((n+1))
     printf 'tick-%s\n' "$n"
-    printf '%s' "$n" > "$HOME/last"
+    printf '%s\n' "$n" >> "$HOME/last"
+    printf ready > "$HOME/worker.ready"
     /bin/sleep 0.05
 done
 "#;
@@ -2366,9 +2380,7 @@ fn assert_every_tick_up_to_the_last_is_stored(stop: &TimedStop) {
 /// drain, long before the kill, and what it printed on TERM is stored.
 #[tokio::test]
 async fn stop_stores_the_line_a_worker_prints_on_term_when_it_is_reaped_promptly() {
-    let script = format!(
-        "trap 'printf \"term-line\\n\"; exit 0' TERM\nprintf ready > \"$HOME/worker.ready\"\n{TICKS}"
-    );
+    let script = format!("trap 'printf \"term-line\\n\"; exit 0' TERM\n{TICKS}");
     let stop = stop_a_worker_with_drain(&script, crate::container::assembly::STOP_DRAIN).await;
     assert!(
         stop.after < std::time::Duration::from_secs(8),
@@ -2387,7 +2399,7 @@ async fn stop_stores_the_line_a_worker_prints_on_term_when_it_is_reaped_promptly
 #[tokio::test]
 async fn stop_kills_a_worker_that_ignores_term_at_the_grace_and_stores_its_last_line() {
     let drain = crate::container::assembly::STOP_DRAIN;
-    let script = format!("trap '' TERM\nprintf ready > \"$HOME/worker.ready\"\n{TICKS}");
+    let script = format!("trap '' TERM\n{TICKS}");
     let stop = stop_a_worker_with_drain(&script, drain).await;
     assert!(
         stop.after >= orch_core::process::DEFAULT_KILL_GRACE,
@@ -2411,7 +2423,7 @@ async fn stop_kills_a_worker_that_ignores_term_at_the_grace_and_stores_its_last_
 /// in an error. This fails if the drain stops being later than the kill.
 #[tokio::test]
 async fn a_drain_that_ends_with_the_kill_names_the_run_of_a_worker_that_ignores_term() {
-    let script = format!("trap '' TERM\nprintf ready > \"$HOME/worker.ready\"\n{TICKS}");
+    let script = format!("trap '' TERM\n{TICKS}");
     let stop = stop_a_worker_with_drain(&script, orch_core::process::DEFAULT_KILL_GRACE).await;
     let (at, named) = stop
         .named_at_cutoff
@@ -2419,4 +2431,39 @@ async fn a_drain_that_ends_with_the_kill_names_the_run_of_a_worker_that_ignores_
         .expect("the collector is open at the drain deadline");
     assert!(*at >= orch_core::process::DEFAULT_KILL_GRACE, "+{at:?}");
     assert!(named.contains(&stop.run), "{named}");
+    assert!(stop.answer.starts_with("Err("), "{}", stop.answer);
+}
+
+/// E868, the buffered tail: a burst written half a second before the kill of a
+/// worker that ignores TERM is stored whole, and the stop is clean.
+#[tokio::test]
+async fn stop_stores_a_burst_written_just_before_the_kill() {
+    const BURST: u32 = 500;
+    let script = format!(
+        r#"trap '' TERM
+printf ready > "$HOME/worker.ready"
+/bin/sleep 9.5
+n=0
+while [ "$n" -lt {BURST} ]; do
+    n=$((n+1))
+    printf 'tick-%s\n' "$n"
+done
+printf '%s\n' "$n" > "$HOME/last"
+while :; do /bin/sleep 0.05; done
+"#
+    );
+    let stop = stop_a_worker_with_drain(&script, crate::container::assembly::STOP_DRAIN).await;
+    assert!(
+        stop.after >= orch_core::process::DEFAULT_KILL_GRACE,
+        "+{:?}",
+        stop.after
+    );
+    assert!(stop.clean && !stop.output_may_be_lost, "{}", stop.answer);
+    assert!(stop.answer.starts_with("Ok("), "{}", stop.answer);
+    assert_eq!(
+        stop.last_tick, BURST,
+        "the burst was written before the kill"
+    );
+    assert_eq!(stop.stored.len(), BURST as usize);
+    assert_every_tick_up_to_the_last_is_stored(&stop);
 }

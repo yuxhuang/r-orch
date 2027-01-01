@@ -9578,6 +9578,81 @@ mod tests {
         contend(fixture.root(), "native-free").await;
     }
 
+    /// E868: a part of the drain that ends after the 10 s kill grace and before
+    /// the drain deadline is counted, so the caller is told that the stop is
+    /// complete. With the deadline at the grace these lines would be missed.
+    #[tokio::test]
+    async fn a_drain_that_ends_between_the_kill_and_the_deadline_is_a_clean_stop() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let mut startup = fixture.start();
+        within(startup.wait_ready()).await.expect("READY");
+        fixture.listener_published().await;
+        let hold = StatusHold::install(fixture.status());
+
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+        let t0 = startup.control.t0().expect("the Stop was admitted");
+        let writer = hold.join_reached().await;
+        let grace = Duration::from_secs(10);
+        sleep_until(t0 + grace + Duration::from_millis(300)).await;
+        hold.release(writer);
+
+        let last = stop_state(&mut stop).await;
+        let replied = t0.elapsed();
+        eprintln!("T0-relative: drain ended after the grace; replied at +{replied:?} {last:?}");
+        assert_eq!(last, Some(StopState::Completed));
+        assert!(replied > grace && replied < STORAGE_BOUND, "+{replied:?}");
+        assert!(startup.control.ledger.outcome().expect("settled").clean());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+    }
+
+    /// E868: another connection holds the database's write lock while a start's
+    /// save waits and a Stop is admitted. The caller is told, inside the wire
+    /// bound, that the stop is incomplete and which lines are missed, and the
+    /// saved row is unchanged. The parked build keeps the directory, so recovery
+    /// by a next start is the engine's held-lock case.
+    #[tokio::test]
+    async fn a_stop_behind_a_held_write_lock_is_answered_in_time_as_incomplete() {
+        let fixture = saved_off().await;
+        let project = fixture.project.clone();
+        let (keep, kept_lock) = oneshot::channel();
+        let (send_data, held_data) = oneshot::channel();
+        let saving = saving(&fixture, false, true, move |data| async move {
+            let owner = build(project, data.clone(), false).await?;
+            assert!(
+                keep.send(foreign_write_lock(data.clone()).await).is_ok(),
+                "the test keeps the lock"
+            );
+            assert!(send_data.send(data).is_ok(), "observe the invented guard");
+            Ok(owner)
+        });
+        let mut startup = saving.startup;
+        let (end_lock, holder) = within(kept_lock).await.expect("the foreign lock");
+        save_reached(&startup.control).await;
+
+        let mut stop = connect(&fixture, Some(stop_hello(&fixture.config()))).await;
+        assert_eq!(stop_state(&mut stop).await, Some(StopState::Accepted));
+        let t0 = startup.control.t0().expect("the Stop was admitted");
+        let reply = reply_within(&mut stop, WIRE_BOUND).await;
+        let replied = t0.elapsed();
+        let missed = startup.control.ledger.outcome().expect("settled").missed;
+        eprintln!("T0-relative: held write lock; replied at +{replied:?}; missed {missed:?}");
+        assert_stop_failed(reply);
+        assert!(replied < WIRE_BOUND, "+{replied:?}");
+        assert!(missed.contains(&Line::Build), "{missed:?}");
+        assert!(missed.contains(&Line::StorageClose), "{missed:?}");
+
+        within(startup.wait_ready())
+            .await
+            .expect_err("the save missed the cut");
+        end_lock.send(()).expect("the foreign lock is still held");
+        holder.join().expect("the foreign writer ends");
+        assert_parked_start(&mut startup).await;
+        let data = within(held_data).await.expect("the invented guard");
+        assert_eq!(row_while_held(&data).as_deref(), Some("off:1"));
+    }
+
     /// A preparation that still runs at the cut is dropped, and the stop goes on
     /// without its transport.
     #[tokio::test]
@@ -12379,8 +12454,8 @@ mod tests {
         assert_eq!(saved_row(&fixture), None);
     }
 
-    /// Past the writer's cutoff, which is 10 s after T0 (R139).
-    const PAST_CUT: Duration = Duration::from_millis(10_500);
+    /// Past the writer's cutoff, which is 11 s after T0 (R139).
+    const PAST_CUT: Duration = DRAIN_BOUND.saturating_add(Duration::from_millis(500));
     /// The storage sweep has run by then, well before the exit guard.
     const PAST_SWEEP: Duration = Duration::from_millis(15_500);
 
