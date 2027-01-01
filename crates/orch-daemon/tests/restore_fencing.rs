@@ -1,9 +1,11 @@
 //! A restore gives no pair of restore lineage and epoch back (R77, R132), over the
-//! public `restore_offline` entry, on an invented project in a temporary
-//! directory. No daemon runs and nothing is dispatched. Linux, as the listener
-//! observation is.
+//! public `restore_offline` entry. Neither a clock set back nor a database made
+//! in an empty directory depends on time for its pair (R77), over storage with a
+//! simulated clock. Both use an invented project in a temporary directory. No
+//! daemon runs and nothing is dispatched. Linux, as the listener observation is.
 #![cfg(target_os = "linux")]
 
+use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::retries::Retry;
 use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, StoreError};
@@ -20,11 +22,13 @@ use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 /// Twenty-one characters, as a stored generation is.
 const GENERATION: &str = "synthetic-generation1";
 const STAMP: &str = "2026-01-01T00:00:00.000Z";
 const NOW: i64 = 1_767_225_600_000;
+const CENTURY_MS: i64 = 100 * 365 * 24 * 60 * 60 * 1000;
 /// The work that holds a lease when the backup is made.
 const TASK: &str = "tsk_fenced";
 const AGENT: &str = "agt_fenced";
@@ -50,6 +54,25 @@ fn holder() -> Holder {
         started_at: STAMP.into(),
         binary_version: "test".into(),
         executable: "/synthetic/orch".into(),
+    }
+}
+
+/// A clock that only the test moves. The system time is not touched.
+struct SimulatedClock(AtomicI64);
+
+impl SimulatedClock {
+    fn set(&self, now_ms: i64) {
+        self.0.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Clock for SimulatedClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn now_iso(&self) -> String {
+        iso_from_epoch_ms(self.now_ms())
     }
 }
 
@@ -123,14 +146,18 @@ impl Open {
     }
 
     async fn claim(&self) -> Lease {
+        self.claim_at(NOW).await
+    }
+
+    async fn claim_at(&self, now_ms: i64) -> Lease {
         self.storage
-            .transaction(caller(), Lane::Claims, |unit| {
+            .transaction(caller(), Lane::Claims, move |unit| {
                 let new = NewLease {
                     task: TASK.into(),
                     agent: AGENT.into(),
                     run: RUN.into(),
                 };
-                match unit.claim_lease(&new, NOW)? {
+                match unit.claim_lease(&new, now_ms)? {
                     ClaimOutcome::Granted(lease) => Ok(lease),
                     ClaimOutcome::Held(held) => panic!("held by {held:?}"),
                 }
@@ -140,10 +167,14 @@ impl Open {
     }
 
     async fn renew(&self, lineage: &str, epoch: u64) -> Result<Lease, StoreError> {
+        self.renew_at(lineage, epoch, NOW + 1).await
+    }
+
+    async fn renew_at(&self, lineage: &str, epoch: u64, now_ms: i64) -> Result<Lease, StoreError> {
         let lineage = lineage.to_owned();
         self.storage
             .transaction(caller(), Lane::Claims, move |unit| {
-                unit.renew_lease(TASK, &lineage, epoch, NOW + 1)
+                unit.renew_lease(TASK, &lineage, epoch, now_ms)
             })
             .await
     }
@@ -219,7 +250,16 @@ impl Project {
         set_mode(&project.join(".orch-project"), 0o600);
 
         let fixture = Self { base, _temp: temp };
-        let data = Arc::new(DataDir::acquire(&fixture.data(), &holder()).expect("a new directory"));
+        fixture.make_database();
+        fixture.invent_work().await;
+        fixture
+    }
+
+    /// The schema and the project's two rows, in a data directory that holds no
+    /// database.
+    fn make_database(&self) {
+        let project = self.base.join("project");
+        let data = Arc::new(DataDir::acquire(&self.data(), &holder()).expect("a new directory"));
         let mut conn =
             open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).expect("a writer");
         migrate(&data, &mut conn).expect("the schema");
@@ -235,8 +275,10 @@ impl Project {
         .expect("the recorded directory");
         drop(conn);
         drop(data);
+    }
 
-        let open = fixture.open();
+    async fn invent_work(&self) {
+        let open = self.open();
         open.storage
             .transaction(caller(), Lane::Entities, |unit| {
                 unit.create(task(TASK, "in_progress", Some(AGENT)))?;
@@ -257,7 +299,6 @@ impl Project {
             .await
             .expect("the invented work");
         open.close().await;
-        fixture
     }
 
     fn data(&self) -> PathBuf {
@@ -265,10 +306,35 @@ impl Project {
     }
 
     fn open(&self) -> Open {
+        self.open_with(StorageOptions::default())
+    }
+
+    fn open_with_clock(&self, clock: Arc<dyn Clock>) -> Open {
+        self.open_with(StorageOptions {
+            clock,
+            ..StorageOptions::default()
+        })
+    }
+
+    fn open_with(&self, options: StorageOptions) -> Open {
         let data = Arc::new(DataDir::acquire(&self.data(), &holder()).expect("the directory"));
-        let storage =
-            SqliteStorage::open(data.clone(), StorageOptions::default()).expect("the storage");
+        let storage = SqliteStorage::open(data.clone(), options).expect("the storage");
         Open { storage, data }
+    }
+
+    /// Stores the task's counter as a claim would find it, with no claim made.
+    fn store_next_epoch(&self, next: i64) {
+        let data = DataDir::acquire(&self.data(), &holder()).expect("the data directory");
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a connection");
+        let written = conn
+            .execute(
+                "INSERT INTO task_epochs(project_id,task_id,next_epoch)
+                 VALUES('p','tsk_fenced',?1)",
+                [next],
+            )
+            .expect("the counter");
+        assert_eq!(written, 1);
     }
 
     /// The live database, opened under the data directory's lock.
@@ -473,6 +539,95 @@ async fn lineage_survives_a_normal_restart() {
     open.close().await;
     assert_eq!((&next.lineage, next.epoch), (&lineage, lease.epoch + 1));
     assert_eq!(project.lineage(), lineage);
+}
+
+#[tokio::test]
+async fn a_clock_set_back_changes_no_epoch_and_no_lineage() {
+    let project = Project::new().await;
+    let lineage = project.lineage();
+    let clock = Arc::new(SimulatedClock(AtomicI64::new(NOW)));
+
+    let open = project.open_with_clock(clock.clone());
+    let first = open.claim_at(clock.now_ms()).await;
+    open.release(&first.lineage, first.epoch)
+        .await
+        .expect("the first holder releases");
+    let held = open.claim_at(clock.now_ms()).await;
+    open.close().await;
+
+    // Back to the start of the Unix epoch, behind everything that is stored.
+    clock.set(0);
+    let open = project.open_with_clock(clock.clone());
+    let renewed = open
+        .renew_at(&held.lineage, held.epoch, clock.now_ms())
+        .await
+        .expect("the holder renews with the earlier clock");
+    open.release(&renewed.lineage, renewed.epoch)
+        .await
+        .expect("the holder releases");
+    let after = open.claim_at(clock.now_ms()).await;
+    open.close().await;
+
+    assert!(
+        renewed.expires_at < held.expires_at,
+        "the earlier clock did not reach storage"
+    );
+    let pairs = [&first, &held, &renewed, &after].map(|l| (l.lineage.as_str(), l.epoch));
+    let kept = lineage.as_str();
+    assert_eq!(pairs, [(kept, 1), (kept, 2), (kept, 2), (kept, 3)]);
+    assert_eq!(project.lineage(), lineage);
+}
+
+#[tokio::test]
+async fn the_next_epoch_is_the_stored_counter_whether_the_clock_is_behind_or_ahead() {
+    let project = Project::new().await;
+    // No claim has made this number: only the counter's row holds it.
+    project.store_next_epoch(41);
+
+    let open = project.open();
+    let behind = open.claim_at(0).await;
+    open.release(&behind.lineage, behind.epoch)
+        .await
+        .expect("a release");
+    let ahead = open.claim_at(NOW + CENTURY_MS).await;
+    open.close().await;
+
+    assert_eq!((behind.epoch, ahead.epoch), (41, 42));
+    assert_eq!(
+        project
+            .value("SELECT CAST(next_epoch AS TEXT) FROM task_epochs WHERE task_id='tsk_fenced'"),
+        "43"
+    );
+}
+
+/// Storage's own path for a new database. `orch db restore` needs a database to
+/// replace, so this is not a restore.
+#[tokio::test]
+async fn a_database_made_in_an_empty_directory_starts_a_new_lineage() {
+    let project = Project::new().await;
+    let open = project.open();
+    let lost = open.claim().await;
+    open.close().await;
+
+    // The project and its pointer stay; its data directory is a new, empty one.
+    fs::rename(project.data(), project.base.join("lost")).expect("the old data directory");
+    private_dir(&project.data());
+    project.make_database();
+    let lineage = project.lineage();
+    assert_ne!(lineage, lost.lineage);
+    project.invent_work().await;
+
+    let open = project.open();
+    let fresh = open.claim().await;
+    let refused = open.renew(&lost.lineage, lost.epoch).await;
+    open.close().await;
+
+    // The number comes back, so only the lineage tells the two holders apart.
+    assert_eq!((&fresh.lineage, fresh.epoch), (&lineage, lost.epoch));
+    assert!(
+        matches!(refused, Err(StoreError::StaleEpoch)),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
