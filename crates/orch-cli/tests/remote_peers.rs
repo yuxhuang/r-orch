@@ -2820,6 +2820,18 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
 fn s18_known_worker_application_failure_still_retries_on_controller() {
     let worker = Peer::new("worker");
     let controller = Peer::new("controller");
+    for peer in [&worker, &controller] {
+        // The joined owner reads scheduling settings from storage.
+        if peer.path(".orch-project").is_file() {
+            peer.ok(&[
+                "config",
+                "set",
+                "scheduling.poll_interval_ms",
+                &TICK_MS.to_string(),
+            ]);
+            peer.ok(&["config", "set", "scheduling.retry_base_delay_ms", "100"]);
+        }
+    }
     let agent = worker.add_agent("executor", "echo known-failure >&2\nexit 7", "shared");
     connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task("known failure", Some(&remote_id(&agent, "w1")), &[]);
