@@ -20,6 +20,7 @@ use crate::joined_controls::{BatchRefusal, Controls, Launch, LaunchSample, Origi
 use crate::orchestrator::lifecycle_v2::assembly::{
     Began, Lifecycle, Request, StartDisposition, StartRefusal, admission::DiskAdmission,
 };
+use crate::peer_facade::inbound::Inbound;
 use crate::scheduler::{
     LegacyScheduler,
     metrics::{SystemMonotonic, TickRecorder, TickSample},
@@ -179,6 +180,7 @@ pub(super) struct Routes {
     storage: Arc<SqliteStorage>,
     caller: Caller,
     lifecycle: Arc<Lifecycle>,
+    inbound: Arc<Inbound>,
     clock: Arc<dyn Clock>,
     ids: Arc<dyn IdGenerator>,
     last_tick: Arc<Mutex<Option<TickSample>>>,
@@ -300,6 +302,7 @@ impl Inactive {
                 storage: self.storage.clone(),
                 caller: self.caller.clone(),
                 lifecycle: self.lifecycle.clone(),
+                inbound: self.facade.inbound().clone(),
                 clock: self.clock.clone(),
                 ids: self.ids.clone(),
                 last_tick: self.last_tick.clone(),
@@ -547,7 +550,7 @@ impl Routes {
             }
             let pass = Pass {
                 origin: launch.origin(),
-                controller: None,
+                controller: self.inbound.dispatchable_controller(),
                 below_disk_floor: false,
                 skip_tasks: &skips.tasks,
                 skip_agents: &skips.agents,
