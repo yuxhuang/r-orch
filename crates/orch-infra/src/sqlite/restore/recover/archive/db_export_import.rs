@@ -1,4 +1,6 @@
 //! Compare the actual export backup, extracted input and installed project.
+mod task_forms;
+
 use super::{binding::Selection, record, resume_published, writer};
 use crate::{
     blob::{BlobHash, DiskBlobStore},
