@@ -6295,6 +6295,9 @@ mod rq {
             self.inner.read_agent_lease(agent).await
         }
         async fn read_leases(&self) -> orch_core::store::Result<Vec<Lease>> {
+            if self.x6_intent.is_some() {
+                note(&self.log, "view-lease");
+            }
             self.inner.read_leases().await
         }
     }
