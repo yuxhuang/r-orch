@@ -673,11 +673,11 @@ across a crash, lists that do not load everything, and a retried request that ru
     shares, a local run that holds an earlier generation's lease in the directory's current lineage, under the same
     agreement of the detail, `local` and the observed identity, and never a replacement, a remote run, an imported or
     backup pid or a run in protected custody. Each survivor is settled immediately as soon as its own exit is confirmed,
-    never waiting behind a slower sibling. The native stop keeps its 10-second grace, its T0 + 10 s writer cutoff and
+    never waiting behind a slower sibling. The native stop keeps its 10-second grace, its T0 + 11 s writer cutoff (E868) and
     its 19-second answer bound. The stop writes no intent, so a crash before the settlement leaves the
     lease for R41; it confirms the original process gone before one fenced transaction applies R41's judgement of a run
     whose process is gone, with 1.0's shutdown result for an owned task (retry or failure, never cancellation, and R41's
-    transfer rule before that). Under E773 option 1 and E777, a survivor whose exit is not confirmed before the T0 + 10 s writer
+    transfer rule before that). Under E773 option 1 and E777, a survivor whose exit is not confirmed before the T0 + 11 s writer
     cutoff is not settled in this stop, whatever used up the time (its own grace or the daemon's own workers before it):
     its rows and lease stay untouched, the stop maintains a live inventory (excluding settled siblings immediately) and
     names run, task and pid of each open case once before the 19-second bound and before returning — independently of

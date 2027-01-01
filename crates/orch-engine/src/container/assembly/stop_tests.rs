@@ -14,8 +14,8 @@ use orch_core::{
 };
 use orch_domain::{AgentStatus, RunEvent, RunEventType, RunStatus, TaskStatus, WorkspaceMode};
 use orch_infra::sqlite::{
-    ConnectionHandle, CustodyClaim, ExportRefusal, ExportRefused, FailureSource, FatalCause, Role,
-    test_support::hook_next_export,
+    ConnectionHandle, ConnectionRole, CustodyClaim, ExportRefusal, ExportRefused, FailureSource,
+    FatalCause, Role, Synchronous, open_connection, test_support::hook_next_export,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -556,7 +556,11 @@ fn native_stop_is_incomplete_at_its_bound_over_a_held_backup_and_keeps_the_lock(
                 }
                 record(part, end, at);
             });
-            let mut stop = runtime.stop_admitted_reporting(admitted_ago(9), give_back, report);
+            let mut stop = runtime.stop_admitted_reporting(
+                admitted_ago(STOP_DRAIN.as_secs() - 1),
+                give_back,
+                report,
+            );
             let failure = stop
                 .wait()
                 .await
@@ -2539,17 +2543,38 @@ async fn keep_line(collector: &mut CustodyClaim, text: &str) -> u64 {
     seq
 }
 
+/// Every stored row of the run as its number and text, read page by page.
+async fn stored_rows(storage: &SqliteStorage, run: &str) -> Vec<(u64, String)> {
+    let view = storage.read(caller()).await.expect("read the stored run");
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    loop {
+        let after = rows.last().map_or(0, |(seq, _)| *seq);
+        let page = view
+            .read_events(run, after, 100)
+            .await
+            .expect("read the run's rows");
+        if page.is_empty() {
+            return rows;
+        }
+        rows.extend(page.into_iter().map(|row| {
+            let data = &row.event.data;
+            let text = data
+                .as_str()
+                .map_or_else(|| data.to_string(), str::to_owned);
+            (row.seq, text)
+        }));
+    }
+}
+
 /// Every number that a row or a gap of the run covers, in order, each as often
 /// as it is covered.
 async fn covered(storage: &SqliteStorage, run: &str) -> Vec<u64> {
-    let view = storage.read(caller()).await.expect("read the stored run");
-    let mut numbers: Vec<u64> = view
-        .read_events(run, 0, 100)
+    let mut numbers: Vec<u64> = stored_rows(storage, run)
         .await
-        .expect("read the run's rows")
         .into_iter()
-        .map(|row| row.seq)
+        .map(|(seq, _)| seq)
         .collect();
+    let view = storage.read(caller()).await.expect("read the stored run");
     for gap in view
         .read_event_gaps(run)
         .await
@@ -2744,6 +2769,72 @@ fn stop_covers_a_line_still_pending_at_the_drain_deadline_once_the_writer_ends()
     });
 }
 
+/// E868: another connection holds the database's write lock across the whole
+/// stop, with one line of a collected run still on its way. The stop answers
+/// inside its bound and does not call the line stored: its number is kept in the
+/// stop's record, and the next start turns it into a row or a gap.
+#[test]
+fn stop_behind_a_held_write_lock_records_the_pending_line_and_the_next_start_recovers_it() {
+    within_bound(EXPORT_BOUND * 2, || async {
+        let root = tempfile::tempdir().expect("create the invented project");
+        let runtime = open_with_worker(root.path(), caller()).await;
+        let storage = runtime.inner.storage.clone();
+        let mut collector = claimed_collector(&storage).await;
+        assert_eq!(keep_line(&mut collector, "stored").await, 1);
+        let data = runtime
+            .inner
+            .directory
+            .upgrade()
+            .expect("the runtime holds its directory");
+        let lock = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a foreign writer");
+        lock.execute_batch("BEGIN IMMEDIATE")
+            .expect("take the write lock");
+        assert_eq!(collector.number(), Some(2));
+        collector
+            .rows(vec![event(2, "behind the lock")])
+            .expect("custody takes the pending row");
+        drop(storage);
+
+        let told = Told::default();
+        let admitted = tokio::time::Instant::now();
+        let (give_back, returned) = oneshot::channel();
+        let mut stop = runtime.stop_admitted_reporting(admitted, give_back, told.reporter());
+        let outcome = stop.wait().await.clone();
+        let answered = admitted.elapsed();
+        let recorded = stop_record_path(root.path()).exists();
+        eprintln!(
+            "T0-relative: held write lock: answered at +{answered:?}; stop record {recorded}; \
+             parts {:?}; outcome {outcome:?}",
+            told.parts()
+        );
+        drop(lock);
+        // The stop gives its own share back; this one only opened the lock, and
+        // is why the stop does not find the directory free.
+        drop(data);
+        drop(collector);
+        drop(returned.await.expect("the stop returns the directory"));
+        drop(freed(&root.path().join("data")).await);
+
+        assert!(
+            answered <= STOP_BOUND + Duration::from_millis(500),
+            "the stop answers at its bound: +{answered:?}"
+        );
+        assert!(recorded, "the line behind the lock is in the stop's record");
+        let failure = outcome.expect_err("the test still holds a share of the directory");
+        assert_eq!(failure.storage, None, "nothing is lost unnamed or failed");
+        assert!(!failure.directory_free);
+
+        let next = recovered(root.path()).await;
+        assert_eq!(
+            covered(&next, CUT_RUN).await,
+            [1, 2],
+            "every number given has one row or gap"
+        );
+        next.close().await.expect("close the reopened storage");
+    });
+}
+
 /// E846 b and c: with a writer that never ends in time nothing is proven, so
 /// the stop says that it is incomplete, names the run and ends at its bound.
 #[test]
@@ -2758,7 +2849,7 @@ fn stop_with_a_writer_stuck_to_its_bound_is_incomplete_and_names_the_run() {
         assert_eq!(collector.number(), Some(2));
         drop(storage);
 
-        let admitted = admitted_ago(9);
+        let admitted = admitted_ago(STOP_DRAIN.as_secs() - 1);
         let (give_back, returned) = oneshot::channel();
         let mut stop = runtime.stop_admitted_giving_back(admitted, give_back);
         let outcome = stop.wait().await.clone();
@@ -2843,14 +2934,12 @@ mod hosted_dispatch {
         runs.into_iter().next().expect("the run")
     }
 
-    /// The text of every stored row of the run, in number order.
+    /// The text of every stored row of the run, in number order, a line each.
     async fn lines(storage: &SqliteStorage, run: &str) -> String {
-        let view = storage.read(caller()).await.expect("read the stored run");
-        view.read_events(run, 0, 100)
+        stored_rows(storage, run)
             .await
-            .expect("read the run's rows")
             .into_iter()
-            .map(|row| format!("{}\n", row.event.data))
+            .map(|(_, text)| format!("{text}\n"))
             .collect()
     }
 
@@ -2917,8 +3006,9 @@ mod hosted_dispatch {
             let job = start_worker(
                 &runtime,
                 root.path(),
-                "trap '' TERM; echo first-line; echo $$ > pid; : > ready; n=0; \
-                 while :; do n=$((n+1)); echo tick-$n; echo $n > last; /bin/sleep 0.05; done",
+                "trap '' TERM; echo first-line; echo $$ > pid; n=0; \
+                 while :; do n=$((n+1)); echo tick-$n; echo $n >> last; : > ready; \
+                 /bin/sleep 0.05; done",
             )
             .await;
             let run = only_run(&runtime.inner.storage).await;
@@ -2945,9 +3035,13 @@ mod hosted_dispatch {
             let storage = &recovered(root.path()).await;
             let stored = lines(storage, &run).await;
             assert!(stored.contains("first-line"), "{stored}");
+            // Appended, so a kill between two writes leaves the earlier lines.
             let last: u64 = std::fs::read_to_string(root.path().join("last"))
-                .expect("the worker recorded its last tick")
-                .trim()
+                .expect("the worker recorded its ticks")
+                .split_inclusive('\n')
+                .filter_map(|line| line.strip_suffix('\n'))
+                .next_back()
+                .expect("one whole tick line")
                 .parse()
                 .expect("a tick number");
             assert!(last > 0);

@@ -13,7 +13,7 @@
 //! of a run whose process is gone, closes its pending start intents, and
 //! applies 1.0's shutdown result where R41 confirms ownership (the task is
 //! retried or fails and is never cancelled). Under E773 option 1 and E777, a
-//! survivor whose exit is not confirmed before the native stop's T0 + 10 s
+//! survivor whose exit is not confirmed before the native stop's T0 + 11 s
 //! writer cutoff (whether used up by its own grace or by own workers before it)
 //! is not settled in this stop: its lease stays, the stop names run, task and
 //! pid once before its 19 s bound and before returning (independently of

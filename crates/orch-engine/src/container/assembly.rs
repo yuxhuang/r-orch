@@ -876,12 +876,8 @@ impl NativeStopError {
 /// ([`orch_core::process::DEFAULT_KILL_GRACE`], 10 s from admission), so that
 /// what an agent that ignored TERM wrote up to its kill still reaches the
 /// writer. Every other deadline here is absolute from admission and does not
-/// move with it.
-pub(crate) const STOP_DRAIN: std::time::Duration = std::time::Duration::from_secs(11);
-/// A begun build that returns at or after this long past admission is parked.
-/// It has no run and no output, so E868 leaves it where it was: this is a
-/// deadline of the build and not of the drain.
-const STOP_BUILD: std::time::Duration = std::time::Duration::from_secs(10);
+/// move with it. A begun build that returns at or after it is parked.
+pub(crate) const STOP_DRAIN: std::time::Duration = crate::joined_controls::DRAIN_BOUND;
 /// Wait at most this long from admission for the writer to finish ending before
 /// reporting open and uncertain earlier survivors independently of a late
 /// writer (E777 F1-R).
@@ -2764,8 +2760,8 @@ impl NativeRuntime {
     /// The stop of a runtime whose build had begun when the stop was admitted.
     /// The build is not dropped: it runs on, over the directory also held here,
     /// and the ordinary stop follows it. The bound still counts from `admitted`.
-    /// A build that returns, or fails, at or past [`STOP_BUILD`], 10 s
-    /// after `admitted`, is parked: no part is drained and storage is not
+    /// A build that returns, or fails, at or past the drain deadline,
+    /// [`STOP_DRAIN`] after `admitted`, is parked: no part is drained and storage is not
     /// closed, what it holds and the directory stay until the process ends, and
     /// nothing is sent to `give_back`.
     pub fn stop_begun_build<B>(
@@ -2853,7 +2849,7 @@ impl NativeRuntime {
         };
         let settlement = async move {
             let (returned_at, must_park, built) = build.await;
-            if must_park || returned_at >= admitted + STOP_BUILD {
+            if must_park || returned_at >= admitted + STOP_DRAIN {
                 return Err(Self::park(built, directory, admitted, &reached));
             }
             match built {
@@ -2883,10 +2879,8 @@ impl NativeRuntime {
         NativeStop::start(settlement, progress, admitted)
     }
 
-    /// Keep a begun build that returned at or past [`STOP_BUILD`] until the
-    /// process ends. It is sealed and nothing else is done with it. The
-    /// reports below keep their "drain deadline" wording, which the daemon's
-    /// proofs match: the deadline is the build's, 10 s, and not [`STOP_DRAIN`].
+    /// Keep a begun build that returned past the drain deadline until the
+    /// process ends. It is sealed and nothing else is done with it.
     fn park(
         built: Result<Self>,
         directory: StopDirectory,
@@ -3760,18 +3754,34 @@ pub(crate) fn collector_stop_answer(
     lifecycle: &Lifecycle,
     report: Report,
 ) -> std::result::Result<NativeShutdown, NativeStopError> {
-    let progress = StopProgress::default();
-    record_open_collectors(lifecycle, &progress);
-    NativeStopError::outcome(Some(report.into()), progress.format_unrecorded(), true)
+    TestStop::default().answer(lifecycle, report)
 }
 
-/// What the stop names, as the runs whose output may be missing, if its drain
-/// deadline finds the lifecycle still joining: the collectors then open.
+/// One stop's record of open collectors, for a test that drives the lifecycle's
+/// shutdown itself: what the drain deadline names stays in the stop's answer, as
+/// in `join_stop`.
 #[cfg(test)]
-pub(crate) fn open_collectors_named(lifecycle: &Lifecycle) -> Option<String> {
-    let progress = StopProgress::default();
-    record_open_collectors(lifecycle, &progress);
-    progress.format_unrecorded()
+#[derive(Default)]
+pub(crate) struct TestStop(StopProgress);
+
+#[cfg(test)]
+impl TestStop {
+    /// The drain deadline found the lifecycle still joining. Answers the runs
+    /// it names as runs whose output may be missing.
+    pub(crate) fn drain_deadline(&self, lifecycle: &Lifecycle) -> Option<String> {
+        record_open_collectors(lifecycle, &self.0);
+        self.0.format_unrecorded()
+    }
+
+    /// The stop's answer once the lifecycle's shutdown has returned.
+    pub(crate) fn answer(
+        &self,
+        lifecycle: &Lifecycle,
+        report: Report,
+    ) -> std::result::Result<NativeShutdown, NativeStopError> {
+        record_open_collectors(lifecycle, &self.0);
+        NativeStopError::outcome(Some(report.into()), self.0.format_unrecorded(), true)
+    }
 }
 
 fn log_and_record_custody_report(report: &StopReport, progress: &StopProgress) {
@@ -7172,7 +7182,7 @@ async fn refused_checked_start_leaves_no_copy_generation() {
 mod stop_bound_tests {
     use super::stop_report::tests::Told;
     use super::{
-        DataDir, DataDirError, Error, NativeRuntime, NativeShutdown, NativeStopError, STOP_BUILD,
+        DataDir, DataDirError, Error, NativeRuntime, NativeShutdown, NativeStopError, STOP_DRAIN,
         StopProgress, bounded_stop,
     };
     use std::sync::Arc;
@@ -7306,7 +7316,7 @@ mod stop_bound_tests {
     #[tokio::test(start_paused = true)]
     async fn a_begun_build_that_ends_at_the_drain_deadline_is_parked() {
         const EARLY: Duration = Duration::from_millis(5);
-        for (ends_after, parked) in [(STOP_BUILD - EARLY, false), (STOP_BUILD, true)] {
+        for (ends_after, parked) in [(STOP_DRAIN - EARLY, false), (STOP_DRAIN, true)] {
             let root = tempfile::tempdir().expect("an invented project");
             let path = root.path().join("data");
             let holder = super::tests::holder();
@@ -9090,7 +9100,7 @@ mod survivor_cutoff_tests {
     /// returns an unclean stop error (exit 1 path) and keeps the directory held.
     #[tokio::test]
     async fn parked_startup_without_inventory_reports_inventory_unavailable_and_unclean_stop() {
-        // Case 1: begun build returns past STOP_BUILD and is parked.
+        // Case 1: begun build returns past STOP_DRAIN and is parked.
         {
             let root = tempfile::tempdir().expect("invented tempdir for parked build");
             let path = root.path().join("data");
@@ -9101,7 +9111,7 @@ mod survivor_cutoff_tests {
             let (give_back, mut returned) = oneshot::channel();
             let told = Told::default();
             let logs = TimestampedLogs::default();
-            let admitted = Instant::now() - STOP_BUILD + Duration::from_millis(40);
+            let admitted = Instant::now() - STOP_DRAIN + Duration::from_millis(40);
             let build = async move {
                 tokio::time::sleep(Duration::from_millis(80)).await;
                 Err(Error::other("synthetic parked startup"))
