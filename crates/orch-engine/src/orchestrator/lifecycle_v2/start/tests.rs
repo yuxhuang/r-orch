@@ -776,15 +776,28 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
             ("V1.7", Cancelled, 3, false, true, Prepared(1)),
             ("V1.8", Failed, 3, false, false, Unavailable),
             ("V1.9", Retrying, 3, false, false, Exhausted),
+            // The last permitted attempt distinguishes M1-b's early exhaustion.
+            ("final automatic", Retrying, 2, false, false, Prepared(3)),
+            ("final explicit", Retrying, 2, true, true, Prepared(3)),
         ] {
             let fixture = Fixture::new(kind).await;
             let storage = fixture.storage.as_ref();
             let case = format!("{kind} {row}");
             seed(storage, status, attempts, retry).await;
             let before = state(storage).await;
-            assert_eq!(before.3.is_some(), retry, "{case}: seeded retry");
             let mut req = request();
             req.explicit = explicit;
+            assert!(
+                matches!(&before.0[0].entity, Entity::Task(task)
+                    if task.status == status && task.attempts == attempts && task.max_attempts == 3),
+                "{case}: seeded task and attempt budget"
+            );
+            assert_eq!(
+                before.3.as_ref().map(|retry| retry.due_at),
+                retry.then_some(10000),
+                "{case}: seeded retry"
+            );
+            assert_eq!(req.selection.now_ms, 1000, "{case}: prepare time");
             let outcome = prepare(storage, req).await;
             let after = state(storage).await;
             match (expected, outcome) {
@@ -798,8 +811,9 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
                         panic!("{case}: expected task, agent and run");
                     };
                     assert!(
-                        matches!(&task.entity, Entity::Task(task) if task.attempts == attempt),
-                        "{case}: stored task attempts"
+                        matches!(&task.entity, Entity::Task(task)
+                            if task.attempts == attempt && task.max_attempts == 3),
+                        "{case}: stored task attempts and budget"
                     );
                     assert!(
                         matches!(&run.entity, Entity::Run(run) if run.attempt == attempt),
@@ -834,7 +848,7 @@ async fn retry_start_preserves_missing_row_and_explicit_override_without_spendin
                 _ => panic!("{case}: wrong retry outcome"),
             }
             if let Some(sql) = fixture.sqlite {
-                sql.close().await.unwrap();
+                sql.close().await.expect("close the synthetic SQLite store");
             }
         }
     }
