@@ -432,7 +432,7 @@ mod tests {
             assert_eq!(evidence.exhausted, exhausted);
             assert_eq!(evidence.request, Request::Tick);
             assert_eq!(evidence.origin, pass.origin);
-            assert_eq!(evidence.controller, pass.controller);
+            assert_eq!(evidence.controller, None, "the selected task is ordinary");
             assert_eq!(evidence.admitted.caller, caller);
             assert_eq!(evidence.admitted.dispatch_revision, Some(7));
             assert!(provider.plan_context_is_current(&evidence));
