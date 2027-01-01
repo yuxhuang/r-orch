@@ -208,6 +208,11 @@ impl LinkContext {
             owner.link_ready(ticket, status);
         }
     }
+    pub(crate) fn link_unsaved(&self, ticket: &LinkTicket) {
+        if let Services::Native(owner) = &self.services {
+            owner.link_unsaved(ticket);
+        }
+    }
     pub(crate) fn link_gone(&self, ticket: &LinkTicket) {
         if let Services::Native(owner) = &self.services {
             owner.link_gone(ticket);

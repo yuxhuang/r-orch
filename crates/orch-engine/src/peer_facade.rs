@@ -78,6 +78,9 @@ pub trait PeerFacade: Send + Sync {
     fn link_begin(&self, expected: &RemoteConfig, number: u64) -> Option<LinkTicket>;
     /// The Pong fence passed and `status` is published.
     fn link_ready(&self, ticket: &LinkTicket, status: &RemoteStatus);
+    /// Saving the fenced link's status failed. A revoked publication is no
+    /// failure. The alias is not ready until the same link saves again.
+    fn link_unsaved(&self, ticket: &LinkTicket);
     /// The attempt ended, however it ended.
     fn link_gone(&self, ticket: &LinkTicket);
     /// The peer acknowledged a Cancel. It says nothing about the process.

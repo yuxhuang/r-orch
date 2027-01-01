@@ -96,6 +96,7 @@ impl PeerFacade for Owner {
         Some(LinkTicket::default())
     }
     fn link_ready(&self, _: &LinkTicket, _: &RemoteStatus) {}
+    fn link_unsaved(&self, _: &LinkTicket) {}
     fn link_gone(&self, _: &LinkTicket) {}
     fn stop_acknowledged(&self, _: &str, _: &str) {}
     async fn local_agents(&self) -> Result<Vec<Agent>> {

@@ -17,6 +17,11 @@ use std::{
 
 use orch_domain::{RemoteConfig, RemoteStatus};
 
+/// The public reason a connected link whose status save failed is not ready.
+/// It is fixed: the storage error may name a path.
+pub(crate) const STATUS_UNSAVED: &str =
+    "Peer status could not be saved; no new work is dispatched until it is saved";
+
 /// One link attempt's hold on an alias. Only the newest attempt of the current
 /// registration can show or withdraw the alias.
 #[derive(Debug, Clone, Default)]
@@ -77,13 +82,21 @@ struct Entry {
     generation: u64,
     /// What the ready link of the newest attempt last published.
     view: Option<RemoteStatus>,
+    /// The link of the newest attempt could not save its status. It has no
+    /// view and admits no claim until it saves again or ends.
+    unsaved: bool,
 }
 
 impl Entry {
     /// Nothing captured or published before this stays usable.
     fn invalidate(&mut self) {
         self.number += 1;
+        self.withdraw();
+    }
+
+    fn withdraw(&mut self) {
         self.view = None;
+        self.unsaved = false;
     }
 
     /// The alias now names `registered`, which is not the earlier registration.
@@ -176,10 +189,11 @@ impl AliasTable {
                 .is_some_and(|entry| entry.registration == selected.number)
     }
 
-    /// Whether an attempt that captured `number` may still use `alias`.
+    /// Whether an attempt that captured `number` may still use `alias`. It may
+    /// not while the alias is being removed or its status is unsaved.
     pub(crate) fn unchanged(&self, alias: &str, number: u64) -> bool {
         self.entries().get(alias).map_or(number == 0, |entry| {
-            entry.number == number && entry.removing.is_none()
+            entry.number == number && entry.removing.is_none() && !entry.unsaved
         })
     }
 
@@ -196,7 +210,7 @@ impl AliasTable {
             return None;
         }
         entry.generation += 1;
-        entry.view = None;
+        entry.withdraw();
         Some(LinkTicket {
             alias: expected.alias.clone(),
             number,
@@ -210,6 +224,17 @@ impl AliasTable {
             && entry.current(ticket)
         {
             entry.view = Some(status.clone());
+            entry.unsaved = false;
+        }
+    }
+
+    /// The fenced link of `ticket` failed to save its status.
+    pub(crate) fn link_unsaved(&self, ticket: &LinkTicket) {
+        if let Some(entry) = self.entries().get_mut(&ticket.alias)
+            && entry.current(ticket)
+        {
+            entry.view = None;
+            entry.unsaved = true;
         }
     }
 
@@ -217,7 +242,7 @@ impl AliasTable {
         if let Some(entry) = self.entries().get_mut(&ticket.alias)
             && entry.current(ticket)
         {
-            entry.view = None;
+            entry.withdraw();
         }
     }
 
@@ -235,6 +260,11 @@ impl AliasTable {
         self.entries()
             .get(alias)
             .is_some_and(|entry| entry.view.is_some())
+    }
+
+    /// Whether the current link of `alias` is withdrawn for an unsaved status.
+    pub(crate) fn unsaved(&self, alias: &str) -> bool {
+        self.entries().get(alias).is_some_and(|entry| entry.unsaved)
     }
 
     /// Enter one claim on the registration captured as `number`. Refused once
@@ -456,6 +486,61 @@ mod tests {
         table.link_ready(&new, &status("w1"));
         table.link_gone(&old);
         assert!(table.online("w1"), "an old generation withdraws nothing");
+    }
+
+    #[test]
+    fn an_unsaved_status_withdraws_readiness_until_the_same_link_saves() {
+        let table = AliasTable::default();
+        let ticket = attempt(&table, "w1").expect("registered");
+        // The first save after the fence may already fail.
+        table.link_unsaved(&ticket);
+        assert!(!table.online("w1"));
+        assert!(table.unsaved("w1"));
+        assert!(!table.unchanged("w1", 0), "no claim");
+
+        table.link_ready(&ticket, &status("w1"));
+        assert!(table.online("w1"));
+        assert!(!table.unsaved("w1"));
+        assert!(table.unchanged("w1", 0));
+
+        table.link_unsaved(&ticket);
+        assert!(!table.online("w1"), "a ready link is withdrawn");
+        assert_eq!(table.view(&config("w1")), None);
+        assert!(table.unsaved("w1"));
+        assert!(!table.unchanged("w1", 0), "no claim");
+
+        table.link_ready(&ticket, &status("w1"));
+        assert_eq!(table.view(&config("w1")), Some(status("w1")));
+        assert!(!table.unsaved("w1"));
+        assert!(table.unchanged("w1", 0));
+
+        table.link_unsaved(&ticket);
+        table.link_gone(&ticket);
+        assert!(!table.unsaved("w1"), "the mark ends with its link");
+        assert!(table.unchanged("w1", 0));
+    }
+
+    #[test]
+    fn only_the_current_link_is_withdrawn_for_an_unsaved_status() {
+        let table = Arc::new(AliasTable::default());
+        let first = attempt(&table, "w1").expect("the first attempt");
+        let reconnect = attempt(&table, "w1").expect("the reconnect");
+        table.link_ready(&reconnect, &status("w1"));
+        table.link_unsaved(&first);
+        assert!(table.online("w1"), "an old generation withdraws nothing");
+        assert!(!table.unsaved("w1"));
+
+        table.begin_removal("w1").expect("free").ended();
+        let replacement = attempt(&table, "w1").expect("the new registration");
+        table.link_ready(&replacement, &status("w1"));
+        table.link_unsaved(&reconnect);
+        assert!(table.online("w1"), "an old registration withdraws nothing");
+        assert!(!table.unsaved("w1"));
+        assert!(table.unchanged("w1", table.numbers()["w1"]));
+
+        table.link_unsaved(&replacement);
+        table.begin_removal("w1").expect("free").ended();
+        assert!(!table.unsaved("w1"), "a removed alias keeps no mark");
     }
 
     #[test]

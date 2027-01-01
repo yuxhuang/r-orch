@@ -372,6 +372,11 @@ pub(super) trait Runtime: Sync {
         false
     }
 
+    /// The fixed public reason a connected link to `alias` is not ready.
+    fn peer_link_fault(&self, _alias: &str) -> Option<&'static str> {
+        None
+    }
+
     /// The live inbound listener's display state, if this runtime has one.
     fn peer_listener(&self) -> Option<PeerListenerSnapshot> {
         None

@@ -12,6 +12,7 @@ pub(super) async fn run(
             |caller, work| runtime.read(caller, when_pinned(pin, work)),
             || host.remote_status_files(),
             |alias| runtime.peer_online(alias),
+            |alias| runtime.peer_link_fault(alias),
             || runtime.peer_listener(),
         )
         .await

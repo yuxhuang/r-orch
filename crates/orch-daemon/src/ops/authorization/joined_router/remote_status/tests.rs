@@ -275,6 +275,37 @@ async fn joined_remote_status_asks_the_runtime_which_peers_are_online() {
 }
 
 #[tokio::test]
+async fn joined_remote_status_reports_why_a_connected_link_is_not_ready() {
+    let root = tempfile::tempdir().expect("an invented project");
+    let mut runtime = with_database(root.path());
+    runtime.faulted = Some(("unsaved", "an invented public reason"));
+    let storage = Arc::clone(runtime.storage.as_ref().expect("fixture database"));
+    let (front, _) = front(root.path(), runtime);
+    let paths = Paths::new(root.path());
+    std::fs::create_dir(paths.root()).expect("initialize peer files");
+    let files = orch_infra::storage::remote::FileRemoteStore::new(paths);
+    let remote = RemoteConfig {
+        alias: "unsaved".into(),
+        addr: "invented:7690".into(),
+        added_at: "2026-01-01T00:00:00Z".into(),
+    };
+    files
+        .add(remote.clone())
+        .await
+        .expect("register a fixture peer");
+
+    let wire = request(&front, "remote.status", "{}", true, false)
+        .await
+        .expect("read the served status");
+    let status: RemoteStatusReport = serde_json::from_value(wire).expect("1.0 report shape");
+    let mut expected = offline(remote);
+    expected.link_state = LinkState::Online;
+    expected.last_error = Some("an invented public reason".into());
+    assert_eq!(status.remotes, [expected]);
+    storage.close().await.expect("settle fixture storage");
+}
+
+#[tokio::test]
 async fn joined_remote_status_reports_live_address_separately_and_bounds_a_maximum_name() {
     let root = tempfile::tempdir().expect("an invented project");
     let project = root.path().to_str().expect("fixture path is UTF-8");
