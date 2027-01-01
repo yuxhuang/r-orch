@@ -100,6 +100,8 @@ enum StopFailure {
     Build(String),
     #[error("native stop incomplete; waiting for {0}")]
     Incomplete(&'static str),
+    #[error("native peer transport shutdown failed")]
+    Transport,
     #[error("native stop left its startup socket: {0}")]
     Endpoint(String),
 }
@@ -576,22 +578,29 @@ impl Composition {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             let outcome = self.join_owner(admitted, control, custody).await;
-            self.join_transport(admitted, control).await;
-            return outcome;
+            let transport = self.join_transport(admitted, control).await;
+            return outcome.and_then(|report| transport.map(|()| report));
         }
-        self.join_transport(admitted, control).await;
-        self.join_owner(admitted, control, custody).await
+        let transport = self.join_transport(admitted, control).await;
+        self.join_owner(admitted, control, custody)
+            .await
+            .and_then(|report| transport.map(|()| report))
     }
 
     /// A join that still runs at the cut is dropped, which revokes the
     /// transport's admission and aborts its tasks. The owner's stop follows.
-    async fn join_transport(&mut self, admitted: Instant, control: &StopControl) {
+    async fn join_transport(
+        &mut self,
+        admitted: Instant,
+        control: &StopControl,
+    ) -> std::result::Result<(), StopFailure> {
         control.reached("peer transport join");
-        if let Some(transport) = self.transport.take() {
-            let _ = timeout_at(admitted + DRAIN_BOUND, transport.shutdown()).await;
-        }
-        control.drain_discovery(admitted).await;
-        control.ended(Line::Transport);
+        control
+            .settle_transport(
+                admitted,
+                self.transport.take().map(NativePeerRuntime::shutdown),
+            )
+            .await
     }
 
     async fn join_owner(
@@ -944,10 +953,50 @@ impl StopControl {
 
     /// A part has ended. The clock is read after its end.
     fn ended(&self, line: Line) {
+        self.record_end(line, LineEnd::Done);
+    }
+
+    fn record_end(&self, line: Line, end: LineEnd) {
         if let Some(t0) = self.controls.fences().t0() {
             let reading = Instant::now().into_std();
-            self.ledger.record(line, LineEnd::Done, t0, reading);
+            self.ledger.record(line, end, t0, reading);
         }
+    }
+
+    async fn settle_transport(
+        &self,
+        admitted: Instant,
+        shutdown: Option<impl Future<Output = bool>>,
+    ) -> std::result::Result<(), StopFailure> {
+        let result = if let Some(shutdown) = shutdown {
+            let deadline = admitted + DRAIN_BOUND;
+            match timeout_at(deadline, shutdown).await {
+                Ok(clean) if Instant::now() < deadline => {
+                    if clean {
+                        Ok(())
+                    } else {
+                        Err(StopFailure::Transport)
+                    }
+                }
+                _ => {
+                    tracing::error!("Native peer transport missed the shutdown deadline");
+                    Err(StopFailure::Incomplete(Line::Transport.name()))
+                }
+            }
+        } else {
+            Ok(())
+        };
+        self.drain_discovery(admitted).await;
+        // The ledger classifies this sample as missed at or after the cut.
+        self.record_end(
+            Line::Transport,
+            if result.is_ok() {
+                LineEnd::Done
+            } else {
+                LineEnd::Failed
+            },
+        );
+        result
     }
 
     /// The engine's parts, each with the reading it was told at.
@@ -2959,6 +3008,90 @@ mod tests {
     #[tokio::test]
     async fn joined_with_listener_reports_the_bound_address_and_stops() {
         joined_optional_listener_status(JoinedPeerMode::Listening).await;
+    }
+
+    fn admit_peer_transport_stop(control: &StopControl) -> Instant {
+        assert!(control.step(Control::admit_build));
+        assert!(!control.build_returned(Instant::now(), LineEnd::Done));
+        let admitted = control.admit(Instant::now());
+        control.lock_stop();
+        admitted
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_transport_join_failure_is_failed_in_the_stop_ledger() {
+        let control = StopControl::new();
+        let admitted = admit_peer_transport_stop(&control);
+        let result = control
+            .settle_transport(admitted, Some(async { false }))
+            .await;
+        assert!(matches!(result, Err(StopFailure::Transport)));
+        control.ledger.settle_by_guard();
+        let outcome = control.ledger.outcome().expect("settled stop");
+        assert!(outcome.failed.contains(&Line::Transport));
+        assert!(!outcome.missed.contains(&Line::Transport));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn peer_transport_timeout_drops_the_join_at_the_original_cut() {
+        let control = StopControl::new();
+        let admitted = admit_peer_transport_stop(&control);
+        // Some of the drain budget has already elapsed before the join starts.
+        tokio::time::advance(DRAIN_BOUND / 2).await;
+        let (held, mut released) = oneshot::channel::<()>();
+        let result = control
+            .settle_transport(
+                admitted,
+                Some(async move {
+                    let _held = held;
+                    std::future::pending().await
+                }),
+            )
+            .await;
+        assert!(matches!(result, Err(StopFailure::Incomplete("transport"))));
+        let cut = admitted + DRAIN_BOUND;
+        assert!(Instant::now() >= cut && Instant::now() < cut + Duration::from_millis(2));
+        assert_eq!(
+            released.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        control.ledger.settle_by_guard();
+        let outcome = control.ledger.outcome().expect("settled stop");
+        assert!(outcome.missed.contains(&Line::Transport));
+        assert!(!outcome.failed.contains(&Line::Transport));
+    }
+
+    #[tokio::test]
+    async fn peer_listener_cleanup_failure_still_releases_the_owner() {
+        let fixture = Fixture::new();
+        let custody = Custody::new(Arc::new(fixture.locks().data));
+        let control = Arc::new(StopControl::new());
+        let owner = build(fixture.project.clone(), custody.data(), false)
+            .await
+            .expect("build the idle fixture owner");
+        let mut composition = Composition::new(owner);
+        composition
+            .prepare(fixture.listener())
+            .await
+            .expect("prepare listener");
+        composition.install().expect("install listener");
+        // Force both listener publication and final clearing to fail. The
+        // bound socket and SQLite owner still have to be released.
+        tokio::fs::create_dir(fixture.status())
+            .await
+            .expect("block the status path");
+        composition.start();
+        let admitted = admit_peer_transport_stop(&control);
+        assert!(
+            within(composition.shutdown(admitted, &control, &custody))
+                .await
+                .is_err()
+        );
+        control.ledger.settle_by_guard();
+        let outcome = control.ledger.outcome().expect("settled stop");
+        assert!(outcome.failed.contains(&Line::Transport));
+        drop(custody);
+        fixture.released().await;
     }
 
     enum JoinedPeerMode {
@@ -5325,6 +5458,8 @@ mod tests {
 
     /// W4: a transport join that still runs at the cut is dropped there, and the
     /// owner stop begins. Every part that stop tells of then ends after the cut.
+    /// The dropped join makes the stop incomplete at the transport; an error of
+    /// the owner's own stop would be returned in its place.
     #[tokio::test]
     async fn a_transport_join_still_running_at_cut_is_dropped_before_the_owner_stops() {
         let fixture = Fixture::with_legacy_lock_file();
@@ -5381,7 +5516,11 @@ mod tests {
         fixture.assert_both_held(&legacy_before).await;
 
         release_outcome.send(()).expect("the supervisor waits");
-        assert_clean(within(startup.wait_stopped()).await);
+        let stopped = within(startup.wait_stopped()).await;
+        assert!(
+            matches!(stopped, Err(StopFailure::Incomplete("transport"))),
+            "{stopped:?}"
+        );
         fixture.released().await;
         fixture.assert_no_socket();
         contend(&fixture.project, "legacy-free").await;
