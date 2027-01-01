@@ -501,7 +501,15 @@ async fn route_runtime(f: &Fixture, held: &SteadyAuthority, lineage: &str) -> Ru
 }
 
 fn register_dependent(f: &Fixture, runtime: &Runtime, lease: &Lease) -> Collector {
-    let mut collector = collector_for(f, lease);
+    // A collector hands its batch to the retained writer once the oldest line
+    // is 250 ms old (R63), and closing that writer can then leave rows or a gap.
+    // Keep the lines here until a settlement, however slowly the fixture runs.
+    let mut collector = match &f.sqlite {
+        Some(sql) => {
+            recovery_fixture::retain_until_sealed(sql.clone())(&caller(), lease, 0).unwrap()
+        }
+        None => Collector::default(),
+    };
     assert_eq!(collector.keep(marker()).unwrap(), Some(1));
     let control = Arc::new(Control::new());
     control.retain(lease.clone(), collector.share());
