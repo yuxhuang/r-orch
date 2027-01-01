@@ -2417,19 +2417,21 @@ async fn stop_kills_a_worker_that_ignores_term_at_the_grace_and_stores_its_last_
     assert_every_tick_up_to_the_last_is_stored(&stop);
 }
 
-/// The control of the case above: with the drain at the kill, as it was before
-/// E868, the killed worker's collector is still open when the drain deadline
-/// comes, so the stop names its run as one whose output may be missing and ends
-/// in an error. This fails if the drain stops being later than the kill.
+/// The control of the case above: with a drain that ends before the kill, the
+/// worker is still alive and its collector open when the drain deadline comes,
+/// so the stop names its run as one whose output may be missing and ends in an
+/// error. A drain that ends on the kill's own instant would not do: which of
+/// the two the stop sees first is then left to chance.
 #[tokio::test]
-async fn a_drain_that_ends_with_the_kill_names_the_run_of_a_worker_that_ignores_term() {
+async fn a_drain_that_ends_before_the_kill_names_the_run_of_a_worker_that_ignores_term() {
+    let drain = orch_core::process::DEFAULT_KILL_GRACE - std::time::Duration::from_millis(500);
     let script = format!("trap '' TERM\n{TICKS}");
-    let stop = stop_a_worker_with_drain(&script, orch_core::process::DEFAULT_KILL_GRACE).await;
+    let stop = stop_a_worker_with_drain(&script, drain).await;
     let (at, named) = stop
         .named_at_cutoff
         .as_ref()
         .expect("the collector is open at the drain deadline");
-    assert!(*at >= orch_core::process::DEFAULT_KILL_GRACE, "+{at:?}");
+    assert!(*at >= drain, "+{at:?}");
     assert!(named.contains(&stop.run), "{named}");
     assert!(stop.answer.starts_with("Err("), "{}", stop.answer);
 }
