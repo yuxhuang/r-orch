@@ -12411,6 +12411,16 @@ mod peer_runtime_tests {
         recovered_bound_replay(ReplayCase::Stopped).await;
     }
 
+    #[tokio::test]
+    async fn remote_hint_during_the_last_stalled_refusal_settles_once() {
+        recovered_bound_replay(ReplayCase::FreshHint).await;
+    }
+
+    #[tokio::test]
+    async fn remote_hint_during_a_stalled_refusal_grants_one_more_bounded_budget() {
+        recovered_bound_replay(ReplayCase::FreshHintStalled).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ReplayCase {
         Restart,
@@ -12422,6 +12432,8 @@ mod peer_runtime_tests {
         Chunks,
         Stalled,
         Stopped,
+        FreshHint,
+        FreshHintStalled,
     }
 
     async fn recovered_bound_replay(case: ReplayCase) {
@@ -12635,6 +12647,7 @@ mod peer_runtime_tests {
             ReplayCase::Conflict => (vec![(2, output("conflicting content"))], &[][..], None),
             ReplayCase::Chunks => (vec![], &[7, 8, 9][..], None),
             ReplayCase::Stalled | ReplayCase::Stopped => (vec![], &[7][..], None),
+            ReplayCase::FreshHint | ReplayCase::FreshHintStalled => (vec![], &[][..], None),
         };
         let numbered = |seqs: &[u64]| {
             seqs.iter()
@@ -12650,10 +12663,17 @@ mod peer_runtime_tests {
             ReplayCase::Chunks => vec![&[7], &[7], &[8], &[], &[9]],
             ReplayCase::Stalled => [&[7][..]].into_iter().chain([&[][..]; 8]).collect(),
             ReplayCase::Stopped => vec![&[7], &[8], &[9]],
+            ReplayCase::FreshHint => vec![&[], &[]],
+            ReplayCase::FreshHintStalled => vec![&[]; 8],
             _ => vec![],
         };
-        *transport.refused.lock().expect("refusal script") =
-            chunks.into_iter().map(numbered).collect();
+        let mut script = chunks.into_iter().map(numbered).collect::<Vec<_>>();
+        // The worker reconnects while the second refusal without progress is
+        // still in flight, and offers its only further hint there.
+        if matches!(case, ReplayCase::FreshHint | ReplayCase::FreshHintStalled) {
+            script[1].push(RemoteRunEvent::terminal_hint("reconnected".into()));
+        }
+        *transport.refused.lock().expect("refusal script") = script.into();
         transport.gate.store(
             case == ReplayCase::Stopped,
             std::sync::atomic::Ordering::Release,
@@ -12681,7 +12701,11 @@ mod peer_runtime_tests {
         }
         // One hint for the refusal cases: a second would start a fresh budget.
         let hints = match case {
-            ReplayCase::Chunks | ReplayCase::Stalled | ReplayCase::Stopped => 1,
+            ReplayCase::Chunks
+            | ReplayCase::Stalled
+            | ReplayCase::Stopped
+            | ReplayCase::FreshHint
+            | ReplayCase::FreshHintStalled => 1,
             _ => 2,
         };
         for _ in 0..hints {
@@ -12693,7 +12717,10 @@ mod peer_runtime_tests {
                 .challenges
                 .load(std::sync::atomic::Ordering::Acquire)
         };
-        if matches!(case, ReplayCase::Stalled | ReplayCase::Stopped) {
+        if matches!(
+            case,
+            ReplayCase::Stalled | ReplayCase::Stopped | ReplayCase::FreshHintStalled
+        ) {
             if case == ReplayCase::Stopped {
                 tokio::time::timeout(Duration::from_secs(5), transport.entered.notified())
                     .await
@@ -12707,8 +12734,10 @@ mod peer_runtime_tests {
                 assert!(joined.is_empty(), "{joined:?}");
                 assert_eq!(challenges(), 1);
             } else {
+                // The second hint buys two more challenges and no others.
+                let allowed = if case == ReplayCase::Stalled { 3 } else { 4 };
                 tokio::time::timeout(Duration::from_secs(5), async {
-                    while challenges() < 3 {
+                    while challenges() < allowed {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -12716,7 +12745,7 @@ mod peer_runtime_tests {
                 .expect("the allowed challenges");
                 // An unbounded loop would use up the script in this window.
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                assert_eq!(challenges(), 3);
+                assert_eq!(challenges(), allowed);
                 assert!(owner.shutdown().await.is_empty());
             }
             let view = storage.read(caller()).await.expect("held attempt snapshot");
@@ -12797,6 +12826,10 @@ mod peer_runtime_tests {
         assert!(owner.shutdown().await.is_empty());
         if case == ReplayCase::Chunks {
             assert_eq!(challenges(), 6);
+        }
+        if case == ReplayCase::FreshHint {
+            assert_eq!(challenges(), 3);
+            assert_eq!(*transport.calls.lock().expect("one close"), ["ack"]);
         }
 
         let view = storage

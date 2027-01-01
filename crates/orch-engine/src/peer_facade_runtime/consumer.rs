@@ -307,6 +307,7 @@ impl PeerRuns {
         let mut events = EventCursor {
             high: recovered.map_or(0, |state| state.cursor),
             conflicts: 0,
+            hinted: false,
             attempt: task.attempts,
             recovered: recovered_binding,
             same_event: transport.same_event,
@@ -382,7 +383,8 @@ impl PeerRuns {
                     // challenging while the cursor advances, and reprove once
                     // when it does not. The link bounds readiness and
                     // confirmation together. A subsequent hint can still start
-                    // a fresh observation.
+                    // a fresh observation, also when the drain took it off the
+                    // stream before this loop gave up.
                     let mut stalled = false;
                     loop {
                         let before = events.high;
@@ -424,8 +426,16 @@ impl PeerRuns {
                             result => return result,
                         }
                         let advanced = events.high > before;
-                        if self.stop_consumers.is_cancelled() || (!advanced && stalled) {
+                        if self.stop_consumers.is_cancelled() {
                             break;
+                        }
+                        if !advanced && stalled {
+                            if !events.hinted {
+                                break;
+                            }
+                            // The worker sends no second copy of this hint.
+                            stalled = false;
+                            continue;
                         }
                         stalled = !advanced;
                     }
@@ -547,6 +557,8 @@ impl PeerRuns {
 pub(super) struct EventCursor<'a> {
     high: u64,
     conflicts: u64,
+    /// The latest drain took a terminal hint off the stream.
+    hinted: bool,
     attempt: u32,
     recovered: Option<&'a RestartBinding>,
     same_event: fn(SequencedEvent, &SequencedEvent) -> bool,
@@ -566,6 +578,7 @@ impl EventCursor<'_> {
     ) -> Result<Option<u64>> {
         // The terminal observation is delivered by the link only after its
         // replay frames have been offered to this stream.
+        self.hinted = false;
         loop {
             if owner.stop_consumers.is_cancelled() {
                 return Err(Error::Unknown);
@@ -578,7 +591,7 @@ impl EventCursor<'_> {
                         .await
                         .map_err(Error::ReplayAppend)?;
                 }
-                Some(Some(_)) => {}
+                Some(Some(other)) => self.hinted |= other.is_terminal_hint(),
                 _ => return Ok((self.high != 0).then_some(self.high)),
             }
         }
