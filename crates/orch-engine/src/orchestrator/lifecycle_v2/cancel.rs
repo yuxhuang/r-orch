@@ -95,6 +95,8 @@ pub(crate) struct Seen {
     pub(crate) stop: OnceLock<(u64, String)>,
     /// Exact in-flight run observed before waiting for the transition gate.
     pub(super) waiting_run: OnceLock<String>,
+    /// The original peer association selected under the transition gate.
+    pub(super) peer: OnceLock<Option<PeerReservation>>,
 }
 
 #[cfg(test)]
@@ -582,6 +584,15 @@ impl Transaction {
             // that recovery or the run's supervisor settles.
             let running = task.status == TaskStatus::InProgress;
             let current = unit.get_lease(&id)?;
+            let selection = seen.peer.get();
+            let selected_peer = selection.and_then(Option::as_ref);
+            if selected_peer.is_some_and(|expected| {
+                current
+                    .as_ref()
+                    .is_none_or(|lease| !same_lease(lease, &expected.lease))
+            }) {
+                return Err(StoreError::StaleEpoch);
+            }
             if let Some((expected, collector)) = &retained
                 && (current
                     .as_ref()
@@ -594,11 +605,15 @@ impl Transaction {
                 Some(lease) if running => match peer_reservation(unit, &lease)? {
                     Some(reservation)
                         if retained.is_none()
+                            && selection.is_none_or(|expected| {
+                                expected.as_ref() == Some(&reservation.reservation)
+                            })
                             && peer_custody(unit, &session, &task, &lease, &reservation)? =>
                     {
                         (None, Some(reservation))
                     }
                     Some(_) => return Ok(Outcome::ActiveExecution),
+                    None if selected_peer.is_some() => return Err(StoreError::StaleEpoch),
                     None => match Execution::of(unit, lease)? {
                         Some(execution) => (Some(execution), None),
                         None => return Ok(Outcome::ActiveExecution),
