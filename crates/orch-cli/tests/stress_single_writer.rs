@@ -57,8 +57,9 @@
 //! so the in-process `orch-client` clients send the same request again, with
 //! backoff, until the run's deadline (`Shared::retry_until`). A refusal that
 //! outlasts it, and every other error, fails the run as before. An `orch`
-//! command or `orch mcp` call answered with exactly that refusal is sent
-//! again within `hang::HANG_LIMIT` (`common/admission.rs`) and counted. The
+//! command or `orch mcp` call answered with exactly one of the two fixed
+//! admission refusals is sent again within `hang::HANG_LIMIT`
+//! (`common/admission.rs`) and counted. The
 //! harness also restarts a TUI that exits with it, without replaying a wizard
 //! or discarding any previously recorded task title.
 
@@ -531,7 +532,9 @@ fn mcp_ok(response: &Value) -> Result<Value, String> {
 
 fn mcp_not_admitted(response: &Value) -> bool {
     response["result"]["isError"] == json!(true)
-        && response["result"]["content"][0]["text"] == json!(admission::NOT_ADMITTED)
+        && response["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(admission::is_not_admitted)
 }
 
 /// `Mcp::call_tool`, sent again while refused at admission. Returns when the
@@ -2717,20 +2720,39 @@ fn only_an_unexecuted_overload_is_sent_again() {
 
 // ── the CLI and MCP resend's own contract ──────────────────────────────────
 
+/// Exit 7 answers that must never be sent again: the outcome is open, the
+/// change ran, the refusal was no admission refusal, or nothing says which.
+const NOT_RESENT: [&str; 6] = [
+    "The daemon could not establish whether the change ran.",
+    "Change outcome is unknown because no usable reply arrived.",
+    "Change committed. Its result is unavailable.",
+    "Change was not executed.",
+    "Could not open a usable daemon session. No change was sent.",
+    "storage overloaded",
+];
+
 #[test]
 fn only_exit_7_with_the_admission_refusal_alone_counts_as_a_refused_command() {
-    let refusal = format!("  ✕ {}\n", admission::NOT_ADMITTED);
-    assert!(admission::cli_not_admitted(Some(7), refusal.as_bytes()));
-    for code in [Some(0), Some(1), None] {
-        assert!(!admission::cli_not_admitted(code, refusal.as_bytes()));
+    for message in [admission::NOT_ADMITTED, admission::JOINED_NOT_ADMITTED] {
+        let refusal = format!("  ✕ {message}\n");
+        assert!(admission::cli_not_admitted(Some(7), refusal.as_bytes()));
+        for code in [Some(0), Some(1), None] {
+            assert!(!admission::cli_not_admitted(code, refusal.as_bytes()));
+        }
     }
+    let refusal = format!("  ✕ {}\n", admission::NOT_ADMITTED);
     for other in [
         String::new(),
         "  ✕ daemon is stopping\n".into(),
         format!("{refusal}  ✕ another error\n"),
         format!("  ✕ store: {}\n", admission::NOT_ADMITTED),
         format!("  ✕ {} after a write\n", admission::NOT_ADMITTED),
-    ] {
+        format!("  ✕ store: {}\n", admission::JOINED_NOT_ADMITTED),
+        format!("  ✕ {} after a write\n", admission::JOINED_NOT_ADMITTED),
+    ]
+    .into_iter()
+    .chain(NOT_RESENT.map(|message| format!("  ✕ {message}\n")))
+    {
         assert!(
             !admission::cli_not_admitted(Some(7), other.as_bytes()),
             "{other:?}"
@@ -2742,8 +2764,16 @@ fn only_exit_7_with_the_admission_refusal_alone_counts_as_a_refused_command() {
 fn only_a_tool_error_that_is_the_admission_refusal_counts_as_a_refused_call() {
     let answer = |is_error: bool, text: &str| json!({"result": {"isError": is_error, "content": [{"type": "text", "text": text}]}});
     assert!(mcp_not_admitted(&answer(true, admission::NOT_ADMITTED)));
+    assert!(mcp_not_admitted(&answer(
+        true,
+        admission::JOINED_NOT_ADMITTED
+    )));
+    for message in NOT_RESENT {
+        assert!(!mcp_not_admitted(&answer(true, message)), "{message}");
+    }
     for other in [
         answer(false, admission::NOT_ADMITTED),
+        answer(false, admission::JOINED_NOT_ADMITTED),
         answer(true, "daemon is stopping"),
         answer(true, "Not executed: the store queue is full"),
         json!({"error": {"message": admission::NOT_ADMITTED}}),
@@ -2848,7 +2878,14 @@ db.execute("ROLLBACK")
     };
     let (cli_refusal, mcp_refusal) = send_pair();
     assert_eq!(cli_refusal.status.code(), Some(7), "CLI refusal exit");
-    assert_eq!(cli_refusal.stderr, "  ✕ storage overloaded\n".as_bytes());
+    assert_eq!(
+        cli_refusal.stderr,
+        format!("  ✕ {}\n", admission::JOINED_NOT_ADMITTED).as_bytes()
+    );
+    assert!(admission::cli_not_admitted(
+        cli_refusal.status.code(),
+        &cli_refusal.stderr
+    ));
     assert!(cli_refusal.stdout.is_empty(), "refused CLI write has no id");
     assert_eq!(mcp_refusal["result"]["isError"], json!(true));
     assert_eq!(
@@ -2857,8 +2894,9 @@ db.execute("ROLLBACK")
     );
     assert_eq!(
         mcp_refusal["result"]["content"][0]["text"],
-        "storage overloaded"
+        admission::JOINED_NOT_ADMITTED
     );
+    assert!(mcp_not_admitted(&mcp_refusal));
     assert_eq!(
         raw_tables(&root),
         before,
