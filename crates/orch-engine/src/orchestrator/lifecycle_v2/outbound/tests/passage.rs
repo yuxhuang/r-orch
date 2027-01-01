@@ -305,6 +305,7 @@ fn stage_claim(
         .peer
         .claim(
             original_submit(),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| {
                 let made = reserve_remote_start(unit, session, input)?;
@@ -436,6 +437,90 @@ impl Lookups {
     fn saw(&self, event: Lookup) -> bool {
         self.trace.lock().unwrap().contains(&event)
     }
+}
+
+/// A directory whose last look, the second of a dispatch, is answered just
+/// before the alias is removed and added again, as another thread can between
+/// that look and the claim.
+struct Replaced {
+    directory: Directory,
+    runs: Arc<PeerRuns>,
+    looks: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl RemoteReads for Replaced {
+    async fn observe(&self) -> orch_core::Result<Vec<(Agent, Option<String>)>> {
+        self.directory.observe().await
+    }
+    async fn roster(&self, limit: usize) -> orch_core::Result<Option<Vec<Agent>>> {
+        self.directory.roster(limit).await
+    }
+    async fn controller_id(&self) -> orch_core::Result<String> {
+        self.directory.controller_id().await
+    }
+    fn numbers(&self) -> std::collections::BTreeMap<String, u64> {
+        self.runs.aliases.numbers()
+    }
+    fn unchanged(&self, alias: &str, number: u64) -> bool {
+        let unchanged = self.runs.aliases.unchanged(alias, number);
+        if self.looks.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.runs
+                .aliases
+                .begin_removal(alias)
+                .expect("no claim is under way yet")
+                .ended();
+            super::removal::online(&self.runs);
+        }
+        unchanged
+    }
+}
+
+#[tokio::test]
+async fn a_dispatch_selected_before_a_re_add_claims_nothing_on_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let data = acquire(root);
+    let (owner, _) = open(root, data.clone()).await;
+    let link = install(&owner).await;
+    let task = seed(owner.storage.as_ref(), TASK).await;
+    super::removal::online(&owner.peer);
+    let looks = Arc::new(AtomicUsize::new(0));
+    let dispatch = outbound(
+        &owner,
+        owner.storage.clone(),
+        Replaced {
+            directory: Directory::new(vec![projection()]),
+            runs: owner.peer.clone(),
+            looks: looks.clone(),
+        },
+    );
+
+    let refused = dispatch
+        .dispatch(request(TASK, REMOTE, "selected", false))
+        .await
+        .unwrap();
+    assert_eq!(looks.load(Ordering::SeqCst), 2, "the replacement happened");
+    // The claim's refusal. Either look would have answered "unavailable".
+    assert_eq!(refused, Dispatched::Blocked("remote"));
+    assert!(link.calls().is_empty(), "no pin and no Submit");
+    let state = rows(owner.storage.as_ref(), TASK, "run_0000001").await;
+    assert_eq!(state.task, task);
+    assert!(state.run.is_none() && state.leases.is_empty());
+    assert!(state.reservation.is_none() && state.discovery.is_empty());
+    assert!(owner.peer.aliases.online(ALIAS), "the new link stays");
+
+    // A selection made on the new registration is served.
+    let outcome = dispatch
+        .dispatch(request(TASK, REMOTE, "reselected", false))
+        .await
+        .unwrap();
+    let Dispatched::Submitted { run, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_send(&link, run, "w-agent");
+    drop(dispatch);
+    close(owner, link, data, root).await;
 }
 
 /// Completed lookup and Pending must occur in the same dispatch poll. The

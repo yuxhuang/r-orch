@@ -6,6 +6,7 @@ use crate::peer_facade::{RegistryEdit, RemoveAnswer};
 use futures::future::BoxFuture;
 use orch_domain::{RemoteConfig, RemoteStatus};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use tokio::sync::Notify;
 
 fn config() -> RemoteConfig {
     RemoteConfig {
@@ -16,8 +17,8 @@ fn config() -> RemoteConfig {
 }
 
 /// A ready link of the registered alias, as the transport publishes it.
-fn online(f: &Fixture) {
-    let aliases = &f.runs.aliases;
+pub(super) fn online(runs: &PeerRuns) {
+    let aliases = &runs.aliases;
     let numbers = aliases.numbers();
     aliases.observe(&numbers, &[config()]);
     let ticket = aliases
@@ -126,7 +127,7 @@ fn assert_unconfirmed(answer: &RemoveAnswer, expected: &[&str]) {
 #[tokio::test]
 async fn a_running_remote_run_refuses_removal_and_keeps_link_and_effect() {
     let f = fixture().await;
-    online(&f);
+    online(&f.runs);
     let task = f.seed("tsk_a", |_| {}).await;
     created(&f.claim(f.input(&task, "run_a", "key-a")).await);
     let before = f.durable().await;
@@ -174,6 +175,7 @@ async fn a_claim_under_way_refuses_removal_before_any_edit() {
         .runs
         .claim(
             f.submit("run_a"),
+            0,
             INSTANCE.into(),
             Box::new(move |unit, session| {
                 entered.send(()).expect("the test waits for the claim");
@@ -201,7 +203,7 @@ async fn a_claim_under_way_refuses_removal_before_any_edit() {
 #[tokio::test]
 async fn one_removal_owns_the_alias_and_a_re_added_one_survives_it() {
     let f = fixture().await;
-    online(&f);
+    online(&f.runs);
     let task = f.seed("tsk_a", |_| {}).await;
     let ran = Arc::new(AtomicUsize::new(0));
     let (first, at_edit, release) = parked(&ran);
@@ -216,6 +218,7 @@ async fn one_removal_owns_the_alias_and_a_re_added_one_survives_it() {
         .runs
         .claim(
             f.submit("run_a"),
+            0,
             INSTANCE.into(),
             Box::new(|_, _| panic!("no claim unit is queued beside a removal")),
         )
@@ -234,7 +237,7 @@ async fn one_removal_owns_the_alias_and_a_re_added_one_survives_it() {
     assert_eq!(ran.load(SeqCst), 1);
     assert!(!f.runs.aliases.online(ALIAS));
 
-    online(&f);
+    online(&f.runs);
     created(&f.claim(f.input(&task, "run_a", "key-a")).await);
     assert!(
         f.runs.aliases.online(ALIAS),
@@ -245,7 +248,7 @@ async fn one_removal_owns_the_alias_and_a_re_added_one_survives_it() {
 #[tokio::test]
 async fn each_end_of_the_edit_settles_the_alias() {
     let f = fixture().await;
-    online(&f);
+    online(&f.runs);
     let ran = Arc::new(AtomicUsize::new(0));
 
     let refused = remove(
@@ -321,6 +324,189 @@ async fn a_lost_caller_changes_nothing_and_a_stop_joins_the_removal() {
     );
     assert!(matches!(late, Err(runtime::Error::Stopped)));
     assert_eq!(ran.load(SeqCst), 1);
+}
+
+type Reread = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// A registry read that reports that it began, then waits to be released
+/// before it lists the alias.
+fn held_reread(f: &Fixture) -> (Reread, Arc<Notify>, Arc<Notify>) {
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (aliases, at_read, gate) = (f.runs.aliases.clone(), entered.clone(), release.clone());
+    let read: Reread = Arc::new(move || {
+        let (aliases, at_read, gate) = (aliases.clone(), at_read.clone(), gate.clone());
+        Box::pin(async move {
+            let numbers = aliases.numbers();
+            at_read.notify_one();
+            gate.notified().await;
+            aliases.observe(&numbers, &[config()]);
+        })
+    });
+    (read, entered, release)
+}
+
+/// A registry read that fails: it records nothing.
+fn failed_reread() -> Reread {
+    Arc::new(|| Box::pin(async {}))
+}
+
+fn start_with(
+    f: &Fixture,
+    reread: Reread,
+    edit: RegistryEdit,
+) -> tokio::sync::oneshot::Receiver<std::result::Result<RemoveAnswer, runtime::Error>> {
+    f.runs
+        .remove_remote(ALIAS.into(), f.storage.clone(), reread, edit)
+        .expect("admit the removal")
+}
+
+/// The second removal arrives while the first owns the alias, and the alias is
+/// added again before the second could do anything more.
+#[tokio::test]
+async fn a_second_removal_never_reaches_a_re_added_alias() {
+    let f = fixture().await;
+    online(&f.runs);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (first, at_edit, release) = parked(&ran);
+    let first = start(&f, first);
+    at_edit.await.expect("the first removal edits");
+
+    let (read, entered, release_read) = held_reread(&f);
+    let second_ran = Arc::new(AtomicUsize::new(0));
+    let mut second = start_with(&f, read, edit(&second_ran, ok));
+    // It answers at once. One that meant to retry would be in its read now.
+    let early = tokio::select! {
+        answer = &mut second => Some(answer),
+        () = entered.notified() => None,
+    };
+
+    release.send(()).expect("the first edit waits");
+    let first = first.await.expect("answered").expect("settled");
+    assert!(matches!(first, RemoveAnswer::Removed), "{first:?}");
+    online(&f.runs);
+    release_read.notify_one();
+
+    let second = match early {
+        Some(answer) => answer,
+        None => second.await,
+    }
+    .expect("answered")
+    .expect("settled");
+    assert!(matches!(second, RemoveAnswer::Removing), "{second:?}");
+    assert_eq!(second_ran.load(SeqCst), 0, "the second edit never runs");
+    assert!(f.runs.aliases.online(ALIAS), "the replacement survives");
+}
+
+#[tokio::test]
+async fn one_removal_reconciles_an_unknown_edit_and_no_other_follows_it() {
+    let f = fixture().await;
+    online(&f.runs);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let torn = start_with(
+        &f,
+        failed_reread(),
+        edit(&ran, || {
+            Err(EditError::Unknown(orch_core::Error::other("torn")))
+        }),
+    )
+    .await
+    .expect("answered")
+    .expect("settled");
+    assert!(
+        matches!(torn, RemoveAnswer::Edit(EditError::Unknown(_))),
+        "{torn:?}"
+    );
+    let number = f.runs.aliases.number(ALIAS);
+
+    // Without a registry read nothing is removed and nothing is settled.
+    let blind = start_with(&f, failed_reread(), edit(&ran, ok))
+        .await
+        .expect("answered")
+        .expect("settled");
+    assert!(matches!(blind, RemoveAnswer::Removing), "{blind:?}");
+    assert_eq!(ran.load(SeqCst), 1, "only the torn edit ran");
+    assert_eq!(f.runs.aliases.number(ALIAS), number);
+
+    let (read, entered, release_read) = held_reread(&f);
+    let reconciling = start_with(&f, read, edit(&ran, ok));
+    entered.notified().await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let beside = Arc::new(AtomicUsize::new(0));
+    let answer = start_with(&f, reread(&f, &reads), edit(&beside, ok))
+        .await
+        .expect("answered")
+        .expect("settled");
+    assert!(matches!(answer, RemoveAnswer::Removing), "{answer:?}");
+    assert_eq!(reads.load(SeqCst), 0, "one removal reconciles");
+    assert_eq!(beside.load(SeqCst), 0);
+
+    release_read.notify_one();
+    let reconciled = reconciling.await.expect("answered").expect("settled");
+    assert!(
+        matches!(reconciled, RemoveAnswer::Removed),
+        "{reconciled:?}"
+    );
+    assert_eq!(ran.load(SeqCst), 2);
+}
+
+/// Neither entry moves a selection made before a removal to the registration
+/// added after it, even one equal in every byte on the same worker.
+#[tokio::test]
+async fn a_selection_made_before_a_removal_never_takes_the_re_added_registration() {
+    let f = fixture().await;
+    online(&f.runs);
+    let selected = f.runs.aliases.number(ALIAS);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let removed = remove(&f, edit(&ran, ok)).await;
+    assert!(matches!(removed, RemoveAnswer::Removed), "{removed:?}");
+    online(&f.runs);
+    let task = f.seed("tsk_a", |_| {}).await;
+    let before = f.durable().await;
+
+    let stale = f
+        .runs
+        .claim(
+            f.submit("run_a"),
+            selected,
+            INSTANCE.into(),
+            Box::new(|_, _| panic!("a stale selection queues no claim unit")),
+        )
+        .expect("admit the phase")
+        .wait()
+        .await
+        .expect("join the phase");
+    assert!(
+        matches!(stale.as_ref(), Ok(Phase::Claimed(Claimed::LinkRefused(_)))),
+        "{stale:?}"
+    );
+    assert!(f.link.calls().is_empty(), "no pin");
+    assert_eq!(f.durable().await, before, "no reservation");
+    assert!(f.runs.aliases.online(ALIAS), "the new link stays");
+
+    // The reservation-first entry, on a reservation that names a second key.
+    let mut lease = created(&f.claim(f.input(&task, "run_a", "key-a")).await)
+        .lease
+        .clone();
+    lease.run = "run_z".into();
+    let reservation = f
+        .runs
+        .reservation(lease, &f.submit("run_z"), CONTROLLER)
+        .expect("a well-formed reservation");
+    let before = f.durable().await;
+    let stale = f
+        .runs
+        .submit(reservation, selected, f.submit("run_z"))
+        .expect("admit the phase")
+        .wait()
+        .await
+        .expect("join the phase");
+    assert!(
+        matches!(stale.as_ref(), Err(runtime::Error::Association)),
+        "{stale:?}"
+    );
+    assert_eq!(f.link.count("pin:run_z"), 0);
+    assert_eq!(f.link.count("submit:run_z"), 0);
+    assert_eq!(f.durable().await, before);
 }
 
 struct Unreadable;

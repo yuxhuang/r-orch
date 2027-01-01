@@ -434,17 +434,19 @@ impl PeerRuns {
         reread: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
         edit: RegistryEdit,
     ) -> Result<RemoveAnswer> {
-        let mut owned = self.aliases.begin_removal(&alias);
-        if matches!(owned, Err(Held::Removal)) {
-            // An earlier edit may be waiting for its registry read.
-            reread().await;
-            owned = self.aliases.begin_removal(&alias);
-        }
-        let removal = match owned {
+        // Ownership is asked once. A removal that finds another one never
+        // retries: the alias may name a new registration by then.
+        let removal = match self.aliases.begin_removal(&alias) {
             Ok(removal) => removal,
             Err(Held::Claim) => return Ok(RemoveAnswer::Claiming),
             Err(Held::Removal) => return Ok(RemoveAnswer::Removing),
         };
+        if removal.awaits_read() {
+            reread().await;
+            if removal.awaits_read() {
+                return Ok(RemoveAnswer::Removing);
+            }
+        }
         let mut runs = match associations.runs_of(self.caller.clone(), alias).await {
             Ok(runs) => runs,
             Err(error) => {
@@ -494,9 +496,12 @@ impl PeerRuns {
     }
     /// Only the original known-committed Created result permits one enqueue.
     /// A dropped caller retains this entire phase and its returned stream.
+    /// `number` is the registration the caller selected under: see
+    /// [`AliasTable`].
     pub(crate) fn submit(
         self: &Arc<Self>,
         reservation: PeerReservation,
+        number: u64,
         request: RemoteSubmit,
     ) -> Result<Job> {
         if reservation.alias != request.alias || reservation.execution_key != request.exec_key {
@@ -514,7 +519,6 @@ impl PeerRuns {
                 }
             }
         };
-        let number = self.aliases.number(&reservation.alias);
         self.phase(move |owner, transport| {
             Box::pin(async move {
                 if !first {
@@ -587,14 +591,18 @@ impl PeerRuns {
     /// never submitted again. The key must not have
     /// been admitted by an earlier claim or [`Self::submit`]; an earlier
     /// attempt is refused here, and a claim still in flight for the key is
-    /// refused by the phase.
+    /// refused by the phase. `number` is the alias's registration number,
+    /// captured before the read that selected `worker`; a claim whose
+    /// registration has since been removed or changed is refused, never moved
+    /// to the newer one.
     pub(crate) fn claim(
         self: &Arc<Self>,
         request: RemoteSubmit,
+        number: u64,
         worker: String,
         body: ClaimBody,
     ) -> Result<Job> {
-        self.claim_gated(request, worker, body, None)
+        self.claim_gated(request, number, worker, body, None)
     }
     /// [`Self::claim`] under the start controls of `gate`: final admission
     /// before retaining the selected link and entering the claims transaction.
@@ -604,6 +612,7 @@ impl PeerRuns {
     pub(crate) fn claim_gated(
         self: &Arc<Self>,
         request: RemoteSubmit,
+        number: u64,
         worker: String,
         body: ClaimBody,
         gate: Option<Arc<Gate>>,
@@ -617,8 +626,6 @@ impl PeerRuns {
         {
             return Err(Error::Association);
         }
-        // The registration the caller selected under: see `AliasTable`.
-        let number = self.aliases.number(&request.alias);
         #[cfg(feature = "r39-test-barrier")]
         let barrier = R39_CLAIM.try_with(std::cell::Cell::take).ok().flatten();
         self.phase(move |owner, transport| {
@@ -654,7 +661,7 @@ impl PeerRuns {
                     }
                     if !owner.aliases.enter_claim(&key.0, number) {
                         return Ok(Phase::Claimed(Claimed::LinkRefused(
-                            "the remote is being removed".into(),
+                            "the remote was removed or changed, or is being removed".into(),
                         )));
                     }
                     claiming.insert(key.clone());

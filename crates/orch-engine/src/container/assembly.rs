@@ -10643,7 +10643,7 @@ mod peer_runtime_tests {
         let (_temp, runs, transport, faults, reservation) = fixture().await;
         faults.arm(CommitFault::CommittedUnknown).unwrap();
         assert!(
-            runs.submit(reservation.clone(), request())
+            runs.submit(reservation.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10655,7 +10655,7 @@ mod peer_runtime_tests {
             matches!(transport.storage.read(caller()).await.unwrap().read_peer_discovery().await.unwrap().as_slice(), [PeerDiscovery::Uncertain(r)] if r == &reservation)
         );
         assert!(matches!(
-            runs.submit(reservation, request())
+            runs.submit(reservation, 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10673,7 +10673,7 @@ mod peer_runtime_tests {
             .refuse_pin
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(
-            runs.submit(reservation.clone(), request())
+            runs.submit(reservation.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10765,7 +10765,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn caller_loss_retains_original_stream_and_unknown_keeps_reservation() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
-        drop(runs.submit(r.clone(), request()).unwrap());
+        drop(runs.submit(r.clone(), 0, request()).unwrap());
         let results = runs.shutdown().await;
         assert_eq!(results.len(), 1);
         assert!(matches!(
@@ -10796,13 +10796,13 @@ mod peer_runtime_tests {
                 .unwrap(),
             vec![r.lease.clone()]
         );
-        assert!(runs.submit(r, request()).is_err());
+        assert!(runs.submit(r, 0, request()).is_err());
     }
     #[tokio::test]
     async fn unknown_never_finishes_and_known_close_precedes_idempotent_ack() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
         assert!(matches!(
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -10932,7 +10932,7 @@ mod peer_runtime_tests {
             let (_temp, runs, transport, _faults, r) = fixture().await;
             *transport.terminal.lock().unwrap() = outcome;
             assert!(matches!(
-                runs.submit(r.clone(), request())
+                runs.submit(r.clone(), 0, request())
                     .unwrap()
                     .wait()
                     .await
@@ -11032,7 +11032,7 @@ mod peer_runtime_tests {
                 .unwrap();
             *transport.terminal.lock().unwrap() = outcome;
             assert!(matches!(
-                runs.submit(r.clone(), request())
+                runs.submit(r.clone(), 0, request())
                     .unwrap()
                     .wait()
                     .await
@@ -11105,7 +11105,7 @@ mod peer_runtime_tests {
     async fn missing_original_stays_held_and_ack_failure_does_not_undo_known_close() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
         assert!(matches!(
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -11193,7 +11193,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn unknown_close_commit_suppresses_ack_until_authoritative_duplicate() {
         let (_temp, runs, transport, faults, r) = fixture().await;
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .unwrap()
             .wait()
             .await
@@ -11245,7 +11245,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn original_binding_is_consumed_by_the_native_fenced_writer() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .unwrap()
             .wait()
             .await
@@ -11264,7 +11264,7 @@ mod peer_runtime_tests {
     #[tokio::test]
     async fn dropped_shutdown_keeps_admitted_binding_work_joinable() {
         let (_temp, runs, transport, _faults, r) = fixture().await;
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .unwrap()
             .wait()
             .await
@@ -11459,7 +11459,7 @@ mod peer_runtime_tests {
         let (_temp, runs, transport, faults, r) = fixture().await;
         faults.arm(CommitFault::RolledBackUnknown).unwrap();
         assert!(
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -11470,7 +11470,7 @@ mod peer_runtime_tests {
         // Backend may fail closed after rollback-unknown; neither a refusal
         // nor any later read grants original Submit permission.
         assert!(matches!(
-            runs.submit(r, request())
+            runs.submit(r, 0, request())
                 .unwrap()
                 .wait()
                 .await
@@ -11544,7 +11544,7 @@ mod peer_runtime_tests {
             tokens: Some(reported),
         };
         let submitted = runs
-            .submit(r.clone(), request())
+            .submit(r.clone(), 0, request())
             .expect("admit submit")
             .wait()
             .await
@@ -11680,7 +11680,7 @@ mod peer_runtime_tests {
                 tokens,
             };
             let submitted = runs
-                .submit(r.clone(), request())
+                .submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -11794,7 +11794,7 @@ mod peer_runtime_tests {
                 review_results: None,
                 tokens: Some(all_five),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -11881,7 +11881,7 @@ mod peer_runtime_tests {
                     cache_write: 9,
                 }),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -11964,7 +11964,7 @@ mod peer_runtime_tests {
             let (temp, runs, transport, faults, r) = fixture().await;
             orch_core::test_support::assert_hermetic(temp.path());
             *transport.terminal.lock().expect("lock terminal outcome") = outcome.clone();
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -12335,7 +12335,7 @@ mod peer_runtime_tests {
             review_results: None,
             tokens: Some(at_limit),
         };
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .expect("admit submit")
             .wait()
             .await
@@ -12512,7 +12512,7 @@ mod peer_runtime_tests {
             review_results: None,
             tokens: Some(over_limit),
         };
-        runs.submit(r.clone(), request())
+        runs.submit(r.clone(), 0, request())
             .expect("admit submit")
             .wait()
             .await
@@ -12707,7 +12707,7 @@ mod peer_runtime_tests {
                     cache_write: 0,
                 }),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
@@ -12859,7 +12859,7 @@ mod peer_runtime_tests {
                     cache_write: 0,
                 }),
             };
-            runs.submit(r.clone(), request())
+            runs.submit(r.clone(), 0, request())
                 .expect("admit submit")
                 .wait()
                 .await
