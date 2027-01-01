@@ -48,6 +48,7 @@ use super::{
 };
 use crate::joined_controls::Origin;
 use crate::orchestrator::retry_deletion;
+use crate::peer_facade::inbound::controller_of;
 use crate::run_cap;
 
 /// One pair a scheduler chose, and what its claim holds it to. It is good for
@@ -210,6 +211,7 @@ pub(crate) struct PlanEvidence<A = RowMark> {
     pub(crate) exhausted: bool,
     pub(crate) request: Request,
     pub(crate) origin: Origin,
+    /// The selected task's controller label, when it is an inbound mirror.
     pub(crate) controller: Option<String>,
     pub(crate) admitted: Arc<Context>,
 }
@@ -326,7 +328,7 @@ where
         exhausted,
         request,
         origin: pass.origin,
-        controller: pass.controller.clone(),
+        controller: controller_of(&task.task).map(str::to_owned),
         admitted: planning.admitted,
     };
     Ok(match (local, agent) {
