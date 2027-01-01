@@ -205,6 +205,8 @@ async fn an_imported_project_is_backed_up_and_restored_with_its_name_and_content
         RestoreRequest::Restore {
             backup: invented.destination.join("backups").join(backup),
             yes: true,
+            stop_runs: false,
+            assume_stopped: Vec::new(),
         },
         &mut show,
     ))

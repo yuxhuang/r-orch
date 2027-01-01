@@ -2241,6 +2241,40 @@ async fn stop_recorded(
     Err(Error::other("stop requested but exit unconfirmed"))
 }
 
+/// [`HeldProcessManager::stop_identified`] for processes that no manager here
+/// launched, for the offline restore's `--stop-runs`: every identity side by
+/// side under one [`DEFAULT_KILL_GRACE`], one answer each, in their order. It
+/// blocks until all are answered, on threads of its own.
+pub(crate) fn stop_recorded_groups(identities: &[ProcessIdentity]) -> Vec<Result<IdentifiedStop>> {
+    let stop = |identity: &ProcessIdentity| -> Result<IdentifiedStop> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .map_err(io_error)?;
+        runtime.block_on(async {
+            match kernel_start(identity.pid)? {
+                None => Ok(IdentifiedStop::NotRunning),
+                Some(start) if start != identity.start => Ok(IdentifiedStop::Replaced),
+                Some(_) => stop_recorded(identity, DEFAULT_KILL_GRACE, REAP_RETURN).await,
+            }
+        })
+    };
+    std::thread::scope(|scope| {
+        let stops: Vec<_> = identities
+            .iter()
+            .map(|identity| scope.spawn(move || stop(identity)))
+            .collect();
+        stops
+            .into_iter()
+            .map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::other("the stop did not finish")))
+            })
+            .collect()
+    })
+}
+
 /// Send one signal to a recorded process: to the group that its pid leads, or,
 /// when that fails, to the pid alone. A failed group signal can mean that the
 /// group is gone and its number free, so each send is behind a read of its own,

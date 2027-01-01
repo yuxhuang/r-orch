@@ -15,6 +15,10 @@
 //! run sweeps. A recovery runs only for the project and the directory that the
 //! marker names, and holds the marker to the bytes that it admitted.
 //!
+//! The one effect outside the files is `--stop-runs` (R100): after consent it
+//! stops the processes that the replaced state records, and a restore that
+//! refuses later does not bring them back.
+//!
 //! What the restore cannot yet judge it refuses: a database it cannot read and
 //! an open peer reservation of the replaced database (D8). A held finish (D-1)
 //! refuses nothing: it is disclosed and, on consent, set aside with the replaced
@@ -26,7 +30,7 @@ use super::{
     finish, hash_database_file,
     held::{self, HeldFinishes},
     marker::{self, Marker},
-    process_check::{Alive, RecordedBy, RecordedRun, Scan},
+    process_check::{Alive, Processes, RecordedBy, RecordedRun, Scan},
     recover::Boundary,
     stage_bound, swap, sweep,
 };
@@ -52,12 +56,13 @@ use crate::{
     },
 };
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
-use orch_core::process::ProcessStart;
+use orch_core::process::{IdentifiedStop, ProcessIdentity, ProcessStart};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     fmt::Debug,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -346,6 +351,10 @@ pub struct Session {
     #[cfg(all(test, target_os = "linux"))]
     release_probe: tests::ReleaseProbe,
     legacy: Legacy,
+    /// R100: `--stop-runs` and the run ids of `--assume-stopped`.
+    stop_runs: bool,
+    assume_stopped: BTreeSet<String>,
+    processes: Box<dyn Processes>,
 }
 
 impl Session {
@@ -359,7 +368,20 @@ impl Session {
             #[cfg(all(test, target_os = "linux"))]
             release_probe: tests::ReleaseProbe(None),
             legacy,
+            stop_runs: false,
+            assume_stopped: BTreeSet::new(),
+            processes: Box::new(Kernel),
         })
+    }
+
+    /// R100's two options. `stop_runs` stops the process groups that the
+    /// replaced state records; `assume_stopped` is the owner's statement that
+    /// the named runs have stopped.
+    #[must_use]
+    pub fn with_run_controls(mut self, stop_runs: bool, assume_stopped: Vec<String>) -> Self {
+        self.stop_runs = stop_runs;
+        self.assume_stopped = assume_stopped.into_iter().collect();
+        self
     }
 
     /// The caller has found no listener. `yes` is `--yes`; without it `show` is
@@ -446,8 +468,26 @@ impl Session {
         let confirmation = confirmed.confirmation();
         pre.confirmed = true;
 
+        if !checked.stops.is_empty() {
+            // Nothing is signalled unless what was agreed to still stands.
+            let before = self.check(place, &backup, room)?;
+            if before.evidence != checked.evidence {
+                return Err(refused(
+                    "what was checked changed while the question stood; nothing was stopped",
+                ));
+            }
+            self.legacy.verify()?;
+            self.stop(&before.stops)?;
+        }
+
         // Everything again, the processes included, and compared once.
         let again = self.check(place, &backup, room)?;
+        if let Some((run, identity)) = again.stops.first() {
+            return Err(refused(format!(
+                "process {} of run {run:?} is still alive after the stop",
+                identity.pid
+            )));
+        }
         self.legacy.verify()?;
         sweep::sweep(&self.data)?;
         let disclosed = Disclosed {
@@ -501,6 +541,32 @@ impl Session {
         })
     }
 
+    /// R100's `--stop-runs`: every group at once. A stop that is not confirmed
+    /// refuses the restore.
+    fn stop(&self, stops: &[(String, ProcessIdentity)]) -> Result<()> {
+        let identities: Vec<_> = stops.iter().map(|(_, identity)| identity.clone()).collect();
+        let answers = self.processes.stop_all(&identities);
+        if answers.len() != stops.len() {
+            return Err(refused("not every recorded process was answered for"));
+        }
+        let failed: Vec<_> = stops
+            .iter()
+            .zip(answers)
+            .filter_map(|((run, identity), answer)| {
+                let error = answer.err()?;
+                Some(format!(
+                    "process {} of run {run:?} could not be stopped: {error}",
+                    identity.pid
+                ))
+            })
+            .collect();
+        if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(refused(failed.join("; ")))
+        }
+    }
+
     /// Every check of R138 step 1 that asks nothing. It writes nothing.
     fn check(
         &self,
@@ -531,9 +597,9 @@ impl Session {
         let directory = path_text(place.project)?;
         let mut held = held::inventory(root);
 
-        let mut scan = Scan::default();
-        let mut alive = None;
-        let mut observe = observe;
+        let mut scan = Scan::new(self.stop_runs, &self.assume_stopped);
+        let mut alive = Vec::new();
+        let mut observe = |pid| self.processes.observe(pid);
         let before = file_record(root)?;
         let (replaced_runs, replaced_preapproval) = {
             let (state, connection) = confirm::open_replaced(data)?;
@@ -558,6 +624,14 @@ impl Session {
                 RecordedBy::Replaced,
                 Some((&mut scan, &mut alive, &mut observe)),
             )?;
+            for (run, identity) in scan.stops() {
+                if !close::records_process(&connection, &id, run, identity)? {
+                    return Err(refused(format!(
+                        "the records of run {run:?} do not agree on its process, \
+                         so it is not stopped"
+                    )));
+                }
+            }
             (runs, preapproval(&connection, &id)?)
         };
         if file_record(root)? != before {
@@ -584,9 +658,15 @@ impl Session {
         let restored_preapproval = preapproval(&transaction, &id)?;
         drop(transaction);
 
-        if let Some(alive) = alive {
-            return Err(refused(alive));
+        if !alive.is_empty() {
+            return Err(refused(alive.join("; ")));
         }
+        if let Some(run) = scan.unrecorded_name() {
+            return Err(refused(format!(
+                "--assume-stopped names run {run:?}, which neither state records"
+            )));
+        }
+        let stops = scan.stops().to_vec();
         scan.finish().map_err(|error| refused(error.to_string()))?;
 
         let size = manifest
@@ -611,6 +691,7 @@ impl Session {
         // D-1: consent holds for the held bytes, not for their names alone.
         note(&mut evidence, held::fingerprint(root));
         Ok(Checked {
+            stops,
             held,
             directory: directory.to_owned(),
             id,
@@ -641,6 +722,8 @@ struct Checked {
     restored_preapproval: bool,
     replaced_preapproval: bool,
     held: HeldFinishes,
+    /// What `--stop-runs` has yet to stop.
+    stops: Vec<(String, ProcessIdentity)>,
     /// Everything that was judged, apart from R78's rows, which the plan binds.
     evidence: [u8; 32],
 }
@@ -912,6 +995,29 @@ fn observe(pid: u32) -> orch_core::Result<Option<ProcessStart>> {
     )))
 }
 
+/// This host's process table.
+struct Kernel;
+
+impl Processes for Kernel {
+    fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
+        observe(pid)
+    }
+
+    fn stop_all(&self, identities: &[ProcessIdentity]) -> Vec<orch_core::Result<IdentifiedStop>> {
+        #[cfg(target_os = "linux")]
+        return crate::process::held::stop_recorded_groups(identities);
+        #[cfg(not(target_os = "linux"))]
+        identities
+            .iter()
+            .map(|_| {
+                Err(orch_core::Error::other(
+                    "no process can be stopped on this system",
+                ))
+            })
+            .collect()
+    }
+}
+
 fn manifest_digest(backup: &ConfinedDir) -> Result<String> {
     let mut file = backup.open_file("manifest.json", FileAccess::Untrusted)?;
     let mut digest = Sha256::new();
@@ -1169,7 +1275,7 @@ struct Runs {
 }
 
 type Observe<'a> = &'a mut dyn FnMut(u32) -> orch_core::Result<Option<ProcessStart>>;
-type Judge<'a> = (&'a mut Scan, &'a mut Option<String>, Observe<'a>);
+type Judge<'a> = (&'a mut Scan, &'a mut Vec<String>, Observe<'a>);
 
 /// Every run record, in key order, inside the caller's read transaction. A
 /// record that cannot be read in full refuses; none is taken as ended.
@@ -1233,7 +1339,7 @@ fn read_runs(
                 .record(&record, observe)
                 .map_err(|_| refused(format!("the process of run {run:?} cannot be checked")))?;
             if let Some(found) = found {
-                alive.get_or_insert_with(|| alive_text(found));
+                alive.push(alive_text(found));
             }
         }
     }
@@ -1558,6 +1664,7 @@ mod tests {
     }
 
     mod custody;
+    mod run_controls;
 
     fn abandon(place: &Place<'_>) -> Result<bool> {
         Recovery::open(place)?.abandon(place)

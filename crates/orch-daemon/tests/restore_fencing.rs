@@ -6,12 +6,15 @@
 #![cfg(target_os = "linux")]
 
 use orch_core::clock::{Clock, iso_from_epoch_ms};
+use orch_core::process::HeldProcessManager;
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::retries::Retry;
-use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, StoreError};
+use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, StorageExt, StoreError};
 use orch_daemon::{OfflinePlace, RestoreOutcome, RestorePreview, RestoreRequest, restore_offline};
 use orch_domain::Run;
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::process::gate::SpawnWork;
+use orch_infra::process::held::LinuxHeldProcessManager;
 use orch_infra::sqlite::{
     ConnectionHandle, ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions,
     Synchronous, migrations::migrate, open_connection,
@@ -20,7 +23,9 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -370,6 +375,17 @@ impl Project {
 
     /// The outcome, and how many times the owner was asked.
     async fn restore(&self, backup: &Path, answer: bool) -> (RestoreOutcome, usize) {
+        self.restore_with(backup, answer, false, &[]).await
+    }
+
+    /// [`Self::restore`] with `--stop-runs` and `--assume-stopped`.
+    async fn restore_with(
+        &self,
+        backup: &Path,
+        answer: bool,
+        stop_runs: bool,
+        assume_stopped: &[&str],
+    ) -> (RestoreOutcome, usize) {
         let place = OfflinePlace {
             project: self.base.join("project"),
             data_home: self.base.join("home"),
@@ -380,6 +396,8 @@ impl Project {
         let request = RestoreRequest::Restore {
             backup: backup.to_owned(),
             yes: false,
+            stop_runs,
+            assume_stopped: assume_stopped.iter().map(|run| (*run).to_owned()).collect(),
         };
         let mut questions = 0;
         let outcome = restore_offline(place, request, &mut |preview| {
@@ -390,6 +408,25 @@ impl Project {
         })
         .await;
         (outcome, questions)
+    }
+
+    /// The run records the process `sleeper`, or none.
+    async fn record(&self, run: &'static str, sleeper: Option<&Sleeper>) {
+        let process = sleeper.map(|sleeper| (sleeper.0.id(), sleeper.start()));
+        let open = self.open();
+        open.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let record = unit.get(EntityKind::Run, run)?.expect("the run");
+                let Entity::Run(mut found) = record.entity else {
+                    panic!("not a run");
+                };
+                (found.pid, found.process_start) = process.unzip();
+                unit.update(Entity::Run(found), record.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("the recorded process");
+        open.close().await;
     }
 
     async fn restored(&self, backup: &Path) -> RestoreOutcome {
@@ -411,6 +448,163 @@ impl Project {
         open.close().await;
         (backup, first, second)
     }
+}
+
+/// A child of the test's own, which leads its own process group as a run's
+/// process does. It is killed and reaped when it is dropped.
+struct Sleeper(Child);
+
+impl Sleeper {
+    fn new() -> Self {
+        Self(
+            Command::new("sleep")
+                .arg("600")
+                .process_group(0)
+                .spawn()
+                .expect("a child that sleeps"),
+        )
+    }
+
+    /// Its start identity, as the daemon records one. The observer launches
+    /// nothing; any trusted executable serves as its image.
+    fn start(&self) -> String {
+        let image = std::env::current_exe().expect("the test's own executable");
+        LinuxHeldProcessManager::new(&image, None, Arc::new(SpawnWork::default()), 1)
+            .expect("a process observer")
+            .observe(self.0.id())
+            .expect("observe the child")
+            .expect("the child is alive")
+            .as_str()
+            .to_owned()
+    }
+
+    fn running(&mut self) -> bool {
+        self.0.try_wait().expect("its state").is_none()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn restore_refuses_while_a_recorded_process_is_alive() {
+    let project = Project::new().await;
+    let mut child = Sleeper::new();
+    let open = project.open();
+    open.claim_run().await;
+    open.close().await;
+    project.record(RUN, Some(&child)).await;
+    let open = project.open();
+    let backup = project.backup(&open).await;
+    open.close().await;
+
+    let before = project.rows();
+    let (refused, questions) = project.restore(&backup, true).await;
+    assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+    assert_eq!(questions, 0, "{}", refused.detail);
+    for origin in ["database to be replaced", "backup"] {
+        let named = format!(
+            "process {} of run {RUN:?}, recorded in the {origin}, is alive",
+            child.0.id()
+        );
+        assert!(refused.detail.contains(&named), "{}", refused.detail);
+    }
+    assert!(child.running());
+    assert_eq!(project.rows(), before, "a refusal changes no row");
+}
+
+#[tokio::test]
+async fn stop_runs_stops_only_what_the_replaced_state_records() {
+    let project = Project::new().await;
+    let (mut replaced, mut of_backup) = (Sleeper::new(), Sleeper::new());
+    let mut bystander = Sleeper::new();
+    let open = project.open();
+    open.claim_run().await;
+    open.close().await;
+    project.record(FREE_RUN, Some(&of_backup)).await;
+    let open = project.open();
+    let backup = project.backup(&open).await;
+    open.close().await;
+    project.record(FREE_RUN, None).await;
+    project.record(RUN, Some(&replaced)).await;
+
+    // The backup's process refuses the restore, so nothing is stopped for it.
+    let before = project.rows();
+    let (refused, questions) = project.restore_with(&backup, true, true, &[]).await;
+    assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+    assert_eq!(questions, 0, "{}", refused.detail);
+    assert!(replaced.running() && of_backup.running() && bystander.running());
+    assert_eq!(project.rows(), before, "a refusal changes no row");
+
+    let (declined, questions) = project
+        .restore_with(&backup, false, true, &[FREE_RUN])
+        .await;
+    assert_eq!(declined.exit_code, 1, "{}", declined.detail);
+    assert_eq!(questions, 1, "{}", declined.detail);
+    assert!(replaced.running(), "nothing is stopped without consent");
+
+    let (restored, _) = project.restore_with(&backup, true, true, &[FREE_RUN]).await;
+    assert_eq!(restored.exit_code, 0, "{}", restored.detail);
+    assert!(!replaced.running(), "the recorded group is stopped");
+    assert!(of_backup.running(), "only the backup records it");
+    assert!(bystander.running(), "no state records it");
+    assert_eq!(restored.ended_leases, Some(1));
+}
+
+#[tokio::test]
+async fn a_process_only_the_backup_records_is_never_signalled() {
+    let project = Project::new().await;
+    let mut child = Sleeper::new();
+    project.record(FREE_RUN, Some(&child)).await;
+    let open = project.open();
+    let backup = project.backup(&open).await;
+    open.close().await;
+    project.record(FREE_RUN, None).await;
+
+    let before = project.rows();
+    for stop_runs in [false, true] {
+        let (refused, _) = project.restore_with(&backup, true, stop_runs, &[]).await;
+        assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+        let named = format!(
+            "restore refused: process {} of run {FREE_RUN:?}, recorded in the backup, is alive",
+            child.0.id()
+        );
+        assert_eq!(refused.detail, named);
+        assert!(child.running());
+        assert_eq!(project.rows(), before, "a refusal changes no row");
+    }
+}
+
+#[tokio::test]
+async fn assume_stopped_lets_the_restore_proceed_for_the_named_run() {
+    let project = Project::new().await;
+    let (mut first, mut second) = (Sleeper::new(), Sleeper::new());
+    let open = project.open();
+    open.claim_run().await;
+    open.close().await;
+    project.record(RUN, Some(&first)).await;
+    project.record(FREE_RUN, Some(&second)).await;
+    let open = project.open();
+    let backup = project.backup(&open).await;
+    open.close().await;
+
+    let (refused, _) = project.restore_with(&backup, true, false, &[RUN]).await;
+    assert_eq!(refused.exit_code, 1, "{}", refused.detail);
+    assert!(
+        refused.detail.contains(FREE_RUN) && !refused.detail.contains(RUN),
+        "{}",
+        refused.detail
+    );
+
+    let (restored, _) = project
+        .restore_with(&backup, true, false, &[RUN, FREE_RUN])
+        .await;
+    assert_eq!(restored.exit_code, 0, "{}", restored.detail);
+    assert!(first.running() && second.running(), "nothing is signalled");
 }
 
 #[tokio::test]

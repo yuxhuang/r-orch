@@ -36,7 +36,14 @@ pub struct OfflinePlace {
 /// One form of `orch db restore`.
 pub enum RestoreRequest {
     /// Restore the backup in this directory; `yes` is `--yes`.
-    Restore { backup: PathBuf, yes: bool },
+    Restore {
+        backup: PathBuf,
+        yes: bool,
+        /// `--stop-runs`.
+        stop_runs: bool,
+        /// Each `--assume-stopped` run id.
+        assume_stopped: Vec<String>,
+    },
     /// `--continue`.
     Continue,
     /// `--abandon`.
@@ -114,8 +121,13 @@ async fn perform(
     show: &mut dyn FnMut(RestorePreview<'_>) -> io::Result<bool>,
 ) -> Result<RestoreOutcome, Stop> {
     Ok(match request {
-        RestoreRequest::Restore { backup, yes } => {
-            let session = RestoreSession::open(at)?;
+        RestoreRequest::Restore {
+            backup,
+            yes,
+            stop_runs,
+            assume_stopped,
+        } => {
+            let session = RestoreSession::open(at)?.with_run_controls(stop_runs, assume_stopped);
             no_listener(place, at.project).await?;
             in_place(session.restore(at, &backup, yes, show, &mut fits)?)
         }
