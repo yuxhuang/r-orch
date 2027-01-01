@@ -4505,7 +4505,7 @@ def check(value, label, expected):
         for key in ['id','name','adapter','role','status','current_task']:
             if actual.get(key)!=wanted.get(key): problems.append('changed public '+key)
         if actual.get('approval_policy')!='auto': problems.append('lost auto completion policy')
-        if actual.get('capabilities')!=wanted.get('capabilities'): problems.append('changed public capabilities')
+        if actual.get('capabilities')!=wanted['capabilities']: problems.append('changed public capabilities')
     result['checks'].append({'name':label,'passed':not problems,'agent_count':len(rows),
                              'agent_keys':[sorted(a) for a in rows.values()], 'problems':problems})
     result['violations'].extend(label+': '+p for p in problems)
@@ -4575,11 +4575,13 @@ class Project:
         if self.joined:
             # Real authored-definition APIs only. Runtime state (current_task,
             # last_error) and capabilities are read-only on this path, so the
-            # joined expectation carries no current_task value and no
-            # capabilities key, and its private canaries live only in config,
-            # never in a stored last_error. Every wire, scrub and persistence
-            # assertion is unchanged; advertised() still sends the hostile
-            # payload a peer could annotate, so the inbound scrub is probed.
+            # joined expectation carries no current_task value, and its private
+            # canaries live only in config, never in a stored last_error. A
+            # local agent is read with the host capability whatever its row
+            # stores, so the expectation names it from the host OS, never from
+            # observed output. Every wire, scrub and persistence assertion is
+            # unchanged; advertised() still sends the hostile payload a peer
+            # could annotate, so the inbound scrub is probed.
             for i, agent_id in enumerate(self.ids):
                 role='Public '+self.root.name+' '+stage+' '+str(i)
                 patch={'role': role}
@@ -4592,7 +4594,8 @@ class Project:
                     self.cli('agent','disable' if i==0 else 'enable',agent_id)
             self.agents=[{'id':agent_id,'name':['disabled','idle'][i]+'-stub','adapter':'shell',
                 'role':'Public '+self.root.name+' '+stage+' '+str(i),'status':['disabled','idle'][i],
-                'approval_policy':'auto'} for i,agent_id in enumerate(self.ids)]
+                'approval_policy':'auto','capabilities':[{'Darwin':'macos','Linux':'linux'}[platform.system()]]}
+                for i,agent_id in enumerate(self.ids)]
             return
         rows=load(self.path('agents/_index.json'))
         for row in rows:
