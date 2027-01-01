@@ -227,7 +227,7 @@ Common states: `offline (connecting)`, `offline (Peer closed connection; retry i
 
 ### Removing a remote in the joined daemon
 
-This applies to the SQLite daemon of 1.1, which is not wired into `orch` yet. The 1.0 daemon removes a remote at once and ignores `--assume-stopped`.
+This applies to the SQLite daemon of 1.1, which is not wired into `orch` yet. The current daemon removes a remote at once. It refuses `--assume-stopped` and then removes nothing, because it does not check the remote's runs.
 
 `orch remote remove ALIAS` refuses while any run of the remote has no confirmed end, and names the runs. Nothing stored confirms an end yet, so this includes finished runs.
 

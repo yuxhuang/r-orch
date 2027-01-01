@@ -16,4 +16,5 @@ The confirmation applies to one request and is not stored. It is not offered ove
 ## Consequences
 A dead or retired machine can be removed. The owner can be wrong, and a process may then still run there. A
 remote added again under the same name inherits the old runs and asks again. Runs past the 64 KiB error limit
-are confirmed without having been named. Storing confirmed ends later needs its own decision and a migration.
+are confirmed without having been named. The file daemon does not check runs, so it refuses the field and removes
+nothing. Storing confirmed ends later needs its own decision and a migration.

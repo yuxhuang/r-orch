@@ -27,6 +27,7 @@ The owner's decision on [issue 1573](https://github.com/yuxhuang/r-orch/issues/1
 | R5 | The runs shall be read inside the removal, under its ownership of the alias, on every request. | 5 | must | the R4 test |
 | R6 | A caller that is not the owner shall be refused before any read or edit. | 4 | must | `orch-daemon` `ops_authorization` row of `remote.remove`; `NativeRuntime::remove_remote` |
 | R7 | `orch remote remove` shall offer `--assume-stopped`; its help and success text shall say orch could not check. MCP shall not offer the operation. | 4, 5 | must | `orch-cli` `remote` unit tests; `tests/mcp_contract.rs` |
+| R8 | The file daemon, which does not check a remote's runs, shall refuse a request that sets `assume_stopped` before it changes anything. Without it, its removal is unchanged. | 2 | must | `orch-daemon` `ops::peripheral::tests::remote_handlers_validate_and_round_trip_registry_and_listen_preferences`; `orch-cli` `remote_registry_and_preferences_round_trip_via_rpc` |
 
 A run is **open** when a lease names it, a peer reservation of it is not closed, or its run row's status is not
 one of `succeeded`, `failed`, `timed_out` or `cancelled`. Every other run that the store ties to the alias is
@@ -34,7 +35,7 @@ closed. A restart binding alone does not hold a run open: it outlives the lease 
 
 ## Non-goals
 No stored confirmation, column, schema or migration. No list of names. Nothing is sent to the other machine.
-The file daemon of 1.0 is unchanged: it already removes a remote and ignores the field.
+The file daemon gains no run check: it refuses the field (R8), and its removal without it is unchanged.
 
 ## Constraints
 A daemon that does not know the field refuses a request that sets it, so it fails closed. A request without

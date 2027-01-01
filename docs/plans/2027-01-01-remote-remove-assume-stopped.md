@@ -30,13 +30,15 @@ owner's decision excludes it).
 |---|---|---|---|---|---|
 | T1 | Wire field and CLI flag | R1, R7 | `crates/orch-proto`, `crates/orch-cli` | — | crate tests |
 | T2 | Open and closed runs; the removal decision | R2 to R6 | `crates/orch-infra`, `crates/orch-engine`, `crates/orch-daemon` | T1 | crate tests |
-| T3 | Manual, RUNBOOK, changelog fragments | R7 | `docs` | T2 | `cargo xtask changelog check` |
+| T4 | The file daemon refuses the field | R8 | `crates/orch-daemon`, `crates/orch-cli` | T1 | crate tests |
+| T3 | Manual, RUNBOOK, changelog fragments | R7 | `docs` | T2, T4 | `cargo xtask changelog check` |
 
 ## Status
 
 | Item | State |
 |---|---|
 | T1 to T3 | implemented, in the inactive joined daemon |
+| T4 | implemented, in the file daemon |
 
 ## Test plan
 The spec's checks, the existing removal and alias-history tests, workspace clippy, and the Linux CI jobs.

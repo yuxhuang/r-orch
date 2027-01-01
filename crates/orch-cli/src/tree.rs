@@ -921,7 +921,8 @@ pub enum RemoteSub {
         #[arg(
             long,
             help = "Confirm that the remote's closed runs have ended; orch could not check. \
-                    Open runs still refuse: cancel them first"
+                    Open runs still refuse: cancel them first. Only the SQLite daemon, not yet \
+                    in use, accepts this; the current daemon refuses it and removes nothing"
         )]
         assume_stopped: bool,
     },

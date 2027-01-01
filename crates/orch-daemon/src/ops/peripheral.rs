@@ -169,6 +169,15 @@ impl ServiceHandler {
         _ctx: &OpContext,
         args: RemoteRemoveArgs,
     ) -> OpResult<()> {
+        // Only the joined daemon reads which runs of a remote are open. Refuse
+        // rather than drop the confirmation and remove without that check.
+        if args.assume_stopped {
+            return Err(super::invalid(
+                "This daemon cannot use --assume-stopped because it does not check a remote's \
+                 runs. Nothing was removed. Without the flag it removes the remote at once, and \
+                 its in-flight tasks fail with an unknown outcome.",
+            ));
+        }
         // The live peer runtime reconciles removed registrations and their runs.
         FileRemoteStore::new(self.engine.paths.clone())
             .remove(&args.alias)
@@ -1323,6 +1332,27 @@ mod tests {
         assert_eq!(status.listen_configured.as_deref(), Some("127.0.0.1:7777"));
         assert_eq!(status.listen, None, "configured is not an active listener");
         assert!(!status.remotes[0].online);
+        let refused = Handler::remote_remove(
+            &handler,
+            &ctx,
+            RemoteRemoveArgs {
+                assume_stopped: true,
+                alias: "worker".try_into().unwrap(),
+            },
+        )
+        .await
+        .expect_err("this daemon cannot honor the confirmation");
+        assert_eq!(refused.code, ErrorCode::InvalidArguments);
+        assert_eq!(refused.execution, Execution::NotExecuted);
+        assert!(refused.message.contains("Nothing was removed"));
+        assert_eq!(
+            Handler::remote_list(&handler, &ctx, RemoteListArgs {})
+                .await
+                .expect("the registry still reads")
+                .len(),
+            1,
+            "the refused removal kept the remote"
+        );
         assert!(
             Handler::remote_listen(
                 &handler,
