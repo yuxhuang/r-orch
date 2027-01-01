@@ -862,7 +862,7 @@ holds them.
 | R84 | Resolved attention items shall be deleted after `attention.resolved_retention_days` (90); `orch doctor` shall list open items, with the count and at most 20 retry deletion reports, and exit 1 while a blocking item is open. (O6) | P, O6 | must | `maintenance::resolved_attention_expires`, `crates/orch-cli/tests/attention.rs::doctor_fails_on_a_blocking_item`; both |
 | R85 | While free space on the filesystem of the data directory or of the project's workspaces is under the larger of 5 GiB and 5% of that filesystem, the daemon shall start no run and shall refuse operations that add work with `quota_exceeded`, subject to the R75 standalone backup exception (only its data-directory filesystem is measured), and shall keep finishing, cancelling, reading and pruning. | B11 | must | `crates/orch-engine/tests/disk_floor.rs::no_run_starts_under_the_floor`, `::new_work_is_refused_with_quota_exceeded`, `::running_work_still_finishes`; both |
 | R86 | Every run shall get its usage recorded when it ends, whatever its outcome: the five token counts, each empty when the agent CLI reported none, never zero in its place. | Q | must | `crates/orch-engine/tests/usage.rs::usage_is_recorded_for_every_outcome`, `::unreported_tokens_are_null_not_zero`; both |
-| R87 | Every run shall record the model that ran and the agent CLI's version, each empty when it cannot be learnt, and a failure to learn either shall not fail the run. | Q | must | `usage::model_and_adapter_version_are_recorded`, `::a_failed_version_probe_does_not_fail_the_run`; both |
+| R87 | Every run shall record the model that ran, using the requested model until the adapter learns a reported model, and SQL NULL when both are unknown. Missing model or version information shall not fail the run. In 1.1, run accounting shall start no CLI version probe or extra child, and shall leave `runs.adapter_version` SQL NULL when the launch supplies no resolved executable path. Diagnostics are independent and shall never supply or backfill a run's version. | Q, E401 B | must | [T20 R87 qualification](../plans/2026-11-20-sqlite-storage.md#t20-r87-qualification) names the model, collector and native SQLite tests. |
 | R88 | The manual, the RUNBOOK, ARCHITECTURE, the README upgrade notes, the CHANGELOG and a storage reference under `docs/` shall describe 1.1 as built, and the manual shall say plainly that `preapproval` is implicit trust of the agents. | R, B14 | must | Fact check of each document against the code at the candidate commit; `cargo test -p xtask` (ARCHITECTURE checks); Linux. The README upgrade notes, the CHANGELOG and the release PR shall say that the release was qualified on Linux only and that macOS is untested until after 2.0 (record K); a reviewer checks that they do |
 | R89 | Remote peers shall keep working beside a 1.1 daemon with the peer protocol unchanged, at the cost of the source changes listed in "orch-peer". (AP1) | B15 | must | `cargo test -p orch-peer`; a 1.0 peer and a 1.1 daemon exchange a task and its result in both directions (recorded check); Linux, and a second Linux host |
 | R90 | No fixture, test, PR or record shall contain content from a real project; fixtures shall be generated from a seed or written by hand. (O10) | O10, DL | must | `cargo xtask fixture-gen --check` reproduces every generated fixture byte for byte; reviewer check of hand-written ones; both |
@@ -2525,8 +2525,8 @@ empty outside tests.
 
 - `runs`: `model`, `adapter_version`, `worker_id`, `epoch`, `run_no`, `attempt_no`, `counted`, `branch` (1.1
   writes it for a local worktree run, and R106 checks it before every use), `base_sha`, `head_sha`, `head_verified_at`, `push_window_until`, `events_pruned_at`, `events_pruned_count`.
-  (`model`, `adapter_version` and the five token columns are written in 1.1, by the finish: R86, R87 and "The finish
-  operation on the port".)
+  (The finish stores `model` and the five token counts under R86 and R87. The nullable `adapter_version` column
+  stays NULL for 1.1 runs without resolved executable path evidence. See "The finish operation on the port".)
 - `tasks`: `accepted_by`, `accepted_at`, `accepted_run_id`, `landing_state`, `landed_commit`, `landed_into`,
   `landed_at`, `landing_attempts`, `landing_conflict_paths`, `attention_reason`, `attention_since`,
   `created_by_kind`, `created_by_run_id`, `outputs`, `legacy_proof`, `position`, with the sketch's `CHECK`s.
@@ -4511,8 +4511,8 @@ fact that nothing has yet verified, a duty that belongs to another owner, or a r
    defines the ordinary effects and protected or unresolved cases. Implementation, execution and proof remain pending.
 5. *Usage, result, totals and rotation of a closed run (O-3).* A run that the closure ends keeps its usage unknown and
    adds nothing to any total; R86's obligation to record usage for every outcome is met for it only if T20 records
-   whatever usage, model and agent CLI version are available to the collector by a path of its own. That coverage does
-   not exist and is T20's to provide or to disclose to the owner.
+   whatever usage and model are available to the collector by a path of its own. The CLI version remains unknown
+   under R87. T20 owes the usage and model coverage or disclosure of the gap to the owner.
 6. *G-3 and G-4.* G-3 stays owner-only (the lineage of a released claim is not durable) and G-4 (the names of the nine
    totals) belongs to the importer (T21).
 7. *What the closure leaves behind in three states (I5, F2).* After `Refused(NotTheClaim)` at row 9 a finished run still has
@@ -5688,9 +5688,9 @@ agent and its lease: it can only be seen as `mine` false, and as not `owned` by 
 
 What is lost is what R41 also loses for a run with no finish: the result, the usage, the project totals and the agent's
 rotation. A run that the closure ends keeps its usage unknown and adds to no total, and no value is made up for it (O-3).
-T20 retains R86's obligation for every outcome, and any usage, model and agent CLI version that the collector learned
-independently of the finish is T20's to record by a path of its own; where that coverage is missing it is T20's to
-disclose to the owner (item 5 of "What stays open after the 2026-11-29 rulings").
+T20 retains R86's obligation for every outcome. T20 records any usage and model the collector learned independently
+of the finish by a path of its own, or discloses missing coverage to the owner (item 5 of "What stays open
+after the 2026-11-29 rulings"). The CLI version remains unknown under R87.
 
 *When recovery itself fails.*
 
@@ -11097,17 +11097,18 @@ Restarting the daemon restarts the wait for a new warning. An open warning survi
   `task.create`, `goal.create`, attachment staging, `db.backup`, `db.export` and `orch import`. For
   `db.backup`, apply only the filesystem and checkpoints in [Standalone backup](#standalone-backup).
   Export retains its four measurement subjects and its existing timing.
-- **Usage** (R86, R87). The daemon owns one version probe per CLI kind per daemon generation,
-  with one fixed kill timeout. Runs never wait for a probe or hold a lease for it. Sample the cache
-  once before ordinary completion locking. Record NULL for cold, in-flight or unavailable results,
-  with no later fill, including when multiple runs finish before the probe publishes a result.
-  Failed starts only sample and never initiate a probe. Diagnostics stay independent and do not
-  count as probes. Log an unreapable probe and leave that kind NULL without retrying in that
-  generation. Capture the resolved executable path used at launch, or NULL if uncertain. Do no
-  extra lookup. Use the cached version only for a proven match to that executable and record NULL
-  for placeholder values.
-  The model is the one the adapter was asked to use, replaced by the one the CLI reports when it reports one.
-  1.0's per-agent total stays as `agents.tokens_used`.
+- **Usage** (R86, R87). The model is the one the adapter was asked to use, replaced by the one the CLI
+  reports when the adapter learns it. 1.0's per-agent total stays as `agents.tokens_used`.
+- **CLI version** (R87, owner decision E401 B, 2026-12-21). Release 1.1 starts no accounting version probe,
+  spawns no extra child for it and does no extra executable lookup. Production launches use bare command
+  names and supply no resolved executable path. The run's version is therefore SQL NULL, including for
+  failed starts. Diagnostics can report their own versions independently of runs. A diagnostic result
+  never populates a run's version, and settlement never fills it later.
+- **After 1.1** ([#902](https://github.com/yuxhuang/r-orch/issues/902)). Restoring version probes requires
+  separate design approval for launch resolution and evidence from production launches of the resolved
+  executable path actually used. A matching bare command name or a synthetic fixture does not establish
+  that identity. E401 B is the 1.1 exception to E396. The retained E396 and E395 A terms are listed in
+  the [qualification plan](../plans/2026-11-20-sqlite-storage.md#t20-r87-qualification).
 
 ### Paged retry dispatch and deletion reporting
 
