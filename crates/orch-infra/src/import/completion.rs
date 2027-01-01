@@ -456,6 +456,29 @@ fn read_records(
     tx: &rusqlite::Connection,
     project: &str,
 ) -> Result<Option<Records>, Box<dyn std::error::Error>> {
+    if let Some(records) = read_own_records(tx, project)? {
+        return Ok(Some(records));
+    }
+    match completion_markers(tx)? {
+        0 => Ok(None),
+        count => Err(foreign_completion(tx, count)),
+    }
+}
+
+fn completion_markers(tx: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    tx.query_row(
+        "SELECT count(*) FROM daemon_config WHERE substr(key,1,16)='import-complete:'",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// `project`'s own completion, without looking at whose the other markers are.
+/// `None` is no marker for it that is a value of at most 4096 bytes.
+fn read_own_records(
+    tx: &rusqlite::Connection,
+    project: &str,
+) -> Result<Option<Records>, Box<dyn std::error::Error>> {
     use rusqlite::OptionalExtension;
     let value: Option<String> = tx
         .query_row(
@@ -473,17 +496,10 @@ fn read_records(
             },
         )
         .optional()?;
-    let count: i64 = tx.query_row(
-        "SELECT count(*) FROM daemon_config WHERE substr(key,1,16)='import-complete:'",
-        [],
-        |r| r.get(0),
-    )?;
     let Some(value) = value else {
-        if count != 0 {
-            return Err(foreign_completion(tx, count));
-        }
         return Ok(None);
     };
+    let count = completion_markers(tx)?;
     let unfinished: i64 = tx.query_row(
         "SELECT count(*) FROM daemon_config WHERE substr(key,1,7)='import:'",
         [],
@@ -523,8 +539,9 @@ fn read_records(
 }
 
 /// Why `count` completion markers, none of them this project's, refuse a
-/// destination. Only one whole completion of another project is named as such;
-/// anything else stays a damaged snapshot.
+/// destination. Only one whole completion of another project is named as such.
+/// A storage failure while reading it is returned as itself, so the caller can
+/// classify it; anything else stays a damaged snapshot.
 fn foreign_completion(tx: &rusqlite::Connection, count: i64) -> Box<dyn std::error::Error> {
     let read = || -> Result<bool, Box<dyn std::error::Error>> {
         use rusqlite::OptionalExtension;
@@ -540,14 +557,16 @@ fn foreign_completion(tx: &rusqlite::Connection, count: i64) -> Box<dyn std::err
         let Some(other) = key.as_deref().and_then(|key| key.strip_prefix(&prefix)) else {
             return Ok(false);
         };
-        // Its marker exists, so this does not come back here.
-        Ok(read_records(tx, other)?.is_some())
+        Ok(read_own_records(tx, other)?.is_some())
     };
-    if count == 1 && matches!(read(), Ok(true)) {
-        Refusal::OtherCompletedImport.into()
-    } else {
-        "conflicting import markers".into()
+    if count == 1 {
+        match read() {
+            Ok(true) => return Refusal::OtherCompletedImport.into(),
+            Err(error) if error.is::<rusqlite::Error>() => return error,
+            _ => {}
+        }
     }
+    "conflicting import markers".into()
 }
 
 /// After the final writes and inside the same transaction, the persisted
@@ -1089,6 +1108,58 @@ mod final_record_tests {
             assert_ne!(refusal(damage), OTHER_COMPLETED_IMPORT, "{damage}");
         }
     }
+    /// A destination on disk, as the locked snapshot opens it, holding the
+    /// completed prefix of `synthetic` and then `statement`.
+    pub(super) fn destination(statement: &str) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let (record, files) = record();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("orch.db");
+        let memory = completed(&record, &files);
+        memory
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, applied_at INTEGER)",
+        )
+        .unwrap();
+        for version in 1..=crate::sqlite::migrations::SCHEMA_VERSION as i64 {
+            conn.execute("INSERT INTO schema_migrations VALUES(?1,0)", [version])
+                .unwrap();
+        }
+        conn.pragma_update(
+            None,
+            "user_version",
+            crate::sqlite::migrations::SCHEMA_VERSION as i64,
+        )
+        .unwrap();
+        conn.execute_batch(statement).unwrap();
+        drop(conn);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        dir
+    }
+    #[test]
+    fn an_oversized_or_null_completion_marker_is_damaged() {
+        for value in ["printf('%4097s','')", "NULL"] {
+            let dir = destination(&format!("UPDATE daemon_config SET value={value}"));
+            let before = std::fs::read(dir.path().join("orch.db")).unwrap();
+            // The marker's own project, and another one that finds it foreign.
+            for project in ["synthetic", "second"] {
+                let budget = crate::import::memory::Budget::new(Default::default());
+                let reason = read_completion_with_budget(dir.path(), project, &budget)
+                    .err()
+                    .unwrap();
+                assert_eq!(
+                    reason, "invalid import completion snapshot",
+                    "{value} {project}"
+                );
+                assert_eq!(budget.failure(), None);
+            }
+            assert_eq!(std::fs::read(dir.path().join("orch.db")).unwrap(), before);
+        }
+    }
 }
 
 // Decoding boundary: no seventh path becomes an owned String.
@@ -1178,12 +1249,36 @@ pub(crate) mod classification_tests {
     use super::*;
     use crate::import::memory::{Budget, Mechanism};
 
-    /// The two NOMEM checks. SQLite's heap cap is process-wide and only lowers,
+    /// Reading another project's completion is the only step here that touches
+    /// `import_manifest`, so a view there starves exactly that read.
+    fn foreign_completion_nomem_is_a_memory_failure() {
+        let dir = super::final_record_tests::destination(
+            "DROP TABLE import_manifest;
+             CREATE VIEW import_manifest(project_id,entity,entity_id,source_sha256,imported_at) AS
+             SELECT 'synthetic','legacy_file_v1',hex(zeroblob(10000000)),'',7;",
+        );
+        let before = std::fs::read(dir.path().join("orch.db")).unwrap();
+        rusqlite::Connection::open_in_memory()
+            .unwrap()
+            .pragma_update(None, "hard_heap_limit", 1_048_576i64)
+            .unwrap();
+        let budget = Budget::new(Default::default());
+        assert!(read_completion_with_budget(dir.path(), "second", &budget).is_err());
+        assert_eq!(
+            budget.failure().map(|failure| failure.mechanism),
+            Some(Mechanism::SqliteHeap)
+        );
+        assert_eq!(std::fs::read(dir.path().join("orch.db")).unwrap(), before);
+    }
+
+    /// The NOMEM checks. SQLite's heap cap is process-wide and only lowers,
     /// so the one fresh child that already probes it
     /// (`import_integrity::tests::sqlite_heap_refusals_survive_transparent_native_error_wrappers`)
     /// runs this last; calling it anywhere else would starve the whole suite.
     pub(crate) fn sqlite_nomem_is_a_memory_failure_at_both_sites() {
         use std::os::unix::fs::PermissionsExt;
+        // First: the checks below leave a cap that no read survives.
+        foreign_completion_nomem_is_a_memory_failure();
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let root = crate::data_dir::confined::ConfinedDir::open(dir.path()).unwrap();
