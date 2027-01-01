@@ -534,11 +534,10 @@ impl Composition {
             transport.execution_authority(),
             transport.take_recovered(),
         )?;
-        owner.install_peer_listener(
-            transport
-                .listener_observation()
-                .expect("prepared listener observation"),
-        )
+        if let Some(listener) = transport.listener_observation() {
+            owner.install_peer_listener(listener)?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2944,6 +2943,108 @@ mod tests {
             .expect("build survives cancelled observations");
         assert_clean(within(startup.wait_stopped()).await);
         assert_clean(startup.wait_stopped().await);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn joined_dial_only_starts_reports_no_listener_and_stops() {
+        joined_optional_listener_status(JoinedPeerMode::DialOnly).await;
+    }
+
+    #[tokio::test]
+    async fn joined_without_transport_starts_reports_no_listener_and_stops() {
+        joined_optional_listener_status(JoinedPeerMode::Absent).await;
+    }
+
+    #[tokio::test]
+    async fn joined_with_listener_reports_the_bound_address_and_stops() {
+        joined_optional_listener_status(JoinedPeerMode::Listening).await;
+    }
+
+    enum JoinedPeerMode {
+        DialOnly,
+        Absent,
+        Listening,
+    }
+
+    async fn joined_optional_listener_status(mode: JoinedPeerMode) {
+        use crate::ops::authorization::fixture_remote_status;
+        use serde_json::{Value, json};
+
+        let fixture = Fixture::new();
+        let custody = Custody::new(Arc::new(fixture.locks().data));
+        let control = Arc::new(StopControl::new());
+        let owner = build(fixture.project.clone(), custody.data(), false)
+            .await
+            .expect("build the joined fixture");
+        let dispatch = owner
+            .serve_dispatch(control.controls.clone(), false, Some(false), None)
+            .await
+            .expect("save dispatch off");
+        assert!(!dispatch.enabled);
+
+        // Drive the optional peer preparations at the composition seam. The
+        // inactive startup driver on this branch always takes a listener.
+        let mut composition = Composition::new(owner);
+        match mode {
+            JoinedPeerMode::DialOnly => {
+                let owner = composition.owner();
+                composition.transport = Some(
+                    NativePeerRuntime::prepare(
+                        owner.owner(),
+                        owner.take_issuer().expect("take the peer issuer"),
+                    )
+                    .await
+                    .expect("prepare dial-only transport"),
+                );
+            }
+            JoinedPeerMode::Listening => composition
+                .prepare(fixture.listener())
+                .await
+                .expect("prepare listening transport"),
+            JoinedPeerMode::Absent => {}
+        }
+        let address = composition.prepared_address();
+        assert_eq!(address.is_some(), matches!(mode, JoinedPeerMode::Listening));
+        if !matches!(mode, JoinedPeerMode::Absent) {
+            composition.install().expect("install the joined transport");
+            composition.start();
+        }
+
+        let observation = composition
+            .transport
+            .as_ref()
+            .and_then(NativePeerRuntime::listener_observation);
+        let owner = composition.owner();
+        let status = within(fixture_remote_status(
+            caller(),
+            |caller, work| owner.read(caller, work),
+            fixture.listener().metadata,
+            || observation.and_then(|receiver| receiver.borrow().clone()),
+        ))
+        .await;
+        assert_eq!(status.get("listen_configured"), Some(&Value::Null));
+        assert_eq!(
+            status.get("listen"),
+            Some(&json!(address.map(|bound| bound.to_string())))
+        );
+        assert_eq!(status.get("controller"), Some(&Value::Null));
+
+        let (_, probe) = tokio::sync::watch::channel(None);
+        let registration = owner.install_peer_listener(probe);
+        if address.is_some() {
+            assert_eq!(
+                registration
+                    .expect_err("listening already installed its observation")
+                    .to_string(),
+                "Peer listener observation is already installed"
+            );
+        } else {
+            registration.expect("a start without a listener leaves the observation slot empty");
+        }
+        let admitted = control.admit(Instant::now());
+        assert_clean(&within(composition.shutdown(admitted, &control, &custody)).await);
+        drop(custody);
         fixture.released().await;
     }
 

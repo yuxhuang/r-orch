@@ -84,6 +84,57 @@ mod tests;
 #[cfg(all(test, target_os = "linux"))]
 mod joined_session_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+type FixtureListenRead = Box<
+    dyn for<'s> FnOnce(
+            &'s dyn orch_core::store::ReadSnapshot,
+        ) -> orch_engine::SnapshotWork<
+            's,
+            Result<orch_proto::ops::results::ConfigValue, ErrorBody>,
+        > + Send,
+>;
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) async fn fixture_remote_status<F>(
+    caller: Caller,
+    read: impl FnOnce(Caller, FixtureListenRead) -> F,
+    files: orch_infra::storage::remote::FileRemoteStore,
+    listener: impl FnOnce() -> Option<orch_engine::peer_facade::PeerListenerSnapshot>,
+) -> serde_json::Value
+where
+    F: std::future::Future<
+            Output = Result<
+                Result<orch_proto::ops::results::ConfigValue, ErrorBody>,
+                orch_engine::NativeReadError,
+            >,
+        >,
+{
+    let connection = tests::session(CallerKind::Cli, SessionMode::ReadOnly);
+    let served = session::Served {
+        project: &caller.project,
+        lease: None,
+        now_ms: 0,
+    };
+    let request = orch_proto::v3::request::RequestFrame3::decode(
+        br#"{"id":1,"req":{"op":"remote.status","args":{}}}"#,
+    )
+    .expect("decode fixture remote.status");
+    let authenticated = session::Authenticated {
+        session_id: connection.session_id,
+        caller: caller.clone(),
+        lease: None,
+    };
+    let reply =
+        joined_reads::AdmittedRead::admit(&served, &connection, Some(&authenticated), &request, 0)
+            .expect("admit fixture remote.status")
+            .run_remote_status_with(read, || std::future::ready(files), |_| false, listener)
+            .await
+            .expect("answer fixture remote.status");
+    let line = reply.lines().next().expect("remote.status returns a frame");
+    let wire: serde_json::Value = serde_json::from_slice(&line).expect("decode fixture reply");
+    wire.get("ok").expect("remote.status succeeds").clone()
+}
+
 /// A storage-port operation that no request names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonOperation {
