@@ -591,7 +591,15 @@ args! {
     /// `addr` is `host[:port]`; the default port is applied daemon-side.
     RemoteAddArgs { alias: Id, addr: ShortText }
 }
-args! { RemoteRemoveArgs { alias: Id } }
+args! {
+    /// `assume_stopped`: the owner confirms that the remote's closed runs have
+    /// ended. orch cannot check it. Open runs refuse either way.
+    RemoteRemoveArgs {
+        alias: Id,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        assume_stopped: bool,
+    }
+}
 args! { RemoteListArgs {} }
 args! { RemoteStatusArgs {} }
 args! {

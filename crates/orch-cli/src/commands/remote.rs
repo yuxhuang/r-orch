@@ -29,11 +29,16 @@ pub async fn run(
                 .await?;
             print_success(styles, &format!("Added remote {alias}"));
         }
-        RemoteSub::Remove { alias } => {
+        RemoteSub::Remove {
+            alias,
+            assume_stopped,
+        } => {
             engine
-                .call::<args::RemoteRemoveArgs>(serde_json::json!({"alias":alias}))
+                .call::<args::RemoteRemoveArgs>(
+                    serde_json::json!({"alias":alias,"assume_stopped":assume_stopped}),
+                )
                 .await?;
-            print_success(styles, &format!("Removed remote {alias}"));
+            print_success(styles, &removed_message(alias, *assume_stopped));
         }
         RemoteSub::List => {
             let entries = engine.request(args::RemoteListArgs {}).await?;
@@ -139,6 +144,15 @@ pub async fn run(
     Ok(())
 }
 
+/// With the confirmation, the success line repeats what was not checked.
+fn removed_message(alias: &str, assume_stopped: bool) -> String {
+    let mut message = format!("Removed remote {alias}");
+    if assume_stopped {
+        message.push_str(". orch could not check that its closed runs had ended");
+    }
+    message
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -240,6 +254,15 @@ fn normalize_addr(addr: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_confirmed_removal_says_orch_could_not_check() {
+        assert_eq!(removed_message("w1", false), "Removed remote w1");
+        assert_eq!(
+            removed_message("w1", true),
+            "Removed remote w1. orch could not check that its closed runs had ended"
+        );
+    }
+
     #[test]
     fn a_links_description_says_what_it_is_doing_and_when_it_retries() {
         let base = RemoteStatus {

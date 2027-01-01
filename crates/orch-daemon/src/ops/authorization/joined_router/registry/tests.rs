@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
-use orch_core::store::{Entity, EntityKind, Storage};
+use orch_core::store::leases::Lease;
+use orch_core::store::{Caller, Entity, EntityKind, Storage};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 use orch_infra::storage::paths::Paths;
@@ -13,7 +14,8 @@ use super::super::tests::{
     Refusing, change_error, frame, owner_of, run_frame, run_frame_with_cancellation,
 };
 use super::super::{Authenticated, Reply, Served, admit_route};
-use crate::ops::authorization::tests::session;
+use crate::ops::OpContext;
+use crate::ops::authorization::tests::{session, task, worker};
 
 const ADD: &str = r#"{"alias":"peer","addr":"example.invalid"}"#;
 const REMOVE: &str = r#"{"alias":"peer"}"#;
@@ -99,9 +101,116 @@ async fn registry_remove_keeps_an_alias_with_an_unfinished_association() {
         if associated == Some(true) {
             assert_eq!(
                 error.message.as_str(),
-                "Remote peer cannot be removed. The end of these runs is not confirmed: run_held."
+                "Remote peer cannot be removed. The end of these runs is not confirmed: run_held. \
+                 orch could not check whether they ended. Cancel any that are open. If they have \
+                 ended, repeat with --assume-stopped."
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn registry_remove_passes_the_owners_confirmation_to_the_custody_owner() {
+    let (root, project) = invented();
+    call(&project, &over(&root, None), "remote.add", ADD).await;
+    let refusing = over(&root, Some(true));
+    let args = r#"{"alias":"peer","assume_stopped":true}"#;
+    change_error(call(&project, &refusing, "remote.remove", args).await);
+    assert_eq!(refusing.calls(), ["remove_remote_assumed_stopped"]);
+}
+
+#[tokio::test]
+async fn registry_confirmed_removal_is_refused_before_the_host_is_asked() {
+    let (root, project) = invented();
+    call(&project, &over(&root, None), "remote.add", ADD).await;
+    let remotes = Paths::new(root.path()).remotes_path();
+    let registered = std::fs::read(&remotes).expect("the added remote");
+    let host = over(&root, Some(true));
+    let lease = Lease {
+        task: "tsk_1".into(),
+        agent: "agt_1".into(),
+        run: "run_1".into(),
+        lineage: "lineage".into(),
+        epoch: 1,
+        expires_at: 100,
+    };
+    let facts = Served {
+        project: &project,
+        lease: Some(&lease),
+        now_ms: 0,
+    };
+    let admit = |connection: &OpContext, session_id: u64, caller: Caller, args: &str| {
+        let record = Authenticated {
+            session_id,
+            caller,
+            lease: Some(lease.clone()),
+        };
+        admit_route(
+            &facts,
+            connection,
+            Some(&record),
+            &frame("remote.remove", args),
+        )
+    };
+    let in_project = |mut caller: Caller| {
+        caller.project.clone_from(&project);
+        caller
+    };
+    let confirmed = r#"{"alias":"peer","assume_stopped":true}"#;
+
+    let cli = session(CallerKind::Cli, SessionMode::Normal);
+    let another = session(CallerKind::Cli, SessionMode::Normal);
+    let mut refused: Vec<(OpContext, u64, Caller)> = [
+        (CallerKind::Agent, SessionMode::Normal),
+        (CallerKind::Web, SessionMode::Normal),
+        (CallerKind::Tui, SessionMode::Normal),
+        (CallerKind::Mcp, SessionMode::AllowDestructive),
+        (CallerKind::Cli, SessionMode::ReadOnly),
+    ]
+    .into_iter()
+    .map(|(kind, mode)| {
+        let connection = session(kind, mode);
+        let id = connection.session_id;
+        (connection, id, owner_of(&project))
+    })
+    .collect();
+    for caller in [
+        in_project(worker()),
+        in_project(task()),
+        owner_of("another project"),
+    ] {
+        refused.push((cli.clone(), cli.session_id, caller));
+    }
+    // The owner's record, presented by a connection it was not made for.
+    refused.push((cli.clone(), another.session_id, owner_of(&project)));
+
+    for (connection, session_id, caller) in refused {
+        let case = format!("{:?} {caller:?}", connection.session);
+        let error = admit(&connection, session_id, caller, confirmed).expect_err(&case);
+        assert_eq!(error.code, ErrorCode::NotPermitted, "{case}");
+        assert_eq!(error.execution, Execution::NotExecuted, "{case}");
+        // The refusal names no alias and no run.
+        assert_eq!(
+            error.message.as_str(),
+            "operation is not permitted for this session",
+            "{case}"
+        );
+    }
+    assert!(host.calls().is_empty());
+    assert_eq!(std::fs::read(&remotes).expect("still there"), registered);
+
+    admit(&cli, cli.session_id, owner_of(&project), confirmed)
+        .expect("the owner at the command line");
+    // Without the confirmation the 1.0 sessions keep the removal (AP3).
+    for kind in [CallerKind::Agent, CallerKind::Web, CallerKind::Tui] {
+        let connection = session(kind, SessionMode::Normal);
+        admit(
+            &connection,
+            connection.session_id,
+            owner_of(&project),
+            REMOVE,
+        )
+        .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
     }
 }
 
