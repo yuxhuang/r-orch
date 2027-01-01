@@ -8,8 +8,7 @@ use orch_core::store::wal::WalStore;
 use orch_core::store::{Caller, Entity, EntityKind, Lane, Record, Storage, StorageExt};
 use orch_infra::data_dir::DataDir;
 use orch_infra::sqlite::{
-    SqliteStorage, StorageOptions, VerifiedFacts, VerifyCheck, VerifyOptions, VerifyStop,
-    migrations::SHIPPED_STEPS,
+    SqliteStorage, StorageOptions, VerifiedFacts, VerifyOptions, migrations::SHIPPED_STEPS,
 };
 use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
 use orch_proto::handshake::{Caller as WireCaller, CallerKind, Hello, SessionMode};
@@ -272,20 +271,9 @@ async fn exercise_verified_status_snapshot() {
 
     let report = during.verification;
     assert_eq!(report.findings(), []);
-    assert_eq!(report.stop(), Some(VerifyStop::ChecksMissing));
-    // The report starts with all requested checks pending. This exact
-    // remainder requires Integrity, ForeignKeys, Leases, LandingState,
-    // Retries and Positions to have completed. Blob checks were not requested.
-    use VerifyCheck::*;
-    assert_eq!(
-        report.pending(),
-        [
-            BlobRegistrations,
-            TaskFoldIndexAndKeys,
-            TaskRecordsAndOrphans,
-            EntityRecordsAndOrphans,
-        ]
-    );
+    assert_eq!(report.stop(), None);
+    // Every requested check finished. Blob checks were not requested.
+    assert_eq!(report.pending(), []);
     let VerifiedFacts::Read(pinned) = during.facts else {
         panic!("the pinned facts were not read: {:?}", during.facts);
     };

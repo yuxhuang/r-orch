@@ -189,6 +189,46 @@ pub enum Finding {
         ordinal: i64,
     },
     StrayBlobName {},
+    MissingBlobRegistration {
+        blob: Name,
+    },
+    DuplicateTaskFoldKey {
+        task: Name,
+    },
+    MissingTaskFoldIndex {},
+    InvalidTaskRecord {
+        task: Name,
+    },
+    OrphanTaskDetail {
+        task: Name,
+    },
+    OrphanTaskBlobRef {
+        task: Name,
+    },
+    InvalidEntityRecord {
+        row: Name,
+    },
+    OrphanEntityDetail {
+        row: Name,
+    },
+    OrphanEntityBlobRef {
+        row: Name,
+    },
+    OrphanMember {
+        row: Name,
+    },
+    MissingBlob {
+        hash: String,
+    },
+    UnreadableBlob {
+        hash: String,
+    },
+    BlobSizeMismatch {
+        hash: String,
+    },
+    BlobHashMismatch {
+        hash: String,
+    },
 }
 
 impl From<leases::Finding> for Finding {

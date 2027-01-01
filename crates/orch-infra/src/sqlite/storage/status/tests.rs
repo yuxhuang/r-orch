@@ -168,14 +168,6 @@ async fn a_worker_or_task_makes_the_reader_run_no_statement() {
     storage.close().await.unwrap();
 }
 
-/// The checks that no walk makes yet, so a healthy database still has them.
-const UNBUILT: [VerifyCheck; 4] = [
-    VerifyCheck::BlobRegistrations,
-    VerifyCheck::TaskFoldIndexAndKeys,
-    VerifyCheck::TaskRecordsAndOrphans,
-    VerifyCheck::EntityRecordsAndOrphans,
-];
-
 fn caller_of(project: &str) -> Caller {
     Caller {
         project: project.into(),
@@ -274,9 +266,9 @@ async fn a_commit_between_the_walk_and_the_status_is_in_neither() {
 
     let (registered, _) = committed.lock().unwrap().expect("the writer never ran");
     assert!(registered, "a checkpoint sees the held pin");
-    assert_eq!(during.verification.pending(), UNBUILT);
+    assert_eq!(during.verification.pending(), []);
     assert_eq!(during.verification.findings(), []);
-    assert_eq!(during.verification.stop(), Some(VerifyStop::ChecksMissing));
+    assert_eq!(during.verification.stop(), None);
     assert_eq!(tasks(&during.facts), 2);
     assert_eq!(tasks(&verified(&storage, "p").await.facts), 3);
     assert_eq!(tasks(&verified(&storage, "q").await.facts), 1);
@@ -290,6 +282,12 @@ async fn the_facts_are_the_status_records() {
     let (_temp, data, storage) = database();
     create(&storage, "p", "first").await;
     change_every_record(&data.database_path());
+    // The added label is a record the task does not hold, which the walk
+    // reports as damage and which would latch.
+    rusqlite::Connection::open(data.database_path())
+        .unwrap()
+        .execute("DELETE FROM task_labels", [])
+        .unwrap();
     let VerifiedFacts::Read(records) = verified(&storage, "p").await.facts else {
         panic!("the facts were not read");
     };
@@ -438,7 +436,7 @@ async fn a_status_fact_that_cannot_be_read_keeps_the_findings() {
     let report = verified(&storage, "p").await;
 
     assert_eq!(report.verification.findings(), [retry_fault()]);
-    assert_eq!(report.verification.stop(), Some(VerifyStop::ChecksMissing));
+    assert_eq!(report.verification.stop(), None);
     assert!(failure_of(&report.facts).contains("damaged generation"));
     storage.close().await.unwrap();
 }
@@ -545,10 +543,7 @@ async fn closing_or_leaving_cancels_the_call() {
 /// compares the two and `quick_check` does not.
 #[tokio::test]
 async fn the_options_choose_the_integrity_check_and_the_blob_walk() {
-    for (quick, stop) in [
-        (true, VerifyStop::ChecksMissing),
-        (false, VerifyStop::IntegrityDamage),
-    ] {
+    for (quick, stop) in [(true, None), (false, Some(VerifyStop::IntegrityDamage))] {
         let (_temp, data, storage) = database();
         rusqlite::Connection::open(data.database_path())
             .unwrap()
@@ -565,7 +560,7 @@ async fn the_options_choose_the_integrity_check_and_the_blob_walk() {
             .verified_status(owner(), "p", VerifyOptions { quick, ..options() })
             .await
             .unwrap();
-        assert_eq!(report.verification.stop(), Some(stop), "quick={quick}");
+        assert_eq!(report.verification.stop(), stop, "quick={quick}");
         storage.close().await.unwrap();
     }
     let (_temp, _data, storage) = database();
@@ -580,8 +575,6 @@ async fn the_options_choose_the_integrity_check_and_the_blob_walk() {
         )
         .await
         .unwrap();
-    let pending = report.verification.pending();
-    assert!(pending.contains(&VerifyCheck::BlobBytes), "{pending:?}");
-    assert!(!pending.contains(&VerifyCheck::BlobNames), "{pending:?}");
+    assert_eq!(report.verification.pending(), []);
     storage.close().await.unwrap();
 }

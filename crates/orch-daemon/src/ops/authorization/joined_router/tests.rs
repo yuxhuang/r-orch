@@ -3201,7 +3201,7 @@ fn seeded_facts(operation: &str, ok: &Value) -> Value {
         "goal.get" => json!([ok["goal"]["id"], ok["goal"]["title"]]),
         "run.events_tail" => json!(ok[0]["data"].as_str().map(str::len)),
         "db.status" => ok["tasks"].clone(),
-        // Not `stop`: some checks are not built yet, so no walk ends clean.
+        // The checks and what they found; `stop` only repeats them.
         "db.verify" => json!([
             ok["checks"]["integrity"],
             ok["checks"]["foreign_keys"],

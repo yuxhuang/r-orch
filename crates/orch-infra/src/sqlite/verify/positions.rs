@@ -154,7 +154,7 @@ pub(super) fn walk(
     request.bounds.check()
 }
 
-fn row_name(form: i64, value: ValueRef<'_>) -> Name {
+pub(super) fn row_name(form: i64, value: ValueRef<'_>) -> Name {
     match (form, value) {
         (0, value) => Name::from_value(value),
         (1, ValueRef::Text(digest))

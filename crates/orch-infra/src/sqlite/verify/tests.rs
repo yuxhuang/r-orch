@@ -15,6 +15,8 @@ use super::super::retry_message::Retries;
 use super::*;
 
 mod positions;
+#[cfg(target_os = "linux")]
+mod records;
 
 fn database() -> (tempfile::TempDir, DataDir) {
     let (temp, data) = super::super::test_data();
@@ -196,7 +198,7 @@ fn quick_and_full_use_dedicated_reader_and_check_damage_before_any_walk() {
         assert_eq!(read_only.stop, Some(Stop::SnapshotUnavailable));
         assert!(read_only.findings.items.is_empty());
         let healthy = verify(&data, &options);
-        assert_eq!(healthy.stop, Some(Stop::ChecksMissing));
+        assert_eq!(healthy.stop, None);
         assert_eq!(healthy.findings.items, [bad_attempt("a-bad")]);
         assert!(!healthy.pending.contains(&Check::Integrity));
         assert!(!healthy.pending.contains(&Check::Retries));
@@ -296,11 +298,11 @@ fn the_retry_row_budget_counts_healthy_rows_and_keeps_the_prefix() {
     let failure = FailureState::new();
     let active = ActiveReads::default();
     let caller = owner();
-    for (rows, stop, pending) in [(3, Stop::RowLimit, true), (4, Stop::ChecksMissing, false)] {
+    for (rows, stop, pending) in [(3, Some(Stop::RowLimit), true), (4, None, false)] {
         let mut options = request(&caller, &failure, &active, IntegrityMode::Quick);
         options.bounds.rows_per_walk = rows;
         let report = verify(&data, &options);
-        assert_eq!(report.stop, Some(stop), "{rows}");
+        assert_eq!(report.stop, stop, "{rows}");
         assert_eq!(report.findings.items, [bad_attempt("a-bad")]);
         assert_eq!(report.pending.contains(&Check::Retries), pending, "{rows}");
     }
@@ -339,14 +341,14 @@ fn every_chunk_row_spends_the_retry_row_budget_covered_or_not() {
     // check, then both chunk rows in the last pass, the covered one included.
     // A budget that ends inside the header check finds no damage in that row.
     for (rows, stop, pending) in [
-        (3, Stop::RowLimit, true),
-        (5, Stop::RowLimit, true),
-        (6, Stop::ChecksMissing, false),
+        (3, Some(Stop::RowLimit), true),
+        (5, Some(Stop::RowLimit), true),
+        (6, None, false),
     ] {
         let mut options = request(&caller, &failure, &active, IntegrityMode::Quick);
         options.bounds.rows_per_walk = rows;
         let report = verify(&data, &options);
-        assert_eq!(report.stop, Some(stop), "{rows}");
+        assert_eq!(report.stop, stop, "{rows}");
         assert_eq!(
             report.findings.items,
             [Finding::HeaderlessRetryChunk {
@@ -419,9 +421,9 @@ fn a_malformed_or_surplus_chunk_row_spends_the_budget_before_it_is_read() {
             let active = ActiveReads::default();
             let caller = owner();
             for (rows, found, stop, pending) in [
-                (read + 1, false, Stop::RowLimit, true),
-                (read + 2, true, Stop::RowLimit, true),
-                (2 * read + 2, true, Stop::ChecksMissing, false),
+                (read + 1, false, Some(Stop::RowLimit), true),
+                (read + 2, true, Some(Stop::RowLimit), true),
+                (2 * read + 2, true, None, false),
             ] {
                 let mut options = request(&caller, &failure, &active, mode);
                 options.bounds.rows_per_walk = rows;
@@ -430,7 +432,7 @@ fn a_malformed_or_surplus_chunk_row_spends_the_budget_before_it_is_read() {
                 if found {
                     expected.push(damaged());
                 }
-                assert_eq!(report.stop, Some(stop), "{label} {rows}");
+                assert_eq!(report.stop, stop, "{label} {rows}");
                 assert_eq!(report.findings.items, expected, "{label} {rows}");
                 assert_eq!(
                     report.pending.contains(&Check::Retries),
@@ -474,7 +476,7 @@ fn a_malformed_or_surplus_chunk_row_spends_the_budget_before_it_is_read() {
 #[test]
 fn an_expiry_after_the_last_bounds_check_is_seen_when_the_registration_ends() {
     for mode in [IntegrityMode::Quick, IntegrityMode::Full] {
-        for (expire, stop) in [(false, Stop::ChecksMissing), (true, Stop::SnapshotExpired)] {
+        for (expire, stop) in [(false, None), (true, Some(Stop::SnapshotExpired))] {
             let (_temp, data) = database();
             retry_row(&writer(&data.database_path()), "a-bad", 0);
             let failure = FailureState::new();
@@ -493,7 +495,7 @@ fn an_expiry_after_the_last_bounds_check_is_seen_when_the_registration_ends() {
             options.before_finish = Some(&hook);
             let report = verify(&data, &options);
             assert!(reached.load(Ordering::SeqCst));
-            assert_eq!(report.stop, Some(stop));
+            assert_eq!(report.stop, stop);
             assert_eq!(report.findings.items, [bad_attempt("a-bad")]);
             assert!(!report.pending.contains(&Check::Retries));
             assert!(active.oldest().is_none());
@@ -620,13 +622,13 @@ fn a_checkpoint_expires_the_pin_only_over_both_limits() {
 #[test]
 fn every_exit_ends_the_registration_and_cancellation_keeps_the_prefix() {
     for (exit, stop) in [
-        ("healthy", Stop::ChecksMissing),
-        ("cancelled", Stop::Cancelled),
-        ("unreadable status", Stop::ReadFailed),
-        ("row budget", Stop::RowLimit),
-        ("finding budget", Stop::FindingLimit),
-        ("damage", Stop::IntegrityDamage),
-        ("foreign schema", Stop::SnapshotUnavailable),
+        ("healthy", None),
+        ("cancelled", Some(Stop::Cancelled)),
+        ("unreadable status", Some(Stop::ReadFailed)),
+        ("row budget", Some(Stop::RowLimit)),
+        ("finding budget", Some(Stop::FindingLimit)),
+        ("damage", Some(Stop::IntegrityDamage)),
+        ("foreign schema", Some(Stop::SnapshotUnavailable)),
     ] {
         let (_temp, data) = database();
         let mut writer = writer(&data.database_path());
@@ -701,7 +703,7 @@ fn every_exit_ends_the_registration_and_cancellation_keeps_the_prefix() {
             }
         };
         let report = verify_with(&data, &options, || observed_reader(&data, watch));
-        assert_eq!(report.stop, Some(stop), "{exit}");
+        assert_eq!(report.stop, stop, "{exit}");
         assert_eq!(report.findings.items, prefix, "{exit}");
         assert!(
             live.load(Ordering::SeqCst),
@@ -757,10 +759,11 @@ fn lease_walk_sees_pinned_rows_after_concurrent_commit_and_uses_task_locators() 
             Finding::FinishedRun {
                 lease: Name::Id("lease-task".into())
             },
+            nameless_run(),
         ]
     );
     drop(pin);
-    assert!(verify(&data, &options).findings.items.is_empty());
+    assert_eq!(verify(&data, &options).findings.items, [nameless_run()]);
 
     writer
         .execute(
@@ -776,6 +779,13 @@ fn lease_walk_sees_pinned_rows_after_concurrent_commit_and_uses_task_locators() 
             lease: Name::Id("lease-task".into())
         },]
     );
+}
+
+/// The fixture's `named-run` row has no record, which the entity check names.
+fn nameless_run() -> Finding {
+    Finding::InvalidEntityRecord {
+        row: Name::Id("named-run".into()),
+    }
 }
 
 #[test]
@@ -855,10 +865,9 @@ fn stray_blob_leaf_is_redacted_and_a_symlink_is_left_in_place() {
     let mut options = request(&caller, &failure, &active, IntegrityMode::Quick);
     options.blobs = true;
     let report = verify(&data, &options);
-    assert_eq!(report.stop, Some(Stop::ChecksMissing));
+    assert_eq!(report.stop, None);
     assert_eq!(report.findings.items, [Finding::StrayBlobName {}]);
-    assert!(report.pending.contains(&Check::BlobBytes));
-    assert!(!report.pending.contains(&Check::BlobNames));
+    assert_eq!(report.pending, []);
     assert_eq!(std::fs::read_link(stray).unwrap(), outside);
     assert_eq!(std::fs::read(outside).unwrap(), b"synthetic canary");
     drop(second);
@@ -917,6 +926,6 @@ fn the_read_after_the_walk_runs_on_a_checking_handle_only() {
     assert_eq!(report.stop, Some(Stop::SnapshotUnavailable));
     assert_eq!(value, None::<Result<(), Stop>>);
     let (report, value) = verify_then(&data, &options, |tx| !tx.is_autocommit());
-    assert_eq!(report.stop, Some(Stop::ChecksMissing));
+    assert_eq!(report.stop, None);
     assert_eq!(value, Some(Ok(true)));
 }
