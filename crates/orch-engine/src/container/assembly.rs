@@ -11489,6 +11489,9 @@ mod peer_runtime_tests {
         calls: Mutex<Vec<&'static str>>,
         events: Mutex<Option<tokio::sync::mpsc::UnboundedSender<RemoteRunEvent>>>,
         replay: Mutex<Vec<RemoteRunEvent>>,
+        /// Terminal challenges refused in order, each after offering its chunk.
+        refused: Mutex<std::collections::VecDeque<Vec<RemoteRunEvent>>>,
+        challenges: std::sync::atomic::AtomicUsize,
         storage: Arc<orch_infra::sqlite::SqliteStorage>,
         issuer: Box<dyn PeerAuthority>,
         link: Mutex<Option<Box<dyn PeerLink>>>,
@@ -11550,6 +11553,21 @@ mod peer_runtime_tests {
             &self,
             request: PeerTransition,
         ) -> orch_core::Result<Arc<RemoteOutcome>> {
+            self.challenges
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let refused = self.refused.lock().expect("refusal script").pop_front();
+            if let Some(chunk) = refused {
+                if self.gate.load(std::sync::atomic::Ordering::Acquire) {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                let sender = self.events.lock().expect("stream sender");
+                let sender = sender.as_ref().expect("the recovered stream");
+                for event in chunk {
+                    sender.send(event).expect("offer the refused chunk");
+                }
+                return Err(orch_core::Error::other("synthetic output remains queued"));
+            }
             let replay = std::mem::take(&mut *self.replay.lock().expect("replay script"));
             if !replay.is_empty() {
                 let sender = self.events.lock().expect("stream sender");
@@ -11635,6 +11653,8 @@ mod peer_runtime_tests {
             calls: Mutex::new(vec![]),
             events: Mutex::new(None),
             replay: Mutex::new(vec![]),
+            refused: Default::default(),
+            challenges: Default::default(),
             storage: storage.clone(),
             issuer,
             link: Mutex::new(None),
@@ -12376,6 +12396,21 @@ mod peer_runtime_tests {
         recovered_bound_replay(ReplayCase::AppendFailure).await;
     }
 
+    #[tokio::test]
+    async fn remote_replay_over_several_refusals_settles_once_in_sequence() {
+        recovered_bound_replay(ReplayCase::Chunks).await;
+    }
+
+    #[tokio::test]
+    async fn remote_refusals_without_progress_are_bounded_and_keep_the_claim() {
+        recovered_bound_replay(ReplayCase::Stalled).await;
+    }
+
+    #[tokio::test]
+    async fn remote_replay_refusals_end_at_stop_and_keep_the_claim() {
+        recovered_bound_replay(ReplayCase::Stopped).await;
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ReplayCase {
         Restart,
@@ -12384,6 +12419,9 @@ mod peer_runtime_tests {
         OldReplay,
         Conflict,
         AppendFailure,
+        Chunks,
+        Stalled,
+        Stopped,
     }
 
     async fn recovered_bound_replay(case: ReplayCase) {
@@ -12595,7 +12633,31 @@ mod peer_runtime_tests {
             ),
             ReplayCase::OldReplay => (vec![(2, saved.clone()), (5, saved.clone())], &[][..], None),
             ReplayCase::Conflict => (vec![(2, output("conflicting content"))], &[][..], None),
+            ReplayCase::Chunks => (vec![], &[7, 8, 9][..], None),
+            ReplayCase::Stalled | ReplayCase::Stopped => (vec![], &[7][..], None),
         };
+        let numbered = |seqs: &[u64]| {
+            seqs.iter()
+                .map(|&seq| RemoteRunEvent::Numbered {
+                    seq,
+                    event: saved.clone(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let chunks: Vec<&[u64]> = match case {
+            // Three refusals carry new events. A repeated chunk and an empty
+            // one between them each use the single retry without progress.
+            ReplayCase::Chunks => vec![&[7], &[7], &[8], &[], &[9]],
+            ReplayCase::Stalled => [&[7][..]].into_iter().chain([&[][..]; 8]).collect(),
+            ReplayCase::Stopped => vec![&[7], &[8], &[9]],
+            _ => vec![],
+        };
+        *transport.refused.lock().expect("refusal script") =
+            chunks.into_iter().map(numbered).collect();
+        transport.gate.store(
+            case == ReplayCase::Stopped,
+            std::sync::atomic::Ordering::Release,
+        );
         *transport.replay.lock().expect("terminal replay") = replay
             .into_iter()
             .map(|(seq, event)| RemoteRunEvent::Numbered { seq, event })
@@ -12617,9 +12679,62 @@ mod peer_runtime_tests {
         if case == ReplayCase::AppendFailure {
             faults.fail_next_sync();
         }
-        for _ in 0..2 {
+        // One hint for the refusal cases: a second would start a fresh budget.
+        let hints = match case {
+            ReplayCase::Chunks | ReplayCase::Stalled | ReplayCase::Stopped => 1,
+            _ => 2,
+        };
+        for _ in 0..hints {
             send.send(RemoteRunEvent::terminal_hint("finished".into()))
                 .expect("send terminal hint");
+        }
+        let challenges = || {
+            transport
+                .challenges
+                .load(std::sync::atomic::Ordering::Acquire)
+        };
+        if matches!(case, ReplayCase::Stalled | ReplayCase::Stopped) {
+            if case == ReplayCase::Stopped {
+                tokio::time::timeout(Duration::from_secs(5), transport.entered.notified())
+                    .await
+                    .expect("the first challenge is in flight");
+                // Stop cancels the reader on its first poll, before release.
+                let (joined, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(owner.shutdown(), async { transport.release.notify_one() })
+                })
+                .await
+                .expect("stop ends the replay loop");
+                assert!(joined.is_empty(), "{joined:?}");
+                assert_eq!(challenges(), 1);
+            } else {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while challenges() < 3 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the allowed challenges");
+                // An unbounded loop would use up the script in this window.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                assert_eq!(challenges(), 3);
+                assert!(owner.shutdown().await.is_empty());
+            }
+            let view = storage.read(caller()).await.expect("held attempt snapshot");
+            let held = view
+                .read_peer_reservation("worker", "original")
+                .await
+                .expect("read held reservation")
+                .expect("original remains");
+            assert_eq!(held.state, PeerReservationState::Bound);
+            assert!(view.read_lease("task").await.expect("read lease").is_some());
+            assert!(
+                transport
+                    .calls
+                    .lock()
+                    .expect("no acknowledgement")
+                    .is_empty()
+            );
+            return;
         }
         if case == ReplayCase::AppendFailure {
             tokio::time::timeout(Duration::from_secs(5), owner.consumer_failed.notified())
@@ -12680,6 +12795,9 @@ mod peer_runtime_tests {
         .await
         .expect("recovered reader settled without reserving or submitting");
         assert!(owner.shutdown().await.is_empty());
+        if case == ReplayCase::Chunks {
+            assert_eq!(challenges(), 6);
+        }
 
         let view = storage
             .read(caller())

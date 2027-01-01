@@ -235,6 +235,11 @@ impl LinkHub {
         let q = queues.entry(alias.into()).or_default();
         q.online = true;
         q.closed_acks.clear();
+        // This link's Attach asks again for the tail a full queue refused.
+        // Events the worker no longer holds must not block proof for good.
+        for execution in q.executions.values_mut() {
+            execution.dropped_through = 0;
+        }
         // Commands may have been consumed by a failed write. Keep cancellation
         // keys independently until CancelAck, including explicit task cancels.
         q.commands
@@ -2311,6 +2316,11 @@ async fn handle_frame(
                 }),
             );
         }
+        // Storage numbers events with a signed integer. Refuse the frame
+        // before it can move a cursor, and end only this peer's link.
+        Frame::Event { seq, .. } if seq > i64::MAX as u64 => {
+            return Err(Error::other("Invalid peer event sequence"));
+        }
         Frame::Event {
             exec_key,
             seq,
@@ -2932,6 +2942,84 @@ mod tests {
         })
         .await
         .expect("chunked sync deadline");
+    }
+
+    #[tokio::test]
+    async fn an_event_sequence_storage_cannot_hold_ends_only_that_link() {
+        let (_temp, ctx) = controller().await;
+        let hub = Arc::new(LinkHub::new(ctx.engine.messages.clone()));
+        let mut first = hub.rehydrate("w1", "run1").expect("first stream");
+        let mut second = hub.rehydrate("w2", "run2").expect("second stream");
+        let listen = |alias: &str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            listener.set_nonblocking(true).expect("nonblocking");
+            let config = RemoteConfig {
+                alias: alias.into(),
+                addr: listener.local_addr().expect("address").to_string(),
+                added_at: "now".into(),
+            };
+            let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+            (listener, config)
+        };
+        let open = |listener: tokio::net::TcpListener| async move {
+            let (socket, _) = listener.accept().await.expect("accept");
+            let mut read = BufReader::new(socket);
+            welcome(&mut read).await;
+            assert!(matches!(
+                read_frame(&mut read).await.expect("frame"),
+                Some(Frame::Sync { .. })
+            ));
+            write_frame(read.get_mut(), &Frame::SyncState { items: vec![] })
+                .await
+                .expect("sync state");
+            (listener, read)
+        };
+        let event = |key: &str, seq| Frame::Event {
+            exec_key: key.into(),
+            seq,
+            event: progress("output"),
+        };
+        let (listener1, config1) = listen("w1");
+        let (listener2, config2) = listen("w2");
+        let _one = spawn_session(ctx.clone(), hub.clone(), config1.clone());
+        let _two = spawn_session(ctx.clone(), hub.clone(), config2);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (listener1, mut one) = open(listener1).await;
+            let (_listener2, mut two) = open(listener2).await;
+            for seq in [i64::MAX as u64 + 1, u64::MAX] {
+                // The first frame ends the link. The second may find it closed.
+                let _ = write_frame(one.get_mut(), &event("run1", seq)).await;
+            }
+            while let Ok(Some(_)) = read_frame(&mut one).await {}
+            assert_eq!(hub.queues()["w1"].executions["run1"].seq, 0);
+
+            write_frame(two.get_mut(), &event("run2", 1))
+                .await
+                .expect("the other link stays open");
+            loop {
+                if matches!(second.events.next().await, Some(RemoteRunEvent::Event(_))) {
+                    break;
+                }
+            }
+
+            let _again = spawn_session(ctx, hub.clone(), config1);
+            let (_listener1, mut again) = open(listener1).await;
+            write_frame(again.get_mut(), &event("run1", i64::MAX as u64))
+                .await
+                .expect("largest valid sequence");
+            // Nothing from the refused frames was queued ahead of this one.
+            loop {
+                match first.events.next().await {
+                    Some(RemoteRunEvent::Event(_)) => break,
+                    Some(RemoteRunEvent::Hint(_) | RemoteRunEvent::Phase(_)) => {}
+                    Some(RemoteRunEvent::Unknown) => {}
+                    other => panic!("unexpected progress: {other:?}"),
+                }
+            }
+            assert_eq!(hub.queues()["w1"].executions["run1"].seq, i64::MAX as u64);
+        })
+        .await
+        .expect("sequence bound deadline");
     }
 
     /// A peer that accepts a connection, handshakes and then goes silent —
@@ -5241,6 +5329,102 @@ mod tests {
             ));
             assert!(hub.submits("w1").is_empty());
             assert!(hub.closed_acks("w1", generation).is_empty());
+        }
+
+        /// A worker can die holding events a full queue refused. Nothing will
+        /// ever raise the cursor past them, so a new link must not keep them.
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn a_new_link_can_prove_a_run_whose_refused_tail_was_lost() {
+            use orch_core::remote::RemoteExecutionAuthority;
+            let (_temp, storage, data, session, reservation) = reserved_run1().await;
+            let (_listener, owner, mut ctx) = peer().await;
+            ctx.instance_id = "controller".into();
+            *owner.held_reservation.lock().expect("held row") = Some(PeerReservationRecord {
+                reservation: reservation.clone(),
+                state: PeerReservationState::Uncertain,
+            });
+            let hub = LinkHub::native(owner);
+            hub.install_peer_authority(storage.install_peer_authority(&data).expect("real issuer"))
+                .expect("install authority");
+            let connect = || {
+                hub.authority
+                    .lock()
+                    .expect("authority")
+                    .connect("w1", "controller", "worker", true)
+                    .expect("connection")
+            };
+            let original = connect();
+            assert!(hub.ready("w1", original));
+            hub.pin_original("w1", "run1").expect("pin");
+            let mut handle = hub.submit_original(request()).expect("one Submit");
+            assert_eq!(hub.submits("w1").len(), 1);
+            let session_id = format!("worker:{}", "n".repeat(32));
+            hub.authority
+                .lock()
+                .expect("authority")
+                .submitted("w1", "run1", "mirror", Some(&session_id), true)
+                .expect("original Submitted");
+            let first = hub.connected("w1");
+            for seq in 1..=1030 {
+                hub.event_on("w1", "run1", Some(original), seq, progress("output"));
+            }
+            assert_eq!(hub.queues()["w1"].executions["run1"].dropped_through, 1030);
+            drop(first);
+            for seq in 1..=1024 {
+                assert!(matches!(handle.events.next().await,
+                    Some(RemoteRunEvent::Numbered { seq: actual, .. }) if actual == seq));
+            }
+
+            let generation = connect();
+            let _second = hub.connected("w1");
+            assert!(matches!(
+                hub.attachments("w1").as_slice(),
+                [Frame::Attach {
+                    after_seq: 1024,
+                    ..
+                }]
+            ));
+            assert!(hub.ready("w1", generation));
+            let observation = hub.observe_terminal(PeerTransition {
+                project: "p".into(),
+                current: session,
+                prior: None,
+                lease: reservation.lease.clone(),
+                evidence: hub
+                    .original_binding("w1", "run1")
+                    .expect("original binding"),
+                action: PeerAction::Terminal,
+            });
+            tokio::pin!(observation);
+            assert!(futures::poll!(&mut observation).is_pending());
+            let frames = hub.commands("w1");
+            let Some(Frame::Attach {
+                authority_challenge: Some(challenge),
+                ..
+            }) = frames.last()
+            else {
+                panic!("a fresh challenged Attach: {frames:?}");
+            };
+            let mut item = SyncItem::new("run1", "finished");
+            item.worker_task_id = Some("mirror".into());
+            item.execution_observation = Some(challenge.clone());
+            item.outcome = Some(RemoteOutcome::Cancelled {
+                reason: "synthetic".into(),
+            });
+            assert!(
+                hub.authority
+                    .lock()
+                    .expect("authority")
+                    .admit_response("w1", generation, &item)
+            );
+            assert!(matches!(
+                observation
+                    .await
+                    .expect("proof after the lost tail")
+                    .as_ref(),
+                RemoteOutcome::Cancelled { .. }
+            ));
         }
 
         #[cfg(target_os = "linux")]
