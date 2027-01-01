@@ -1167,8 +1167,8 @@ impl PeerRuns {
             .await?;
         Ok(())
     }
-    /// Queuing cancellation never releases or settles an execution. Keep the
-    /// original stream until the worker supplies an actual terminal outcome.
+    /// Enqueue for an execution that still has an engine stream. This does
+    /// not settle its durable reservation.
     pub(crate) fn cancel(self: &Arc<Self>, alias: String, key: String) -> Result<Job> {
         self.stream(&alias, &key)?;
         self.phase(move |_owner, transport| {
@@ -1178,6 +1178,49 @@ impl PeerRuns {
             })
         })
     }
+
+    /// After the owner's known commit, retire the exact closure, then enqueue
+    /// one best-effort Cancel without looking for the retired stream.
+    pub(crate) async fn finish_owner_cancel(
+        &self,
+        reservation: PeerReservation,
+        number: Option<u64>,
+    ) {
+        if let Err(error) = self.retire_and_cancel(&reservation, number).await {
+            tracing::debug!(%error, "Could not enqueue the owner cancellation");
+        }
+    }
+
+    async fn retire_and_cancel(
+        &self,
+        reservation: &PeerReservation,
+        number: Option<u64>,
+    ) -> Result<()> {
+        let Some(closure) =
+            KnownPeerClosure::read(self.storage.as_ref(), self.caller.clone(), reservation).await?
+        else {
+            return Err(Error::Association);
+        };
+        self.evict(closure.reservation());
+        let Some(_registration) =
+            number.and_then(|number| self.aliases.hold_registered(&reservation.alias, number))
+        else {
+            return Ok(());
+        };
+        let transport = {
+            let work = self.work.lock().unwrap_or_else(|e| e.into_inner());
+            if work.stopped {
+                return Err(Error::Stopped);
+            }
+            work.transport.clone().ok_or(Error::Stopped)?
+        };
+        transport.authority.acknowledge_closed(&closure)?;
+        transport
+            .bridge
+            .cancel(&reservation.alias, &reservation.execution_key)
+            .await?;
+        Ok(())
+    }
     fn stream(&self, alias: &str, key: &str) -> Result<Arc<tokio::sync::Mutex<Stream>>> {
         self.streams
             .lock()
@@ -1185,6 +1228,10 @@ impl PeerRuns {
             .get(&(alias.into(), key.into()))
             .cloned()
             .ok_or(Error::Association)
+    }
+    #[cfg(test)]
+    pub(crate) fn retains_stream(&self, alias: &str, key: &str) -> bool {
+        self.stream(alias, key).is_ok()
     }
     pub(crate) async fn next(&self, alias: &str, key: &str) -> Result<Option<RemoteRunEvent>> {
         let stream = self.stream(alias, key)?;
