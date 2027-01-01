@@ -3333,7 +3333,16 @@ fn s22c_sigterm_tui_leaves_the_daemon_and_its_remote_run_untouched() {
             .is_some_and(Process::running),
         "the dashboard's exit stopped the daemon"
     );
-    assert!(controller.path(".orchestry/orchestry.lock").exists());
+    if controller.joined() {
+        let owner_pid = controller.foreground_pid().expect("controller daemon");
+        assert_eq!(
+            controller.joined_status(owner_pid, Instant::now() + CLI_WAIT),
+            Ok(()),
+            "the dashboard's exit cost the daemon its ownership"
+        );
+    } else {
+        assert!(controller.path(".orchestry/orchestry.lock").exists());
+    }
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
         "the worker's shell must survive the dashboard's exit"
@@ -3658,7 +3667,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
             .and_then(|value| value.trim().parse::<i32>().ok())
             .filter(|pid| *pid > 0);
         pid.is_some()
-            && read_json(worker.path(".orchestry/state.json"))["running"]
+            && worker.state()["running"]
                 .as_object()
                 .is_some_and(|entries| entries.len() == 1)
     });
@@ -3675,30 +3684,53 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
             kill(Pid::from_raw(pid), None).is_err()
         });
     }
-    let state_path = worker.path(".orchestry/state.json");
-    let mut state = read_json(&state_path);
-    if matches!(persistence, "missing-entry" | "preparing") {
-        state["running"].as_object_mut().unwrap().clear();
-        // Retain a claim to exercise cleanup of a partially persisted dispatch.
-        state["claimed"] = json!([mirror]);
-    } else if persistence == "recycled-pid" {
-        state["running"][&mirror]["pid"] = json!(unrelated.child.id());
-    }
-    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let run = worker.legacy_runs(&mirror)[0].clone();
-    let run_path = worker.path(&format!(
-        ".orchestry/runs/{}.json",
-        run["id"].as_str().unwrap()
-    ));
-    if persistence == "preparing" {
-        let mut run = run;
-        run["status"] = json!("preparing");
-        run.as_object_mut().unwrap().remove("pid");
-        fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
-    } else if persistence == "recycled-pid" {
-        let mut run = run;
-        run["pid"] = json!(unrelated.child.id());
-        fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+    // A joined worker keeps these facts in its store, and `state` serves them.
+    // Its half-saved starts have no equivalent that this file can write, and an
+    // unforged s17c, s17d or s17e would only be s17 under another name, so each
+    // is an expected red.
+    if worker.joined() {
+        match persistence {
+            "complete" => {}
+            "missing-entry" => panic!(
+                "expected red (s17c): a joined `running` entry is the lease and the run row \
+                 themselves, so a running run cannot be claimed without one"
+            ),
+            "preparing" => panic!(
+                "expected red (s17d): a joined owner releases the held shell only after the \
+                 run is stored running with its PID, so no live shell has a preparing run"
+            ),
+            "recycled-pid" => panic!(
+                "expected red (s17e): a joined owner trusts a saved PID only with its start \
+                 identity (R41, R146), so a recycled PID holds no reservation"
+            ),
+            other => panic!("unknown persistence {other}"),
+        }
+    } else {
+        let state_path = worker.path(".orchestry/state.json");
+        let mut state = read_json(&state_path);
+        if matches!(persistence, "missing-entry" | "preparing") {
+            state["running"].as_object_mut().unwrap().clear();
+            // Retain a claim to exercise cleanup of a partially persisted dispatch.
+            state["claimed"] = json!([mirror]);
+        } else if persistence == "recycled-pid" {
+            state["running"][&mirror]["pid"] = json!(unrelated.child.id());
+        }
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let run = worker.legacy_runs(&mirror)[0].clone();
+        let run_path = worker.path(&format!(
+            ".orchestry/runs/{}.json",
+            run["id"].as_str().unwrap()
+        ));
+        if persistence == "preparing" {
+            let mut run = run;
+            run["status"] = json!("preparing");
+            run.as_object_mut().unwrap().remove("pid");
+            fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+        } else if persistence == "recycled-pid" {
+            let mut run = run;
+            run["pid"] = json!(unrelated.child.id());
+            fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+        }
     }
     worker.start(Some(addr));
     controller.online("w1", &peers);
@@ -3738,7 +3770,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     assert_eq!(worker.runs(&mirror)[0]["status"], "cancelled");
     assert_eq!(worker.runs(&mirror)[0]["error"], diagnostic);
     let reservation_expected = saved_pid.is_some() && !exit_before_restart;
-    let state = read_json(worker.path(".orchestry/state.json"));
+    let state = worker.state();
     assert!(state["claimed"].as_array().unwrap().is_empty());
     assert_eq!(
         state["running"].get(&mirror).is_some(),
@@ -3766,9 +3798,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     assert_eq!(worker.task_value(&mirror)["feedback"], diagnostic);
     assert_eq!(worker.task_value(&mirror)["status"], "cancelled");
     assert_eq!(
-        read_json(worker.path(".orchestry/state.json"))["running"]
-            .get(&mirror)
-            .is_some(),
+        worker.state()["running"].get(&mirror).is_some(),
         reservation_expected
     );
     assert!(unrelated.running());
@@ -3782,9 +3812,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     worker.start(Some(addr));
     controller.online("w1", &peers);
     assert_eq!(
-        read_json(worker.path(".orchestry/state.json"))["running"]
-            .get(&mirror)
-            .is_some(),
+        worker.state()["running"].get(&mirror).is_some(),
         reservation_expected
     );
     let next = controller.task("worker reusable", Some(&remote_id(&agent, "w1")), &[]);
@@ -3820,23 +3848,13 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     wait(
         "quarantined reservation released after PID exit",
         &peers,
-        || {
-            read_json(worker.path(".orchestry/state.json"))["running"]
-                .as_object()
-                .unwrap()
-                .is_empty()
-        },
+        || worker.state()["running"].as_object().unwrap().is_empty(),
     );
     // A further restart cannot resurrect an already released reservation.
     worker.crash_owner_only();
     worker.start(Some(addr));
     controller.online("w1", &peers);
-    assert!(
-        read_json(worker.path(".orchestry/state.json"))["running"]
-            .as_object()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(worker.state()["running"].as_object().unwrap().is_empty());
     assert_eq!(controller.task_value(&task)["status"], "cancelled");
     assert_eq!(controller.task_value(&task)["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
