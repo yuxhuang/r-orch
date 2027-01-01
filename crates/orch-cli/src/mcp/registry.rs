@@ -801,9 +801,29 @@ mod tests {
 
     const REFUSED: &str = "Change was not executed: daemon or storage overloaded.";
 
+    /// Which of the two request paths of a call sends `A`.
+    #[derive(Clone, Copy)]
+    enum Via {
+        Typed,
+        Json,
+    }
+
     /// The tool result of one `A` that the scripted peer answers with
     /// `reply`, as the MCP client reads it.
     async fn answered<A: Op>(
+        protocol: Protocol,
+        args: A,
+        reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
+    ) -> Value
+    where
+        A::Output: serde::Serialize,
+    {
+        answered_as(Via::Typed, false, protocol, args, reply).await
+    }
+
+    async fn answered_as<A: Op>(
+        via: Via,
+        agent_context: bool,
         protocol: Protocol,
         args: A,
         reply: impl FnOnce(RequestId) -> Option<Value> + Send + 'static,
@@ -821,15 +841,18 @@ mod tests {
             connector,
             root.path().to_path_buf(),
             Identity::of(None),
-            false,
+            agent_context,
         );
-        let outcome = match cx.request(args).await {
-            Ok(value) => json(&value, "result"),
-            Err(error) => Err(error),
+        let outcome = match via {
+            Via::Typed => match cx.request(args).await {
+                Ok(value) => json(&value, "result"),
+                Err(error) => Err(error),
+            },
+            Via::Json => cx.request_json(args).await,
         };
         drop(cx);
         script.await.expect("the peer saw one request");
-        serde_json::json!({ "result": encode(outcome, false) })
+        serde_json::json!({ "result": encode(outcome, agent_context) })
     }
 
     fn write() -> args::ContextSetArgs {
@@ -841,12 +864,14 @@ mod tests {
         Some(fixture_error(id, code, ran, code.exit_code()))
     }
 
-    /// The predicate of the MCP clients: this exact tool error.
-    fn admission_refusal(response: &Value) -> bool {
-        response["result"]["isError"] == true
-            && response["result"]["content"][0]["text"]
-                .as_str()
-                .is_some_and(admission::is_not_admitted)
+    /// Storage did not admit the write.
+    fn not_admitted(id: RequestId) -> Option<Value> {
+        daemon_refusal(id, Code::Overloaded, "storage overloaded")
+    }
+
+    fn daemon_refusal(id: RequestId, code: Code, message: &str) -> Option<Value> {
+        let body = orch_proto::error::ErrorBody::new(code, message, Ran::NotExecuted);
+        Some(serde_json::json!({"id": id, "err": body}))
     }
 
     fn assert_answer(response: &Value, message: &str, exit_code: i32) {
@@ -866,19 +891,24 @@ mod tests {
         let stderr = format!("  ✕ {message}\n");
         assert_eq!(
             admission::cli_not_admitted(Some(exit_code), stderr.as_bytes()),
-            message == REFUSED,
+            admission::is_not_admitted(message),
             "{message}"
         );
     }
 
     #[tokio::test]
     async fn only_a_joined_write_the_daemon_did_not_admit_may_be_resent() {
+        let response = answered(Protocol::V3, write(), not_admitted).await;
+        assert_answer(&response, REFUSED, 7);
+        assert!(admission::mcp_not_admitted(&response));
+
+        // A full queue keeps the 1.0 line, which callers already send again.
         let response = answered(Protocol::V3, write(), |id| {
-            refused(id, Code::Overloaded, Ran::NotExecuted)
+            daemon_refusal(id, Code::Overloaded, admission::NOT_ADMITTED)
         })
         .await;
-        assert_answer(&response, REFUSED, 7);
-        assert!(admission_refusal(&response));
+        assert_answer(&response, admission::NOT_ADMITTED, 7);
+        assert!(admission::mcp_not_admitted(&response));
 
         let unknown = "The daemon could not establish whether the change ran.";
         let committed = "Change committed. Its result is unavailable.";
@@ -892,29 +922,83 @@ mod tests {
             (
                 Code::ShuttingDown,
                 Ran::NotExecuted,
+                "Change was not executed: the daemon is shutting down.",
+            ),
+            // An overload that is neither admission refusal.
+            (
+                Code::Overloaded,
+                Ran::NotExecuted,
                 "Change was not executed.",
             ),
         ] {
             let response = answered(Protocol::V3, write(), move |id| refused(id, code, ran)).await;
             assert_answer(&response, message, code.exit_code());
-            assert!(!admission_refusal(&response), "{response}");
+            assert!(!admission::mcp_not_admitted(&response), "{response}");
         }
     }
 
     #[tokio::test]
     async fn a_joined_write_without_a_usable_reply_is_never_resent() {
-        let lost = "Change outcome is unknown because no usable reply arrived.";
-        let response = answered(Protocol::V3, write(), |_| None).await;
-        assert_answer(&response, lost, 7);
-        assert!(!admission_refusal(&response));
-
-        // A frame that carries neither a result nor an error.
-        let response = answered(Protocol::V3, write(), |id| {
+        let malformed = |id: RequestId| {
+            // A frame that carries neither a result nor an error.
             Some(serde_json::json!({"id": id, "fixture-private": "storage overloaded"}))
-        })
-        .await;
-        assert_answer(&response, lost, 7);
-        assert!(!admission_refusal(&response));
+        };
+        for (agent_context, stop) in [(false, ""), (true, " Report this to the owner and stop.")] {
+            let ending = format!(
+                " (request outcome unknown)\n    the request may have been applied; inspect state before retrying.{stop}"
+            );
+            let dropped = answered_as(Via::Typed, agent_context, Protocol::V3, write(), |_| None);
+            let garbled = answered_as(Via::Typed, agent_context, Protocol::V3, write(), malformed);
+            for response in [dropped.await, garbled.await] {
+                let text = response["result"]["content"][0]["text"]
+                    .as_str()
+                    .expect("a tool error text");
+                assert_eq!(response["result"]["isError"], true, "{response}");
+                assert!(
+                    text.starts_with("  ✕ Cannot confirm the orch request outcome for "),
+                    "{text}"
+                );
+                assert!(text.ends_with(&ending), "{text}");
+                assert_eq!(response["result"]["structuredContent"]["exit_code"], 7);
+                assert!(!admission::mcp_not_admitted(&response), "{response}");
+            }
+        }
+    }
+
+    /// Both request paths of a call keep the reason a joined write was refused,
+    /// and leave a read's failure as the daemon sent it.
+    #[tokio::test]
+    async fn both_joined_request_paths_present_writes_and_leave_reads() {
+        let read = || args::ContextGetArgs {
+            key: "fixture-key".try_into().expect("valid key"),
+        };
+        let reason = "fixture-private-message\nHint: fixture-private-hint";
+        for via in [Via::Typed, Via::Json] {
+            let domain = answered_as(via, false, Protocol::V3, write(), |id| {
+                refused(id, Code::NotFound, Ran::NotExecuted)
+            })
+            .await;
+            assert_eq!(domain["result"]["content"][0]["text"], reason, "{domain}");
+
+            let busy = answered_as(via, false, Protocol::V3, write(), not_admitted).await;
+            assert_answer(&busy, REFUSED, 7);
+
+            let open = answered_as(via, false, Protocol::V3, write(), |id| {
+                refused(id, Code::StorageUnavailable, Ran::Unknown)
+            })
+            .await;
+            assert_answer(
+                &open,
+                "The daemon could not establish whether the change ran.",
+                1,
+            );
+
+            let read = answered_as(via, false, Protocol::V3, read(), |id| {
+                refused(id, Code::Overloaded, Ran::NotExecuted)
+            })
+            .await;
+            assert_eq!(read["result"]["content"][0]["text"], reason, "{read}");
+        }
     }
 
     #[tokio::test]
@@ -945,13 +1029,17 @@ mod tests {
         let resends = AtomicU64::new(0);
         let mut sends = 0;
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let response =
-            admission::until_admitted(until, &resends, &"context_set", admission_refusal, || {
+        let response = admission::until_admitted(
+            until,
+            &resends,
+            &"context_set",
+            admission::mcp_not_admitted,
+            || {
                 sends += 1;
                 let refuse = sends < 3;
                 runtime.block_on(answered(Protocol::V3, write(), move |id| {
                     if refuse {
-                        return refused(id, Code::Overloaded, Ran::NotExecuted);
+                        return not_admitted(id);
                     }
                     Some(serde_json::json!({
                         "id": id,
@@ -965,7 +1053,8 @@ mod tests {
                         "commit_seq": 7
                     }))
                 }))
-            });
+            },
+        );
         assert_eq!(response["result"]["isError"], false, "{response}");
         assert_eq!((sends, resends.load(Ordering::SeqCst)), (3, 2));
     }

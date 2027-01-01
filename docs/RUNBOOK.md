@@ -159,6 +159,22 @@ daemon again. If you cannot verify the process and project, do not signal it or 
 (the reply was lost: read the state before you retry; see
 [the manual](manual/18-daemon.md#when-no-daemon-answers)).
 
+### A change fails on a joined daemon
+
+This applies to protocol 3, which stays switched off. A failed change says whether it ran.
+
+| The message | Did the change run? | What to do |
+|---|---|---|
+| The daemon's own reason, such as a task that does not exist or an invalid argument | No | Correct what it names |
+| `daemon operation queue is full or admission timed out` or `Change was not executed: daemon or storage overloaded.` | No | Send it again later |
+| `Change was not executed.` | No | Another operation held the daemon's capacity. Let it finish, then send it again |
+| `Change was not executed: the daemon is shutting down.` | No | Send it again once you have started the daemon |
+| `Change was not executed: storage unavailable.` | No | Restart the daemon |
+| `Change was not executed: storage quota exceeded.` | No | Free disk space |
+| `Change committed. Its result is unavailable.` | Yes | Read the state. Do not send it again |
+| `The daemon could not establish whether the change ran.` | Unknown | Read the state before you decide to send it again |
+| `Cannot confirm the orch request outcome` | Unknown: no usable reply arrived | Read the state before you decide to send it again. An agent reports to the owner and stops |
+
 ### A stale or stuck socket
 
 **Symptom.** `connection refused` in the no-daemon detail, or `orch daemon start` exits 2 naming the socket path.

@@ -530,13 +530,6 @@ fn mcp_ok(response: &Value) -> Result<Value, String> {
     Ok(serde_json::from_str(text).unwrap_or(Value::Null))
 }
 
-fn mcp_not_admitted(response: &Value) -> bool {
-    response["result"]["isError"] == json!(true)
-        && response["result"]["content"][0]["text"]
-            .as_str()
-            .is_some_and(admission::is_not_admitted)
-}
-
 /// `Mcp::call_tool`, sent again while refused at admission. Returns when the
 /// answered attempt was sent, and its answer.
 fn mcp_call(mcp: &mut Mcp, resends: &AtomicU64, tool: &str, arguments: &Value) -> (Instant, Value) {
@@ -545,7 +538,7 @@ fn mcp_call(mcp: &mut Mcp, resends: &AtomicU64, tool: &str, arguments: &Value) -
         sent + hang::HANG_LIMIT,
         resends,
         &tool,
-        mcp_not_admitted,
+        admission::mcp_not_admitted,
         || {
             sent = Instant::now();
             mcp.call_tool(tool, arguments.clone())
@@ -2722,7 +2715,10 @@ fn only_an_unexecuted_overload_is_sent_again() {
 
 /// Exit 7 answers that must never be sent again: the outcome is open, the
 /// change ran, the refusal was no admission refusal, or nothing says which.
-const NOT_RESENT: [&str; 6] = [
+const NOT_RESENT: [&str; 9] = [
+    "Change was not executed: the daemon is shutting down.",
+    "Change was not executed: storage unavailable.",
+    "Change was not executed: storage quota exceeded.",
     "The daemon could not establish whether the change ran.",
     "Change outcome is unknown because no usable reply arrived.",
     "Change committed. Its result is unavailable.",
@@ -2762,14 +2758,32 @@ fn only_exit_7_with_the_admission_refusal_alone_counts_as_a_refused_command() {
 
 #[test]
 fn only_a_tool_error_that_is_the_admission_refusal_counts_as_a_refused_call() {
-    let answer = |is_error: bool, text: &str| json!({"result": {"isError": is_error, "content": [{"type": "text", "text": text}]}});
-    assert!(mcp_not_admitted(&answer(true, admission::NOT_ADMITTED)));
-    assert!(mcp_not_admitted(&answer(
+    let answer = |is_error: bool, text: &str| json!({"result": {"isError": is_error, "content": [{"type": "text", "text": text}], "structuredContent": {"exit_code": 7}}});
+    let mut no_exit = answer(true, admission::NOT_ADMITTED);
+    no_exit["result"]
+        .as_object_mut()
+        .expect("a result")
+        .remove("structuredContent");
+    let mut other_exit = answer(true, admission::NOT_ADMITTED);
+    other_exit["result"]["structuredContent"]["exit_code"] = json!(1);
+    let mut second_block = answer(true, admission::NOT_ADMITTED);
+    second_block["result"]["content"]
+        .as_array_mut()
+        .expect("the content")
+        .push(json!({"type": "text", "text": "and another"}));
+    assert!(admission::mcp_not_admitted(&answer(
+        true,
+        admission::NOT_ADMITTED
+    )));
+    assert!(admission::mcp_not_admitted(&answer(
         true,
         admission::JOINED_NOT_ADMITTED
     )));
     for message in NOT_RESENT {
-        assert!(!mcp_not_admitted(&answer(true, message)), "{message}");
+        assert!(
+            !admission::mcp_not_admitted(&answer(true, message)),
+            "{message}"
+        );
     }
     for other in [
         answer(false, admission::NOT_ADMITTED),
@@ -2777,8 +2791,11 @@ fn only_a_tool_error_that_is_the_admission_refusal_counts_as_a_refused_call() {
         answer(true, "daemon is stopping"),
         answer(true, "Not executed: the store queue is full"),
         json!({"error": {"message": admission::NOT_ADMITTED}}),
+        no_exit,
+        other_exit,
+        second_block,
     ] {
-        assert!(!mcp_not_admitted(&other), "{other}");
+        assert!(!admission::mcp_not_admitted(&other), "{other}");
     }
 }
 
@@ -2896,7 +2913,7 @@ db.execute("ROLLBACK")
         mcp_refusal["result"]["content"][0]["text"],
         admission::JOINED_NOT_ADMITTED
     );
-    assert!(mcp_not_admitted(&mcp_refusal));
+    assert!(admission::mcp_not_admitted(&mcp_refusal));
     assert_eq!(
         raw_tables(&root),
         before,
