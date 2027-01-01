@@ -699,6 +699,12 @@ impl PeerFacade for ObservedPeerOwner {
         guard.defuse();
     }
 
+    fn link_unsaved(&self, ticket: &LinkTicket) {
+        let guard = PanicGuard::new(&self.drain, "PeerFacade::link_unsaved");
+        self.facade.link_unsaved(ticket);
+        guard.defuse();
+    }
+
     fn link_gone(&self, ticket: &LinkTicket) {
         let guard = PanicGuard::new(&self.drain, "PeerFacade::link_gone");
         self.facade.link_gone(ticket);
@@ -1184,6 +1190,8 @@ mod tests {
         }
 
         fn link_ready(&self, _: &LinkTicket, _: &RemoteStatus) {}
+
+        fn link_unsaved(&self, _: &LinkTicket) {}
 
         fn link_gone(&self, _: &LinkTicket) {}
 

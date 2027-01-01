@@ -13851,6 +13851,7 @@ mod tests {
             (facts.peer_removal)(
                 caller,
                 "peer".into(),
+                false,
                 Box::new(|_| Box::pin(std::future::ready(Ok(())))),
             )
         };
