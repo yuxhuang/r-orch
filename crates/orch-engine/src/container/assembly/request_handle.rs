@@ -84,13 +84,12 @@ impl JoinedRequestHandle {
             .unwrap_or(false)
     }
 
-    /// The fixed public reason a connected link to `alias` is not ready, if
-    /// there is one. For display only.
-    pub fn peer_link_fault(&self, alias: &str) -> Option<&'static str> {
+    /// One sample of [`Self::peer_online`] and, for a connected link that is
+    /// not ready, the fixed public reason. For display only.
+    pub fn peer_link(&self, alias: &str) -> (bool, Option<&'static str>) {
         self.owner
-            .admit(|owner| owner.facade.link_fault(alias))
-            .ok()
-            .flatten()
+            .admit(|owner| owner.facade.link_shown(alias))
+            .unwrap_or((false, None))
     }
 
     /// Open the served owner's launch log, and register a batch if requested.

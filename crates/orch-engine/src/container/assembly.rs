@@ -15771,16 +15771,19 @@ mod request_handle_peer_online {
         assert!(!handle.peer_online(&config.alias), "no link yet");
         let ticket = ready().await;
         assert!(handle.peer_online(&config.alias));
-        assert_eq!(handle.peer_link_fault(&config.alias), None);
+        assert_eq!(handle.peer_link(&config.alias), (true, None));
         links.link_unsaved(&ticket);
         assert!(!handle.peer_online(&config.alias), "unsaved status");
         assert_eq!(
-            handle.peer_link_fault(&config.alias),
-            Some("Peer status could not be saved; no new work is dispatched until it is saved")
+            handle.peer_link(&config.alias),
+            (
+                false,
+                Some("Peer status could not be saved; no new work is dispatched until it is saved")
+            )
         );
         links.link_ready(&ticket, &status);
         assert!(handle.peer_online(&config.alias), "saved again");
-        assert_eq!(handle.peer_link_fault(&config.alias), None);
+        assert_eq!(handle.peer_link(&config.alias), (true, None));
         assert!(!paths.lock_path().exists(), "no 1.0 lock stands in");
         links.link_gone(&ticket);
         assert!(!handle.peer_online(&config.alias), "the link ended");
@@ -15929,11 +15932,10 @@ pub(crate) mod native_facade {
             self.aliases.online(alias)
         }
 
-        /// Why the connected link to `alias` is not ready. For display only.
-        pub(super) fn link_fault(&self, alias: &str) -> Option<&'static str> {
-            self.aliases
-                .unsaved(alias)
-                .then_some(crate::peer_facade::alias::STATUS_UNSAVED)
+        /// One sample of [`Self::link_online`] and, for a connected link that
+        /// is not ready, the reason. For display only.
+        pub(super) fn link_shown(&self, alias: &str) -> (bool, Option<&'static str>) {
+            self.aliases.shown(alias)
         }
 
         /// The typed failures of every transport cleanup this owner retained.

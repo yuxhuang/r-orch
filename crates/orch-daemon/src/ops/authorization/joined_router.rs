@@ -366,15 +366,11 @@ pub(super) trait Runtime: Sync {
 
     fn follow_events(&self, caller: &Caller) -> Result<Self::LogStream, NativeReadError>;
 
-    /// Whether this process has a live link to `alias`, for `remote.status`.
-    /// A runtime that owns no transport has none.
-    fn peer_online(&self, _alias: &str) -> bool {
-        false
-    }
-
-    /// The fixed public reason a connected link to `alias` is not ready.
-    fn peer_link_fault(&self, _alias: &str) -> Option<&'static str> {
-        None
+    /// Whether this process has a live link to `alias`, and if not the fixed
+    /// public reason a connected link is not ready, in one sample for
+    /// `remote.status`. A runtime that owns no transport has neither.
+    fn peer_link(&self, _alias: &str) -> (bool, Option<&'static str>) {
+        (false, None)
     }
 
     /// The live inbound listener's display state, if this runtime has one.

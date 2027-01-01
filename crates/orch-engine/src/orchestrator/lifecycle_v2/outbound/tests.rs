@@ -769,6 +769,151 @@ impl Acceptance for Link {
     }
 }
 
+/// A registered, ready link of [`ALIAS`] in the claim table: its number, the
+/// ticket of its attempt and the status it publishes.
+fn ready_link(
+    f: &Fixture,
+) -> (
+    u64,
+    crate::peer_facade::alias::LinkTicket,
+    orch_domain::RemoteStatus,
+) {
+    let aliases = &f.runs.aliases;
+    let config = orch_domain::RemoteConfig {
+        alias: ALIAS.into(),
+        addr: "127.0.0.1:7690".into(),
+        added_at: "2026-12-09T00:00:00Z".into(),
+    };
+    aliases.added(&config);
+    let number = aliases.number(ALIAS);
+    let ticket = aliases.link_begin(&config, number).expect("registered");
+    let status = orch_domain::RemoteStatus {
+        alias: ALIAS.into(),
+        addr: config.addr,
+        online: true,
+        last_seen: None,
+        last_error: None,
+        peer_name: None,
+        instance_id: Some(INSTANCE.into()),
+        os: None,
+        agents: Vec::new(),
+        peer_version: None,
+        link_state: orch_domain::LinkState::Online,
+        next_retry_at: None,
+        attempts: 0,
+    };
+    aliases.link_ready(&ticket, &status);
+    (number, ticket, status)
+}
+
+/// s19 B1: the claim phase runs after its caller's last look at the link. A
+/// failed save of that link before the phase takes its pin admits no claim.
+#[tokio::test]
+async fn a_status_save_failing_before_the_queued_claim_phase_runs_claims_nothing() {
+    let f = fixture().await;
+    let task = f.seed("tsk_unsaved", |_| {}).await;
+    let aliases = &f.runs.aliases;
+    let (number, ticket, status) = ready_link(&f);
+    let claim = || {
+        let input = f.input(&task, "run_unsaved", "unsaved");
+        f.runs
+            .claim(
+                f.submit("run_unsaved"),
+                number,
+                INSTANCE.into(),
+                Box::new(move |unit, session| reserve_remote_start(unit, session, input)),
+            )
+            .expect("peer phase")
+    };
+    let before = f.durable().await;
+
+    // The test runtime has one thread: the phase is retained and has not run.
+    assert!(aliases.unchanged(ALIAS, number), "the caller's last look");
+    let queued = claim();
+    aliases.link_unsaved(&ticket);
+    let phase = queued.wait().await.expect("peer result");
+
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::LinkRefused(_)))),
+        "{phase:?}"
+    );
+    assert_eq!(f.link.calls(), Vec::<String>::new(), "no pin or Submit");
+    assert_eq!(f.durable().await, before, "no lease or run");
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_unsaved"),
+        (false, false, false)
+    );
+
+    // The same link saves again and the same key may be claimed.
+    aliases.link_ready(&ticket, &status);
+    let phase = claim().wait().await.expect("peer result");
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::Created(_)))),
+        "{phase:?}"
+    );
+    assert_eq!(f.link.calls(), ["pin:run_unsaved", "submit:run_unsaved"]);
+    f.runs.shutdown().await;
+}
+
+/// The same failure after the claim entered and before its pin: the launch's
+/// final admission reads the clock between the two.
+#[tokio::test]
+async fn a_status_save_failing_between_claim_entry_and_pin_claims_nothing() {
+    use joined_controls::Row;
+
+    let f = fixture().await;
+    f.seed("tsk_e709", |_| {}).await;
+    let (number, ticket, _status) = ready_link(&f);
+    assert_eq!(number, 1, "the shared claim helper presents 0");
+    let before = f.durable().await;
+    let armed = Arc::new(Mutex::new(None));
+    let fail = armed.clone();
+    let now = std::time::Instant::now();
+    let controls = Arc::new(joined_controls::Controls::new(move || {
+        if let Some((aliases, ticket)) = fail.lock().expect("armed failure").take() {
+            let aliases: Arc<crate::peer_facade::alias::AliasTable> = aliases;
+            aliases.link_unsaved(&ticket);
+        }
+        now
+    }));
+    controls.step(joined_controls::Book::activate);
+    let launch = Arc::new(
+        Launch::open(controls.clone(), Origin::Owner, Row::Off).expect("owner launch while Off"),
+    );
+    *armed.lock().expect("armed failure") = Some((f.runs.aliases.clone(), ticket));
+    let phase = f
+        .runs
+        .claim_gated(
+            f.submit("run_e709"),
+            number,
+            INSTANCE.into(),
+            Box::new(|_, _| panic!("a withdrawn link must never enter the writer")),
+            Some(Arc::new(runtime::Gate {
+                launch: launch.clone(),
+                acceptance: f.link.clone(),
+                exhausted: Mutex::default(),
+            })),
+        )
+        .expect("peer phase")
+        .wait()
+        .await
+        .expect("peer result");
+
+    assert!(armed.lock().expect("armed failure").is_none(), "it fired");
+    assert!(
+        matches!(phase.as_ref(), Ok(Phase::Claimed(Claimed::LinkRefused(_)))),
+        "{phase:?}"
+    );
+    assert_eq!(f.link.calls(), Vec::<String>::new(), "no pin or Submit");
+    assert_eq!(f.durable().await, before, "no lease or run");
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_e709"),
+        (false, false, false)
+    );
+    assert_eq!(launch.release(), joined_controls::LaunchSample::default());
+    f.runs.shutdown().await;
+}
+
 fn e709_controls() -> (Arc<joined_controls::Controls>, std::time::Instant) {
     let now = std::time::Instant::now();
     let controls = Arc::new(joined_controls::Controls::new(move || now));

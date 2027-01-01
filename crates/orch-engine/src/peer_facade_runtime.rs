@@ -136,6 +136,9 @@ pub(crate) enum Claimed {
     /// claims transaction: nothing was written or sent.
     Controlled(Refusal),
 }
+/// Why the alias table gave a claim no link.
+const UNCLAIMABLE: &str =
+    "the remote was removed or changed, is being removed, or its status is unsaved";
 /// The controls of one remote start while its claim and original Submit run.
 /// Nothing in production makes one.
 pub(crate) struct Gate {
@@ -668,12 +671,16 @@ impl PeerRuns {
                 // Capture the worker on the live link before the reservation
                 // commits: the committed original may be submitted only to it.
                 // A refusal here precedes the commit, so it holds no lease.
-                if let Err(refused) = transport
-                    .authority
-                    .pin_original(&reservation.alias, &reservation.execution_key)
-                {
+                let pinned = owner.aliases.admit_pin(&reservation.alias, number, || {
+                    transport
+                        .authority
+                        .pin_original(&reservation.alias, &reservation.execution_key)
+                });
+                if !matches!(pinned, Some(Ok(()))) {
                     owner.aliases.leave_claim(&reservation.alias);
-                    return Err(refused.into());
+                    return Err(pinned
+                        .and_then(std::result::Result::err)
+                        .map_or(Error::Association, Into::into));
                 }
                 let session = owner.authority.session.clone();
                 let copy = reservation.clone();
@@ -797,9 +804,7 @@ impl PeerRuns {
                         return Err(Error::Association);
                     }
                     if !owner.aliases.enter_claim(&key.0, number) {
-                        return Ok(Phase::Claimed(Claimed::LinkRefused(
-                            "the remote was removed or changed, or is being removed".into(),
-                        )));
+                        return Ok(Phase::Claimed(Claimed::LinkRefused(UNCLAIMABLE.into())));
                     }
                     claiming.insert(key.clone());
                 }
@@ -813,17 +818,24 @@ impl PeerRuns {
                         return Ok(Phase::Claimed(Claimed::Controlled(refusal)));
                     }
                 };
-                if let Err(refused) =
+                // The status may have gone unsaved since the claim entered.
+                let pinned = owner.aliases.admit_pin(&key.0, number, || {
                     transport
                         .authority
                         .pin_selected(&request.alias, &request.exec_key, &worker)
-                {
+                });
+                let refused = match pinned {
+                    Some(Ok(())) => None,
+                    Some(Err(refused)) => Some(refused.to_string()),
+                    None => Some(UNCLAIMABLE.into()),
+                };
+                if let Some(refused) = refused {
                     if let Some((start, _)) = start {
                         start.settle(Effect::NotCommitted);
                         start.end(false);
                     }
                     owner.end_claim(&key);
-                    return Ok(Phase::Claimed(Claimed::LinkRefused(refused.to_string())));
+                    return Ok(Phase::Claimed(Claimed::LinkRefused(refused)));
                 }
                 let session = owner.authority.session.clone();
                 let claimed = owner
