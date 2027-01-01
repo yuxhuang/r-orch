@@ -428,6 +428,7 @@ impl Host for LogsHarness {
         &self,
         _caller: Caller,
         _alias: String,
+        _assume_stopped: bool,
         _edit: orch_engine::peer_facade::RegistryEdit,
     ) -> Result<orch_engine::peer_facade::RemoveAnswer, NativeReadError> {
         unexpected("remove_remote")

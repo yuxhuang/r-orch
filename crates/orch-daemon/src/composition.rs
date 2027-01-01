@@ -7930,6 +7930,7 @@ mod tests {
             removal(
                 caller,
                 "fixture-peer".into(),
+                false,
                 Box::new(|_| Box::pin(std::future::ready(Ok(())))),
             )
         };

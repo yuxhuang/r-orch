@@ -918,6 +918,13 @@ pub enum RemoteSub {
     Remove {
         #[arg(help = "Alias given to `remote add`")]
         alias: String,
+        #[arg(
+            long,
+            help = "Confirm that the remote's closed runs have ended; orch could not check. \
+                    Open runs still refuse: cancel them first. Only the SQLite daemon, not yet \
+                    in use, accepts this; the current daemon refuses it and removes nothing"
+        )]
+        assume_stopped: bool,
     },
     /// List registered remotes with their addresses and online state
     List,

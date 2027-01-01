@@ -2204,6 +2204,7 @@ async fn a_restore_keeps_the_runs_of_a_remote_on_record() {
             FROM leases WHERE project_id='p';";
     const CLOSED: &str = "
         UPDATE peer_reservations SET state='closed';
+        UPDATE runs SET status='cancelled' WHERE project_id='p';
         DELETE FROM leases WHERE project_id='p';";
     for closed_before_the_backup in [false, true] {
         let mut fixture = Fixture::adjusted("p", transfer_case("pair-absent")).await;
@@ -2224,7 +2225,7 @@ async fn a_restore_keeps_the_runs_of_a_remote_on_record() {
         assert_eq!(
             crate::sqlite::leases::reservation::alias_runs(&tx, &caller("p"), "alias")
                 .expect("read the alias history"),
-            [run],
+            [orch_core::store::leases::restart::AliasRun { run, open: false }],
             "closed before the backup: {closed_before_the_backup}"
         );
     }

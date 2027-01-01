@@ -143,7 +143,10 @@ impl<'a> RegistryCall<'a> {
     async fn remove(&self, frame: &RequestFrame3) -> Result<Executed, ErrorBody> {
         self.admit(frame)?
             .run_remote_remove(
-                |caller, alias, edit| self.runtime.remove_remote(caller, alias, edit),
+                |caller, alias, assume_stopped, edit| {
+                    self.runtime
+                        .remove_remote(caller, alias, assume_stopped, edit)
+                },
                 {
                     let files = self.files.clone();
                     move || files
@@ -576,7 +579,7 @@ async fn round_trip() {
         .admit(&remove("sealed"))
         .expect("admit before asking the owner")
         .run_remote_remove(
-            |_, _, _| std::future::ready(Err(NativeReadError::Stopping)),
+            |_, _, _, _| std::future::ready(Err(NativeReadError::Stopping)),
             || panic!("seal must refuse before a file operation"),
         )
         .await;
@@ -627,7 +630,7 @@ async fn hinted_changes() {
         call.admit(&remove("peer"))
             .expect("admit before asking the owner")
             .run_remote_remove(
-                |_, _, _| {
+                |_, _, _, _| {
                     std::future::ready(Ok(RemoveAnswer::Edit(EditError::Unknown(
                         orch_core::Error::other("torn"),
                     ))))
@@ -760,7 +763,7 @@ async fn refused_writes() {
         let reply = async {
             AdmittedChange::admit(&served, ctx, Some(&record), &remove("peer"))?
                 .run_remote_remove(
-                    |_, _, _| {
+                    |_, _, _, _| {
                         asked.set(asked.get() + 1);
                         std::future::ready(Ok(RemoveAnswer::Removed))
                     },
@@ -1012,8 +1015,9 @@ async fn a_remote_with_a_run() {
     storage.close().await.expect("the seeding writer closes");
     drop(storage);
     let files = FileRemoteStore::new(paths.clone());
-    const REFUSAL: &str =
-        "Remote peer cannot be removed. The end of these runs is not confirmed: run_done.";
+    const REFUSAL: &str = "Remote peer cannot be removed. The end of these runs is not \
+        confirmed: run_done. orch could not check whether they ended. Cancel any that are open. \
+        If they have ended, repeat with --assume-stopped.";
 
     let mut runtime = start(root.path(), &data, &served).await;
     let call = RegistryCall::new(&served.key, &runtime, &files);

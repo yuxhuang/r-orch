@@ -78,7 +78,7 @@ impl AdmittedChange {
     /// registry edit runs, and `files` is opened only when it does.
     pub(in crate::ops::authorization) async fn run_remote_remove<F>(
         self,
-        remove: impl FnOnce(Caller, String, RegistryEdit) -> F,
+        remove: impl FnOnce(Caller, String, bool, RegistryEdit) -> F,
         files: impl FnOnce() -> FileRemoteStore + Send + 'static,
     ) -> Result<Executed, ErrorBody>
     where
@@ -89,6 +89,7 @@ impl AdmittedChange {
         };
         let alias = args.alias.into_inner();
         validate_alias(&alias).map_err(before_edit)?;
+        let assume_stopped = args.assume_stopped;
         let caller = self.caller;
         let write = async move {
             let named = alias.clone();
@@ -104,7 +105,7 @@ impl AdmittedChange {
                     }
                 })
             });
-            let answer = remove(caller, alias.clone(), edit)
+            let answer = remove(caller, alias.clone(), assume_stopped, edit)
                 .await
                 .map_err(association_error)?;
             removal_reply(&alias, answer)
@@ -127,7 +128,17 @@ fn removal_reply(alias: &str, answer: RemoveAnswer) -> Result<Executed, ErrorBod
         }
         RemoveAnswer::Edit(EditError::NotExecuted(error)) => return Err(before_edit(error)),
         RemoveAnswer::Edit(EditError::Unknown(error)) => return Err(service_error(error)),
-        RemoveAnswer::Unconfirmed(runs) => unconfirmed_refusal(alias, &runs),
+        RemoveAnswer::Unconfirmed(runs) => run_refusal(
+            format!("Remote {alias} cannot be removed. The end of these runs is not confirmed: "),
+            &runs,
+            " orch could not check whether they ended. Cancel any that are open. If they have \
+             ended, repeat with --assume-stopped.",
+        ),
+        RemoveAnswer::StillOpen(runs) => run_refusal(
+            format!("Remote {alias} cannot be removed. These runs are still open: "),
+            &runs,
+            " Cancel them first, then repeat.",
+        ),
         RemoveAnswer::Claiming => {
             format!("A run is being started on remote {alias}. Try again.")
         }
@@ -144,16 +155,15 @@ fn removal_reply(alias: &str, answer: RemoveAnswer) -> Result<Executed, ErrorBod
     ))
 }
 
-/// The refusal that names the runs blocking a removal. The wire cuts an error
-/// message at [`MAX_ERROR_MESSAGE_BYTES`] (64 KiB), so only whole names are
-/// written and those that do not fit are counted. The refusal does not list the
-/// counted ones.
-fn unconfirmed_refusal(alias: &str, runs: &[String]) -> String {
-    let mut text =
-        format!("Remote {alias} cannot be removed. The end of these runs is not confirmed: ");
+/// A refusal that names the runs blocking a removal after `text`, then says the
+/// `next` step. The wire cuts an error message at [`MAX_ERROR_MESSAGE_BYTES`]
+/// (64 KiB), so only whole names are written and those that do not fit are
+/// counted. The refusal does not list the counted ones.
+fn run_refusal(mut text: String, runs: &[String], next: &str) -> String {
+    let limit = MAX_ERROR_MESSAGE_BYTES - next.len();
     let all = runs.iter().map(|run| run.len() + 2).sum::<usize>();
     // The last name takes a full stop where the others take ", ".
-    if text.len() + all <= MAX_ERROR_MESSAGE_BYTES + 1 {
+    if text.len() + all <= limit + 1 {
         text.push_str(&runs.join(", "));
     } else {
         let total = runs.len();
@@ -161,7 +171,7 @@ fn unconfirmed_refusal(alias: &str, runs: &[String]) -> String {
         let mut used = text.len() + format!(", and {total} more ({total} in total).").len();
         let mut named = Vec::new();
         for run in runs {
-            if used + run.len() + 2 <= MAX_ERROR_MESSAGE_BYTES {
+            if used + run.len() + 2 <= limit {
                 used += run.len() + 2;
                 named.push(run.as_str());
             }
@@ -174,6 +184,7 @@ fn unconfirmed_refusal(alias: &str, runs: &[String]) -> String {
         text.push_str(&format!("{omitted} more ({total} in total)"));
     }
     text.push('.');
+    text.push_str(next);
     text
 }
 
@@ -212,9 +223,11 @@ mod tests {
 
     const HEAD: &str = "Remote w1 cannot be removed. The end of these runs is not confirmed: ";
 
+    const TAIL: &str = " The next step.";
+
     /// What the requesting client receives.
     fn sent(runs: &[String]) -> String {
-        let refused = unconfirmed_refusal("w1", runs);
+        let refused = run_refusal(HEAD.into(), runs, TAIL);
         let body = ErrorBody::new(ErrorCode::Conflict, &refused, Execution::NotExecuted);
         assert_eq!(body.message.as_str(), refused, "the wire cuts nothing");
         refused
@@ -234,15 +247,37 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_says_orch_could_not_check_and_what_to_do() {
+        let runs = vec!["run_a".to_owned()];
+        let plain =
+            removal_reply("w1", RemoveAnswer::Unconfirmed(runs.clone())).expect_err("a refusal");
+        assert_eq!(
+            plain.message.as_str(),
+            "Remote w1 cannot be removed. The end of these runs is not confirmed: run_a. \
+             orch could not check whether they ended. Cancel any that are open. If they have \
+             ended, repeat with --assume-stopped."
+        );
+        let open = removal_reply("w1", RemoveAnswer::StillOpen(runs)).expect_err("a refusal");
+        assert_eq!(open.code, ErrorCode::Conflict);
+        assert_eq!(open.execution, Execution::NotExecuted);
+        assert_eq!(
+            open.message.as_str(),
+            "Remote w1 cannot be removed. These runs are still open: run_a. \
+             Cancel them first, then repeat."
+        );
+    }
+
+    #[test]
     fn a_refusal_up_to_the_wire_bound_names_every_run() {
         assert_eq!(
             sent(&["run_a".into(), "run_b".into()]),
-            format!("{HEAD}run_a, run_b.")
+            format!("{HEAD}run_a, run_b.{TAIL}")
         );
-        let last = "b".repeat(MAX_ERROR_MESSAGE_BYTES - HEAD.len() - "run_a, .".len());
+        let fixed = HEAD.len() + TAIL.len() + "run_a, .".len();
+        let last = "b".repeat(MAX_ERROR_MESSAGE_BYTES - fixed);
         let text = sent(&["run_a".into(), last.clone()]);
         assert_eq!(text.len(), MAX_ERROR_MESSAGE_BYTES);
-        assert_eq!(text, format!("{HEAD}run_a, {last}."));
+        assert_eq!(text, format!("{HEAD}run_a, {last}.{TAIL}"));
     }
 
     #[test]
@@ -252,6 +287,8 @@ mod tests {
         let (names, count) = text
             .strip_prefix(HEAD)
             .expect("the one refusal text")
+            .strip_suffix(TAIL)
+            .expect("the next step")
             .rsplit_once(", and ")
             .expect("a count");
         let names: Vec<&str> = names.split(", ").collect();
@@ -266,8 +303,8 @@ mod tests {
         let long = "x".repeat(MAX_ERROR_MESSAGE_BYTES);
         assert_eq!(
             sent(&[long.clone(), "run_b".into()]),
-            format!("{HEAD}run_b, and 1 more (2 in total).")
+            format!("{HEAD}run_b, and 1 more (2 in total).{TAIL}")
         );
-        assert_eq!(sent(&[long]), format!("{HEAD}1 more (1 in total)."));
+        assert_eq!(sent(&[long]), format!("{HEAD}1 more (1 in total).{TAIL}"));
     }
 }

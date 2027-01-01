@@ -117,7 +117,7 @@ pub(crate) fn fixture_facts(
             })))
         }),
         task_ids: Arc::new(orch_infra::ids::NanoIdGenerator),
-        peer_removal: Arc::new(|_, alias, edit| {
+        peer_removal: Arc::new(|_, alias, _, edit| {
             Box::pin(async move {
                 if alias == "held" {
                     return Ok(RemoveAnswer::Unconfirmed(vec!["run_held".into()]));
@@ -623,7 +623,7 @@ async fn joined_host_opens_the_served_registry_and_asks_composition_about_an_ali
         let edit = Box::new(|_| Box::pin(std::future::ready(Ok(()))) as _);
         let answer = front
             .host
-            .remove_remote(owner.clone(), alias.into(), edit)
+            .remove_remote(owner.clone(), alias.into(), false, edit)
             .await
             .expect("the fixture answers");
         match answer {

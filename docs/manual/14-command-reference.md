@@ -262,7 +262,7 @@ Manage remote orch peers. Explained in [Remote agents](11-remote-agents.md).
 |---|---|---|
 | `orch remote` | Manage remote orch peers | `orch remote [OPTIONS] [COMMAND]` |
 | `orch remote add` | Register a remote orch peer; persists and reconnects until removed | `orch remote add [OPTIONS] <ALIAS> <ADDR>` |
-| `orch remote remove` | Unregister a remote; its in-flight remote tasks fail with an unknown outcome | `orch remote remove [OPTIONS] <ALIAS>` |
+| `orch remote remove` | Unregister a remote; its in-flight remote tasks fail with an unknown outcome | `orch remote remove [OPTIONS] <ALIAS>` (`--assume-stopped`: see [Remote agents](11-remote-agents.md#removing-a-remote-in-the-joined-daemon)) |
 | `orch remote list` | List registered remotes with their addresses and online state | `orch remote list [OPTIONS]` |
 | `orch remote status` | Show the listen address, connected controller and each remote's state | `orch remote status [OPTIONS]` |
 | `orch remote listen` | Save the incoming-connection preference for the next engine start. | `orch remote listen [OPTIONS] <STATE> [ADDR]` |

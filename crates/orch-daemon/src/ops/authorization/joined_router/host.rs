@@ -58,6 +58,7 @@ pub(crate) type PeerRemoval = Arc<
     dyn Fn(
             Caller,
             String,
+            bool,
             RegistryEdit,
         ) -> Pin<Box<dyn Future<Output = Result<RemoveAnswer, NativeReadError>> + Send>>
         + Send
@@ -243,9 +244,10 @@ impl Host for JoinedHost {
         &self,
         caller: Caller,
         alias: String,
+        assume_stopped: bool,
         edit: RegistryEdit,
     ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send {
-        (self.facts.peer_removal)(caller, alias, edit)
+        (self.facts.peer_removal)(caller, alias, assume_stopped, edit)
     }
 
     fn task_ids(&self) -> Arc<dyn IdGenerator> {

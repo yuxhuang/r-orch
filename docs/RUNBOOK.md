@@ -1190,7 +1190,9 @@ Two messages come out of the deadlines:
   long as that takes. Nothing times it out, because the only thing that can
   resolve it is the worker. If the peer never returns, `orch remote remove
   <alias>` is the deliberate way to end it (that fails its runs as
-  `removed; outcome unknown`).
+  `removed; outcome unknown`). The joined SQLite daemon, not yet wired,
+  refuses this while a run is open: cancel the run first, then see
+  [removing a remote](manual/11-remote-agents.md#removing-a-remote-in-the-joined-daemon).
 - **The clocks live in memory.** A restart starts every phase clock again, so a
   dispatched run gets a fresh five minutes and a queued one a fresh hour.
 - **A clock counts reconciles, not wall time.** Each pass credits at most two

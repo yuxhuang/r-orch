@@ -225,6 +225,19 @@ orch remote status
 
 Common states: `offline (connecting)`, `offline (Peer closed connection; retry in 12s, attempt 5)`, `offline (Worker busy: controlled by mac; retry in 8s)` and `online v<version>`. `(version unknown)` beside an online peer means it is an older build; the link is fine. A climbing `attempt` with a short `retry in` means the worker accepts connections and closes them: look at `orch remote status` and `serve.log` on the worker. See [Reading a peer's link state](../RUNBOOK.md#reading-a-peers-link-state).
 
+### Removing a remote in the joined daemon
+
+This applies to the SQLite daemon of 1.1, which is not wired into `orch` yet. The current daemon removes a remote at once. It refuses `--assume-stopped` and then removes nothing, because it does not check the remote's runs.
+
+`orch remote remove ALIAS` refuses while any run of the remote has no confirmed end, and names the runs. Nothing stored confirms an end yet, so this includes finished runs.
+
+- A run that is still open must be cancelled first.
+- When only finished runs are left and you know that their processes have ended, for example because the machine is gone, run `orch remote remove ALIAS --assume-stopped`. orch could not check this and sends nothing to the other machine. If you are wrong, a process may still run there.
+- The confirmation is not stored. A remote added again under the same name asks again.
+- The error message holds at most 64 KiB. Past that it counts the remaining runs instead of naming them, and `--assume-stopped` confirms those too.
+
+Only the owner can do this, at the command line. The daemon refuses `--assume-stopped` from an agent's session, the TUI and the web server. It is not offered over MCP.
+
 ## What happens when a worker goes offline
 
 - Offline agents stay visible. New tasks assigned to them wait in `todo`.
@@ -284,7 +297,7 @@ Then `orch remote status` on both machines shows the other as online and as `Con
 | Command | What it does |
 |---|---|
 | `orch remote add ALIAS ADDR` | Registers a worker. `ADDR` is `host[:port]` or `[ipv6]:port`; the port defaults to 7690. The alias matches `[a-z0-9][a-z0-9-]*`. |
-| `orch remote remove ALIAS` | Unregisters a remote. Its in-flight tasks fail with an unknown outcome. |
+| `orch remote remove ALIAS [--assume-stopped]` | Unregisters a remote. Its in-flight tasks fail with an unknown outcome. For the joined daemon see [removing a remote](#removing-a-remote-in-the-joined-daemon). |
 | `orch remote list` | Lists remotes with address and online state. |
 | `orch remote status` | Shows the listen address, controller and each remote's state. |
 | `orch remote listen on [ADDR]` / `off` | Saves the incoming-connection preference for the next time the daemon starts. |

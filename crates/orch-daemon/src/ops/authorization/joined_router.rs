@@ -685,6 +685,7 @@ pub(super) trait Host: Sync {
         &self,
         caller: Caller,
         alias: String,
+        assume_stopped: bool,
         edit: RegistryEdit,
     ) -> impl Future<Output = Result<RemoveAnswer, NativeReadError>> + Send;
     /// Live authority facts sampled before emitting each `logs.follow` part.

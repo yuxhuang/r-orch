@@ -1595,6 +1595,9 @@ async fn registry_alias_runs_name_every_stored_association() {
                   '{"kind":"peer_v2","controller_id":"c","alias":"stale",
                     "execution_key":"key","worker_task_id":"t",
                     "session":"w:0123456789abcdef0123456789abcdef"}'),
+                 ('project','orphan','a','gone','lineage',1,100,1,
+                  '{"kind":"peer","alias":"orphan",
+                    "execution_key":"key","session":"session"}'),
                  ('foreign','foreign','a','r1','lineage',1,100,1,
                   '{"kind":"peer","alias":"foreign",
                     "execution_key":"key","session":"session"}');
@@ -1606,6 +1609,13 @@ async fn registry_alias_runs_name_every_stored_association() {
                     ('project','held','r3','a@leased','w',1,'lineage','active',1,1,200);
              INSERT INTO runs(project_id,id,task_id,agent_id,status,revision) VALUES
                  ('project','c','c','a@closed','succeeded',1),
+                 ('project','f1','f','a@ended','failed',1),
+                 ('project','f2','f','a@ended','timed_out',1),
+                 ('project','f3','f','a@ended','cancelled',1),
+                 ('project','g1','g','a@unfinished','preparing',1),
+                 ('project','g2','g','a@unfinished','running',1),
+                 ('project','g3','g','a@unfinished','unheard_of',1),
+                 ('project','r3','held','a@leased','succeeded',1),
                  ('project','imported','i','a@imported','succeeded',1),
                  ('project','other','o','a@ximported','failed',1),
                  ('project','local','l','imported','succeeded',1),
@@ -1622,26 +1632,32 @@ async fn registry_alias_runs_name_every_stored_association() {
     caller.project = "project".into();
     // Before the complete snapshot, "closed" and "stale" did not protect
     // their alias, and no run or lease of a remote agent did.
+    // Open while a lease names the run, a reservation is not closed or its run
+    // row is not in a final status; a binding alone holds nothing open.
     for (alias, expected) in [
-        ("uncertain", &["u"][..]),
-        ("bound", &["b"]),
-        ("closed", &["c"]),
-        ("legacy", &["r1"]),
-        ("stale", &["r2"]),
-        ("leased", &["r3"]),
-        ("imported", &["imported"]),
+        ("uncertain", &[("u", true)][..]),
+        ("bound", &[("b", true)]),
+        ("closed", &[("c", false)]),
+        ("legacy", &[("r1", true)]),
+        ("stale", &[("r2", true)]),
+        ("leased", &[("r3", true)]),
+        ("imported", &[("imported", false)]),
+        ("ended", &[("f1", false), ("f2", false), ("f3", false)]),
+        ("unfinished", &[("g1", true), ("g2", true), ("g3", true)]),
+        ("orphan", &[("gone", false)]),
         ("other", &[]),
         ("foreign", &[]),
         ("never", &[]),
     ] {
-        assert_eq!(
-            storage
-                .peer_alias_runs(caller.clone(), alias.into())
-                .await
-                .expect("read the alias history"),
-            expected,
-            "{alias}"
-        );
+        let found = storage
+            .peer_alias_runs(caller.clone(), alias.into())
+            .await
+            .expect("read the alias history");
+        let found: Vec<(&str, bool)> = found
+            .iter()
+            .map(|run| (run.run.as_str(), run.open))
+            .collect();
+        assert_eq!(found, expected, "{alias}");
     }
     // A run whose agent cannot be read back counts against every alias.
     let mut hidden = caller.clone();
@@ -1651,7 +1667,10 @@ async fn registry_alias_runs_name_every_stored_association() {
             .peer_alias_runs(hidden, "never".into())
             .await
             .expect("read the alias history"),
-        ["long"]
+        [orch_core::store::leases::restart::AliasRun {
+            run: "long".into(),
+            open: false
+        }]
     );
     caller.principal = store::Principal::Worker {
         identity: "worker".into(),
