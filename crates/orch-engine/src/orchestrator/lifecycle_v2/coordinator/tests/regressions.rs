@@ -12957,6 +12957,7 @@ impl PlannedTickFixture {
                         skip_tasks: &skipped,
                         skip_agents: &BTreeSet::new(),
                     },
+                    remote: &[],
                     page_limit: 1,
                     now_ms: 10_000,
                 },
