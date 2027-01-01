@@ -11,6 +11,7 @@ mod park_write;
 #[cfg(target_os = "linux")]
 mod passage;
 pub(crate) use park_write::ParkWrite;
+mod report;
 mod stop;
 mod terminal;
 use crate::{

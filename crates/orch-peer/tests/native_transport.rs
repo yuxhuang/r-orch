@@ -4265,20 +4265,19 @@ mod r39 {
             );
         }
 
-        fn assert_outbox_shutdown(
-            report: &orch_engine::NativeShutdown,
-            claim_failures: usize,
-            tag: &str,
-        ) {
+        /// A held unsent claim is a refusal on record, not a failed phase
+        /// (E869): the stop report counts one native outbox failure and
+        /// nothing else, whatever became of the claim.
+        fn assert_outbox_shutdown(report: &orch_engine::NativeShutdown, tag: &str) {
             assert_eq!(
                 report,
                 &orch_engine::NativeShutdown {
                     completed: 0,
-                    failed: claim_failures + 1,
+                    failed: 1,
                     restart_remaining: 0,
                     workspace_outstanding: vec![],
                 },
-                "{tag}: one native outbox failure in addition to the claim's own outcome",
+                "{tag}: one native outbox failure and no other drain work",
             );
         }
 
@@ -4360,39 +4359,38 @@ mod r39 {
 
         #[test]
         fn outbox_shutdown_requires_one_extra_failure_and_no_other_drain_work() {
-            for claim_failures in [0, 1] {
-                let receipt = |failed| orch_engine::NativeShutdown {
-                    completed: 0,
-                    failed,
-                    restart_remaining: 0,
-                    workspace_outstanding: vec![],
-                };
-                let good = receipt(claim_failures + 1);
-                assert_outbox_shutdown(&good, claim_failures, "exact");
-                for bad in [
-                    receipt(claim_failures),
-                    receipt(claim_failures + 2),
-                    orch_engine::NativeShutdown {
-                        completed: 1,
-                        ..good.clone()
-                    },
-                    orch_engine::NativeShutdown {
-                        restart_remaining: 1,
-                        ..good.clone()
-                    },
-                    orch_engine::NativeShutdown {
-                        workspace_outstanding: vec!["run_r39".into()],
-                        ..good.clone()
-                    },
-                ] {
-                    assert!(
-                        std::panic::catch_unwind(|| {
-                            assert_outbox_shutdown(&bad, claim_failures, "wrong shutdown receipt");
-                        })
-                        .is_err(),
-                        "{bad:?}"
-                    );
-                }
+            let receipt = |failed| orch_engine::NativeShutdown {
+                completed: 0,
+                failed,
+                restart_remaining: 0,
+                workspace_outstanding: vec![],
+            };
+            let good = receipt(1);
+            assert_outbox_shutdown(&good, "exact");
+            for bad in [
+                receipt(0),
+                // The count a held unsent claim used to add (E869).
+                receipt(2),
+                orch_engine::NativeShutdown {
+                    completed: 1,
+                    ..good.clone()
+                },
+                orch_engine::NativeShutdown {
+                    restart_remaining: 1,
+                    ..good.clone()
+                },
+                orch_engine::NativeShutdown {
+                    workspace_outstanding: vec!["run_r39".into()],
+                    ..good.clone()
+                },
+            ] {
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        assert_outbox_shutdown(&bad, "wrong shutdown receipt");
+                    })
+                    .is_err(),
+                    "{bad:?}"
+                );
             }
         }
 
@@ -4458,7 +4456,7 @@ mod r39 {
                 canaries.assert_held(&tag);
                 let report = live.runtime().shutdown().await;
                 assert_joined_outbox_disconnect(&live, &tag);
-                assert_outbox_shutdown(&report, usize::from(!accepted), &tag);
+                assert_outbox_shutdown(&report, &tag);
                 assert_eq!(
                     live.hub_strong(),
                     2,
@@ -4665,12 +4663,11 @@ mod r39 {
             assert_outbox_shutdown(
                 &orch_engine::NativeShutdown {
                     completed: 0,
-                    failed: 2,
+                    failed: 1,
                     restart_remaining: 0,
                     workspace_outstanding: vec![],
                 },
-                1,
-                "outbox plus claim",
+                "outbox failure",
             );
             let ledger = SubmitLedger::default();
             for reason in [MISSING_CUSTODY, RUNTIME_STOPPING, "unrelated frame refusal"] {
@@ -5076,7 +5073,7 @@ mod r39 {
                 ),
                 Delivery::NativeOutboxOverloadDisconnected => {
                     assert_joined_outbox_disconnect(&live, &tag);
-                    assert_outbox_shutdown(&report, usize::from(!accepted), &tag)
+                    assert_outbox_shutdown(&report, &tag)
                 }
             }
             assert_eq!(
@@ -5206,7 +5203,9 @@ mod r39 {
             let report = tokio::time::timeout(HANG, live.runtime().shutdown())
                 .await
                 .expect("a new drain joins the released claim");
-            assert_eq!(report.failed, 1, "{report:?}");
+            // The released claim's one Submit was refused by the stopped
+            // transport: a refusal on record, not a failed phase (E869).
+            assert_eq!(report.failed, 0, "{report:?}");
             assert_eq!(report.completed, 0, "{report:?}");
             assert_eq!(report.restart_remaining, 0, "{report:?}");
             assert!(report.workspace_outstanding.is_empty(), "{report:?}");
@@ -5583,7 +5582,8 @@ mod r39 {
                     "{tag}: the unsent claim stays uncertain for recovery"
                 );
             }
-            let claim_failures = usize::from(ended == Ended::HeldUnsent);
+            // A held unsent claim is a refusal on record, not a failed phase
+            // (E869): it adds nothing to the stop report's failures.
             let events = live.link.notes();
             let outbox_disconnect = if joined_overload {
                 let run = run.expect("joined overload left its original claim");
@@ -5593,7 +5593,7 @@ mod r39 {
                     "{tag}: durable replay run"
                 );
                 assert_joined_outbox_disconnect(&live, &tag);
-                assert_outbox_shutdown(&report, claim_failures, &tag);
+                assert_outbox_shutdown(&report, &tag);
                 assert_outbox_custody(&rows, &tag);
                 announce_outbox(&tag);
                 true
@@ -5623,8 +5623,8 @@ mod r39 {
                 );
                 assert_eq!(
                     report.failed,
-                    claim_failures,
-                    "{tag}: {report:?}: {}",
+                    0,
+                    "{tag}: ended {ended:?}, {report:?}: {}",
                     live.trace()
                 );
                 false
@@ -5838,10 +5838,12 @@ mod r39 {
                     "{tag}: the unsent claim stays uncertain for recovery"
                 );
             }
+            // A held unsent claim is a refusal on record, not a failed phase
+            // (E869): it adds nothing to the stop report's failures.
             assert_eq!(
                 report.failed,
-                usize::from(ended == Ended::HeldUnsent),
-                "{tag}: {report:?}: {}",
+                0,
+                "{tag}: ended {ended:?}, {report:?}: {}",
                 live.trace()
             );
             ended

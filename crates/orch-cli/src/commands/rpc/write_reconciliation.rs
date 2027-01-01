@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use orch_client::{ClientError, NoDaemon};
-use orch_proto::error::{ErrorCode, Execution, NoDaemonDetail, exit};
+use orch_proto::error::{ErrorBody, ErrorCode, Execution, NoDaemonDetail, exit};
 use orch_proto::v3::response::OkFrame3;
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -47,20 +47,26 @@ impl WriteOutcome {
                     (false, false) => Self::Applied(frame.ok),
                 }
             }
-            Err(ClientError::Remote(error)) => match error.execution {
+            Err(error) => Self::from_failure(&error),
+        }
+    }
+
+    fn from_failure(error: &ClientError) -> Self {
+        match error {
+            ClientError::Remote(error) => match error.execution {
                 Execution::Completed => Self::CompletedWithoutResult(error.code),
                 Execution::NotExecuted => Self::NotExecuted(error.code),
                 Execution::Unknown => Self::Unknown(Some(error.code)),
             },
-            Err(ClientError::InvalidArguments(_)) => Self::NotExecuted(ErrorCode::InvalidArguments),
-            Err(ClientError::Connection(NoDaemon::NotInitialized)) => {
+            ClientError::InvalidArguments(_) => Self::NotExecuted(ErrorCode::InvalidArguments),
+            ClientError::Connection(NoDaemon::NotInitialized) => {
                 Self::NotExecuted(ErrorCode::NotInitialized)
             }
-            Err(ClientError::Connection(NoDaemon::NoDaemon {
+            ClientError::Connection(NoDaemon::NoDaemon {
                 detail: NoDaemonDetail::RequestOutcomeUnknown,
                 ..
-            })) => Self::Unknown(None),
-            Err(ClientError::Connection(_)) => Self::DaemonUnavailable,
+            }) => Self::Unknown(None),
+            ClientError::Connection(_) => Self::DaemonUnavailable,
         }
     }
 
@@ -69,6 +75,17 @@ impl WriteOutcome {
             Self::CompletedWithoutResult(code) | Self::NotExecuted(code) => Some(code),
             Self::Unknown(code) => code,
             _ => None,
+        }
+    }
+
+    fn execution(&self) -> Execution {
+        match self {
+            Self::Applied(_)
+            | Self::Replayed(_)
+            | Self::ReplayTruncated
+            | Self::CompletedWithoutResult(_) => Execution::Completed,
+            Self::NotExecuted(_) | Self::DaemonUnavailable => Execution::NotExecuted,
+            Self::Unknown(_) => Execution::Unknown,
         }
     }
 
@@ -130,14 +147,7 @@ impl WriteOutcome {
         }
 
         Report {
-            execution: match self {
-                Self::Applied(_)
-                | Self::Replayed(_)
-                | Self::ReplayTruncated
-                | Self::CompletedWithoutResult(_) => Execution::Completed,
-                Self::NotExecuted(_) | Self::DaemonUnavailable => Execution::NotExecuted,
-                Self::Unknown(_) => Execution::Unknown,
-            },
+            execution: self.execution(),
             code: self.code(),
             message: self.diagnostic(),
             replayed: matches!(self, Self::Replayed(_) | Self::ReplayTruncated),
@@ -147,10 +157,23 @@ impl WriteOutcome {
     }
 }
 
+/// Present a joined write failure through the CLI's existing typed exit
+/// boundary. Keep the client's actual exit, which can differ from the code's
+/// default. The old message and hint never enter the presentation error.
+pub(super) fn joined_failure(error: ClientError) -> ClientError {
+    let outcome = WriteOutcome::from_failure(&error);
+    let mut body = ErrorBody::new(
+        outcome.code().unwrap_or(ErrorCode::General),
+        outcome.diagnostic(),
+        outcome.execution(),
+    );
+    body.exit_code = error.exit_code();
+    ClientError::Remote(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orch_proto::error::ErrorBody;
     use orch_proto::frame::RequestId;
     use serde_json::json;
 
