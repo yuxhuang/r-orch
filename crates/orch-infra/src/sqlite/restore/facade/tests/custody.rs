@@ -127,7 +127,21 @@ async fn consent_moves_each_held_finish_aside_with_the_replaced_state() {
         else {
             panic!("{disclosed:?}");
         };
-        assert_eq!(finishes.len(), 2);
+        let mut effects: Vec<_> = finishes
+            .iter()
+            .map(|held| (held.project.as_str(), held.run.as_str(), &held.effect))
+            .collect();
+        effects.sort_by(|a, b| a.1.cmp(b.1));
+        let cancelled = held::HeldEffect::TaskCancelled {
+            task: "tsk_test1".into(),
+        };
+        assert_eq!(
+            effects,
+            [
+                ("p", "run_test1", &cancelled),
+                ("p", "run_unknown", &held::HeldEffect::Absent),
+            ]
+        );
         assert_disposed(&fixture, &done.pre_restore, &spool);
     }
 }
@@ -210,6 +224,11 @@ async fn a_spool_that_cannot_be_listed_goes_aside_only_on_consent() {
             assert_eq!(fs::read(archived).expect("kept"), b"not a directory");
         } else {
             result.expect_err("declined");
+            assert_eq!(tree(&fixture.data_dir), before);
+            drop(session);
+            Session::open(&place)
+                .err()
+                .expect("admission refuses it too");
             assert_eq!(tree(&fixture.data_dir), before);
         }
     }
