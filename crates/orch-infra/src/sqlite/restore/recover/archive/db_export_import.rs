@@ -25,9 +25,9 @@ use crate::{
 };
 use orch_core::{
     store::{
-        Caller, Entity, Lane, Principal, StorageExt,
+        Caller, Entity, Lane, Principal, StorageExt, StoreError,
         leases::{
-            ClaimedRunOutcome,
+            ClaimOutcome, ClaimedRunOutcome, NewLease,
             restart::{
                 ExecutionIdentity, PeerAction, PeerReservation, PeerTransition, ReservationOutcome,
             },
@@ -1045,6 +1045,107 @@ async fn export_then_import_reproduces_every_row_and_hash() {
         differences(&expected, &installed),
         [],
         "E3 installed database"
+    );
+}
+
+/// One value of the database's `daemon_config`.
+fn config(image: &mut Image, key: &str) -> String {
+    match image.held("daemon_config", &[key.into()], "value") {
+        Cell::Text(value) => value,
+        other => panic!("daemon_config {key} holds {other:?}"),
+    }
+}
+
+/// R77.c: the archive of a database whose task holds a lease, restored by the
+/// product's own offline steps into a data directory that holds nothing.
+#[tokio::test]
+async fn a_restore_onto_an_empty_directory_starts_a_new_lineage() {
+    let export = Export::new().await;
+    let mut source = image(&export.backup.join("orch.db"));
+    let old_lineage = config(&mut source, "lineage");
+    let old_lease = [PROJECT.into(), "tsk_test1".into()];
+    assert_eq!(
+        (
+            source.held("leases", &old_lease, "lineage"),
+            source.held("leases", &old_lease, "epoch"),
+        ),
+        (Cell::from(old_lineage.as_str()), Cell::Integer(1)),
+        "the source issued (its lineage, 1)"
+    );
+
+    // Two restores of one archive, each into its own empty directory.
+    let [(first, staged), (second, _)] = [(), ()].map(|()| {
+        let (destination, data) = Destination::new();
+        let held: Vec<_> = files(&destination.root)
+            .into_iter()
+            .filter_map(|(path, hash)| hash.map(|_| path))
+            .collect();
+        assert_eq!(
+            held,
+            [PathBuf::from("orch.lock")],
+            "only the lock, and no database, before the restore"
+        );
+        let staged = destination
+            .import(data, &export.archive, |_, _| {})
+            .expect("restore the archive into the empty directory");
+        (destination, staged)
+    });
+    let mut installed = image(&first.database());
+    let lineage = config(&mut installed, "lineage");
+    assert_ne!(lineage, old_lineage, "a restore replaces the lineage");
+    assert_ne!(
+        config(&mut image(&second.database()), "lineage"),
+        lineage,
+        "every restore makes its own lineage"
+    );
+    assert_ne!(
+        config(&mut installed, "generation"),
+        config(&mut source, "generation"),
+        "a restore installs a new copy ID"
+    );
+
+    // What was restored is the source's content, apart from R115's transitions.
+    assert_eq!(
+        differences(&expected_install(source, &first, &staged), &installed),
+        [],
+        "the restored rows"
+    );
+    assert_eq!(
+        files(&first.root.join("blobs")),
+        files(&export.backup.join("blobs")),
+        "the restored objects"
+    );
+
+    // The task's counter came with the content, so the source's next claim and
+    // this one both get number 2. Only the lineage tells them apart.
+    let data = Arc::new(acquire(&first.root, LockKind::Daemon));
+    let storage =
+        SqliteStorage::open(data, StorageOptions::default()).expect("open the restored database");
+    let lease = storage
+        .transaction(caller(), Lane::Claims, |u| {
+            let new = NewLease {
+                task: "tsk_test1".into(),
+                agent: "agt_test1".into(),
+                run: "run_after_restore".into(),
+            };
+            match u.claim_lease(&new, NOW)? {
+                ClaimOutcome::Granted(lease) => Ok(lease),
+                ClaimOutcome::Held(held) => panic!("the restore left a lease: {held:?}"),
+            }
+        })
+        .await
+        .expect("claim in the restored database");
+    assert_eq!((&lease.lineage, lease.epoch), (&lineage, 2));
+    let epoch = lease.epoch;
+    let refused = storage
+        .transaction(caller(), Lane::Claims, move |u| {
+            u.renew_lease("tsk_test1", &old_lineage, epoch, NOW + 1)
+        })
+        .await;
+    storage.close().await.expect("close the restored storage");
+    assert!(
+        matches!(refused, Err(StoreError::StaleEpoch)),
+        "{refused:?}"
     );
 }
 
