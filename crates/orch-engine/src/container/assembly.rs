@@ -9799,8 +9799,8 @@ mod seal_tests {
 
 /// The served remote entry under the saved dispatch state (R44): a real
 /// inactive owner over an invented project, the real directory files and a
-/// scripted link in place of a socket. These dispatch, so only hosted CI runs
-/// them.
+/// scripted link in place of a socket. The automatic cases use in-process
+/// launch routes without starting a daemon.
 #[cfg(test)]
 mod remote_entry {
     use super::*;
@@ -9859,7 +9859,9 @@ mod remote_entry {
         link: Arc<Link>,
     }
 
-    async fn prepared() -> (
+    async fn prepared(
+        seam: TestSeam,
+    ) -> (
         tempfile::TempDir,
         Inactive,
         Arc<Link>,
@@ -9871,7 +9873,7 @@ mod remote_entry {
         std::fs::create_dir(path.join(".orchestry")).expect("the invented project");
         let data = DataDir::acquire(&path.join("data"), &tests::holder())
             .expect("the invented data directory");
-        let engine = build_with(
+        let engine = build_with_seam(
             path.into(),
             Arc::new(data),
             owner(),
@@ -9879,6 +9881,7 @@ mod remote_entry {
             tests::environment(path),
             tests::seams(path),
             ElapsedSeam::default(),
+            seam,
         )
         .await
         .expect("an inactive owner");
@@ -9925,17 +9928,22 @@ mod remote_entry {
         (root, engine, link, remote, status)
     }
 
-    fn advertise(engine: &Inactive, remote: &RemoteConfig, status: &RemoteStatus) {
+    fn advertise(
+        engine: &Inactive,
+        remote: &RemoteConfig,
+        status: &RemoteStatus,
+    ) -> crate::peer_facade::LinkTicket {
         let number = engine.remote_projection.aliases.numbers()[&remote.alias];
         let ticket = engine
             .facade
             .link_begin(remote, number)
             .expect("the registered alias");
         engine.facade.link_ready(&ticket, status);
+        ticket
     }
 
     async fn served() -> Served {
-        let (root, engine, link, remote, status) = prepared().await;
+        let (root, engine, link, remote, status) = prepared(TestSeam::default()).await;
         engine
             .peer
             .install(link.clone(), link.clone(), Vec::new())
@@ -9996,7 +10004,15 @@ mod remote_entry {
         installation: Installation,
         on: bool,
     ) -> (Served, Arc<Controls>, RemoteConfig, RemoteStatus) {
-        let (root, engine, link, remote, status) = prepared().await;
+        automatic_fixture_with_seam(installation, on, TestSeam::default()).await
+    }
+
+    async fn automatic_fixture_with_seam(
+        installation: Installation,
+        on: bool,
+        seam: TestSeam,
+    ) -> (Served, Arc<Controls>, RemoteConfig, RemoteStatus) {
+        let (root, engine, link, remote, status) = prepared(seam).await;
         let at_cutoff = Arc::new(AtomicBool::new(false));
         let clock_cutoff = at_cutoff.clone();
         let controls = Arc::new(Controls::new(move || {
@@ -10057,6 +10073,15 @@ mod remote_entry {
     }
 
     async fn round(served: &Served, controls: &Arc<Controls>) {
+        planned_round(served, controls)
+            .await
+            .expect("a planned round");
+    }
+
+    async fn planned_round(
+        served: &Served,
+        controls: &Arc<Controls>,
+    ) -> std::result::Result<Vec<Launched>, LaunchError> {
         let launch = Arc::new(
             Launch::open(controls.clone(), Origin::Automatic, Row::On)
                 .expect("an automatic launch"),
@@ -10068,11 +10093,12 @@ mod remote_entry {
             .get()
             .expect("staged launch routes");
         let row = routes.read_row().await.expect("read the saved switch");
-        routes
-            .plan_round(&launch, row, Round::Tick, &mut Vec::new())
-            .await
-            .expect("a planned round");
+        let mut launched = Vec::new();
+        let result = routes
+            .plan_round(&launch, row, Round::Tick, &mut launched)
+            .await;
         launch.release();
+        result.map(|_| launched)
     }
 
     #[tokio::test]
@@ -10242,6 +10268,161 @@ mod remote_entry {
             .await
             .expect("read lease")
             .expect("the held reservation");
+        assert!(
+            view.read_peer_reservation(ALIAS, &lease.run)
+                .await
+                .expect("read reservation")
+                .is_some()
+        );
+        assert_eq!(served.link.count("pin"), 1);
+        assert_eq!(served.link.count("submit"), 0);
+        drop(view);
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_remote_preclaim_failure_leaves_independent_local_work_eligible() {
+        let (served, controls, remote, status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| {
+                task.assignee = Some(REMOTE.into());
+                task.priority = 1;
+            })
+            .await;
+        let before = served.task().await;
+        std::fs::write(
+            Paths::new(served._root.path()).peer_id_path(),
+            "invalid test peer id",
+        )
+        .expect("make the controller identity read fail before claiming");
+        served
+            .runtime
+            .inner
+            .storage
+            .transaction(owner(), Lane::Entities, |unit| {
+                let mut agent = orch_core::test_support::make_agent();
+                agent.config.command = Some("printf local-output".into());
+                let mut task = orch_core::test_support::make_task();
+                task.id = "tsk_independent_local".into();
+                task.assignee = Some(agent.id.clone());
+                task.workspace_mode = Some(WorkspaceMode::Shared);
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                unit.create(Entity::Task(Box::new(task)))?;
+                Ok(())
+            })
+            .await
+            .expect("seed unrelated local work");
+
+        let launched = planned_round(&served, &controls)
+            .await
+            .expect("round survives");
+        assert_eq!(launched.len(), 1);
+        assert_eq!(launched[0].task, "tsk_independent_local");
+        assert_eq!(served.link.preflights.load(Ordering::SeqCst), 0);
+        served.assert_nothing_given_out(&before).await;
+        assert_eq!(served.runtime.shutdown().await.failed, 0);
+    }
+
+    #[tokio::test]
+    async fn automatic_remote_stale_projection_falls_back_in_the_same_round() {
+        let (served, controls, remote, mut status) =
+            automatic_fixture(Installation::DialOnly, true).await;
+        let mut alternate = status.agents[0].clone();
+        alternate.id = "alternate".into();
+        alternate.name = "Alternate".into();
+        status.agents.push(alternate);
+        let ticket = advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.labels.push("cap:linux".into()))
+            .await;
+
+        let gate = served.runtime.inner.lifecycle.hold_claim_gate().await;
+        let (pending, waiting) = tokio::sync::oneshot::channel();
+        let mut answer = Box::pin(Lifecycle::observing_gate_wait(
+            pending,
+            round(&served, &controls),
+        ));
+        tokio::select! {
+            () = &mut answer => panic!("the start must wait at the claim gate"),
+            seen = waiting => seen.expect("the planner selected a projected agent"),
+        }
+        // Both agents were offered; only the second is still available.
+        status.agents.remove(0);
+        served.runtime.inner.facade.link_ready(&ticket, &status);
+        drop(gate);
+        answer.await;
+
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("read claims");
+        let lease = view
+            .read_lease(TASK)
+            .await
+            .expect("read lease")
+            .expect("same task claimed");
+        assert_eq!(lease.agent, format!("alternate@{ALIAS}"));
+        assert_eq!(served.link.preflights.load(Ordering::SeqCst), 1);
+        assert_eq!(served.link.count("pin"), 1);
+        assert_eq!(served.link.count("submit"), 1);
+        drop(view);
+        served.runtime.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automatic_remote_unknown_commit_stops_the_round_without_sending() {
+        let (send, recv) = std::sync::mpsc::channel();
+        let (served, controls, remote, status) = automatic_fixture_with_seam(
+            Installation::DialOnly,
+            true,
+            TestSeam {
+                faults: Some(send),
+                ..TestSeam::default()
+            },
+        )
+        .await;
+        advertise(&served.runtime.inner, &remote, &status);
+        served
+            .seed(|task| task.assignee = Some(REMOTE.into()))
+            .await;
+        let faults = recv.try_recv().expect("storage fault control");
+        let (entered, wait) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *served
+            .link
+            .preflight_gate
+            .lock()
+            .expect("the scripted preflight probe") = Some((entered, released));
+        let arm = async {
+            tokio::task::spawn_blocking(move || wait.recv_timeout(Duration::from_secs(5)))
+                .await
+                .expect("the observation task")
+                .expect("preparation is complete and the claim is about to begin");
+            faults
+                .arm(CommitFault::CommittedUnknown)
+                .expect("the claim commits without a confirmed answer");
+            release.send(()).expect("preflight still owns its wait");
+        };
+
+        let (answer, ()) = tokio::join!(planned_round(&served, &controls), arm);
+        assert!(matches!(answer, Err(LaunchError::Lost)), "{answer:?}");
+        let view = served
+            .runtime
+            .inner
+            .storage
+            .read(owner())
+            .await
+            .expect("read claims");
+        let lease = view
+            .read_lease(TASK)
+            .await
+            .expect("read lease")
+            .expect("committed claim");
         assert!(
             view.read_peer_reservation(ALIAS, &lease.run)
                 .await

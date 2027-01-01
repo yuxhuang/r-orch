@@ -32,7 +32,7 @@ use orch_core::{
     ids::IdGenerator,
     remote::RemoteSubmit,
     store::{
-        Caller, Entity, EntityKind, Filter, Storage, StoreError, UnitOfWork,
+        Caller, Entity, EntityKind, Filter, Record, Storage, StoreError, UnitOfWork,
         leases::restart::{PeerReservation, RestartSession},
         request_keys::{KeyCheck, RequestScope},
     },
@@ -126,6 +126,23 @@ impl From<StartError> for Error {
     }
 }
 type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) enum PlannedError {
+    /// Preparation failed before this attempt could grant, write or send.
+    BeforeClaim(Error),
+    /// Keep the automatic loop stopped if custody or the answer may be lost.
+    Lost(Error),
+}
+
+impl From<Error> for PlannedError {
+    fn from(error: Error) -> Self {
+        Self::Lost(error)
+    }
+}
+
+fn before_claim(error: impl Into<Error>) -> PlannedError {
+    PlannedError::BeforeClaim(error.into())
+}
 
 fn remote(error: orch_core::Error) -> Error {
     Error(coordinator::Error::Remote(error.to_string()))
@@ -348,7 +365,11 @@ impl Outbound {
         request: Request,
         controls: Option<(Arc<Launch>, Arc<dyn Acceptance>)>,
     ) -> Result<Dispatched> {
-        self.dispatch_inner(request, controls, None).await
+        self.dispatch_inner(request, controls, None)
+            .await
+            .map_err(|error| match error {
+                PlannedError::BeforeClaim(error) | PlannedError::Lost(error) => error,
+            })
     }
 
     pub(crate) fn acceptance(&self) -> Option<Arc<dyn Acceptance>> {
@@ -362,7 +383,7 @@ impl Outbound {
         acceptance: Arc<dyn Acceptance>,
         evidence: Box<RemoteEvidence>,
         current: impl Fn(&RemoteEvidence, &Task) -> bool + Send + Sync + 'static,
-    ) -> Result<Dispatched> {
+    ) -> std::result::Result<Dispatched, PlannedError> {
         let plan = PlanFence {
             evidence,
             current: Box::new(current),
@@ -376,8 +397,8 @@ impl Outbound {
         request: Request,
         controls: Option<(Arc<Launch>, Arc<dyn Acceptance>)>,
         plan: Option<PlanFence>,
-    ) -> Result<Dispatched> {
-        start::dispatcher(&self.caller)?;
+    ) -> std::result::Result<Dispatched, PlannedError> {
+        start::dispatcher(&self.caller).map_err(Error::from)?;
         let hash = request_hash(&request)?;
         // SR-1: looked up as soon as the gate is held, so that no refusal that
         // follows the wait outranks a receipt. Only an answer ends the request
@@ -421,7 +442,9 @@ impl Outbound {
         };
         let gate = match entered {
             Entry::Admitted(coordinator::AtGate::Held(gate)) => gate,
-            Entry::Admitted(coordinator::AtGate::Answered(answer)) => return replayed(answer?),
+            Entry::Admitted(coordinator::AtGate::Answered(answer)) => {
+                return replayed(answer.map_err(Error::from)?);
+            }
             Entry::Replay(receipt) => return replayed(receipt),
             Entry::Blocked(reason) => return Ok(Dispatched::Blocked(reason)),
         };
@@ -436,7 +459,7 @@ impl Outbound {
             if self.drain.is_sealed() {
                 return blocked(Blocked::Controls(joined_controls::Refusal::ShuttingDown));
             }
-            return Err(Error(coordinator::Error::Stopped));
+            return Err(Error(coordinator::Error::Stopped).into());
         };
         // R44: a receipt replays first, then the seal refuses, then the saved
         // switch. It is read under the claim gate, held from here through the
@@ -448,8 +471,16 @@ impl Outbound {
         if let Some(refusal) = self.lifecycle.switch_refusal(origin).await {
             return blocked(Blocked::Controls(refusal));
         }
-        let view = self.storage.read(self.caller.clone()).await?;
-        let Some(task_row) = view.get(EntityKind::Task, &request.task).await? else {
+        let view = self
+            .storage
+            .read(self.caller.clone())
+            .await
+            .map_err(before_claim)?;
+        let Some(task_row) = view
+            .get(EntityKind::Task, &request.task)
+            .await
+            .map_err(before_claim)?
+        else {
             return blocked(Blocked::Unavailable);
         };
         let Entity::Task(task) = &task_row.entity else {
@@ -487,15 +518,27 @@ impl Outbound {
         }
         if let Err(reason) = coordinator::task_blocker(view.as_ref(), task)
             .await
-            .map_err(Error)?
+            .map_err(before_claim)?
         {
             return blocked(reason);
         }
+        let planned = plan.is_some();
+        let stale_agent = || {
+            if planned {
+                Dispatched::Refused(Refusal::AgentUnavailable)
+            } else {
+                Dispatched::Blocked(Blocked::Unavailable.as_str())
+            }
+        };
         // Read before the directory is: see `RemoteReads::numbers`.
         let numbers = self.remote.numbers();
-        let (projection, instance) = match self.resolve(task, &request.agent).await? {
+        let (projection, instance) = match self
+            .resolve(task, &request.agent)
+            .await
+            .map_err(PlannedError::BeforeClaim)?
+        {
             Ok(selected) => selected,
-            Err(reason) => return blocked(reason),
+            Err(_) => return Ok(stale_agent()),
         };
         if let Some(plan) = &plan
             && (instance != plan.evidence.agent.instance
@@ -506,14 +549,19 @@ impl Outbound {
             return blocked(Blocked::Remote);
         }
         // A stored Agent with the projected ID is a collision, never a target.
-        if view.get(EntityKind::Agent, &projection.id).await?.is_some() {
-            return blocked(Blocked::Unavailable);
+        if view
+            .get(EntityKind::Agent, &projection.id)
+            .await
+            .map_err(before_claim)?
+            .is_some()
+        {
+            return Ok(stale_agent());
         }
         let Some(remote_ref) = projection.remote.clone() else {
-            return blocked(Blocked::Unavailable);
+            return Ok(stale_agent());
         };
         let Some((worker_agent, _)) = projection.id.rsplit_once('@') else {
-            return blocked(Blocked::Unavailable);
+            return Ok(stale_agent());
         };
         let worker_agent = worker_agent.to_owned();
         let remote_alias = remote_ref.alias.clone();
@@ -522,7 +570,7 @@ impl Outbound {
         let mut agents = Vec::new();
         for row in coordinator::rows(view.as_ref(), Filter::Agents)
             .await
-            .map_err(Error)?
+            .map_err(before_claim)?
         {
             if let Entity::Agent(agent) = row.entity {
                 agents.push(*agent);
@@ -532,7 +580,7 @@ impl Outbound {
             .remote
             .roster(MAX_REMOTE_ROSTER)
             .await
-            .map_err(remote)?
+            .map_err(|error| before_claim(remote(error)))?
         else {
             return Ok(Dispatched::Unsendable(format!(
                 "remote roster exceeds the {MAX_REMOTE_ROSTER} agents a prompt carries"
@@ -550,9 +598,9 @@ impl Outbound {
         )
         .await
         .map_err(|e| {
-            Error(coordinator::Error::Process(orch_core::Error::other(
+            PlannedError::BeforeClaim(Error(coordinator::Error::Process(orch_core::Error::other(
                 e.to_string(),
-            )))
+            ))))
         })?;
         drop(view);
         // Last look before the claim: the directory and link may have changed
@@ -560,12 +608,17 @@ impl Outbound {
         // check, and it holds the worker instance selected here.
         if self
             .recheck(task, &projection, &instance, number)
-            .await?
+            .await
+            .map_err(PlannedError::BeforeClaim)?
             .is_err()
         {
-            return blocked(Blocked::Unavailable);
+            return Ok(stale_agent());
         }
-        let controller = self.remote.controller_id().await.map_err(remote)?;
+        let controller = self
+            .remote
+            .controller_id()
+            .await
+            .map_err(|error| before_claim(remote(error)))?;
         let run_id = self.ids.generate("run");
         let now_ms = self.clock.now_ms();
         let submit = RemoteSubmit {
@@ -653,15 +706,17 @@ impl Outbound {
                     .as_ref()
                     .is_some_and(|authority| authority.sample_stop().is_err())
                 {
-                    return Some(Err(Error(coordinator::Error::elapsed_stopped(None, None))));
+                    return Some(Err(
+                        Error(coordinator::Error::elapsed_stopped(None, None)).into()
+                    ));
                 }
                 match self
                     .recheck(task, &input.projection, &instance, number)
                     .await
                 {
                     Ok(Ok(())) => None,
-                    Ok(Err(())) => Some(blocked(Blocked::Unavailable)),
-                    Err(error) => Some(Err(error)),
+                    Ok(Err(())) => Some(Ok(stale_agent())),
+                    Err(error) => Some(Err(PlannedError::BeforeClaim(error))),
                 }
             };
             match disk.hold(stopped, fences).await {
@@ -686,7 +741,7 @@ impl Outbound {
         }
         // A removal may have begun since the last look; no await follows it.
         if !self.remote.unchanged(&remote_alias, number) {
-            return blocked(Blocked::Unavailable);
+            return Ok(stale_agent());
         }
         let job = self
             .peer
@@ -803,6 +858,7 @@ impl Outbound {
         })
         .await
         .map_err(|_| Error(coordinator::Error::WorkerLost))?
+        .map_err(PlannedError::Lost)
     }
 
     /// Resolve the request's agent to exactly one eligible, online projection,
@@ -969,7 +1025,7 @@ fn eligible(task: &Task, agent: &Agent) -> bool {
         && crate::agent_service::AgentService::find_best_in(task, vec![agent.clone()]).is_some()
 }
 
-fn blocked(reason: Blocked) -> Result<Dispatched> {
+fn blocked<E>(reason: Blocked) -> std::result::Result<Dispatched, E> {
     Ok(Dispatched::Blocked(reason.as_str()))
 }
 
@@ -1051,7 +1107,13 @@ fn reserve_remote_start(
         }
         if plan.evidence.goal_seen
             && let Some(goal) = &task.goal_id
-            && unit.get(EntityKind::Goal, goal)?.is_none()
+            && !matches!(
+                unit.get(EntityKind::Goal, goal)?,
+                Some(Record {
+                    entity: Entity::Goal(_),
+                    ..
+                })
+            )
         {
             return Ok(Claimed::Refused(Refusal::TaskUnavailable));
         }
