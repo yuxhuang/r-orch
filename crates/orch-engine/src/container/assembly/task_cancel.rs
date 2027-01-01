@@ -50,6 +50,8 @@ pub enum TaskCancelled {
     KeyConflict,
     NotFound,
     NotCancellable(TaskStatus),
+    /// Completion retained a merge warning. The cancel itself did not apply.
+    MergeConflict(String),
     /// A run or recovery holds the task. Nothing was changed.
     Busy,
     /// The submitted unit failed. `outcome` is the writer's receipt, `None`
@@ -314,6 +316,7 @@ async fn answer(
         },
         cancel::Outcome::Replay => TaskCancelled::Replayed(seen.stored.get().cloned().flatten()),
         cancel::Outcome::KeyConflict => TaskCancelled::KeyConflict,
+        cancel::Outcome::MergeConflict(message) => TaskCancelled::MergeConflict(message),
         cancel::Outcome::Missing => TaskCancelled::NotFound,
         cancel::Outcome::NotCancellable => match seen.status.get() {
             Some(status) => TaskCancelled::NotCancellable(*status),

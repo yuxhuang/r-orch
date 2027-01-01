@@ -1812,3 +1812,376 @@ async fn a_leased_agent_without_a_row_keeps_the_cancellation() {
         assert_eq!(text(&restored, LEFT), "cancelled/0/0", "{case}");
     }
 }
+
+/// #1591: a restored run that carries the merge warning keeps it, and even a
+/// proven transfer is cancelled with no retry. The new assignee stays.
+#[tokio::test]
+async fn a_restored_merge_warning_is_kept_and_frees_no_task() {
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    // A transfer, no transfer and an absent agent, restored from a backup and
+    // staged as an import of an export archive stages it.
+    let cases = ["by-id", "by-name", "alias", "absent", "pair-absent"];
+    let imports = [None, Some("/synthetic/imported project")];
+    for (case, import) in cases.into_iter().flat_map(|c| imports.map(|i| (c, i))) {
+        let marked = warning.clone();
+        let arrange = transfer_case(case);
+        let fixture = Fixture::adjusted("p", move |u| {
+            arrange(u)?;
+            let row = u.get(EntityKind::Run, "run_test1")?.expect("the run");
+            let Entity::Run(mut run) = row.entity else {
+                panic!("expected run");
+            };
+            run.error = Some(marked);
+            u.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await;
+        let blobs = fixture.root().join("blobs");
+        let before = held(&fixture.backup.join("orch.db"), &blobs)
+            .await
+            .expect("the backup");
+        let staged = fixture
+            .run_with(
+                |pre| pre.project_directory = import,
+                SCRATCH,
+                &mut |_, _| Ok(()),
+            )
+            .expect(case);
+        let restored = fixture.root().join(&staged.directory).join("orch.db");
+        let [project, _] = held(&restored, &blobs).await.expect("the staged state");
+        let Entity::Run(run) = &project.run.entity else {
+            panic!("expected run");
+        };
+        assert_eq!(run.status, RunStatus::Cancelled, "{case}");
+        assert_eq!(run.error.as_deref(), Some(warning.as_str()), "{case}");
+        let Entity::Task(task) = &project.task.entity else {
+            panic!("expected task");
+        };
+        let Entity::Task(old) = &before[0].task.entity else {
+            panic!("expected task");
+        };
+        // An agent that no longer holds the task is not its owner to close.
+        let expected = if case == "pair-absent" {
+            old.status
+        } else {
+            TaskStatus::Cancelled
+        };
+        assert_eq!(task.status, expected, "{case}");
+        assert_eq!(task.assignee, old.assignee, "{case}");
+        let retry = (case == "pair-absent").then(|| before[0].retry.clone());
+        assert_eq!(project.retry, retry.flatten(), "{case}");
+        assert_eq!(project.leases, 0, "{case}");
+    }
+}
+
+/// Project `p` of a database, which is all that an export archive holds.
+async fn held_p(database: &Path, blobs: &Path) -> Held {
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("reopened");
+    let data = Arc::new(acquire(&copy));
+    fs::copy(database, data.database_path()).unwrap();
+    fs::set_permissions(data.database_path(), PermissionsExt::from_mode(0o600)).unwrap();
+    copy_tree(&blobs.join("sha256"), &copy.join("blobs/sha256"));
+    let storage = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    let held = storage
+        .transaction(caller("p"), Lane::Maintenance, |u| {
+            let get = |kind, id| u.get(kind, id).map(|r| r.unwrap());
+            Ok(Held {
+                run: get(EntityKind::Run, "run_test1")?,
+                task: get(EntityKind::Task, "tsk_test1")?,
+                agent: get(EntityKind::Agent, "agt_test1")?,
+                retry: u.get_retry("tsk_test1")?,
+                leases: u.list_leases()?.len(),
+            })
+        })
+        .await
+        .unwrap();
+    storage.close().await.unwrap();
+    held
+}
+
+/// #1591: a real export of a marked run, unpacked and staged as its import
+/// stages it, closes the run as a restore does.
+#[tokio::test]
+async fn an_exported_merge_warning_is_kept_by_the_import_and_frees_no_task() {
+    use crate::data_dir::backup::restore::manifest::archive::unpack::unpack;
+
+    const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    for case in ["by-id", "by-name", "alias", "absent", "pair-absent"] {
+        let marked = warning.clone();
+        let arrange = transfer_case(case);
+        let mut fixture = Fixture::adjusted("p", move |u| {
+            arrange(u)?;
+            let row = u.get(EntityKind::Run, "run_test1")?.expect("the run");
+            let Entity::Run(mut run) = row.entity else {
+                panic!("expected run");
+            };
+            run.error = Some(marked);
+            u.update(Entity::Run(run), row.revision)?;
+            Ok(())
+        })
+        .await;
+        let blobs = fixture.root().join("blobs");
+        let before = held_p(&fixture.backup.join("orch.db"), &blobs).await;
+
+        let out = fixture.temp.path().join("out");
+        let workspaces = fixture.temp.path().join("workspaces");
+        fs::create_dir(&out).unwrap();
+        fs::create_dir(&workspaces).unwrap();
+        let storage = SqliteStorage::open(fixture.data.clone(), StorageOptions::default()).unwrap();
+        storage
+            .export_to(
+                caller("p"),
+                &DeletionExclusion::default(),
+                GENERATION,
+                &ConfinedDir::open(&workspaces).unwrap(),
+                &out.join("export.tar"),
+                |_| Ok(()),
+            )
+            .expect(case);
+        storage.close().await.unwrap();
+
+        let unpacked_at = fixture.temp.path().join("unpacked");
+        let parent = ConfinedDir::create(&unpacked_at).unwrap();
+        let source = ConfinedDir::open(&out).unwrap();
+        let unpacked = unpack(
+            &source,
+            "export.tar".as_ref(),
+            &parent,
+            "archive",
+            u64::MAX,
+            0,
+        )
+        .expect(case);
+        fixture.backup = unpacked_at.join("archive");
+        fixture.schema = unpacked.manifest.schema_version as usize;
+        fixture.files = unpacked
+            .manifest
+            .files
+            .iter()
+            .map(|row| (row.name.clone(), row.size, row.sha256.clone()))
+            .collect();
+
+        let staged = fixture
+            .run_with(
+                |pre| pre.project_directory = Some("/synthetic/imported project"),
+                SCRATCH,
+                &mut |_, _| Ok(()),
+            )
+            .expect(case);
+        let restored = fixture.root().join(&staged.directory);
+        let project = held_p(&restored.join("orch.db"), &restored.join("blobs")).await;
+        let Entity::Run(run) = &project.run.entity else {
+            panic!("expected run");
+        };
+        assert_eq!(run.status, RunStatus::Cancelled, "{case}");
+        assert_eq!(run.error.as_deref(), Some(warning.as_str()), "{case}");
+        let (Entity::Task(task), Entity::Task(old)) = (&project.task.entity, &before.task.entity)
+        else {
+            panic!("expected task");
+        };
+        let expected = if case == "pair-absent" {
+            old.status
+        } else {
+            TaskStatus::Cancelled
+        };
+        assert_eq!(task.status, expected, "{case}");
+        assert_eq!(task.assignee, old.assignee, "{case}");
+        let retry = (case == "pair-absent").then(|| before.retry.clone());
+        assert_eq!(project.retry, retry.flatten(), "{case}");
+        assert_eq!(project.leases, 0, "{case}");
+    }
+}
+
+/// A peer's worker has a reservation and no agent row: take the leased agent's
+/// row away from a database, as `a_leased_agent_without_a_row_keeps_the_cancellation`
+/// does from a backup.
+const WITHOUT_THE_LEASED_AGENT: &str = "
+    INSERT INTO restart_sessions(identity,lineage,previous)
+        SELECT lower(hex(randomblob(16))),value,NULL
+        FROM daemon_config WHERE key='lineage';
+    INSERT INTO restart_head(singleton,session)
+        SELECT 1,max(sequence) FROM restart_sessions;
+    INSERT INTO peer_reservations(project_id,task_id,agent_id,run_id,lineage,epoch,
+            expires_at,session,controller_id,alias,execution_key,state)
+        SELECT project_id,task_id,agent_id,run_id,lineage,epoch,expires_at,
+            (SELECT session FROM restart_head),'controller','alias','key','uncertain'
+        FROM leases WHERE project_id='p';
+    DELETE FROM agents WHERE project_id='p' AND id='agt_test1';";
+
+/// Project `p`'s run, task, queue, leases and the leased agent's row.
+const MARKED_LEFT: &str = "SELECT
+    (SELECT status FROM runs WHERE project_id='p') || '/' ||
+    (SELECT status FROM tasks WHERE project_id='p') || '/' ||
+    (SELECT count(*) FROM retry_queue WHERE project_id='p') || '/' ||
+    (SELECT count(*) FROM leases WHERE project_id='p') || '/' ||
+    (SELECT count(*) FROM agents WHERE project_id='p' AND id='agt_test1')";
+
+/// The stored warning and assignee of project `p`, read through the port from a
+/// copy of `database`.
+async fn error_and_assignee(database: &Path, blobs: &Path) -> (Option<String>, Option<String>) {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let copy = temp.path().join("reopened");
+    let data = Arc::new(acquire(&copy));
+    fs::copy(database, data.database_path()).expect("copy the database");
+    fs::set_permissions(data.database_path(), PermissionsExt::from_mode(0o600))
+        .expect("restrict the copy");
+    copy_tree(&blobs.join("sha256"), &copy.join("blobs/sha256"));
+    let storage = SqliteStorage::open(data, StorageOptions::default()).expect("open storage");
+    let view = storage.read(caller("p")).await.expect("read storage");
+    let Some(Record {
+        entity: Entity::Run(run),
+        ..
+    }) = view
+        .get(EntityKind::Run, "run_test1")
+        .await
+        .expect("read the row")
+    else {
+        panic!("expected run");
+    };
+    let Some(Record {
+        entity: Entity::Task(task),
+        ..
+    }) = view
+        .get(EntityKind::Task, "tsk_test1")
+        .await
+        .expect("read the row")
+    else {
+        panic!("expected task");
+    };
+    drop(view);
+    storage.close().await.expect("close storage");
+    (run.error, task.assignee)
+}
+
+/// Arrange `case` with a merge warning on its Running run.
+async fn marked(case: &'static str, warning: String) -> Fixture {
+    let arrange = transfer_case(case);
+    Fixture::adjusted("p", move |u| {
+        arrange(u)?;
+        let row = u.get(EntityKind::Run, "run_test1")?.expect("the run");
+        let Entity::Run(mut run) = row.entity else {
+            panic!("expected run");
+        };
+        run.error = Some(warning);
+        u.update(Entity::Run(run), row.revision)?;
+        Ok(())
+    })
+    .await
+}
+
+/// #1591 with R100: a transfer and no transfer, and no row for the leased
+/// agent. The run is closed with its warning, the task is cancelled with its
+/// assignee and no retry, and no agent row appears.
+#[tokio::test]
+async fn restore_keeps_a_running_warning_without_the_leased_agent_row() {
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    for case in ["by-id", "by-name", "alias", "absent"] {
+        let mut fixture = marked(case, warning.clone()).await;
+        fixture.tamper(WITHOUT_THE_LEASED_AGENT);
+        let database = fixture.backup.join("orch.db");
+        assert_eq!(
+            text(&database, MARKED_LEFT),
+            "running/in_progress/1/1/0",
+            "{case}: the backup"
+        );
+        let blobs = fixture.root().join("blobs");
+        let (_, assignee) = error_and_assignee(&database, &blobs).await;
+        let staged = fixture.run().expect(case);
+        let restored = fixture.root().join(&staged.directory).join("orch.db");
+        assert_eq!(
+            text(&restored, MARKED_LEFT),
+            "cancelled/cancelled/0/0/0",
+            "{case}"
+        );
+        assert_eq!(
+            error_and_assignee(&restored, &blobs).await,
+            (Some(warning.clone()), assignee),
+            "{case}"
+        );
+    }
+}
+
+/// The same through a real export of the marked run and its import.
+#[tokio::test]
+async fn export_import_keeps_a_running_warning_without_the_leased_agent_row() {
+    use crate::data_dir::backup::restore::manifest::archive::unpack::unpack;
+
+    const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    for case in ["by-id", "by-name", "alias", "absent"] {
+        let mut fixture = marked(case, warning.clone()).await;
+        let live = fixture.data.database_path();
+        let conn = Connection::open(&live).expect("open the database");
+        conn.execute_batch(WITHOUT_THE_LEASED_AGENT)
+            .expect("edit the database");
+        conn.close().expect("close the database");
+        assert_eq!(
+            text(&live, MARKED_LEFT),
+            "running/in_progress/1/1/0",
+            "{case}: the source"
+        );
+        let blobs = fixture.root().join("blobs");
+        let (_, assignee) = error_and_assignee(&fixture.backup.join("orch.db"), &blobs).await;
+
+        let out = fixture.temp.path().join("out");
+        let workspaces = fixture.temp.path().join("workspaces");
+        fs::create_dir(&out).expect("create the directory");
+        fs::create_dir(&workspaces).expect("create the directory");
+        let storage = SqliteStorage::open(fixture.data.clone(), StorageOptions::default())
+            .expect("open storage");
+        storage
+            .export_to(
+                caller("p"),
+                &DeletionExclusion::default(),
+                GENERATION,
+                &ConfinedDir::open(&workspaces).expect("open the confined directory"),
+                &out.join("export.tar"),
+                |_| Ok(()),
+            )
+            .expect(case);
+        storage.close().await.expect("close storage");
+
+        let unpacked_at = fixture.temp.path().join("unpacked");
+        let parent = ConfinedDir::create(&unpacked_at).expect("open the confined directory");
+        let source = ConfinedDir::open(&out).expect("open the confined directory");
+        let unpacked = unpack(
+            &source,
+            "export.tar".as_ref(),
+            &parent,
+            "archive",
+            u64::MAX,
+            0,
+        )
+        .expect(case);
+        fixture.backup = unpacked_at.join("archive");
+        fixture.schema = unpacked.manifest.schema_version as usize;
+        fixture.files = unpacked
+            .manifest
+            .files
+            .iter()
+            .map(|row| (row.name.clone(), row.size, row.sha256.clone()))
+            .collect();
+
+        let staged = fixture
+            .run_with(
+                |pre| pre.project_directory = Some("/synthetic/imported project"),
+                SCRATCH,
+                &mut |_, _| Ok(()),
+            )
+            .expect(case);
+        let restored = fixture.root().join(&staged.directory).join("orch.db");
+        assert_eq!(
+            text(&restored, MARKED_LEFT),
+            "cancelled/cancelled/0/0/0",
+            "{case}"
+        );
+        let staging = fixture.root().join(&staged.directory);
+        assert_eq!(
+            error_and_assignee(&restored, &staging.join("blobs")).await,
+            (Some(warning.clone()), assignee),
+            "{case}"
+        );
+    }
+}

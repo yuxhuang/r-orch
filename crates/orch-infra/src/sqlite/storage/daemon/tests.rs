@@ -1777,3 +1777,234 @@ mod retained_contracts {
         storage.close().await.unwrap();
     }
 }
+
+/// `write_daemon_owned_synced` admits only its own proven synced COMMIT.
+#[tokio::test]
+async fn sqlite_synced_daemon_write_answers_ok_only_for_its_own_proven_commit() {
+    let (_root, data) = crate::sqlite::test_data();
+    let level = Arc::new(Mutex::new(None));
+    let seen = level.clone();
+    let options = StorageOptions {
+        writer_commit_probe: Some(Box::new(move |tx| {
+            *seen.lock().unwrap() = Some(
+                tx.pragma_query_value(None, "synchronous", |row| row.get::<_, i64>(0))
+                    .unwrap(),
+            );
+            None
+        })),
+        ..Default::default()
+    };
+    let storage = SqliteStorage::open(Arc::new(data), options).unwrap();
+    storage
+        .write_daemon_owned_synced(
+            caller(),
+            store::Lane::Entities,
+            Box::new(|unit| unit.create(entity("synced")).map(|_| ())),
+            evidence("synced"),
+        )
+        .await
+        .expect("a proven commit");
+    assert_eq!(
+        *level.lock().unwrap(),
+        Some(2),
+        "synchronous=FULL at COMMIT"
+    );
+    let refused = storage
+        .write_daemon_owned_synced(
+            caller(),
+            store::Lane::Entities,
+            Box::new(|unit| {
+                unit.create(entity("rolled-back"))?;
+                Err(StoreError::StaleEpoch)
+            }),
+            evidence("rolled-back"),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::StaleEpoch)),
+        "{refused:?}"
+    );
+    storage.close().await.unwrap();
+}
+
+/// A commit that the read-back finds is stored, but nothing showed its sync.
+#[tokio::test]
+async fn sqlite_synced_daemon_write_refuses_an_unknown_commit_that_is_read_back() {
+    for committed in [true, false] {
+        let (_root, data) = crate::sqlite::test_data();
+        let storage = SqliteStorage::open(Arc::new(data), unknown_options(committed, 10)).unwrap();
+        let result = storage
+            .write_daemon_owned_synced(
+                caller(),
+                store::Lane::Entities,
+                Box::new(|unit| unit.create(entity("first")).map(|_| ())),
+                evidence("first"),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Backend(_))),
+            "{committed}: {result:?}"
+        );
+        let view = storage.read(caller()).await.unwrap();
+        assert_eq!(
+            view.get(EntityKind::Config, "first")
+                .await
+                .unwrap()
+                .is_some(),
+            committed
+        );
+        drop(view);
+        storage.close().await.unwrap();
+    }
+}
+
+/// One synced write of `key`, as the merge warning is written.
+async fn synced(storage: &SqliteStorage, key: &'static str) -> store::Result<()> {
+    storage
+        .write_daemon_owned_synced(
+            caller(),
+            store::Lane::Entities,
+            Box::new(move |unit| unit.create(entity(key)).map(|_| ())),
+            evidence(key),
+        )
+        .await
+}
+
+async fn stored(storage: &SqliteStorage, key: &str) -> bool {
+    let view = storage.read(caller()).await.unwrap();
+    view.get(EntityKind::Config, key).await.unwrap().is_some()
+}
+
+/// A writer that cannot raise its level refuses the write before it runs.
+#[tokio::test]
+async fn sqlite_synced_daemon_write_is_refused_when_full_is_not_established() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let (_root, data) = crate::sqlite::test_data();
+    let options = StorageOptions {
+        writer_setup: Some(Box::new(|conn| {
+            conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Pragma {
+                    pragma_name: "synchronous",
+                    pragma_value: Some("2"),
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        })),
+        ..Default::default()
+    };
+    let storage = SqliteStorage::open(Arc::new(data), options).unwrap();
+    let result = synced(&storage, "no-full").await;
+    assert!(matches!(result, Err(StoreError::Backend(_))), "{result:?}");
+    assert!(!stored(&storage, "no-full").await);
+    storage.close().await.unwrap();
+}
+
+/// A failed sync proves nothing, whether or not the row reached the database.
+#[tokio::test]
+async fn sqlite_synced_daemon_write_refuses_a_sync_io_error() {
+    for committed in [true, false] {
+        let (_root, data) = crate::sqlite::test_data();
+        let options = unknown_options(committed, rusqlite::ffi::SQLITE_IOERR_FSYNC);
+        let storage = SqliteStorage::open(Arc::new(data), options).unwrap();
+        let result = synced(&storage, "failed-sync").await;
+        assert!(
+            matches!(result, Err(StoreError::Backend(_))),
+            "{committed}: {result:?}"
+        );
+        assert_eq!(stored(&storage, "failed-sync").await, committed);
+        storage.close().await.unwrap();
+    }
+}
+
+/// The unit commits and answers without a receipt: nothing proves the sync, so
+/// the write is refused though its row is there.
+#[tokio::test]
+async fn a_success_without_settlement_refuses_the_merge_warning() {
+    let (_root, data) = crate::sqlite::test_data();
+    let storage =
+        SqliteStorage::open(Arc::new(data), StorageOptions::default()).expect("open storage");
+    let result = super::LOSE_SETTLEMENT
+        .scope((), synced(&storage, "unsettled"))
+        .await;
+    assert!(matches!(result, Err(StoreError::Backend(_))), "{result:?}");
+    assert!(stored(&storage, "unsettled").await);
+    synced(&storage, "settled")
+        .await
+        .expect("the same write with its receipt");
+    storage.close().await.expect("close storage");
+}
+
+/// Past the writer's drain cutoff no warning is admitted.
+#[tokio::test]
+async fn sqlite_synced_daemon_write_is_refused_past_the_writer_cutoff() {
+    let (_root, data) = crate::sqlite::test_data();
+    let data = Arc::new(data);
+    let storage = SqliteStorage::open(data.clone(), StorageOptions::default()).unwrap();
+    synced(&storage, "before-cutoff").await.expect("admitted");
+    storage.set_write_drain_deadline(std::time::Instant::now());
+    let result = synced(&storage, "past-cutoff").await;
+    assert!(result.is_err(), "{result:?}");
+    storage.close().await.unwrap();
+    drop(storage);
+    let reopened = SqliteStorage::open(data, StorageOptions::default()).unwrap();
+    assert!(stored(&reopened, "before-cutoff").await);
+    assert!(!stored(&reopened, "past-cutoff").await);
+    reopened.close().await.unwrap();
+}
+
+/// #1591: pruning a run's events leaves its merge warning on the run.
+#[tokio::test]
+async fn sqlite_pruning_events_keeps_the_merge_warning() {
+    use orch_core::store::StorageExt;
+    use orch_core::store::events::SequencedEvent;
+    use orch_core::store::leases::ClaimedRunOutcome;
+    use orch_core::test_support::{make_agent, make_run, make_task};
+    let (_root, data) = crate::sqlite::test_data();
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default()).unwrap();
+    let warning = format!("{}branch synthetic", orch_domain::Run::MERGE_STARTED_PREFIX);
+    let marked = warning.clone();
+    let deleted = storage
+        .transaction(caller(), store::Lane::Entities, move |unit| {
+            let task = make_task();
+            let agent = make_agent();
+            let mut run = make_run();
+            run.task_id = task.id.clone();
+            run.agent_id = agent.id.clone();
+            run.status = orch_domain::RunStatus::Running;
+            run.error = Some(marked);
+            let id = run.id.clone();
+            unit.create(Entity::Task(Box::new(task)))?;
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            let ClaimedRunOutcome::Granted { lease, .. } = unit.allocate_claimed_run(run, 0)?
+            else {
+                panic!("the invented claim is free");
+            };
+            unit.append_events(
+                &id,
+                &lease.lineage,
+                lease.epoch,
+                &[SequencedEvent {
+                    seq: 1,
+                    event: orch_domain::RunEvent {
+                        timestamp: "2026-01-01T00:00:00.000Z".into(),
+                        event_type: orch_domain::RunEventType::AgentOutput,
+                        data: serde_json::json!("synthetic"),
+                    },
+                }],
+            )?;
+            let deleted = unit.prune_events(&id, 10)?.deleted;
+            let Some(record) = unit.get(EntityKind::Run, &id)? else {
+                panic!("pruning never deletes a run");
+            };
+            let Entity::Run(run) = record.entity else {
+                panic!("expected a run");
+            };
+            assert_eq!(run.error.as_deref(), Some(warning.as_str()));
+            Ok(deleted)
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1, "the event was really pruned");
+    storage.close().await.unwrap();
+}

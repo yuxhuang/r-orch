@@ -566,6 +566,17 @@ pub(crate) fn evaluate(unit: &dyn UnitOfWork, r: &FinishRecord) -> Result<RunFin
         tokens_cache_read: count(r.usage.tokens_cache_read)?,
         tokens_cache_write: count(r.usage.tokens_cache_write)?,
     };
+    if let Some(warning) = run.pending_workspace_merge()
+        && !finish
+            .task
+            .as_ref()
+            .is_some_and(|task| task.next.status == TaskStatus::Done)
+    {
+        finish.outcome.error = Some(match finish.outcome.error.take() {
+            Some(error) => format!("{warning}\n{error}"),
+            None => warning.to_owned(),
+        });
+    }
     finish.remove_workspace = r.policy.remove_workspace
         && !reassigned
         && r.policy
@@ -741,6 +752,7 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
             Ok(Staged::NoEffect)
         };
     }
+    let warning = run.pending_workspace_merge();
     // Related writes need the stored local ownership pair, not a guessed task
     // from a missing/mismatched Run or the supervisor's historical snapshot.
     if (mine || lease.is_none()) && run.task_id == r.task && run.agent_id == r.agent {
@@ -765,8 +777,10 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
             {
                 // R41's D1 exception: a proven transfer of this attempt, under
                 // the exact lease, frees the task and writes no retry.
-                let transferred =
-                    mine && task.attempts == run.attempt && proven_transfer(u, &task, r.agent)?;
+                let transferred = warning.is_none()
+                    && mine
+                    && task.attempts == run.attempt
+                    && proven_transfer(u, &task, r.agent)?;
                 task.status = if transferred {
                     TaskStatus::Todo
                 } else {
@@ -802,9 +816,13 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
         let l = lease.expect("mine has lease");
         u.release_lease(&l.task, &l.lineage, l.epoch)?;
     }
+    run.error = Some(
+        warning
+            .unwrap_or("supervised process ended; finish requires recovery")
+            .into(),
+    );
     run.status = RunStatus::Cancelled;
     run.finished_at = Some(r.finished_at.to_owned());
-    run.error = Some("supervised process ended; finish requires recovery".into());
     run.error_kind = None;
     // The witness is the final revision after every related write.
     u.update(Entity::Run(run), row.revision)?;
@@ -1314,6 +1332,7 @@ mod reassignment_tests {
             pub(super) unit: &'a mut dyn UnitOfWork,
             pub(super) second: Option<Lease>,
             pub(super) deny_pending_page: bool,
+            pub(super) deny_run_read: bool,
         }
 
         impl UnitOfWork for Unit<'_> {
@@ -1321,6 +1340,9 @@ mod reassignment_tests {
                 self.unit.caller()
             }
             fn get(&self, kind: EntityKind, id: &str) -> Result<Option<Record>> {
+                if self.deny_run_read && kind == EntityKind::Run {
+                    return Err(super::unrelated_page_error());
+                }
                 self.unit.get(kind, id)
             }
             fn list(&self, filter: &Filter, page: &PageRequest) -> Result<Page<Record>> {
@@ -1522,6 +1544,68 @@ mod reassignment_tests {
         ))
     }
 
+    /// #1591: a closure that cannot read the run leaves it open with its
+    /// warning and its lease, so a later closure still sees both.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_failed_run_lookup_leaves_a_marked_run_open() {
+        for kind in ["memory", "file", "sqlite"] {
+            let f = Fixture::new(kind).await;
+            let storage = f.storage.as_ref();
+            let record = tests::seed(storage).await;
+            storage
+                .transaction(caller(), Lane::Entities, |unit| {
+                    let row = unit.get(EntityKind::Run, "run")?.expect("the run");
+                    let Entity::Run(mut run) = row.entity else {
+                        panic!("expected run");
+                    };
+                    run.error = Some(format!(
+                        "{}branch synthetic",
+                        orch_domain::Run::MERGE_STARTED_PREFIX
+                    ));
+                    unit.update(Entity::Run(run), row.revision)?;
+                    Ok(())
+                })
+                .await
+                .expect("mark the run");
+            let before = rows(storage).await;
+            let closed = storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    close_unit(
+                        &mut forwarded_unit::Unit {
+                            unit,
+                            second: None,
+                            deny_pending_page: false,
+                            deny_run_read: true,
+                        },
+                        CloseRun {
+                            run: &record.run,
+                            task: &record.task,
+                            agent: &record.agent,
+                            fence: Some((&record.lineage, record.epoch)),
+                            finished_at: &record.outcome.finished_at,
+                            event_gaps: &record.event_gaps,
+                            route: RetryDeletionRoute::LiveFinish,
+                            now_ms: record.policy.now_ms,
+                        },
+                    )
+                    .map(drop)
+                })
+                .await;
+            assert!(closed.is_err(), "{kind}: {closed:?}");
+            assert_eq!(rows(storage).await, before, "{kind}");
+            let view = storage.read(caller()).await.expect("snapshot");
+            assert!(
+                view.read_lease("task").await.expect("lease").is_some(),
+                "{kind}"
+            );
+            drop(view);
+            if let Some(sqlite) = &f.sqlite {
+                sqlite.close().await.expect("close SQLite");
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     struct IsolatedIntentWriter {
         storage: Arc<dyn Storage>,
@@ -1560,6 +1644,7 @@ mod reassignment_tests {
                             unit,
                             second: None,
                             deny_pending_page: true,
+                            deny_run_read: false,
                         })?;
                         assert!(matches!(
                             unit.get(EntityKind::Run, "run")?.expect("settled run").entity,
@@ -1827,6 +1912,7 @@ mod reassignment_tests {
                                     unit,
                                     second: Some(second),
                                     deny_pending_page: false,
+                                    deny_run_read: false,
                                 },
                                 &run,
                                 lease.as_ref(),
