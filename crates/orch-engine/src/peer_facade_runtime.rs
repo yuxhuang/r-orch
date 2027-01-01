@@ -35,6 +35,18 @@ use tokio_util::sync::CancellationToken;
 mod consumer;
 pub(crate) use consumer::Consumer;
 
+#[cfg(test)]
+pub(crate) struct ClaimHandoffBarrier {
+    pub(crate) committed: oneshot::Sender<()>,
+    pub(crate) release: oneshot::Receiver<()>,
+    pub(crate) reader_present: oneshot::Sender<bool>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static CLAIM_HANDOFF: std::cell::Cell<Option<ClaimHandoffBarrier>>;
+}
+
 #[cfg(feature = "r39-test-barrier")]
 tokio::task_local! {
     static R39_CLAIM: std::cell::Cell<Option<R39ClaimBarrier>>;
@@ -508,12 +520,23 @@ impl PeerRuns {
             Arc<Transport>,
         ) -> futures::future::BoxFuture<'static, Result<Phase>>,
     ) -> Result<Job> {
+        self.admit_phase(move |owner, transport, _| run(owner, transport))
+    }
+
+    fn admit_phase(
+        self: &Arc<Self>,
+        run: impl FnOnce(
+            Arc<Self>,
+            Arc<Transport>,
+            &mut JoinSet<PhaseCompletion>,
+        ) -> BoxFuture<'static, Result<Phase>>,
+    ) -> Result<Job> {
         let mut work = self.work.lock().unwrap_or_else(|e| e.into_inner());
         if work.stopped {
             return Err(Error::Stopped);
         }
         let transport = work.transport.clone().ok_or(Error::Stopped)?;
-        let future = run(self.clone(), transport);
+        let future = run(self.clone(), transport, &mut work.tasks);
         let (sender, receiver) = oneshot::channel();
         work.tasks.spawn(async move {
             let result = Arc::new(future.await);
@@ -827,7 +850,11 @@ impl PeerRuns {
         }
         #[cfg(feature = "r39-test-barrier")]
         let barrier = R39_CLAIM.try_with(std::cell::Cell::take).ok().flatten();
-        self.phase(move |owner, transport| {
+        #[cfg(test)]
+        let handoff_barrier = CLAIM_HANDOFF.try_with(std::cell::Cell::take).ok().flatten();
+        self.admit_phase(move |owner, transport, tasks| {
+            let delivery =
+                consumer.map(|consumer| owner.attach_consumer(transport.clone(), tasks, consumer));
             Box::pin(async move {
                 #[cfg(feature = "r39-test-barrier")]
                 let barrier = barrier.map(|barrier| {
@@ -973,28 +1000,24 @@ impl PeerRuns {
                     )
                     .await;
                 }
+                #[cfg(test)]
+                if let Some(barrier) = handoff_barrier {
+                    barrier
+                        .committed
+                        .send(())
+                        .expect("fixture observes the committed claim");
+                    barrier.release.await.expect("fixture releases the claim");
+                    barrier
+                        .reader_present
+                        .send(delivery.as_ref().is_some_and(|send| !send.is_closed()))
+                        .expect("fixture observes the reader before Submit");
+                }
                 // Success is a positive enqueue on the pinned link. A refusal
                 // after the commit keeps the fenced reservation held and is
                 // reported as such; it is never resent or reclaimed here.
                 // Under controls the second permission is a book step and the
                 // transport asks its common condition again under the lock
                 // that orders its close. Nothing is awaited between them.
-                let delivery = if let Some(consumer) = consumer {
-                    match owner.attach_consumer(consumer) {
-                        Ok(delivery) => Some(delivery),
-                        Err(error) => {
-                            if let Some((start, _)) = start {
-                                start.end_held();
-                            }
-                            return Err(Error::Unsent {
-                                lease: Box::new(created.lease.clone()),
-                                reason: error.to_string(),
-                            });
-                        }
-                    }
-                } else {
-                    None
-                };
                 let sent = match &start {
                     None => transport
                         .authority
@@ -1042,8 +1065,8 @@ impl PeerRuns {
                     return Err(Error::Association);
                 }
                 if let Some(delivery) = delivery {
-                    // Stop may already have ended the collector. The known
-                    // enqueue still holds the original reservation.
+                    // The reader waits for this handoff even during Stop.
+                    // Cancellation of stream reads leaves the reservation held.
                     let _ = delivery.send((created.reservation.clone(), created.task.clone()));
                 }
                 Ok(Phase::Claimed(Claimed::Created(created)))
