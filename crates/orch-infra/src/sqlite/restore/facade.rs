@@ -21,7 +21,7 @@ use super::{
     Preconditions, SqliteError, abandon_restore, close,
     confirm::{self, Consent},
     continue_restore::{self, ContinueError},
-    finish,
+    finish, hash_database_file,
     held::{self, HeldFinishes},
     marker::{self, Marker},
     process_check::{Alive, RecordedBy, RecordedRun, Scan},
@@ -173,7 +173,7 @@ pub struct Done {
     pub pre_restore: String,
     /// `None` after a continuation, which does not count them again.
     pub ended_leases: Option<usize>,
-    /// `None` after a continuation, which does not list them again.
+    /// After a continuation this is a recomputation, not what was shown.
     pub held_finishes: Option<HeldFinishes>,
 }
 
@@ -730,7 +730,7 @@ impl Recovery {
         } = self;
         legacy.verify()?;
         let observe = RefCell::new(observe);
-        let (_data, marker) = continue_restore::continue_held(
+        let (data, marker) = continue_restore::continue_held(
             guard,
             place.holder,
             &mut |found| {
@@ -754,12 +754,19 @@ impl Recovery {
         legacy.verify_after("the restore is as it was left")?;
         Ok(marker.map(|marker| {
             let pre_restore = marker.pre_restore_directory();
+            let held = recomputed(
+                data.root(),
+                &directory,
+                &pre_restore,
+                &marker.backup,
+                &marker.manifest_sha256,
+            );
             Done {
                 lineage: marker.lineage,
                 generation: marker.generation,
                 pre_restore,
                 ended_leases: None,
-                held_finishes: None,
+                held_finishes: Some(held),
             }
         }))
     }
@@ -976,6 +983,64 @@ fn adopted_workspaces(connection: &Connection, project: &Path) -> Result<Vec<Str
         workspaces::Source::Backup,
         &ids,
     )?)
+}
+
+/// D-1 after a continuation: the listing again, from the replaced spool below
+/// `backups/<pre_restore>`, with each effect judged by the backup the restore
+/// was made from where that still reads as the marker recorded it. The marker
+/// names it and holds no path, so it is looked for in `backups/` alone. The
+/// restore is in place by now: what cannot be read stays unjudged or unlisted.
+fn recomputed(
+    root: &ConfinedDir,
+    data_dir: &Path,
+    pre_restore: &str,
+    backup: &str,
+    manifest_sha256: &str,
+) -> HeldFinishes {
+    let replaced = root
+        .open_dir_no_mount("backups")
+        .and_then(|backups| backups.open_dir_no_mount(pre_restore));
+    let mut held = match replaced {
+        Ok(replaced) => held::inventory(&replaced),
+        Err(error) => {
+            return HeldFinishes::NotListed {
+                reason: format!("backups/{pre_restore}: {error}"),
+            };
+        }
+    };
+    // Left unjudged, which the report says of each finish.
+    let _ = judge_again(
+        &mut held,
+        &data_dir.join("backups").join(backup),
+        manifest_sha256,
+    );
+    held
+}
+
+fn judge_again(held: &mut HeldFinishes, backup: &Path, manifest_sha256: &str) -> Result<()> {
+    let root = ConfinedDir::open(backup)?;
+    if manifest_digest(&root)? != manifest_sha256 {
+        return Err(refused("the backup is not the one that was restored"));
+    }
+    let manifest = manifest::read(
+        &root,
+        Limits {
+            bytes: MAX_ARCHIVE_MANIFEST_BYTES as u64,
+            files: MAX_ARCHIVE_FILES,
+        },
+    )?;
+    let database = hash_database_file(root.open_file("orch.db", FileAccess::Untrusted)?)?;
+    if !manifest
+        .entries()
+        .iter()
+        .any(|entry| entry.name == "orch.db" && entry.sha256 == database)
+    {
+        return Err(refused("the backup's database changed"));
+    }
+    let database = confirm::open_alone(&backup.join("orch.db"))?;
+    let transaction = database.unchecked_transaction()?;
+    held::judge(held, &transaction);
+    Ok(())
 }
 
 /// The database holds exactly this project, at this directory.
@@ -1598,6 +1663,31 @@ mod tests {
         /// Stage the fixture's own state and stop the swap at its first move in.
         fn stop_a_swap(&self, holder: &Holder) {
             let data = DataDir::acquire(&self.data_dir, holder).expect("the lock");
+            self.swap_by_steps(&data, &mut |step| {
+                if matches!(step, swap::Step::Move(swap::Phase::In, _)) {
+                    return Err(io::Error::other("synthetic stop"));
+                }
+                Ok(())
+            })
+            .expect_err("the swap was stopped");
+            drop(data);
+        }
+
+        /// The restore by its steps, until `gate` refuses one of the swap's or
+        /// of the end's. True when it refused.
+        fn stop_restore(&self, gate: &mut dyn FnMut() -> io::Result<()>) -> bool {
+            let holder = holder();
+            let data = DataDir::acquire(&self.data_dir, &holder).expect("the lock");
+            self.swap_by_steps(&data, &mut |_| gate())
+                .and_then(|()| finish::finish_at(&data, &mut |_| gate()))
+                .is_err()
+        }
+
+        fn swap_by_steps(
+            &self,
+            data: &DataDir,
+            gate: &mut dyn FnMut(swap::Step<'_>) -> io::Result<()>,
+        ) -> std::result::Result<(), SqliteError> {
             let backup = ConfinedDir::open(&self.backup).expect("the backup");
             let files: Vec<_> = self
                 .files
@@ -1626,21 +1716,18 @@ mod tests {
                 },
                 project_directory: None,
             };
-            let staged = super::super::stage(&data, &pre, NOW).expect("a staged copy");
+            let staged = super::super::stage(data, &pre, NOW).expect("a staged copy");
             let record = swap::Record {
-                backup: "synthetic",
-                manifest_sha256: &"0".repeat(64),
+                backup: self
+                    .backup
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("a text name"),
+                manifest_sha256: &manifest_digest(&backup).expect("its digest"),
                 destination_sha256: &destination("p", self.project.to_str().expect("a text path")),
                 confirmation: marker::Confirmation::Yes,
             };
-            swap::swap_at(&data, &pre, &record, &staged, &mut |step| {
-                if matches!(step, swap::Step::Move(swap::Phase::In, _)) {
-                    return Err(io::Error::other("synthetic stop"));
-                }
-                Ok(())
-            })
-            .expect_err("the swap was stopped");
-            drop(data);
+            swap::swap_at(data, &pre, &record, &staged, gate)
         }
 
         fn workspace(&self, name: &str) {

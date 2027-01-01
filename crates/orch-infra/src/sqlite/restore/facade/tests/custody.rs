@@ -214,3 +214,99 @@ async fn a_spool_that_cannot_be_listed_goes_aside_only_on_consent() {
         }
     }
 }
+
+/// Every cut that leaves the marker standing.
+async fn for_each_cut(mut check: impl FnMut(Fixture, BTreeMap<PathBuf, Vec<u8>>)) {
+    let mut marked = 0;
+    for cut in 0.. {
+        let fixture = held().await;
+        let spool = below(&fixture.data_dir.join("spool"));
+        if !fixture.stop_restore(&mut step_limit(cut)) {
+            break;
+        }
+        if fixture.data_dir.join(marker::NAME).exists() {
+            marked += 1;
+            check(fixture, spool);
+        }
+    }
+    assert!(marked > 10, "only {marked} cuts leave a marker");
+}
+
+/// Refuses every step after the first `cut`.
+fn step_limit(cut: usize) -> impl FnMut() -> io::Result<()> {
+    let mut step = 0;
+    move || {
+        step += 1;
+        if step > cut {
+            return Err(io::Error::other("synthetic stop"));
+        }
+        Ok(())
+    }
+}
+
+/// The same-state backup, continued from every forward cut (TV-6b, PO-1).
+#[tokio::test]
+async fn a_continuation_from_every_cut_disposes_and_discloses_the_same() {
+    for_each_cut(|fixture, spool| {
+        let holder = holder();
+        let done = resume(&fixture.place(&holder))
+            .expect("a continuation")
+            .expect("unfinished");
+        assert_eq!(done.held_finishes, Some(cancelled()));
+        assert_disposed(&fixture, &done.pre_restore, &spool);
+    })
+    .await;
+}
+
+/// After the marker is gone there is no record of what was shown; the same
+/// inputs give the same listing, and other inputs say what they cannot tell.
+#[tokio::test]
+async fn a_recomputation_after_a_lost_reply_reports_what_it_can_still_check() {
+    let fixture = held().await;
+    let (disclosed, result, _) = disclose(&fixture, true);
+    let done = result.expect("a restore");
+    let root = ConfinedDir::open(&fixture.data_dir).expect("the data directory");
+    let name = fixture
+        .backup
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("a name");
+    let manifest = manifest_digest(&ConfinedDir::open(&fixture.backup).expect("the backup"))
+        .expect("its digest");
+    let again = || recomputed(&root, &fixture.data_dir, &done.pre_restore, name, &manifest);
+    assert_eq!(disclosed, [again()]);
+
+    let unjudged = listed("run_test1", held::HeldEffect::NotJudged);
+    let database = fixture.backup.join("orch.db");
+    let original = fs::read(&database).expect("the backup's database");
+    change(&database, "DELETE FROM leases");
+    assert_eq!(again(), unjudged, "a changed database");
+    write_file(&database, &original);
+    assert_eq!(disclosed, [again()]);
+    fs::rename(&fixture.backup, fixture.temp.path().join("gone")).expect("gone");
+    assert_eq!(again(), unjudged, "no backup");
+
+    let finish = pre_restore(&fixture, &done.pre_restore).join("spool/finish");
+    fs::set_permissions(&finish, fs::Permissions::from_mode(0o000)).expect("its mode");
+    assert!(
+        matches!(again(), HeldFinishes::NotListed { .. }),
+        "{:?}",
+        again()
+    );
+}
+
+/// A continuation whose backup is gone still completes.
+#[tokio::test]
+async fn a_continuation_without_its_backup_completes_and_says_what_it_cannot_judge() {
+    let fixture = held().await;
+    assert!(fixture.stop_restore(&mut step_limit(6)));
+    fs::rename(&fixture.backup, fixture.temp.path().join("gone")).expect("gone");
+    let holder = holder();
+    let done = resume(&fixture.place(&holder))
+        .expect("a continuation")
+        .expect("unfinished");
+    assert_eq!(
+        done.held_finishes,
+        Some(listed("run_test1", held::HeldEffect::NotJudged))
+    );
+}

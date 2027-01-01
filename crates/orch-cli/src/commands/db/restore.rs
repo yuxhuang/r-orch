@@ -667,6 +667,14 @@ fn report(outcome: &RestoreOutcome, output: &mut dyn Write) -> io::Result<()> {
         writeln!(output, "  runs ended: {ended}")?;
     }
     if let Some(held) = &outcome.held_finishes {
+        // Only a continuation ends no leases anew (D-1.3).
+        if outcome.ended_leases.is_none() {
+            writeln!(
+                output,
+                "Held finishes, recomputed from the replaced spool; not the record of what \
+                 was shown before"
+            )?;
+        }
         show_held(output, held)?;
     }
     output.flush()

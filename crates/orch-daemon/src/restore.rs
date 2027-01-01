@@ -55,7 +55,7 @@ pub struct RestoreOutcome {
     pub pre_restore: Option<String>,
     /// `None` after a continuation too, which does not count them again.
     pub ended_leases: Option<usize>,
-    /// D-1: set by a fresh restore that is in place.
+    /// D-1: set when a restore is in place. A continuation recomputes it.
     pub held_finishes: Option<HeldFinishes>,
 }
 

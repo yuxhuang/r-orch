@@ -440,6 +440,27 @@ fn no_held_finish_reads_the_same_before_consent_and_in_the_report() {
     assert!(report.contains("\n0 held finishes\n"), "{report}");
 }
 
+/// A continuation ends no leases anew and lists what it finds at that time.
+#[test]
+fn only_a_continuation_labels_its_held_finishes_as_recomputed() {
+    let label = "recomputed from the replaced spool";
+    for (ended_leases, expected) in [(None, true), (Some(1), false)] {
+        let outcome = RestoreOutcome {
+            exit_code: 0,
+            detail: "the restore is in place".into(),
+            lineage: None,
+            generation: None,
+            pre_restore: Some("pre-restore-synthetic".into()),
+            ended_leases,
+            held_finishes: Some(several()),
+        };
+        let mut written = Vec::new();
+        report(&outcome, &mut written).unwrap();
+        let written = String::from_utf8(written).unwrap();
+        assert_eq!(written.contains(label), expected, "{written}");
+    }
+}
+
 #[test]
 fn held_finishes_are_listed_with_their_effects_and_counts_in_both_places() {
     let (prompt, report) = prompt_and_report(&several(), None);
