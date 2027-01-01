@@ -5928,6 +5928,7 @@ mod disk_floor_route {
         Free(u64),
         Denied,
         Hung,
+        Held,
     }
 
     struct Probe {
@@ -5935,6 +5936,7 @@ mod disk_floor_route {
         samples: AtomicUsize,
         entered: tokio::sync::Notify,
         dropped: AtomicUsize,
+        resume: tokio::sync::Semaphore,
     }
 
     struct Dropped<'a>(&'a AtomicUsize);
@@ -5963,6 +5965,18 @@ mod disk_floor_route {
                     total_bytes: 10 * GIB,
                 }),
                 Reading::Denied => Err(std::io::ErrorKind::PermissionDenied.into()),
+                Reading::Held => {
+                    self.entered.notify_one();
+                    self.resume
+                        .acquire()
+                        .await
+                        .expect("disk gate remains open")
+                        .forget();
+                    Ok(FilesystemSpace {
+                        available_bytes: AT_FLOOR,
+                        total_bytes: 10 * GIB,
+                    })
+                }
                 Reading::Hung => {
                     let _dropped = Dropped(&self.dropped);
                     self.entered.notify_one();
@@ -5976,6 +5990,7 @@ mod disk_floor_route {
         fixture: BoundFixture,
         owner: Inactive,
         probe: Arc<Probe>,
+        writer: crate::container::assembly::CommitControl,
     }
 
     /// One invented project with one task and one fake agent, its runtime held
@@ -5991,7 +6006,7 @@ mod disk_floor_route {
     ) -> Held {
         let fixture = BoundFixture::new();
         fixture.init_git();
-        let (owner, _) = fixture.build(gate).await;
+        let (owner, writer) = fixture.build(gate).await;
         owner
             .storage
             .transaction(caller(), Lane::Entities, move |unit| {
@@ -6019,6 +6034,7 @@ mod disk_floor_route {
             samples: AtomicUsize::new(0),
             entered: tokio::sync::Notify::new(),
             dropped: AtomicUsize::new(0),
+            resume: tokio::sync::Semaphore::new(0),
         });
         owner.lifecycle.ask_disk(Arc::new(DiskAdmission::new(
             probe.clone(),
@@ -6029,6 +6045,7 @@ mod disk_floor_route {
             fixture,
             owner,
             probe,
+            writer,
         }
     }
 
@@ -6507,6 +6524,95 @@ mod disk_floor_route {
             assert_eq!(held.state().await, started);
             held.close().await;
         }
+    }
+
+    async fn start_before_prepare(held: &Held) -> Job {
+        held.probe.read(Reading::Held, Reading::Free(AT_FLOOR));
+        let job = held
+            .start(false, request("before-prepare"))
+            .await
+            .expect("start registered");
+        tokio::time::timeout(HANG_GUARD, held.probe.entered.notified())
+            .await
+            .expect("start reached the disk sample after selection");
+        job
+    }
+
+    #[tokio::test]
+    async fn stale_selection_rolls_back_and_allows_a_fresh_start() {
+        let held = held(TaskStatus::Todo, 0).await;
+        let job = start_before_prepare(&held).await;
+        held.owner
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let row = unit
+                    .get(EntityKind::Task, ORIGINAL_TASK)?
+                    .expect("selected task");
+                let Entity::Task(mut task) = row.entity else {
+                    panic!("task row");
+                };
+                task.title = "changed while the first start waited".into();
+                unit.update(Entity::Task(task), row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("revise selected task");
+        let revised = held.state().await;
+        held.probe.resume.add_permits(1);
+        let refused = held.settled(job).await;
+        assert!(
+            matches!(refused.as_ref(), Err(Error::Start(start))
+            if matches!(start.as_ref(), StartError::Store(StoreError::StaleRevision { kind: EntityKind::Task, .. }))),
+            "{refused:?}"
+        );
+        assert_eq!(held.state().await, revised);
+
+        held.probe
+            .read(Reading::Free(AT_FLOOR), Reading::Free(AT_FLOOR));
+        let next = held
+            .start(false, request("fresh-selection"))
+            .await
+            .expect("fresh start admitted");
+        let next = held.settled(next).await;
+        assert!(
+            matches!(next.as_ref(), Ok(Outcome::Finished(Disposition::Committed))),
+            "{next:?}"
+        );
+        held.close().await;
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_preparing_write_still_closes_admission() {
+        use crate::container::assembly::CommitFault;
+
+        let held = held(TaskStatus::Todo, 0).await;
+        let before = held.state().await;
+        let job = start_before_prepare(&held).await;
+        held.writer
+            .arm(CommitFault::RolledBackUnknown)
+            .expect("arm the preparing COMMIT fault");
+        held.probe.resume.add_permits(1);
+        let refused = held.settled(job).await;
+        assert!(
+            matches!(refused.as_ref(), Err(Error::Start(start))
+            if matches!(start.as_ref(), StartError::PrepareUnknown { .. })),
+            "{refused:?}"
+        );
+        assert_eq!(held.state().await, before);
+
+        let runtime = held.owner.lifecycle.runtime();
+        assert!(matches!(
+            held.start(false, request("after-unknown")).await,
+            Err(Error::Stopped)
+        ));
+        assert!(matches!(runtime.admit_claim().await, Err(Error::Stopped)));
+        assert!(matches!(
+            runtime.admit_transition().await,
+            Err(Error::Stopped)
+        ));
+        assert_eq!(runtime.drain().await.failed, 1);
+        assert_eq!(held.owner.lifecycle.take_errors().await.len(), 1);
+        held.close().await;
     }
 
     fn receipt_request(key: &str) -> assembly::Request {
@@ -7099,6 +7205,237 @@ mod peer_contest {
         owner.peer.shutdown().await;
         owner.lifecycle.shutdown().await;
         directory.close().await;
+        fixture.close(owner).await;
+    }
+
+    const RACE_FIRST: &str = "tsk_1776first";
+    const RACE_SECOND: &str = "tsk_1776second";
+    const NEXT_LOCAL: &str = "tsk_1776local";
+    const NEXT_REMOTE: &str = "tsk_1776remote";
+    const NEXT_CANCEL: &str = "tsk_1776cancel";
+
+    async fn seed_refusal_tasks(owner: &crate::container::assembly::Inactive) {
+        owner
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                for id in [
+                    RACE_FIRST,
+                    RACE_SECOND,
+                    NEXT_LOCAL,
+                    NEXT_REMOTE,
+                    NEXT_CANCEL,
+                ] {
+                    let mut task = orch_core::test_support::make_task();
+                    task.id = id.into();
+                    task.status = TaskStatus::Todo;
+                    task.assignee = None;
+                    task.workspace_mode = Some(orch_domain::WorkspaceMode::Shared);
+                    unit.create(Entity::Task(Box::new(task)))?;
+                }
+                for task in [RACE_FIRST, RACE_SECOND, NEXT_LOCAL] {
+                    let mut agent = orch_core::test_support::make_agent();
+                    agent.id = refusal_agent(task);
+                    agent.adapter = "shell".into();
+                    agent.status = orch_domain::AgentStatus::Idle;
+                    agent.current_task = None;
+                    agent.config.command = Some("printf finished".into());
+                    unit.create(Entity::Agent(Box::new(agent)))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("seed invented tasks and scripted agents");
+    }
+
+    fn refusal_agent(task: &str) -> String {
+        format!("agt_{task}")
+    }
+
+    fn local_request(task: &str, key: &str) -> Dispatch {
+        Dispatch {
+            task: task.into(),
+            agent: refusal_agent(task),
+            key: key.into(),
+            explicit: false,
+        }
+    }
+
+    async fn worker_answer(job: Job) -> Completion {
+        tokio::time::timeout(HANG_GUARD, job.wait())
+            .await
+            .expect("worker settled")
+            .expect("worker replied")
+    }
+
+    async fn contest_start_keys(
+        owner: &crate::container::assembly::Inactive,
+        second_key: &str,
+    ) -> (Completion, Completion) {
+        let runtime = owner.lifecycle.runtime();
+        let gate = runtime
+            .admit_claim()
+            .await
+            .expect("gate")
+            .expect("admission");
+        // Both start receipts are absent at registration. Only after both
+        // workers exist can either of them check again and claim under the gate.
+        let first = runtime
+            .dispatch(local_request(RACE_FIRST, "issue1776-shared-key"))
+            .await
+            .expect("first registered start");
+        let second = runtime
+            .dispatch(local_request(RACE_SECOND, second_key))
+            .await
+            .expect("second registered start");
+        drop(gate);
+        tokio::join!(worker_answer(first), worker_answer(second))
+    }
+
+    #[tokio::test]
+    async fn worker_request_key_conflict_keeps_all_three_admission_routes_open() {
+        use super::super::super::cancel;
+
+        let fixture = BoundFixture::new();
+        fixture.init_git();
+        let directory =
+            regressions::BoundPeerDirectory::publish(fixture.root.path(), ALIAS, WORKER, AGENT)
+                .await;
+        let (owner, _) = fixture.build(None).await;
+        seed_refusal_tasks(&owner).await;
+        let transport = install_transport(&owner, directory.peer_id().await).await;
+        let before = owner.storage.read(caller()).await.expect("before conflict");
+        let (first, second) = contest_start_keys(&owner, "issue1776-shared-key").await;
+        let conflict = |answer: &Completion| {
+            matches!(answer.as_ref(), Err(Error::Start(error))
+                if matches!(error.as_ref(), StartError::RequestKeyConflict))
+        };
+        let finished = |answer: &Completion| {
+            matches!(
+                answer.as_ref(),
+                Ok(Outcome::Finished(Disposition::Committed))
+            )
+        };
+        let loser = if finished(&first) && conflict(&second) {
+            RACE_SECOND
+        } else if conflict(&first) && finished(&second) {
+            RACE_FIRST
+        } else {
+            panic!("one committed start and one typed conflict: {first:?}, {second:?}");
+        };
+        let after = owner.storage.read(caller()).await.expect("after conflict");
+        for (kind, id) in [
+            (EntityKind::Task, loser.to_owned()),
+            (EntityKind::Agent, refusal_agent(loser)),
+        ] {
+            assert_eq!(
+                after.get(kind, &id).await.expect("after row"),
+                before.get(kind, &id).await.expect("before row")
+            );
+        }
+        assert!(
+            rows(
+                after.as_ref(),
+                Filter::Runs {
+                    task: Some(loser.into()),
+                    agent: None,
+                    finished_since: None,
+                }
+            )
+            .await
+            .expect("loser's runs")
+            .is_empty()
+        );
+        assert!(after.read_leases().await.expect("leases").is_empty());
+        let cancel_revision = after
+            .get(EntityKind::Task, NEXT_CANCEL)
+            .await
+            .expect("cancel task read")
+            .expect("cancel task")
+            .revision;
+        drop((before, after));
+
+        let local = owner
+            .lifecycle
+            .runtime()
+            .dispatch(local_request(NEXT_LOCAL, "issue1776-next-local"))
+            .await
+            .expect("unrelated local start admitted");
+        let local = worker_answer(local).await;
+        assert!(finished(&local), "{local:?}");
+
+        let remote = owner
+            .outbound
+            .dispatch(Request {
+                task: NEXT_REMOTE.into(),
+                agent: format!("{AGENT}@{ALIAS}"),
+                key: "issue1776-next-remote".into(),
+                explicit: false,
+            })
+            .await
+            .expect("unrelated remote claim admitted");
+        let Dispatched::Submitted { task, run, .. } = remote else {
+            panic!("expected scripted remote Submit, got {remote:?}");
+        };
+        assert_eq!(task, NEXT_REMOTE);
+        assert!(
+            matches!(transport.submitted.lock().expect("Submit witness").as_slice(),
+            [request] if request.exec_key == run)
+        );
+
+        assert_eq!(
+            owner
+                .lifecycle
+                .cancel_unleased(cancel::Request {
+                    task: NEXT_CANCEL.into(),
+                    revision: cancel_revision,
+                    key: "issue1776-next-cancel".into(),
+                })
+                .await
+                .expect("unrelated owner transition admitted"),
+            cancel::Outcome::Cancelled
+        );
+        let view = owner
+            .storage
+            .read(caller())
+            .await
+            .expect("after all three routes");
+        assert!(
+            view.read_peer_reservation(ALIAS, &run)
+                .await
+                .expect("remote reservation read")
+                .is_some()
+        );
+        assert!(
+            matches!(view.get(EntityKind::Task, NEXT_CANCEL).await.expect("cancelled row"),
+            Some(row) if matches!(&row.entity, Entity::Task(task) if task.status == TaskStatus::Cancelled))
+        );
+        drop(view);
+
+        owner.peer.shutdown().await;
+        assert_eq!(owner.lifecycle.shutdown().await.failed(), 0);
+        assert!(owner.lifecycle.take_errors().await.is_empty());
+        directory.close().await;
+        drop(transport);
+        fixture.close(owner).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_starts_with_distinct_keys_both_commit() {
+        let fixture = BoundFixture::new();
+        fixture.init_git();
+        let (owner, _) = fixture.build(None).await;
+        seed_refusal_tasks(&owner).await;
+        let (first, second) = contest_start_keys(&owner, "issue1776-distinct-key").await;
+        for answer in [first, second] {
+            assert!(
+                matches!(
+                    answer.as_ref(),
+                    Ok(Outcome::Finished(Disposition::Committed))
+                ),
+                "{answer:?}"
+            );
+        }
+        owner.lifecycle.shutdown().await;
         fixture.close(owner).await;
     }
 
