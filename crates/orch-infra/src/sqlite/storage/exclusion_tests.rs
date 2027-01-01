@@ -12,7 +12,7 @@ use crate::sqlite::{
     intents::Intents,
     open_connection, submit_blob_delete, test_support, verify,
 };
-use orch_core::store::{Principal, intents::IntentPayload};
+use orch_core::store::{Principal, StorageExt, intents::IntentPayload};
 use rusqlite::{Transaction, params};
 use std::{fs, path::PathBuf, sync::mpsc, thread};
 use tokio_util::sync::CancellationToken;
@@ -239,6 +239,125 @@ impl Fixture {
             .expect("attachment read")
             .0
     }
+}
+
+#[tokio::test]
+async fn staged_run_prompt_protects_due_parts_until_writer_registration() {
+    let fixture = Fixture::new(StorageOptions::default());
+    let exclusion = DeletionExclusion::default();
+    let disk = fixture.disk();
+    for (index, prompt) in [
+        String::new(),
+        "π".repeat(65_537),
+        "x".repeat(crate::blob::MAX_BLOB_BYTES as usize - 1) + "é",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let parts: Vec<_> = if prompt.is_empty() {
+            vec![b"".as_slice()]
+        } else {
+            prompt
+                .as_bytes()
+                .chunks(crate::blob::MAX_BLOB_BYTES as usize)
+                .collect()
+        };
+        let due = disk.put(parts[0]).expect("equal bytes already on disk");
+        let intent = fixture.intent(due);
+        let staged = fixture
+            .storage
+            .stage_run_prompt(&prompt, &exclusion)
+            .expect("publish actual prompt objects");
+        assert!(staged.matches(&prompt));
+        assert_eq!(fixture.perform(intent), BlobDeleteOutcome::Deferred);
+        assert!(!fixture.done(intent));
+        for bytes in &parts {
+            let hash = BlobHash::of(bytes);
+            assert_eq!(disk.get(&hash).expect("part exists before TX2"), *bytes);
+        }
+
+        let id = format!("run_prompt{index}");
+        let mut run = orch_core::test_support::make_run();
+        run.id = id.clone();
+        run.prompt = prompt.clone();
+        fixture
+            .storage
+            .transaction(caller(), store::Lane::Claims, move |unit| {
+                let _custody = staged;
+                unit.create(Entity::Run(Box::new(run)))?;
+                Ok(())
+            })
+            .await
+            .expect("writer registers the native Run");
+        assert_eq!(fixture.perform(intent), BlobDeleteOutcome::Retained);
+
+        let digest = BlobHash::of(prompt.as_bytes()).to_string();
+        let expected: Vec<_> = parts
+            .into_iter()
+            .map(|bytes| (BlobHash::of(bytes).to_string(), bytes.len() as i64))
+            .collect();
+        let selected_id = id.clone();
+        fixture.write(move |tx| {
+            let (hash,): (String,) = tx.query_row(
+                "SELECT prompt_sha256 FROM runs WHERE project_id='p' AND id=?1",
+                [&selected_id],
+                |row| Ok((row.get(0)?,)),
+            )?;
+            let mut refs = tx.prepare(
+                "SELECT sha256,size FROM entity_blob_refs WHERE project_id='p' AND family='run' AND entity_key=?1 AND locator='/prompt' ORDER BY ordinal",
+            )?;
+            let refs = refs
+                .query_map([selected_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(hash, digest);
+            assert_eq!(refs, expected);
+            Ok(())
+        });
+        let view = fixture
+            .storage
+            .read(caller())
+            .await
+            .expect("native snapshot");
+        let record = view
+            .get(EntityKind::Run, &id)
+            .await
+            .expect("native read")
+            .expect("Run row");
+        let Entity::Run(run) = record.entity else {
+            panic!("Run row")
+        };
+        assert_eq!(run.prompt, prompt);
+    }
+    fixture
+        .storage
+        .close()
+        .await
+        .expect("close invented storage");
+}
+
+#[tokio::test]
+async fn abandoned_staged_prompt_releases_deletion_custody_without_registering() {
+    let fixture = Fixture::new(StorageOptions::default());
+    let prompt = "an abandoned start";
+    let hash = fixture
+        .disk()
+        .put(prompt.as_bytes())
+        .expect("equal due bytes");
+    let intent = fixture.intent(hash);
+    let staged = fixture
+        .storage
+        .stage_run_prompt(prompt, &DeletionExclusion::default())
+        .expect("stage prompt");
+    assert_eq!(fixture.perform(intent), BlobDeleteOutcome::Deferred);
+    drop(staged);
+    assert_eq!(fixture.perform(intent), BlobDeleteOutcome::Deleted);
+    assert!(fixture.done(intent));
+    assert!(!fixture.object(&hash).exists());
+    fixture
+        .storage
+        .close()
+        .await
+        .expect("close invented storage");
 }
 
 fn attaching(task: &'static str) -> AttachedWork {

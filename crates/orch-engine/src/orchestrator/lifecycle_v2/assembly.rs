@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) mod admission;
 
-pub(crate) use super::coordinator::TimerExpiry;
+pub(crate) use super::coordinator::{PromptStaging, TimerExpiry};
+pub(crate) use super::start::StagedPrompt;
 /// How long past the worker cutoff a stop waits for the reapers (R139, E868).
 pub(crate) const STOP_REAP_WINDOW: std::time::Duration = super::coordinator::STOP_REAP_WINDOW;
 use super::coordinator::{self, Dependencies};
@@ -961,6 +962,7 @@ impl Lifecycle {
         spool: Arc<dyn FinishSpool>,
         authority: Arc<Authority>,
         inbound: Option<std::sync::Weak<crate::peer_facade::inbound::Inbound>>,
+        prompt_staging: Option<Arc<dyn PromptStaging>>,
     ) -> orch_core::Result<Self> {
         let cancellation = Arc::new(cancel::Transaction::new(
             authority.clone(),
@@ -990,6 +992,9 @@ impl Lifecycle {
         let inner = coordinator::Runtime::new_bound_r41(deps, spool, authority)
             .await
             .map_err(|e| orch_core::Error::other(e.to_string()))?;
+        if let Some(staging) = prompt_staging {
+            inner.stage_prompts_with(staging);
+        }
         Ok(Self {
             inner: Arc::new(inner),
             cancellation,

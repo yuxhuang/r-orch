@@ -71,6 +71,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[async_trait::async_trait]
+pub(crate) trait PromptStaging: Send + Sync {
+    async fn stage(
+        &self,
+        prompt: String,
+    ) -> orch_core::store::Result<(String, Box<dyn start::StagedPrompt>)>;
+}
+
 pub(super) struct Dependencies {
     pub storage: Arc<dyn Storage>,
     pub caller: Caller,
@@ -1180,6 +1188,8 @@ struct Continuations {
     /// Where a stored receipt is read once the writer refuses its lookup (R139).
     /// Only a composition over SQLite sets it.
     receipts: std::sync::OnceLock<Arc<dyn start::Receipts>>,
+    /// Only the native SQLite composition stages prompt objects.
+    prompt_staging: std::sync::OnceLock<Arc<dyn PromptStaging>>,
     /// The saved dispatch state that a start asks under the claim gate (R44).
     /// A runtime without one asks nothing.
     switch: std::sync::OnceLock<Arc<dyn SavedDispatch>>,
@@ -2142,6 +2152,11 @@ impl Runtime {
     pub(super) fn receipts_from(&self, storage: Arc<dyn start::Receipts>) {
         let _ = self.continuations.receipts.set(storage);
     }
+    pub(super) fn stage_prompts_with(&self, staging: Arc<dyn PromptStaging>) {
+        let installed = self.continuations.prompt_staging.set(staging).is_ok();
+        assert!(installed, "one prompt stager per lifecycle");
+    }
+
     /// Every start that reaches the claim gate from here on asks `switch`. The
     /// first call decides.
     pub(super) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
@@ -2815,6 +2830,7 @@ async fn execute(
         .map(|authority| authority.fence(deps.storage.clone()));
     let completions_waiting = &continuations.completions_waiting;
     let retainer = continuations.retainer.get().cloned();
+    let prompt_staging = continuations.prompt_staging.get();
     // The spawn reservation is the last wait before the claim's write.
     let reservation = deps.admission.reserve().await;
     // R85: measured under the claim gate, after every replay and before the
@@ -2975,6 +2991,17 @@ async fn execute(
                 let prompt =
                     super::assembly::prepare(&deps, &claimed, task, agent, &display, agents)
                         .await?;
+                let text = match prompt_staging {
+                    Some(staging) => {
+                        let (text, staged) = staging.stage(prompt.prompt).await?;
+                        prepared.staged_prompt = Some(staged);
+                        text
+                    }
+                    None => prompt.prompt,
+                };
+                if token.is_cancelled() {
+                    return Err(StartError::Cancelled);
+                }
                 #[cfg(test)]
                 let launch_cancel = token.clone();
                 #[cfg(not(test))]
@@ -2983,7 +3010,7 @@ async fn execute(
                     task,
                     agent,
                     &display,
-                    prompt.prompt.clone(),
+                    text.clone(),
                     prompt.system_prompt,
                     prompt.config,
                     launch_cancel,
@@ -3043,7 +3070,7 @@ async fn execute(
                     prepared,
                     launch,
                     publication: start::HeldPublication {
-                        prompt: prompt.prompt,
+                        prompt: text,
                         workspace_display: display,
                         branch,
                         events: vec![],
