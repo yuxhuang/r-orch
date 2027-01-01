@@ -1252,3 +1252,97 @@ async fn signed_q3_effective_defaults_and_maximum_counters_remain_representable(
         );
     }
 }
+
+#[tokio::test]
+async fn a_dependency_with_no_task_file_is_listed_and_a_later_task_is_not() {
+    let src = Src::new();
+    src.put(
+        "tasks/m.yml",
+        format!("{}depends_on: [gone, z, a, a-b, M]\n", task_yaml("m")),
+    );
+    for id in ["a", "a-b", "z"] {
+        src.task(id);
+    }
+    // A file with the dependency's name and no `.yml` is not its task.
+    src.put("tasks/gone", "");
+    let report = run(&src).await;
+    assert_eq!(refusals(&report), []);
+    let dangling: Vec<_> = report
+        .notes
+        .listed
+        .iter()
+        .filter(|f| f.rule == "dangling_reference")
+        .map(|f| (f.path.as_str(), f.observed.as_deref()))
+        .collect();
+    // Byte for byte: `M` is not the task `m`.
+    assert_eq!(
+        dangling,
+        [("tasks/m.yml", Some("gone")), ("tasks/m.yml", Some("M")),]
+    );
+}
+
+#[tokio::test]
+async fn a_text_over_64_kib_is_listed_by_field_in_every_record_kind() {
+    let src = Src::new();
+    let long = "q".repeat(65_537);
+    let task = |id: &str, description: &str| {
+        task_yaml(id).replace("description: d", &format!("description: {description}"))
+    };
+    src.put("tasks/long.yml", task("long", &long));
+    src.put("tasks/limit.yml", task("limit", &"q".repeat(65_536)));
+    src.put(
+        "messages/m.json",
+        json!({"id": "m", "channel": "broadcast", "from_agent_id": "a", "subject": "s",
+               "body": long, "created_at": "2025-01-01T00:00:00.000Z", "status": "delivered"})
+        .to_string(),
+    );
+    src.put(
+        "context/c.json",
+        json!({"key": "c", "value": long, "created_at": "2025-01-01T00:00:00.000Z",
+               "updated_at": "2025-01-01T00:00:00.000Z"})
+        .to_string(),
+    );
+    src.put(
+        "goals/g.yml",
+        json!({"id": "g", "title": "t", "description": long, "status": "paused",
+               "created_at": "2025-01-01T00:00:00.000Z"})
+        .to_string(),
+    );
+    src.put(
+        "state.json",
+        json!({"version": 1, "running": {}, "claimed": [], "retry_queue": [
+            {"task_id": "long", "attempt": 1, "due_at": "2025-01-01T00:00:00.000Z", "error": long}]})
+        .to_string(),
+    );
+    let report = run(&src).await;
+    assert_eq!(refusals(&report), []);
+    let mut listed: Vec<_> = report
+        .notes
+        .listed
+        .iter()
+        .filter(|f| f.rule == "field_over_64_kib")
+        .map(|f| {
+            (
+                f.path.as_str(),
+                f.detail.as_str(),
+                f.limit,
+                f.observed.as_deref(),
+            )
+        })
+        .collect();
+    listed.sort();
+    let row = |path, detail| (path, detail, Some(65_536), Some("65537"));
+    assert_eq!(
+        listed,
+        [
+            row("context/c.json", "field /value is stored as a blob"),
+            row("goals/g.yml", "field /description is stored as a blob"),
+            row("messages/m.json", "field /body is stored as a blob"),
+            row(
+                "state.json",
+                "field /retry_queue/0/error is stored as a blob"
+            ),
+            row("tasks/long.yml", "field /description is stored as a blob"),
+        ]
+    );
+}

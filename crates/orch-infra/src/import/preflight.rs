@@ -37,6 +37,7 @@ pub(crate) use admission::{SQLITE_HEAP_BYTES, fresh_key_heap_refusal};
 mod check;
 mod inflight;
 mod legacy_change;
+mod long_text;
 mod names;
 mod probe;
 mod report;

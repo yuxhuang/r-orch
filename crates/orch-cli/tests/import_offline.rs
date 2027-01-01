@@ -2188,3 +2188,595 @@ fn assert_destination_eq(
     }
     assert_eq!(actual, expected, "destination files or metadata changed");
 }
+
+// T21.R65.b: one invented project that holds the problem classes of R65 which can
+// stand together. Entries that stop the import are removed again by `admit`.
+const OVER_64_KIB: usize = 70_000;
+const STAMP: &str = "2025-01-01T00:00:00.000Z";
+
+fn put(root: &Path, path: &str, body: impl AsRef<[u8]>) {
+    let path = root.join("source/.orchestry").join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn synthetic_task(id: &str, status: &str, description: &str) -> Value {
+    serde_json::json!({
+        "id": id, "title": "synthetic", "description": description, "status": status,
+        "priority": 1, "attempts": 0, "max_attempts": 3,
+        "created_at": STAMP, "updated_at": STAMP,
+    })
+}
+
+fn synthetic_message(id: &str, body: &str) -> Value {
+    serde_json::json!({
+        "id": id, "channel": "broadcast", "from_agent_id": "agt_auto",
+        "subject": "synthetic", "body": body, "created_at": STAMP, "status": "delivered",
+    })
+}
+
+fn synthetic_context(key: &str, value: &str) -> Value {
+    serde_json::json!({"key": key, "value": value, "created_at": STAMP, "updated_at": STAMP})
+}
+
+fn running(run: &str, task: &str, pid: u32) -> Value {
+    serde_json::json!({
+        "run_id": run, "agent_id": "agt_auto", "task_id": task, "pid": pid,
+        "started_at": STAMP, "last_event_at": STAMP,
+    })
+}
+
+fn state(running: Value) -> String {
+    serde_json::json!({
+        "version": 1, "running": running, "claimed": ["alpha"],
+        "retry_queue": [{"task_id": "beta", "attempt": 1, "due_at": "soon", "error": "synthetic"}],
+    })
+    .to_string()
+}
+
+// Above Linux's largest possible pid, so it never names a process.
+const NO_SUCH_PID: u32 = i32::MAX as u32;
+
+fn problem_corpus(root: &Path) {
+    put(
+        root,
+        "config.yml",
+        "scheduling: {max_concurrent_agents: 2}\nfuture_setting: synthetic\n",
+    );
+
+    let mut alpha = synthetic_task("alpha", "in_progress", &"d".repeat(OVER_64_KIB));
+    alpha["attachments"] = serde_json::json!(["present.txt", "absent.txt"]);
+    put(root, "tasks/alpha.yml", alpha.to_string());
+    let beta = synthetic_task("beta", "todo", "invented");
+    put(root, "tasks/beta.yml", beta.to_string());
+    let upper = synthetic_task("DUP", "todo", "invented");
+    put(root, "tasks/DUP.yml", upper.to_string());
+    let lower = synthetic_task("dup", "todo", "invented");
+    put(root, "tasks/dup.yml", lower.to_string());
+    put(root, "tasks/broken.yml", "{");
+    let mut stale = alpha.clone();
+    stale["title"] = "stale index copy".into();
+    let ghost = synthetic_task("ghost", "todo", "invented");
+    put(
+        root,
+        "tasks/_index.json",
+        serde_json::json!([stale, upper, lower, ghost]).to_string(),
+    );
+
+    // An automatic policy; the directory has no index.
+    let mut agent = orch_core::test_support::make_agent();
+    agent.id = "agt_auto".into();
+    agent.config.approval_policy = Some(orch_domain::ApprovalPolicy::Auto);
+    put(
+        root,
+        "agents/agt_auto.yml",
+        serde_yaml_ng::to_string(&agent).unwrap(),
+    );
+
+    let goal = serde_json::json!({
+        "id": "goal_one", "title": "synthetic", "description": "invented",
+        "status": "paused", "created_at": STAMP,
+    });
+    put(root, "goals/goal_one.yml", goal.to_string());
+    put(
+        root,
+        "goals/deep.yml",
+        format!("id: deep\nnest: {}{}\n", "[".repeat(80), "]".repeat(80)),
+    );
+    put(
+        root,
+        "goals/_index.json",
+        serde_json::json!([goal, goal]).to_string(),
+    );
+
+    let team = serde_json::json!({
+        "id": "team_one", "name": "synthetic", "status": "active",
+        "members": [{"agent_id": "agt_auto", "role": "lead", "joined_at": STAMP}],
+        "task_pool": [], "lead_agent_id": "agt_auto",
+        "created_at": STAMP, "updated_at": STAMP,
+        "config": {"auto_claim": true, "message_ttl_ms": 1000},
+    });
+    put(root, "teams/team_one.yml", team.to_string());
+
+    let message = synthetic_message("msg_one", &"m".repeat(OVER_64_KIB));
+    put(root, "messages/msg_one.json", message.to_string());
+    put(root, "messages/_index.json", "[{}]");
+
+    let context = synthetic_context("notes", &"c".repeat(OVER_64_KIB));
+    put(root, "context/notes.json", context.to_string());
+    put(
+        root,
+        "context/_index.json",
+        serde_json::json!([context]).to_string(),
+    );
+
+    put(
+        root,
+        "runs/run_one.json",
+        serde_json::json!({
+            "id": "run_one", "task_id": "alpha", "agent_id": "agt_auto", "attempt": 1,
+            "status": "running", "started_at": STAMP, "pid": NO_SUCH_PID,
+            "workspace_path": "/never/open", "prompt": "synthetic",
+        })
+        .to_string(),
+    );
+    put(
+        root,
+        "runs/run_one.jsonl",
+        format!(
+            "{{\"timestamp\":\"{STAMP}\",\"type\":\"command_run\",\"data\":\"x\"}}\nnot json\n"
+        ),
+    );
+
+    put(root, "templates/good.md", "synthetic body");
+    put(root, "templates/big.md", vec![b'x'; 65_537]);
+    put(root, "templates/bad.md", [0xff]);
+
+    put(root, "attachments/alpha/present.txt", "present");
+    put(root, "attachments/alpha/extra.txt", "undeclared");
+    put(root, "attachments/nobody/file.txt", "orphan");
+
+    for directory in [
+        "workspaces/alpha",
+        "workspaces/orphan",
+        "workspaces/BETA",
+        "logs",
+    ] {
+        fs::create_dir_all(root.join("source/.orchestry").join(directory)).unwrap();
+    }
+    put(root, "stray.txt", "no rule");
+
+    let mut remote = running("run_peer", "dup", NO_SUCH_PID);
+    remote["remote"] = serde_json::json!({"alias": "synthetic-peer", "exec_key": "synthetic"});
+    // The test's own process is the live one; the check only asks whether it exists.
+    put(
+        root,
+        "state.json",
+        state(serde_json::json!({
+            "alpha": running("run_one", "alpha", NO_SUCH_PID),
+            "beta": running("run_live", "beta", std::process::id()),
+            "dup": remote,
+        })),
+    );
+}
+
+/// Removes every entry of `problem_corpus` that stops the import, and nothing else.
+fn admit(root: &Path) {
+    let base = root.join("source/.orchestry");
+    for file in [
+        "tasks/broken.yml",
+        "tasks/DUP.yml",
+        "goals/deep.yml",
+        "goals/_index.json",
+        "messages/_index.json",
+        "templates/big.md",
+        "templates/bad.md",
+    ] {
+        fs::remove_file(base.join(file)).unwrap();
+    }
+    fs::remove_dir(base.join("workspaces/BETA")).unwrap();
+    put(
+        root,
+        "state.json",
+        state(serde_json::json!({"alpha": running("run_one", "alpha", NO_SUCH_PID)})),
+    );
+}
+
+type Row = (String, String, Value, Value);
+
+/// `(rule, path, limit, observed)` of one report list, sorted. Nothing may be cut.
+fn findings(report: &Value, list: &str) -> Vec<Row> {
+    assert_eq!(report["preflight"][list]["more"], 0, "{list} is complete");
+    let mut rows: Vec<Row> = report["preflight"][list]["listed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["rule"].as_str().unwrap().to_owned(),
+                f["path"].as_str().unwrap().to_owned(),
+                f["limit"].clone(),
+                f["observed"].clone(),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|row| format!("{row:?}"));
+    rows
+}
+
+fn expected(rows: &[(&str, &str, Value, Value)]) -> Vec<Row> {
+    let mut rows: Vec<Row> = rows
+        .iter()
+        .map(|(rule, path, limit, observed)| {
+            (
+                (*rule).to_owned(),
+                (*path).to_owned(),
+                limit.clone(),
+                observed.clone(),
+            )
+        })
+        .collect();
+    rows.sort_by_key(|row| format!("{row:?}"));
+    rows
+}
+
+fn dry_run(root: &Path, exit: i32) -> Value {
+    let source = snapshot(&root.join("source"));
+    let output = run(root, &["--dry-run"]);
+    assert_eq!(output.status.code(), Some(exit), "{output:?}");
+    assert!(!root.join("data").exists(), "a dry run creates nothing");
+    assert_eq!(snapshot(&root.join("source")), source);
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+// A class listed under `refusals` stops the import; one under `notes` does not.
+#[test]
+fn dry_run_report_lists_every_problem_class() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    problem_corpus(root.path());
+    let none = Value::Null;
+    let report = dry_run(root.path(), 2);
+
+    assert_eq!(
+        findings(&report, "refusals"),
+        expected(&[
+            (
+                "unreadable",
+                ".orchestry/tasks/broken.yml",
+                none.clone(),
+                none.clone()
+            ),
+            (
+                "id_alias",
+                ".orchestry/tasks/dup.yml",
+                none.clone(),
+                json!("DUP")
+            ),
+            ("depth", ".orchestry/goals/deep.yml", json!(64), json!("65")),
+            (
+                "index_duplicate",
+                ".orchestry/goals/_index.json",
+                none.clone(),
+                json!("goal_one")
+            ),
+            (
+                "index_entry",
+                ".orchestry/messages/_index.json",
+                none.clone(),
+                none.clone()
+            ),
+            (
+                "utf8",
+                ".orchestry/templates/bad.md",
+                none.clone(),
+                none.clone()
+            ),
+            (
+                "bytes",
+                ".orchestry/templates/big.md",
+                json!(65_536),
+                json!("65537")
+            ),
+            (
+                "workspace_alias",
+                ".orchestry/workspaces/BETA",
+                none.clone(),
+                json!("beta")
+            ),
+            (
+                "in_flight_live",
+                ".orchestry/state.json",
+                none.clone(),
+                none.clone()
+            ),
+            (
+                "in_flight_remote",
+                ".orchestry/state.json",
+                none.clone(),
+                none.clone()
+            ),
+        ])
+    );
+    // The two in-flight refusals name the run each of them is about.
+    let detail_of = |rule: &str| {
+        report["preflight"]["refusals"]["listed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["rule"] == rule)
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(detail_of("in_flight_live").contains("run run_live; task beta"));
+    assert!(detail_of("in_flight_remote").contains("run run_peer; task dup"));
+
+    let notes = [
+        (
+            "index_differs",
+            ".orchestry/tasks/_index.json",
+            none.clone(),
+            json!("alpha"),
+        ),
+        (
+            "index_unlisted",
+            ".orchestry/tasks/_index.json",
+            none.clone(),
+            json!("beta"),
+        ),
+        (
+            "index_missing_file",
+            ".orchestry/tasks/_index.json",
+            none.clone(),
+            json!("ghost"),
+        ),
+        (
+            "dangling_reference",
+            ".orchestry/tasks/alpha.yml",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "index_unreadable",
+            ".orchestry/agents/_index.json",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "unknown_config",
+            ".orchestry/config.yml",
+            none.clone(),
+            json!("future_setting"),
+        ),
+        (
+            "preapproval_confirmation",
+            ".orchestry/config.yml",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "run_event_gaps",
+            ".orchestry/runs/run_one.jsonl",
+            none.clone(),
+            json!("1"),
+        ),
+        (
+            "dangling_reference",
+            ".orchestry/attachments/alpha/extra.txt",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "dangling_reference",
+            ".orchestry/attachments/nobody",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "dangling_reference",
+            ".orchestry/attachments/nobody/file.txt",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "workspace_unclaimed",
+            ".orchestry/workspaces/orphan",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "not_imported",
+            ".orchestry/stray.txt",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "state_metadata",
+            ".orchestry/state.json",
+            none.clone(),
+            none.clone(),
+        ),
+        (
+            "state_retry_unparseable",
+            ".orchestry/state.json",
+            none.clone(),
+            json!("0"),
+        ),
+        (
+            "field_over_64_kib",
+            ".orchestry/tasks/alpha.yml",
+            json!(65_536),
+            json!("70000"),
+        ),
+        (
+            "field_over_64_kib",
+            ".orchestry/messages/msg_one.json",
+            json!(65_536),
+            json!("70000"),
+        ),
+        (
+            "field_over_64_kib",
+            ".orchestry/context/notes.json",
+            json!(65_536),
+            json!("70000"),
+        ),
+    ];
+    assert_eq!(findings(&report, "notes"), expected(&notes));
+
+    let counts = json!({
+        "entries": 42, "tasks": 4, "agents": 1, "goals": 1, "teams": 1, "messages": 1,
+        "context": 1, "runs": 1, "uncounted_runs": 0, "run_event_files": 1, "run_events": 1,
+        "run_event_gaps": 1, "templates": 1, "attachment_dirs": 2, "attachments": 3,
+        "attachment_bytes": 23, "indexes": 4, "workspaces_listed": 3, "left_in_place": 1,
+        "running": 3, "claimed": 1, "retry_entries": 1, "retry_duplicate_entries": 0,
+        "retry_unparseable_deadlines": 1, "retry_pre_epoch_deadlines": 0,
+        "retry_rounded_deadlines": 0, "in_flight_to_close": 1,
+    });
+    assert_eq!(report["preflight"]["counts"], counts);
+    assert_eq!(report["preflight"]["run_cap"], 2);
+    assert_eq!(report["preflight"]["run_cap_default"], false);
+    assert_eq!(
+        report["preflight"]["preapproval_requires_confirmation"],
+        true
+    );
+    assert_eq!(
+        report["preflight"]["legacy_config_bytes"],
+        json!({"future_setting": "synthetic"}).to_string().len()
+    );
+
+    // The space needed belongs to a source that the check admits: the same
+    // project without the entries that stop the import.
+    admit(root.path());
+    let report = dry_run(root.path(), 0);
+    assert_eq!(findings(&report, "refusals"), expected(&[]));
+    assert_eq!(report["preflight"]["counts"]["in_flight_to_close"], 1);
+    let detail = report["detail"].as_str().unwrap();
+    let (_, space) = detail.split_once("space needed: ").expect(detail);
+    let bytes: Vec<u64> = space
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    let [data, floor, estimate, workspaces] = bytes[..] else {
+        panic!("four sizes: {detail}");
+    };
+    assert_eq!(data, floor + estimate, "{detail}");
+    assert!(floor >= 5 << 30 && estimate > 0, "{detail}");
+    // Both directories are on one volume here.
+    assert_eq!(workspaces, floor, "{detail}");
+
+    // A config.yml that 1.0 read as its defaults is its own class.
+    put(root.path(), "config.yml", "null\n");
+    let report = dry_run(root.path(), 2);
+    assert_eq!(
+        findings(&report, "refusals"),
+        expected(&[(
+            "unreadable",
+            ".orchestry/config.yml",
+            none.clone(),
+            none.clone()
+        )])
+    );
+    let detail = report["preflight"]["refusals"]["listed"][0]["detail"]
+        .as_str()
+        .unwrap();
+    assert!(detail.contains("1.0 read"), "{detail}");
+}
+
+// R65 and R97: a text over 64 KiB goes on, and the dry run lists it.
+#[test]
+fn dry_run_report_lists_every_field_over_64_kib() {
+    use serde_json::json;
+    let root = tempfile::tempdir().unwrap();
+    let long = "x".repeat(OVER_64_KIB);
+    let mut task = synthetic_task("long", "todo", &long);
+    task["title"] = "t".repeat(OVER_64_KIB).into();
+    put(root.path(), "tasks/long.yml", task.to_string());
+    // The limit is in bytes, and a text of exactly that length stays in the row.
+    let above = synthetic_task("above", "todo", &"x".repeat(65_537));
+    put(root.path(), "tasks/above.yml", above.to_string());
+    let at_limit = synthetic_task("at_limit", "todo", &"x".repeat(65_536));
+    put(root.path(), "tasks/at_limit.yml", at_limit.to_string());
+    let message = synthetic_message("msg_long", &long);
+    put(root.path(), "messages/msg_long.json", message.to_string());
+    let context = synthetic_context("long", &long);
+    put(root.path(), "context/long.json", context.to_string());
+    let state = json!({
+        "version": 1, "running": {}, "claimed": [],
+        "retry_queue": [{"task_id": "long", "attempt": 1, "due_at": STAMP, "error": long}],
+    });
+    put(root.path(), "state.json", state.to_string());
+    let report = dry_run(root.path(), 0);
+    let over = |path: &'static str| {
+        let observed = json!(OVER_64_KIB.to_string());
+        ("field_over_64_kib", path, json!(65_536), observed)
+    };
+    assert_eq!(
+        findings(&report, "notes")
+            .into_iter()
+            .filter(|note| note.0 == "field_over_64_kib")
+            .collect::<Vec<_>>(),
+        expected(&[
+            (
+                "field_over_64_kib",
+                ".orchestry/tasks/above.yml",
+                json!(65_536),
+                json!("65537"),
+            ),
+            over(".orchestry/state.json"),
+            over(".orchestry/tasks/long.yml"),
+            over(".orchestry/tasks/long.yml"),
+            over(".orchestry/messages/msg_long.json"),
+            over(".orchestry/context/long.json"),
+        ])
+    );
+    let listed = report["preflight"]["notes"]["listed"].as_array().unwrap();
+    let mut details: Vec<&str> = listed
+        .iter()
+        .filter(|f| f["rule"] == "field_over_64_kib")
+        .map(|f| f["detail"].as_str().unwrap())
+        .collect();
+    details.sort();
+    // The report names the field and never carries its text.
+    assert!(!report.to_string().contains(&"x".repeat(100)));
+    assert_eq!(
+        details,
+        [
+            "field /body is stored as a blob",
+            "field /description is stored as a blob",
+            "field /description is stored as a blob",
+            "field /retry_queue/0/error is stored as a blob",
+            "field /title is stored as a blob",
+            "field /value is stored as a blob",
+        ]
+    );
+}
+
+// R65: "every dangling reference", not only an attachment's.
+#[test]
+fn dry_run_report_lists_a_dangling_task_dependency() {
+    let root = tempfile::tempdir().unwrap();
+    let mut task = synthetic_task("waiting", "todo", "invented");
+    // `zz_later` is listed after `waiting`: a forward reference is not dangling.
+    task["depends_on"] = serde_json::json!(["task_missing", "zz_later", "a-b", "a"]);
+    put(root.path(), "tasks/waiting.yml", task.to_string());
+    for id in ["zz_later", "a-b", "a"] {
+        let other = synthetic_task(id, "todo", "invented");
+        put(root.path(), &format!("tasks/{id}.yml"), other.to_string());
+    }
+    let report = dry_run(root.path(), 0);
+    let dangling: Vec<Row> = findings(&report, "notes")
+        .into_iter()
+        .filter(|note| note.0 == "dangling_reference")
+        .collect();
+    assert_eq!(
+        dangling,
+        expected(&[(
+            "dangling_reference",
+            ".orchestry/tasks/waiting.yml",
+            Value::Null,
+            serde_json::json!("task_missing"),
+        )])
+    );
+}
