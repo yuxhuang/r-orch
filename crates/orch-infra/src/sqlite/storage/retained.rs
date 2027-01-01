@@ -50,14 +50,27 @@ impl WriteAttempt {
     }
 }
 
-type AttachmentHold = (DeletionHold, ObjectHold);
+type PublicationHold = (DeletionHold, ObjectHold);
+
+/// Durable native Run prompt objects, held against deletion until registration
+/// takes over under the writer reservation, or the start is abandoned.
+pub struct StagedRunPrompt {
+    sha256: String,
+    _hold: PublicationHold,
+}
+
+impl StagedRunPrompt {
+    pub fn matches(&self, prompt: &str) -> bool {
+        self.sha256 == BlobHash::of(prompt.as_bytes()).to_string()
+    }
+}
 
 /// Only a successful publication in this storage can construct this batch.
 pub struct PublishedAttachments {
     owner: std::sync::Weak<Owner>,
     caller: Caller,
     files: Vec<(String, BlobHash, i64)>,
-    hold: AttachmentHold,
+    hold: PublicationHold,
 }
 
 /// The existing keyed executor returns the owning task only for a new change.
@@ -70,6 +83,24 @@ pub const MAX_ATTACHED_WRITE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ATTACHED_FILE_BYTES: usize = 16 * 1024 * 1024;
 
 impl SqliteStorage {
+    pub fn stage_run_prompt(
+        &self,
+        prompt: &str,
+        exclusion: &DeletionExclusion,
+    ) -> store::Result<StagedRunPrompt> {
+        port(self.owner.shared.available())?;
+        let hold = self.publication_hold(exclusion)?;
+        let (reference, _) = super::super::agent_team_run::publish_run_prompt(
+            &self.owner.shared.disk,
+            prompt.as_bytes(),
+        )
+        .map_err(|_| backend("run prompt publication failed"))?;
+        Ok(StagedRunPrompt {
+            sha256: reference.sha256,
+            _hold: hold,
+        })
+    }
+
     pub fn publish_attachments(
         &self,
         caller: Caller,
@@ -87,7 +118,7 @@ impl SqliteStorage {
                 return Err(StoreError::Unrepresentable);
             }
         }
-        let hold = self.attachment_hold(exclusion)?;
+        let hold = self.publication_hold(exclusion)?;
         let mut published = Vec::with_capacity(files.len());
         for (name, bytes) in files {
             let hash = self
@@ -117,7 +148,7 @@ impl SqliteStorage {
         exclusion: &DeletionExclusion,
     ) -> store::Result<PublishedAttachments> {
         port(self.owner.shared.available())?;
-        let hold = self.attachment_hold(exclusion)?;
+        let hold = self.publication_hold(exclusion)?;
         let mut published = Vec::new();
         for input in files {
             let (name, reader) = input?;
@@ -142,7 +173,7 @@ impl SqliteStorage {
         })
     }
 
-    fn attachment_hold(&self, exclusion: &DeletionExclusion) -> store::Result<AttachmentHold> {
+    fn publication_hold(&self, exclusion: &DeletionExclusion) -> store::Result<PublicationHold> {
         // The caller's handle and the lock of the directory's objects (issue 135).
         Ok((
             exclusion.hold(),
@@ -162,7 +193,7 @@ pub struct RetainedWrite {
     pub(super) episode: Episode,
     pending: Option<tokio::task::JoinHandle<Result<()>>>,
     withdrawal: Option<Withdrawal>,
-    unknown_attachment_hold: Option<Arc<Mutex<Option<AttachmentHold>>>>,
+    unknown_attachment_hold: Option<Arc<Mutex<Option<PublicationHold>>>>,
     may_submit: bool,
     unknown: bool,
 }
@@ -353,7 +384,7 @@ impl RetainedWrite {
     async fn attempt_retained(
         &mut self,
         work: UnitWork,
-        attachment_hold: Option<AttachmentHold>,
+        attachment_hold: Option<PublicationHold>,
     ) -> store::Result<WriteAttempt> {
         #[cfg(not(test))]
         let withdraw_while_queued = true;
@@ -385,7 +416,7 @@ impl RetainedWrite {
         &mut self,
         work: UnitWork,
         prune: Option<&super::prune::PruneLease>,
-        attachment_hold: Option<AttachmentHold>,
+        attachment_hold: Option<PublicationHold>,
         withdraw_while_queued: bool,
     ) -> store::Result<WriteAttempt> {
         if !self.may_submit || self.pending.is_some() {

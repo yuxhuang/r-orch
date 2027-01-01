@@ -1277,6 +1277,41 @@ async fn lost_receipt_releases_only_after_exact_fresh_snapshot_and_never_retries
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tx2_aborts_a_held_child_when_the_staged_prompt_differs() {
+    let fixture = Fixture::new("sqlite").await;
+    seed(fixture.storage.as_ref(), TaskStatus::Todo, 0, false).await;
+    let PrepareOutcome::Prepared(mut prepared) = prepare(fixture.storage.as_ref(), request()).await
+    else {
+        panic!("prepare")
+    };
+    let sql = fixture.sqlite.as_ref().expect("native storage");
+    prepared.staged_prompt = Some(Box::new(
+        sql.stage_run_prompt(
+            "different bytes",
+            &orch_infra::sqlite::DeletionExclusion::default(),
+        )
+        .expect("stage a deliberately mismatched prompt"),
+    ));
+    let manager = Arc::new(FakeHeldProcessManager::new());
+    let child = held(&mut prepared, &manager).await;
+    let before = state(fixture.storage.as_ref()).await;
+    let result = complete(fixture.storage.as_ref(), *prepared, child, manager.clone()).await;
+    let StartError::AfterClaim(failure) = result.err().expect("TX2 must refuse") else {
+        panic!("claim handoff")
+    };
+    assert_eq!(failure.phase, StartPhase::Preparing);
+    assert!(
+        matches!(*failure.cause, StartError::Store(StoreError::Backend(ref error))
+        if error.to_string() == "staged run prompt does not match TX2")
+    );
+    assert_eq!(manager.counts(), (1, 0, 1, 1));
+    assert!(manager.markers().is_empty());
+    assert_eq!(state(fixture.storage.as_ref()).await, before);
+    sql.close().await.expect("close invented storage");
+}
+
 #[tokio::test]
 async fn stale_revision_epoch_and_cancel_abort_the_held_owner_without_events() {
     for kind in ["memory", "file", "sqlite"] {
@@ -4690,6 +4725,7 @@ mod reconciliation {
                     events.clone(),
                     finish_spool::open(data.clone()).await.unwrap(),
                     authority.clone(),
+                    None,
                     None,
                 )
                 .await

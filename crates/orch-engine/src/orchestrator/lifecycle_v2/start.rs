@@ -239,6 +239,11 @@ pub(super) struct RestartStart {
     pub evidence: orch_core::store::leases::restart::ExecutionIdentity,
 }
 
+/// An already-durable prompt, held against deletion until TX2 takes custody.
+pub(crate) trait StagedPrompt: Send + Sync {
+    fn matches(&self, prompt: &str) -> bool;
+}
+
 pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     pub(super) restart: Option<Arc<crate::container::restart_authority::Authority>>,
@@ -251,6 +256,7 @@ pub(super) struct PreparedStart {
     #[cfg(target_os = "linux")]
     launch_record: Arc<Mutex<Option<LaunchRecord>>>,
     delivery_owns_cleanup: bool,
+    pub(super) staged_prompt: Option<Box<dyn StagedPrompt>>,
     pub(super) task: Record,
     pub(super) agent: Record,
     pub(super) run: Record,
@@ -704,6 +710,7 @@ async fn prepare_start_gated(
                 #[cfg(target_os = "linux")]
                 launch_record: Arc::new(Mutex::new(None)),
                 delivery_owns_cleanup: false,
+                staged_prompt: None,
                 task,
                 agent,
                 run,
@@ -865,7 +872,7 @@ pub(super) async fn commit_held_start(
 pub(super) async fn commit_held_start_mode(
     storage: &dyn Storage,
     caller: Caller,
-    prepared: PreparedStart,
+    mut prepared: PreparedStart,
     child: HeldChild,
     process: Arc<dyn HeldProcessManager>,
     publication: HeldPublication,
@@ -924,6 +931,22 @@ pub(super) async fn commit_held_start_mode(
             &claim,
             StartPhase::Preparing,
             StoreError::StaleEpoch.into(),
+        )
+        .await);
+    }
+    let staged_prompt = prepared.staged_prompt.take();
+    if staged_prompt
+        .as_ref()
+        .is_some_and(|staged| !staged.matches(&publication.prompt))
+    {
+        return Err(abort_held(
+            child,
+            &claim,
+            StartPhase::Preparing,
+            StoreError::Backend(orch_core::Error::other(
+                "staged run prompt does not match TX2",
+            ))
+            .into(),
         )
         .await);
     }
@@ -996,6 +1019,9 @@ pub(super) async fn commit_held_start_mode(
         )
     });
     let publish = move |unit: &mut dyn UnitOfWork| -> orch_core::store::Result<Record> {
+        // A dropped receipt does not end custody of an admitted write. The
+        // writer's reservation protects the objects through settlement.
+        let _staged_prompt = staged_prompt;
         #[cfg(test)]
         if let Some((x6, selected, preparing, _, _)) = &x6_writer {
             assert_eq!(x6.claim, lease);

@@ -5980,9 +5980,17 @@ mod disk_floor_route {
     /// One invented project with one task and one fake agent, its runtime held
     /// to a scripted disk floor.
     async fn held(status: TaskStatus, attempts: u32) -> Held {
+        held_with_gate(status, attempts, None).await
+    }
+
+    async fn held_with_gate(
+        status: TaskStatus,
+        attempts: u32,
+        gate: Option<Arc<crate::container::held_launch::HoldGate>>,
+    ) -> Held {
         let fixture = BoundFixture::new();
         fixture.init_git();
-        let (owner, _) = fixture.build(None).await;
+        let (owner, _) = fixture.build(gate).await;
         owner
             .storage
             .transaction(caller(), Lane::Entities, move |unit| {
@@ -6115,6 +6123,324 @@ mod disk_floor_route {
             assert_eq!((after.3, after.4), (1, true));
             assert_ne!(after.0, before.0);
             held.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn native_start_has_the_agent_prompt_on_disk_before_tx2() {
+        let (gate, mut helpers) = crate::container::held_launch::HoldGate::new();
+        let held = held_with_gate(TaskStatus::Todo, 0, Some(gate)).await;
+        let launch = request("custody");
+        let agent = launch.agent.clone();
+        held.owner
+            .storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                let mut row = unit.get(EntityKind::Agent, &agent)?.expect("seeded agent");
+                let Entity::Agent(agent) = &mut row.entity else {
+                    panic!("agent row")
+                };
+                agent.config.command = Some(
+                    r#"printf '%s' "$ORCHESTRY_TASK_PROMPT" > "$HOME/received-prompt""#.into(),
+                );
+                unit.update(row.entity, row.revision)?;
+                Ok(())
+            })
+            .await
+            .expect("configure the synthetic child");
+        let job = held.start(false, launch).await.expect("start job");
+        let helper = tokio::time::timeout(HANG_GUARD, helpers.recv())
+            .await
+            .expect("held launch arrives")
+            .expect("one held helper");
+
+        let filter = Filter::Runs {
+            task: Some(ORIGINAL_TASK.into()),
+            agent: None,
+            finished_since: None,
+        };
+        let view = held
+            .owner
+            .storage
+            .read(caller())
+            .await
+            .expect("pre-TX2 snapshot");
+        let records = rows(view.as_ref(), filter.clone())
+            .await
+            .expect("preparing Run");
+        let [record] = records.as_slice() else {
+            panic!("one preparing Run")
+        };
+        let Entity::Run(run) = &record.entity else {
+            panic!("Run row")
+        };
+        assert_eq!(run.status, RunStatus::Preparing);
+        assert!(run.prompt.is_empty());
+        drop(view);
+
+        let root = held.fixture.root.path();
+        let received = root.join("received-prompt");
+        assert!(!received.exists(), "held agent has not received the prompt");
+        let mut objects = BTreeSet::new();
+        for first in std::fs::read_dir(root.join("data/blobs/sha256")).expect("object tree") {
+            for second in
+                std::fs::read_dir(first.expect("first shard").path()).expect("first directory")
+            {
+                for object in std::fs::read_dir(second.expect("second shard").path())
+                    .expect("second directory")
+                {
+                    objects.insert(object.expect("prompt object").path());
+                }
+            }
+        }
+
+        helper.proceed();
+        let settled = held.settled(job).await;
+        assert!(
+            matches!(settled.as_ref(), Ok(Outcome::Finished(_))),
+            "{settled:?}"
+        );
+        let view = held
+            .owner
+            .storage
+            .read(caller())
+            .await
+            .expect("settled snapshot");
+        let records = rows(view.as_ref(), filter).await.expect("settled Run");
+        let [record] = records.as_slice() else {
+            panic!("one settled Run")
+        };
+        let Entity::Run(run) = &record.entity else {
+            panic!("Run row")
+        };
+        assert!(!run.prompt.is_empty());
+        let hash = BlobHash::of(run.prompt.as_bytes()).to_string();
+        let path = root
+            .join("data/blobs/sha256")
+            .join(&hash[..2])
+            .join(&hash[2..4])
+            .join(&hash);
+        assert!(
+            objects.contains(&path),
+            "the eventual reference was already on disk while held"
+        );
+        assert_eq!(
+            std::fs::read(path).expect("native prompt object"),
+            run.prompt.as_bytes()
+        );
+        let agent_prompt =
+            std::fs::read_to_string(received).expect("released child wrote its input");
+        assert!(
+            agent_prompt == run.prompt
+                || agent_prompt
+                    .strip_suffix(&run.prompt)
+                    .is_some_and(|system| system.ends_with("\n\n")),
+            "the stored prompt is the user text delivered to the adapter",
+        );
+        drop(view);
+        held.close().await;
+    }
+
+    #[tokio::test]
+    async fn disk_floor_refusal_creates_no_held_child_with_native_staging() {
+        let (gate, mut helpers) = crate::container::held_launch::HoldGate::new();
+        let held = held_with_gate(TaskStatus::Todo, 0, Some(gate)).await;
+        held.probe
+            .read(Reading::Free(SHORT), Reading::Free(AT_FLOOR));
+        let before = held.state().await;
+        let job = held
+            .start(false, request("floor-custody"))
+            .await
+            .expect("start request");
+        let settled = held.settled(job).await;
+        assert!(
+            matches!(settled.as_ref(), Ok(Outcome::Blocked(Blocked::DiskFloor))),
+            "{settled:?}"
+        );
+        assert!(matches!(
+            helpers.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(held.state().await, before);
+        held.close().await;
+    }
+
+    struct StagingProbe {
+        storage: SqliteStorage,
+        parked: Option<tokio::sync::Notify>,
+        dropped: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl PromptStaging for StagingProbe {
+        async fn stage(
+            &self,
+            prompt: String,
+        ) -> orch_core::store::Result<(String, Box<dyn start::StagedPrompt>)> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let Some(parked) = &self.parked else {
+                return Err(StoreError::Backend(orch_core::Error::other(
+                    "synthetic staging refusal",
+                )));
+            };
+            struct Custody<'a>(orch_infra::sqlite::StagedRunPrompt, &'a AtomicBool);
+            impl Drop for Custody<'_> {
+                fn drop(&mut self) {
+                    self.1.store(true, Ordering::SeqCst);
+                }
+            }
+            let hold = self
+                .storage
+                .stage_run_prompt(&prompt, &Default::default())?;
+            let custody = Custody(hold, &self.dropped);
+            assert!(custody.0.matches(&prompt));
+            parked.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    async fn pre_factory_fixture(park: bool) -> (Fixture, Runtime, Arc<StagingProbe>) {
+        let fixture = Fixture::new("sqlite").await;
+        let root = fixture.root.path();
+        std::fs::create_dir(root.join(".orchestry")).expect("invented project path");
+        seed_bound_children(fixture.storage.as_ref()).await;
+        let deps = cascade_dependencies(&fixture, root).await;
+        let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&fixture).await;
+        let storage = fixture.sqlite.as_ref().expect("SQLite fixture").clone();
+        let authority = crate::container::restart_authority::Authority::begin(
+            Arc::new(storage.clone()),
+            caller(),
+        )
+        .await
+        .expect("bind to the fixture's SQLite lineage");
+        let runtime = Runtime::new_bound_r41(deps, spool, Arc::new(authority))
+            .await
+            .expect("inactive runtime");
+        let probe = Arc::new(StagingProbe {
+            storage,
+            parked: park.then(tokio::sync::Notify::new),
+            dropped: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        runtime.stage_prompts_with(probe.clone());
+        (fixture, runtime, probe)
+    }
+
+    #[tokio::test]
+    async fn staging_refusal_settles_before_the_factory_is_called() {
+        let (fixture, runtime, probe) = pre_factory_fixture(false).await;
+        let job = runtime
+            .dispatch(request("stage-error"))
+            .await
+            .expect("start job");
+        let result = tokio::time::timeout(HANG_GUARD, job.wait())
+            .await
+            .expect("start settled")
+            .expect("worker reply");
+        assert!(
+            matches!(result.as_ref(), Ok(Outcome::Finished(_))),
+            "{result:?}"
+        );
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        let view = fixture
+            .storage
+            .read(caller())
+            .await
+            .expect("native snapshot");
+        let records = rows(
+            view.as_ref(),
+            Filter::Runs {
+                task: Some(ORIGINAL_TASK.into()),
+                agent: None,
+                finished_since: None,
+            },
+        )
+        .await
+        .expect("failed Run");
+        let [record] = records.as_slice() else {
+            panic!("one failed Run")
+        };
+        let Entity::Run(run) = &record.entity else {
+            panic!("Run row")
+        };
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(
+            run.error
+                .as_deref()
+                .is_some_and(|error| error.contains("synthetic staging refusal"))
+        );
+        assert!(run.pid.is_none() && run.prompt.is_empty());
+        assert!(view.read_leases().await.expect("leases").is_empty());
+        drop(view);
+        runtime.shutdown().await;
+        drop(runtime);
+        fixture
+            .sqlite
+            .expect("SQLite fixture")
+            .close()
+            .await
+            .expect("close invented storage");
+    }
+
+    #[tokio::test]
+    async fn stopping_or_cancelling_pre_factory_drops_staged_custody() {
+        for stop in [false, true] {
+            let (fixture, runtime, probe) = pre_factory_fixture(true).await;
+            let job = runtime
+                .dispatch(request("parked-stage"))
+                .await
+                .expect("start job");
+            tokio::time::timeout(
+                HANG_GUARD,
+                probe.parked.as_ref().expect("stage barrier").notified(),
+            )
+            .await
+            .expect("the rendered prompt was staged");
+            assert!(!probe.dropped.load(Ordering::SeqCst));
+            if stop {
+                runtime.shutdown().await;
+            } else {
+                assert!(runtime.cancel(ORIGINAL_TASK).await);
+            }
+            let _result = tokio::time::timeout(HANG_GUARD, job.wait())
+                .await
+                .expect("start settled")
+                .expect("worker reply");
+            assert!(probe.dropped.load(Ordering::SeqCst));
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+            let view = fixture
+                .storage
+                .read(caller())
+                .await
+                .expect("native snapshot");
+            let records = rows(
+                view.as_ref(),
+                Filter::Runs {
+                    task: Some(ORIGINAL_TASK.into()),
+                    agent: None,
+                    finished_since: None,
+                },
+            )
+            .await
+            .expect("settled Run");
+            let [record] = records.as_slice() else {
+                panic!("one Run")
+            };
+            let Entity::Run(run) = &record.entity else {
+                panic!("Run row")
+            };
+            assert!(run.pid.is_none() && run.prompt.is_empty());
+            drop(view);
+            if !stop {
+                runtime.shutdown().await;
+            }
+            drop(runtime);
+            fixture
+                .sqlite
+                .expect("SQLite fixture")
+                .close()
+                .await
+                .expect("close invented storage");
         }
     }
 
