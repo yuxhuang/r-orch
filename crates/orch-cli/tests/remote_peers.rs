@@ -3918,7 +3918,10 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
     joined = (root/'.orch-project').is_file()
     print('owner='+('joined' if joined else 'legacy'), flush=True)
     # No agents/tasks are created: no adapter or AI CLI can run.
-    nofile = 128 if mode == 'flood' else 24
+    # Joined storage holds more descriptors at rest than the legacy floor
+    # admits at start, so a joined owner starts with the flood ceiling and
+    # emfile pressure is applied to the live process below (see baseline).
+    nofile = 128 if mode == 'flood' or joined else 24
     result['nofile'] = nofile
     def limits():
         resource.setrlimit(resource.RLIMIT_NOFILE, (nofile,nofile))
@@ -3980,6 +3983,15 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             controller = Controller(port) if mode == 'flood' else None
             baseline = {'fds':fds(owner.pid),'rss_kib':rss(owner.pid)}
             result['baseline'] = baseline
+            if joined and mode == 'emfile':
+                # Squeeze the live owner to the same headroom above its real
+                # baseline that the legacy start floor leaves (24 less the
+                # legacy baseline). The EMFILE pressure, the retry/backoff
+                # bounds and the drain and reconnect proofs are unchanged, and
+                # the owner is never restarted.
+                nofile = baseline['fds']+14
+                resource.prlimit(owner.pid, resource.RLIMIT_NOFILE, (nofile,nofile))
+                result['nofile'] = nofile
             peak_rss = baseline['rss_kib']
             errors = 0
             payload = b'x' * result['partial_bytes']
@@ -4493,7 +4505,7 @@ def check(value, label, expected):
         for key in ['id','name','adapter','role','status','current_task']:
             if actual.get(key)!=wanted.get(key): problems.append('changed public '+key)
         if actual.get('approval_policy')!='auto': problems.append('lost auto completion policy')
-        if actual.get('capabilities')!=wanted['capabilities']: problems.append('changed public capabilities')
+        if actual.get('capabilities')!=wanted.get('capabilities'): problems.append('changed public capabilities')
     result['checks'].append({'name':label,'passed':not problems,'agent_count':len(rows),
                              'agent_keys':[sorted(a) for a in rows.values()], 'problems':problems})
     result['violations'].extend(label+': '+p for p in problems)
@@ -4506,20 +4518,31 @@ def stage_present(value, agents):
 
 class Project:
     def __init__(self, base, name):
-        self.root=base/name;self.root.mkdir();home=base/(name+'-home');home.mkdir(mode=0o700)
+        self.root=base/name;self.root.mkdir();self.home=base/(name+'-home');self.home.mkdir(mode=0o700)
         data_home=base/(name+'-data');data_home.mkdir(mode=0o700)
         self.env={'PATH': '/usr/bin:/bin', 'ORCH_DATA_HOME': str(data_home)}
         # A short private socket directory (sun_path is 104 bytes on macOS).
         self.sockets=tempfile.mkdtemp(prefix='otd-',dir='/tmp');atexit.register(shutil.rmtree,self.sockets,True)
-        self.env.update(HOME=str(home),XDG_CONFIG_HOME=str(home/'.config'),ORCHESTRY_GLOBAL_CONFIG_PATH=str(home/'global.yml'),ORCH_SOCKET=self.sockets+'/s',ORCH_TEST_SOCKET_ROOT=self.sockets,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',NO_COLOR='1',TERM='dumb')
+        self.env.update(HOME=str(self.home),XDG_CONFIG_HOME=str(self.home/'.config'),ORCHESTRY_GLOBAL_CONFIG_PATH=str(self.home/'global.yml'),ORCH_SOCKET=self.sockets+'/s',ORCH_TEST_SOCKET_ROOT=self.sockets,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',NO_COLOR='1',TERM='dumb')
         phase('project-init')
         self.cli('init','--name',name,'--adapter','shell')
-        print('owner='+('joined' if (self.root/'.orch-project').is_file() else 'legacy'), flush=True)
+        self.joined=(self.root/'.orch-project').is_file()
+        print('owner='+('joined' if self.joined else 'legacy'), flush=True)
         # Every command but init is a daemon client: seed through a dispatch-off
         # explicit daemon, then stop it before the fixture hand-writes the store.
-        self.seeded(lambda: self.add_agents())
-        phase('initial-legacy-index-edit')
-        self.change('initial')
+        # Joined storage has no agent index to hand-write: the same edits go
+        # through the real agent APIs, the initial ones against the seed
+        # daemon, the updated ones against the serving owner.
+        if self.joined:
+            def setup():
+                self.add_agents()
+                phase('initial-joined-agent-edit')
+                self.change('initial')
+            self.seeded(setup)
+        else:
+            self.seeded(lambda: self.add_agents())
+            phase('initial-legacy-index-edit')
+            self.change('initial')
     def add_agents(self):
         self.ids=[json.loads(self.cli('agent','add',state+'-stub','--adapter','shell','--command','/usr/bin/true','--approval-policy','auto','--json'))['id'] for state in ['disabled','idle']]
     def seeded(self,action):
@@ -4549,6 +4572,28 @@ class Project:
         proc=subprocess.run([binary,*args],cwd=self.root,env=self.env,capture_output=True,text=True,timeout=7,preexec_fn=limits)
         assert proc.returncode==0,(args,proc.stderr);return proc.stdout
     def change(self, stage):
+        if self.joined:
+            # Real authored-definition APIs only. Runtime state (current_task,
+            # last_error) and capabilities are read-only on this path, so the
+            # joined expectation carries no current_task value and no
+            # capabilities key, and its private canaries live only in config,
+            # never in a stored last_error. Every wire, scrub and persistence
+            # assertion is unchanged; advertised() still sends the hostile
+            # payload a peer could annotate, so the inbound scrub is probed.
+            for i, agent_id in enumerate(self.ids):
+                role='Public '+self.root.name+' '+stage+' '+str(i)
+                patch={'role': role}
+                if stage=='initial':
+                    patch['config']={'command':'/usr/bin/true # '+CANARY+'COMMAND','env':{'ORDINARY_NAME':CANARY+'ENV'},'system_prompt':CANARY+'PROMPT','approval_policy':'auto'}
+                document=self.home/('s1-'+agent_id+'-'+stage+'.json')
+                document.write_text(json.dumps(patch))
+                self.cli('agent','patch',agent_id,'-f',str(document),'--input-format','json')
+                if stage=='initial':
+                    self.cli('agent','disable' if i==0 else 'enable',agent_id)
+            self.agents=[{'id':agent_id,'name':['disabled','idle'][i]+'-stub','adapter':'shell',
+                'role':'Public '+self.root.name+' '+stage+' '+str(i),'status':['disabled','idle'][i],
+                'approval_policy':'auto'} for i,agent_id in enumerate(self.ids)]
+            return
         rows=load(self.path('agents/_index.json'))
         for row in rows:
             row['autonomous']=False
@@ -4562,6 +4607,16 @@ class Project:
             self.path('agents/'+row['id']+'.yml').write_text(json.dumps(row))
         self.path('agents/_index.json').write_text(json.dumps(rows))
         self.agents=[copy.deepcopy(a) for a in rows if a['id'] in self.ids]
+    def advertised(self):
+        # What this project tells its peer. A peer may annotate any private
+        # payload, so the advertised rows carry the same canaries on both
+        # storage layouts; the scrub must strip them before persistence or
+        # re-emission, and check() compares the public projection only.
+        rows=copy.deepcopy(self.agents)
+        for row in rows:
+            row['config']={'command':'/usr/bin/true # '+CANARY+'COMMAND','env':{'ORDINARY_NAME':CANARY+'ENV'},'system_prompt':CANARY+'PROMPT','approval_policy':'auto'}
+            row['last_error']={'message':CANARY+'ERROR','kind':'unknown','timestamp':'2026-10-15T00:00:00Z'}
+        return rows
     def start(self,listen):
         phase('owner-start')
         log=(self.root/'owner.log').open('w');logs.append(log)
@@ -4581,25 +4636,25 @@ try:
     peer.path('remotes').mkdir(exist_ok=True)
     if mode=='worker':
         path=peer.path('remotes/_inbound.json')
-        path.write_text(json.dumps({'controller_name':'old','instance_id':'old','connected_since':'now','agents':peer.agents}))
+        path.write_text(json.dumps({'controller_name':'old','instance_id':'old','connected_since':'now','agents':peer.advertised()}))
         port=peer.start(True)
         phase('inbound-startup-scrub')
         # Listener publication follows cache refresh in the fixed runtime.
         check(load(path),'legacy inbound startup scrub',peer.agents)
         phase('inbound-handshake')
         sock=socket.create_connection(('127.0.0.1',port),timeout=3);stream=connection(sock)
-        send(sock,{'t':'hello','proto':1,'instance_id':'synthetic-controller','name':'synthetic-controller','os':'linux','agents':peer.agents})
+        send(sock,{'t':'hello','proto':1,'instance_id':'synthetic-controller','name':'synthetic-controller','os':'linux','agents':peer.advertised()})
         check(receive(sock,stream,'welcome'),'worker Welcome',peer.agents)
         check(receive(sock,stream,'agents'),'worker initial Agents',peer.agents)
         phase('inbound-hello-persistence')
         await_io('inbound Hello persisted',lambda:load(path).get('instance_id')=='synthetic-controller')
         check(load(path),'persisted legacy Hello',peer.agents)
         send(sock,{'t':'sync','active':[]});receive(sock,stream,'sync_state')
-        phase('updated-legacy-index-edit')
+        phase('updated-joined-agent-edit' if peer.joined else 'updated-legacy-index-edit')
         peer.change('updated')
         phase('inbound-agent-refresh')
         check(receive(sock,stream,'agents',lambda f:stage_present(f,peer.agents)),'worker changed Agents',peer.agents)
-        send(sock,{'t':'agents','agents':peer.agents})
+        send(sock,{'t':'agents','agents':peer.advertised()})
         await_io('inbound Agents persisted',lambda:stage_present(load(path),peer.agents))
         check(load(path),'persisted legacy inbound Agents',peer.agents)
     elif mode=='controller':
@@ -4618,23 +4673,23 @@ try:
         result['queue_length_before_owner']=0
         sink.settimeout(7)
         path=peer.path('remotes/sink.json')
-        path.write_text(json.dumps({'alias':'sink','addr':addr,'online':True,'last_seen':None,'last_error':None,'peer_name':'old','instance_id':'old','os':'linux','agents':peer.agents}))
+        path.write_text(json.dumps({'alias':'sink','addr':addr,'online':True,'last_seen':None,'last_error':None,'peer_name':'old','instance_id':'old','os':'linux','agents':peer.advertised()}))
         peer.start(False)
         phase('outbound-handshake')
         sock,_=sink.accept();stream=connection(sock)
         check(receive(sock,stream,'hello'),'controller Hello before any Welcome',peer.agents)
         phase('outbound-startup-scrub')
         check(load(path),'legacy outbound startup scrub',peer.agents)
-        send(sock,{'t':'welcome','proto':1,'instance_id':'synthetic-worker','name':'sink','os':'linux','agents':peer.agents})
+        send(sock,{'t':'welcome','proto':1,'instance_id':'synthetic-worker','name':'sink','os':'linux','agents':peer.advertised()})
         receive(sock,stream,'sync');send(sock,{'t':'sync_state','items':[]})
         phase('outbound-welcome-persistence')
         await_io('Welcome persisted',lambda:load(path).get('instance_id')=='synthetic-worker')
         check(load(path),'persisted legacy Welcome',peer.agents)
-        phase('updated-legacy-index-edit')
+        phase('updated-joined-agent-edit' if peer.joined else 'updated-legacy-index-edit')
         peer.change('updated')
         phase('outbound-agent-refresh')
         check(receive(sock,stream,'agents',lambda f:stage_present(f,peer.agents)),'controller changed Agents',peer.agents)
-        send(sock,{'t':'agents','agents':peer.agents})
+        send(sock,{'t':'agents','agents':peer.advertised()})
         await_io('outbound Agents persisted',lambda:stage_present(load(path),peer.agents))
         check(load(path),'persisted legacy outbound Agents',peer.agents)
         assert not peer.path('remotes/_listener.json').exists(),'controller unexpectedly listening'
@@ -4680,6 +4735,7 @@ fn s1_discovery_probe(direction: &str) {
                 "seed-command",
                 "seed-stop",
                 "initial-legacy-index-edit",
+                "initial-joined-agent-edit",
                 "prepare-peer-record",
                 "owner-start",
                 "listener-readiness",
@@ -4687,6 +4743,7 @@ fn s1_discovery_probe(direction: &str) {
                 "inbound-handshake",
                 "inbound-hello-persistence",
                 "updated-legacy-index-edit",
+                "updated-joined-agent-edit",
                 "inbound-agent-refresh",
                 "drain-seed-connections",
                 "outbound-handshake",
