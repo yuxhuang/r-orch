@@ -1,3 +1,5 @@
+use crate::agent_change::isolated_project::{self, isolated_project_case};
+
 use super::*;
 use crate::NoDaemon;
 use crate::call::hex_sha256;
@@ -1684,8 +1686,16 @@ fn public_session_and_call_futures_are_send() {
     let _ = assert_call_futures_are_send as fn(&mut Session);
 }
 
+isolated_project_case!(
+    connect_against_absent_socket_reports_connection_failure,
+    isolated_connect_against_absent_socket_reports_connection_failure,
+    false
+);
+
 #[tokio::test]
-async fn connect_against_absent_socket_reports_connection_failure() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_connect_against_absent_socket_reports_connection_failure() {
+    isolated_project::create_discovery_run();
     let (_dir, project) = fixture_project();
     std::fs::write(project.root.join(".orch-project"), "proj_fixture\n")
         .expect("write pointer file");

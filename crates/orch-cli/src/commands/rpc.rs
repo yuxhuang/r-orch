@@ -63,6 +63,16 @@ impl Rpc {
         self.client.lock().await
     }
 
+    /// Wrap an already-open selected connection for an in-process peer.
+    #[cfg(test)]
+    pub(crate) fn from_connection(project_root: PathBuf, client: Connection) -> Self {
+        Self {
+            project_root,
+            agent_id: None,
+            client: Mutex::new(client),
+        }
+    }
+
     /// Wrap an already-connected client (the in-process daemon harness).
     #[cfg(test)]
     pub(crate) fn from_client(project_root: PathBuf, client: orch_client::Client) -> Self {

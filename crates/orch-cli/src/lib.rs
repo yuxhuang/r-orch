@@ -107,12 +107,14 @@ pub fn run() -> ExitCode {
             ascii: env.dumb_term,
         };
         match std::env::current_dir() {
-            Ok(cwd) if !is_initialized(&cwd) => {
-                let err = Error::from(orch_domain::DomainError::NotInitialized);
-                print_error(&styles, &err.to_string(), err.hint().as_deref());
-                return ExitCode::from(3);
+            Ok(cwd) => {
+                let result =
+                    orch_client::ClientConfig::from_env(cwd).and_then(|config| config.project());
+                if let Err(error) = result {
+                    eprintln!("{}", error.render(false));
+                    return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
+                }
             }
-            Ok(_) => {}
             Err(err) => {
                 print_error(
                     &styles,
@@ -128,13 +130,6 @@ pub fn run() -> ExitCode {
         Ok(cli) => dispatch_parsed(cli, env, shape),
         Err(err) => ExitCode::from(routing::report_parse_error(&err)),
     }
-}
-
-/// Whether the project root is initialized, checked synchronously: this runs
-/// before the runtime exists.
-fn is_initialized(cwd: &std::path::Path) -> bool {
-    let root = context::project_root(cwd);
-    root.join(".orchestry").is_dir()
 }
 
 fn dispatch_parsed(mut cli: Cli, env: EnvFlags, shape: ArgvShape) -> ExitCode {
@@ -741,19 +736,13 @@ async fn dispatch(cli: &Cli, env: EnvFlags, shape: &ArgvShape) -> Result<ExitCod
         }
 
         Some(Command::Tui(_args)) => {
-            let ctx =
-                CliContext::resolve(&cwd, cli.output(), cli.quiet, cli.no_color, cli.ascii, env);
-            // The dashboard is another socket client, as the root `--agent`.
-            tui::run_as_agent(ctx.project_root, version(), cli.agent.as_deref()).await
+            // The dashboard's connector resolves the same pointer as the socket client.
+            tui::run_as_agent(cwd, version(), cli.agent.as_deref()).await
         }
 
         // A bare invocation is another dashboard client. Initialization is
         // explicit, so this path cannot create a project behind the owner.
-        None if shape.is_bare => {
-            let ctx =
-                CliContext::resolve(&cwd, cli.output(), cli.quiet, cli.no_color, cli.ascii, env);
-            tui::run_as_agent(ctx.project_root, version(), cli.agent.as_deref()).await
-        }
+        None if shape.is_bare => tui::run_as_agent(cwd, version(), cli.agent.as_deref()).await,
 
         // Flags but no subcommand (`orch --json`): `tui` is appended
         // only for a bare argv, so this prints the root help instead.
@@ -801,24 +790,29 @@ async fn run_init(
         },
     };
 
-    commands::init::run(
-        &styles,
-        cwd,
-        &commands::init::InitArgs {
-            name: args.name.clone(),
-            adapter: args.adapter.clone(),
-            prompt_mode,
-            interactive: env.stdout_is_tty && env.stdin_is_tty,
-        },
-    )
-    .await?;
-    // Unconditional: a re-init prints `Already initialized` *and* the hint.
-    println!(
-        "  Next: {}",
-        styles.dim(commands::init::next_hint(args.adapter.as_deref()))
-    );
-    println!();
-    Ok(ExitCode::SUCCESS)
+    let init_args = commands::init::InitArgs {
+        name: args.name.clone(),
+        adapter: args.adapter.clone(),
+        prompt_mode,
+        interactive: env.stdout_is_tty && env.stdin_is_tty,
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let agent_context = cli.agent.is_some()
+            || std::env::var_os("ORCH_AGENT_ID").is_some()
+            || std::env::var_os("ORCH_TASK_ID").is_some();
+        Ok(commands::init::run_offline(&styles, cwd, &init_args, agent_context).await)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        commands::init::run(&styles, cwd, &init_args).await?;
+        println!(
+            "  Next: {}",
+            styles.dim(commands::init::next_hint(args.adapter.as_deref()))
+        );
+        println!();
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 async fn run_web(
@@ -959,9 +953,16 @@ async fn build(
     env: EnvFlags,
     cwd: &std::path::Path,
 ) -> Result<(CliContext, Styles, commands::rpc::Rpc)> {
-    let ctx = CliContext::resolve(cwd, cli.output(), cli.quiet, cli.no_color, cli.ascii, env);
-    let styles = ctx.styles(env);
     let engine = commands::rpc::Rpc::connect(cli, cwd).await?;
+    let ctx = CliContext::new(
+        engine.project_root.clone(),
+        cli.output(),
+        cli.quiet,
+        cli.no_color,
+        cli.ascii,
+        env,
+    );
+    let styles = ctx.styles(env);
     Ok((ctx, styles, engine))
 }
 

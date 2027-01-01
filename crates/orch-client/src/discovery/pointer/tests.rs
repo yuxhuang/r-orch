@@ -179,6 +179,45 @@ fn an_unusable_explicit_socket_is_refused() {
     assert_eq!(resolve(&cfg).unwrap_err().exit_code(), 2);
 }
 
+/// 1.0's start contract: `ORCH_SOCKET` may name a parent that does not exist
+/// yet, the daemon creates it private. A dial still needs the parent, and the
+/// shape rules and the test root hold for a start too.
+#[test]
+fn a_start_may_name_a_socket_parent_that_does_not_exist_yet() {
+    let (_dir, base) = scratch();
+    let root = project(&base.join("p"), Some(b"prj_1\n"));
+    let mut cfg = config(&root);
+    let fresh = base.join("fresh/orch.sock");
+    cfg.socket = Some(fresh.clone());
+    cfg.test_socket_root = Some(base.clone());
+    assert_eq!(resolve(&cfg).unwrap_err().exit_code(), 2, "a dial");
+    let selection = resolve_for_start(&cfg).unwrap();
+    assert_eq!(selection.id, "prj_1");
+    assert_eq!(selection.project.root, root);
+    assert_eq!(selection.socket, Some(fresh));
+    assert!(
+        !base.join("fresh").exists(),
+        "the selection creates nothing"
+    );
+
+    for socket in [
+        PathBuf::from("/nonexistent/orch.sock"),
+        base.join("../outside/orch.sock"),
+        PathBuf::from("relative/orch.sock"),
+        PathBuf::new(),
+    ] {
+        cfg.socket = Some(socket.clone());
+        assert_eq!(
+            resolve_for_start(&cfg).unwrap_err().exit_code(),
+            2,
+            "{}",
+            socket.display()
+        );
+    }
+    cfg.socket = None;
+    assert_eq!(resolve_for_start(&cfg).unwrap().socket, None);
+}
+
 #[test]
 fn every_id_of_the_alphabet_up_to_63_bytes_is_accepted() {
     let (_dir, base) = scratch();

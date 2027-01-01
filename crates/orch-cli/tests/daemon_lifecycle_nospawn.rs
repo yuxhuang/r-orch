@@ -17,7 +17,7 @@
 
 mod daemon_support;
 
-use daemon_support::frontends::{Mcp, Own, Watch};
+use daemon_support::frontends::{Mcp, NATIVE_PROTOCOL, Own, SKEW_PROTOCOL, Watch, pointed_harness};
 use daemon_support::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -227,11 +227,13 @@ fn stale_daemon_json_of_a_dead_owner_is_untouched() {
     let (root, socket) = world(&sandbox);
     // A real daemon's discovery file, preserved past its (killed) owner.
     let mut owner = start_ready(&sandbox, &[], "owner");
-    let discovery = fs::read(root.join(".orchestry/daemon.json")).unwrap();
+    let record = native::endpoint_record(&root);
+    let discovery = fs::read(&record).expect("live owner endpoint record");
+    let identity = endpoint_identity(&record).expect("live owner record metadata");
     owner.crash();
     drop(fs::remove_file(&socket));
     assert_eq!(
-        fs::read(root.join(".orchestry/daemon.json")).unwrap(),
+        fs::read(&record).expect("stale owner endpoint record"),
         discovery
     );
     every_client(&World {
@@ -241,59 +243,68 @@ fn stale_daemon_json_of_a_dead_owner_is_untouched() {
         own: sandbox.own(),
     });
     assert_eq!(
-        fs::read(root.join(".orchestry/daemon.json")).unwrap(),
+        fs::read(&record).expect("stale owner endpoint record"),
         discovery,
         "a client rewrote or removed daemon.json"
     );
+    assert_eq!(
+        endpoint_identity(&record),
+        Some(identity),
+        "stale record identity changed"
+    );
+    assert!(!native::lock_is_held(&root), "a client took the data lock");
     assert!(!socket.exists(), "a client re-created the socket");
 }
 
 #[test]
 fn skewed_live_daemon_gets_the_skew_text_and_no_child() {
     let _serial = serial();
-    // The harness daemon lives on its own runtime; the clients are blocking
-    // child processes driven from this thread.
+    let layout = native::Layout::in_scratch(native::scratch("skew-"));
+    let root = layout.path();
+    let home = root.join("home");
+    native::init(root, &home, "skew");
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .unwrap();
+        .expect("runtime for the skew daemon");
     let daemon = runtime
         .block_on(
-            orch_daemon::testing::DaemonHarness::builder()
-                .on_socket()
-                .versions(orch_proto::LOCAL_PROTOCOL + 1, orch_proto::BINARY_VERSION)
-                .start(),
+            pointed_harness(root, &home)
+                .versions(SKEW_PROTOCOL, orch_proto::BINARY_VERSION)
+                .start_in(root),
         )
-        .unwrap();
-    let root = daemon.project_root().to_path_buf();
-    let socket = daemon.socket().unwrap().to_path_buf();
-    let test_root = socket.parent().unwrap().to_path_buf();
-    let own = Own::new(&root, &socket);
+        .expect("start the pointed skew daemon");
+    let root = daemon.project_root();
+    let socket = daemon.socket().expect("listening skew socket");
+    let test_root = socket.parent().expect("private socket directory");
+    let own = Own::new(root, socket);
+
     // `stop` deliberately crosses skew (frozen stop intent) and is covered in
     // daemon_cmd_control.rs; the other clients must refuse without a child.
     let world = World {
-        root: &root,
-        socket: &socket,
-        test_root: &test_root,
+        root,
+        socket,
+        test_root,
         own: &own,
     };
     for args in [CLIENTS[0], CLIENTS[2], CLIENTS[3]] {
         world.client_fails_without_spawning(args, &[]);
     }
-    let mut cmd = orch_command_with(own.exe(), &root, &socket, &test_root);
+    let mut cmd = orch_command_with(own.exe(), root, socket, test_root);
     cmd.args(["daemon", "status"]);
-    let skew_text = text(&output_with_deadline(cmd, CALL).stderr);
-    assert!(skew_text.contains("orch daemon stop"), "{skew_text}");
-    assert!(
-        skew_text.contains(orch_proto::BINARY_VERSION),
-        "{skew_text}"
+    let out = output_with_deadline(cmd, CALL);
+    let skew_text = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(7), "{skew_text}");
+    let expected = format!(
+        "  ✕ No orch daemon is running for {} (daemon is orch {binary} protocol {SKEW_PROTOCOL}, this client is orch {binary} protocol {NATIVE_PROTOCOL})\n    Start it with: orch daemon stop, then orch daemon start\n",
+        root.display(),
+        binary = orch_proto::BINARY_VERSION,
     );
-    assert!(
-        skew_text.contains(&(orch_proto::LOCAL_PROTOCOL + 1).to_string()),
-        "{skew_text}"
-    );
-    runtime.block_on(daemon.shutdown()).unwrap();
+    assert_eq!(skew_text, expected);
+    runtime
+        .block_on(daemon.shutdown())
+        .expect("stop the skew daemon");
 }
 
 #[test]

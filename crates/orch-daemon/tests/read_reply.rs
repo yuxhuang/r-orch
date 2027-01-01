@@ -1952,12 +1952,20 @@ async fn definition_gets_read_one_snapshot_and_find_no_missing_row() {
     )
     .await;
     let cases = [
-        ("task.definition.get", "tsk_1", true),
-        ("task.definition.get", "agt_1", false),
-        ("agent.definition.get", "agt_1", true),
-        ("agent.definition.get", "tsk_1", false),
+        ("task.definition.get", "tsk_1", None),
+        (
+            "task.definition.get",
+            "agt_1",
+            Some("Task not found: agt_1"),
+        ),
+        ("agent.definition.get", "agt_1", None),
+        (
+            "agent.definition.get",
+            "tsk_1",
+            Some("Agent not found: tsk_1"),
+        ),
     ];
-    for (n, (op, id, stored)) in cases.into_iter().enumerate() {
+    for (n, (op, id, missing)) in cases.into_iter().enumerate() {
         let request = request(op, json!({"id": id}), 7);
         let reply = get_as(&*storage, &me(), &request, SEQ).await;
         assert_eq!(
@@ -1965,18 +1973,14 @@ async fn definition_gets_read_one_snapshot_and_find_no_missing_row() {
             n + 1,
             "{op} {id}"
         );
-        if stored {
-            authored(&answer(&reply.unwrap()).result);
+        let Some(message) = missing else {
+            authored(&answer(&reply.expect("the requested definition exists")).result);
             continue;
-        }
-        let error = reply.unwrap_err();
+        };
+        let error = reply.expect_err("the requested definition is missing");
         assert_eq!(
             (error.code, error.execution, error.message.as_str()),
-            (
-                ErrorCode::NotFound,
-                Execution::NotExecuted,
-                "entity not found"
-            ),
+            (ErrorCode::NotFound, Execution::NotExecuted, message),
             "{op} {id}"
         );
     }

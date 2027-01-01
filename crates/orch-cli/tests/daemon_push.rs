@@ -13,7 +13,7 @@ mod push_support;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use orch_client::{Client, ClientConfig, SubscriptionEvent};
+use orch_client::{ClientConfig, SubscriptionEvent};
 use orch_proto::frame::{ChangeKind, Store};
 use orch_proto::handshake::{Caller, CallerKind, SessionMode};
 use orch_proto::ops::args::SubscribeArgs;
@@ -253,12 +253,11 @@ async fn a_cli_change_converges_across_a_subscription_an_mcp_bridge_and_the_dash
         mode: SessionMode::Normal,
         agent_context: false,
     };
-    let client = Client::connect(&config).await.expect("connect");
-    let mut subscription = client
-        .into_subscription(
-            serde_json::from_value::<SubscribeArgs>(json!({"stores": ["tasks"]}))
-                .expect("subscribe args"),
-        )
+    // The observation opens on the protocol the project is served on, as the
+    // dashboard's own does; a protocol-2 session to this daemon is skew.
+    let args: SubscribeArgs =
+        serde_json::from_value(json!({"stores": ["tasks"]})).expect("subscribe args");
+    let mut subscription = orch_client::lane::subscriptions::subscribe(&config, args)
         .await
         .expect("subscribe");
 

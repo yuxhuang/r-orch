@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use orch_core::RunUsage;
 use orch_core::store::attention::{
@@ -143,6 +143,8 @@ struct StorageRuntime {
     storage: Arc<SqliteStorage>,
     writes: AtomicUsize,
     rows: Arc<AtomicU64>,
+    /// Store a switch to eco inside each write unit, before its work runs.
+    eco_in_unit: AtomicBool,
 }
 
 impl StorageRuntime {
@@ -151,6 +153,7 @@ impl StorageRuntime {
             storage: Arc::clone(storage),
             writes: AtomicUsize::new(0),
             rows: Arc::new(AtomicU64::new(u64::MAX)),
+            eco_in_unit: AtomicBool::new(false),
         }
     }
 }
@@ -288,6 +291,17 @@ impl super::super::Runtime for StorageRuntime {
         self.writes.fetch_add(1, Ordering::SeqCst);
         let storage = Arc::clone(&self.storage);
         let rows = Arc::clone(&self.rows);
+        let work: WriteWork = if self.eco_in_unit.load(Ordering::SeqCst) {
+            Box::new(move |unit| {
+                unit.create(Entity::Config(ConfigEntry {
+                    key: "defaults.agent.prompt_mode".into(),
+                    value: r#""eco""#.into(),
+                }))?;
+                work(unit)
+            })
+        } else {
+            work
+        };
         async move {
             let attempt = storage
                 .retained_write(caller, Lane::Entities, None)
@@ -1871,4 +1885,93 @@ async fn org_deploy_detects_conflict_on_later_pages() {
         limit + 1
     );
     storage.close().await.expect("close invented storage");
+}
+
+// ── The eco check reads the config of its own write unit ───────────────────
+
+/// Sends one creation or edit to a project that has a custom template and no
+/// stored prompt mode, first with a switch to eco that exists only inside the
+/// write unit, then without it. The first must be refused and the second
+/// applied, so a check that read the config outside its unit would fail here.
+async fn assert_eco_check_reads_its_write_unit(operation: &str, args: impl Fn(&Path) -> String) {
+    let root = tempfile::tempdir().expect("create invented project root");
+    let project = root.path().to_str().expect("UTF-8 fixture path");
+    let template_dir = root.path().join("tpl-unit");
+    write_template(&template_dir, "unit");
+    let storage = open_storage(root.path());
+    storage
+        .transaction(owner_of(project), Lane::Entities, |unit| {
+            unit.create(Entity::Config(ConfigEntry {
+                key: "prompt.template".into(),
+                value: r#""custom {{title}}""#.into(),
+            }))?;
+            unit.create(Entity::Agent(Box::new(Agent {
+                id: "agt_unit".into(),
+                name: "inheriting".into(),
+                adapter: "claude".into(),
+                role: None,
+                config: AgentConfig::default(),
+                status: AgentStatus::Idle,
+                current_task: None,
+                autonomous: None,
+                stats: AgentStats::default(),
+                last_error: None,
+                capabilities: Vec::new(),
+                remote: None,
+            })))?;
+            Ok(())
+        })
+        .await
+        .expect("seed a custom template and an inheriting agent");
+    let request = args(&template_dir);
+    let runtime = StorageRuntime::new(&storage);
+
+    runtime.eco_in_unit.store(true, Ordering::SeqCst);
+    let refused = change_error(
+        run_deploy(project, &runtime, frame(operation, &request), false)
+            .await
+            .expect("an eco conflict returns a change error"),
+    );
+    assert!(
+        refused.message.as_str().contains("inherits project eco"),
+        "{refused:?}"
+    );
+
+    runtime.eco_in_unit.store(false, Ordering::SeqCst);
+    let reply = run_deploy(project, &runtime, frame(operation, &request), false)
+        .await
+        .expect("the same request is answered");
+    let Reply::Change(line) = reply else {
+        panic!("expected the change reply envelope");
+    };
+    assert!(
+        serde_json::from_slice::<orch_proto::v3::response::ErrFrame3>(&line).is_err(),
+        "without the switch the request applies: {}",
+        String::from_utf8_lossy(&line)
+    );
+    storage.close().await.expect("close storage");
+}
+
+#[tokio::test]
+async fn org_deploy_checks_eco_against_the_config_of_its_write_unit() {
+    assert_eco_check_reads_its_write_unit("org.deploy", |template_dir| {
+        deploy_args(template_dir, json!({}))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_create_checks_eco_against_the_config_of_its_write_unit() {
+    assert_eco_check_reads_its_write_unit("agent.create", |_| {
+        json!({"name": "created", "adapter": "claude"}).to_string()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn agent_update_checks_eco_against_the_config_of_its_write_unit() {
+    assert_eco_check_reads_its_write_unit("agent.update_fields", |_| {
+        json!({"id": "agt_unit", "name": "renamed", "expected_revision": 1}).to_string()
+    })
+    .await;
 }

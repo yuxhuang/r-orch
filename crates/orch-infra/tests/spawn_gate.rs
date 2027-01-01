@@ -23,6 +23,13 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "cfg(test) fresh-process production subscriber fixture",
     ),
     (
+        "orch-cli/src/commands/task/attachment.rs",
+        1,
+        "cfg(test) attachment client fixtures: exact re-execution of the test binary in a \
+         cleared environment with a private home and data directory; bounded, killed at the \
+         bound and reaped",
+    ),
+    (
         "orch-cli/src/commands/init.rs",
         1,
         "adapter version probe in the explicit initialization client",

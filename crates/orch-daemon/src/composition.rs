@@ -31,6 +31,16 @@
 //! writer's cutoff counts from T0 also while that state is still being saved
 //! (R139).
 //!
+//! The lock witness compares the held data lock with its name until the
+//! start's stop takes the data directory over, through an ordinary stop too,
+//! and takes one last look as it is let go. A name that is missing, replaced
+//! or cannot be checked is a loss: it withdraws permission at once, publishes
+//! T0 through the same latch, and so ends the start in the ordinary controlled
+//! stop, with exit code 1: a fault, not a request. Nothing is reacquired or
+//! repaired, and custody stays where the stop keeps it. The notice goes out
+//! once, from a thread of its own, to a descriptor fixed before T0 wakes the
+//! stop; the end waits for that thread for [`NOTICE_BOUND`] and no longer.
+//!
 //! When opted in for automatic dispatch, the composer starts and wakes the
 //! runtime's retained automatic loop once after READY publication succeeds
 //! and before handing waiting sessions over, unless a Stop or ownership loss
@@ -38,6 +48,7 @@
 //! without serving requests.
 
 use std::future::{Future, poll_fn};
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,17 +56,43 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use orch_core::error::{Error, Result};
+use orch_core::{
+    clock::{Clock, iso_from_epoch_ms},
+    error::{Error, Result},
+    ids::IdGenerator,
+    store::{Caller, Principal, StoreError, attention::DiskSubject},
+};
 use orch_engine::attention::inputs::DiskProbe;
 use orch_engine::container::{
-    NativeRuntime, NativeShutdown, NativeStopError, StartupReceipt, StartupSaveError, StopPart,
-    StopReporter,
+    EngineSeams, NativeRuntime, NativeShutdown, NativeStopError, OperationBoundary, StartupReceipt,
+    StartupSaveError, StopPart, StopReporter,
 };
+use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::doctor_service::DoctorService;
 use orch_engine::events::EventBus;
 use orch_engine::joined_controls::{Book, Controls, DRAIN_BOUND, LineEnd, Seen};
 use orch_engine::maintenance::dispatch::StartupDispatch;
-use orch_infra::{data_dir::DataDir, storage::remote::FileRemoteStore};
+use orch_infra::{
+    adapters::build_registry_with_clock,
+    clock::SystemClock,
+    data_dir::{
+        DataDir, DataDirError, Holder, ImportGuard, LegacyGuard, LockKind,
+        confined::{ConfinedDir, ConfinedError},
+    },
+    disk_sampler::{BoundRoot, DiskSampler, SamplerRoles},
+    ids::NanoIdGenerator,
+    process::SnapshotEnvProcessManager,
+    sqlite::SqliteStorage,
+    storage::{
+        global_config::{FileGlobalConfigStore, GLOBAL_CONFIG_PATH_ENV},
+        paths::Paths,
+        remote::FileRemoteStore,
+    },
+};
 use orch_peer::NativePeerRuntime;
+use orch_proto::discovery::{DISCOVERY_SCHEMA, DaemonRecord};
+use orch_proto::ops::results::{DaemonStatus, DispatchState, OwnershipStatus};
+use orch_proto::path::WirePath;
 use tokio::net::UnixListener;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, oneshot, watch};
@@ -63,15 +100,19 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::DaemonError;
+use crate::discovery::native::{PublishedRecord, RecordStage};
+use crate::discovery::relocation::{self, RecordedPointer};
 use crate::discovery::{self, SocketState};
-use crate::lifecycle::Signals;
+use crate::lifecycle::{DaemonExit, DraftStart, Signals};
 use crate::ops::authorization::joined_controls::{
     ledger::{Ledger, Line, STORAGE_BOUND},
     stop::{Control, Install, Phase, Watch},
 };
+use crate::ops::authorization::{Composed, HostFacts, ProbeRun, joined_front};
+use crate::peer::native::NativePeerSpec;
 use crate::session::intake::{Attached, Intake, Settled, StopAdmission, StopProgress};
-use crate::session::{Server, ServerConfig};
-use crate::start_locks::StartLocks;
+use crate::session::{JoinedSessions, Server, ServerConfig};
+use crate::start_locks::{StartCustody, StartLocks};
 
 /// How long after T0 the callers of a Stop have its outcome at the latest.
 const STOP_BOUND: Duration = Duration::from_secs(19);
@@ -84,6 +125,21 @@ const REPLY_BOUND: Duration = Duration::from_secs(1);
 /// How long after T0 a caller of a Stop is written to at all: [`STOP_BOUND`]
 /// for the outcome and [`REPLY_BOUND`] to get it out.
 pub(crate) const WIRE_BOUND: Duration = STOP_BOUND.saturating_add(REPLY_BOUND);
+/// How often a start compares its held data lock with its name (R30). orch
+/// never deletes the name; one that is missing, replaced or cannot be checked
+/// is noticed within this time, and from then on the start has no permission
+/// left to give.
+const LOCK_WITNESS: Duration = Duration::from_secs(1);
+/// How long the end of a start waits for the notice of its lost data lock.
+/// A standard error that can take the line takes it at once; one that nobody
+/// reads must not hold the process up, so after this the line is lost with it.
+const NOTICE_BOUND: Duration = Duration::from_secs(2);
+/// The one line a start writes when it has lost its data lock. It is fixed,
+/// so that a reader can tell it from a diagnostic; it says what happened and
+/// what to do, and names no path.
+const OWNERSHIP_LOST_NOTICE: &str = "  ⚠ ownership lost: the data directory lock is missing or belongs to something else; dispatch is off and this daemon is stopping. Check the data folder, then start it again with `orch daemon start`";
+/// The exit code of a start that lost its data lock: a fault, not a request.
+const LOST_LOCK_EXIT: i32 = 1;
 
 type StopResult = std::result::Result<Option<NativeShutdown>, StopFailure>;
 
@@ -120,6 +176,51 @@ struct Listener {
     address: String,
 }
 
+enum PeerTransport {
+    Listener(Listener),
+    DialOnly,
+}
+
+/// Where a start's peer transport comes from.
+enum Listen {
+    /// Composed with its address.
+    At(Listener),
+    /// `--listen` over the stored `peer.listen`, which only the built owner
+    /// reads.
+    Configured {
+        root: PathBuf,
+        listen: Option<String>,
+    },
+}
+
+impl Listen {
+    /// A listener, or else the outbound manager. As in 1.0, a start with
+    /// nothing to listen on still watches the registry, so the first remote
+    /// added after READY is dialed without a restart. While none is
+    /// registered the manager only reads the registry between its ticks and
+    /// opens no socket. A standalone name goes through the same identity
+    /// validation as a listener on this path.
+    async fn resolve(self, owner: &NativeRuntime) -> Result<PeerTransport> {
+        let (root, listen) = match self {
+            Listen::At(listener) => return Ok(PeerTransport::Listener(listener)),
+            Listen::Configured { root, listen } => (root, listen),
+        };
+        let stored = owner.settings_source().read().await?.peer.listen;
+        let transport = match NativePeerSpec::resolve_listen(listen.as_deref(), stored.as_deref()) {
+            Some(address) => {
+                let paths = Paths::new(root);
+                PeerTransport::Listener(Listener {
+                    status: paths.remotes_dir().join("_listener.json"),
+                    metadata: FileRemoteStore::new(paths),
+                    address,
+                })
+            }
+            None => PeerTransport::DialOnly,
+        };
+        Ok(transport)
+    }
+}
+
 /// Makes the session layer for the built runtime. `None` while a native runtime
 /// has none: the waiting sessions then get no welcome.
 type Serve = Box<dyn FnOnce(&NativeRuntime, &Arc<StopControl>) -> Option<Arc<Server>> + Send>;
@@ -134,8 +235,32 @@ struct Front {
     dispatch: Option<bool>,
 }
 
-/// The socket file a start bound, and its one removal. Whoever takes the guard
-/// first unlinks the file and keeps the guard until that has ended; every later
+#[cfg(test)]
+impl Front {
+    /// Prepare the dormant joined front with the exact latch of the start
+    /// that hands over its sessions.
+    fn with_joined(
+        mut self,
+        compose: impl FnOnce(Arc<dyn StopAdmission>) -> Composed + Send + 'static,
+    ) -> Self {
+        let config = self.config.clone();
+        self.serve = Box::new(move |owner, control| {
+            let mut composed = compose(control.clone());
+            composed.host.peer_removal = Arc::new(owner.joined_peer_removal());
+            composed.host.peer_registration = Arc::new(owner.joined_peer_registration());
+            control.hold_discovery_work(Arc::clone(&composed.host.discovery_work));
+            Some(Server::joined(
+                config,
+                joined_front(owner.joined_request_handle(), composed),
+            ))
+        });
+        self
+    }
+}
+
+/// The socket file a start bound, the discovery record published for it, and
+/// their one removal. Whoever takes the guard first unlinks the record and then
+/// the socket, and keeps the guard until that has ended; every later
 /// caller waits there for the same result. So the file is removed at most once,
 /// a later daemon's socket at the same path is never taken for this one, and no
 /// caller goes on to release a lock while the removal is running.
@@ -152,6 +277,8 @@ enum Socket {
         path: PathBuf,
         dev: u64,
         ino: u64,
+        staged: Option<RecordStage>,
+        record: Option<PublishedRecord>,
     },
     /// Removed, replaced by another file, or never bound.
     #[default]
@@ -167,6 +294,8 @@ impl Endpoint {
                 path: path.to_owned(),
                 dev,
                 ino,
+                staged: None,
+                record: None,
             }),
             #[cfg(test)]
             gate: None,
@@ -181,6 +310,40 @@ impl Endpoint {
         )
     }
 
+    /// Keep the name with endpoint cleanup. The blocking write and sync use
+    /// only the descriptor, without holding the endpoint mutex.
+    fn retain_stage(&mut self, stage: RecordStage) {
+        let socket = self
+            .socket
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Socket::Bound { staged, .. } = socket else {
+            unreachable!("the endpoint has just been bound");
+        };
+        *staged = Some(stage);
+    }
+
+    /// Renames the written stage into place only while startup still owns it.
+    fn publish_record(&self, control: &StopControl) -> Result<()> {
+        let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
+        let stopped =
+            || Error::other("native startup stopped before the discovery record was published");
+        let Socket::Bound { staged, record, .. } = &mut *socket else {
+            return Err(stopped());
+        };
+        if control.t0().is_some() {
+            return Err(stopped());
+        }
+        let stage = staged.as_mut().ok_or_else(stopped)?;
+        *record = Some(
+            stage
+                .publish()
+                .map_err(|error| Error::other(error.to_string()))?,
+        );
+        *staged = None;
+        Ok(())
+    }
+
     /// Blocks while another caller removes the socket.
     fn remove(&self) -> Removal {
         #[cfg(test)]
@@ -188,17 +351,34 @@ impl Endpoint {
             gate.asked.fetch_add(1, Ordering::SeqCst);
         }
         let mut socket = self.socket.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Socket::Bound { path, dev, ino } = &*socket {
+        if let Socket::Bound {
+            path,
+            dev,
+            ino,
+            staged,
+            record,
+        } = &mut *socket
+        {
             #[cfg(test)]
             if let Some(gate) = &self.gate {
                 gate.hold();
             }
-            *socket = match discovery::remove_if_same(path, *dev, *ino) {
-                Ok(()) => Socket::Gone,
-                Err(error) => {
-                    tracing::warn!(%error, "the startup socket could not be removed");
-                    Socket::Left(error.to_string())
-                }
+            // A writer held in sync can finish on its unlinked inode.
+            let discarded = staged.take().map_or(Ok(()), RecordStage::discard);
+            // Take back a published record before removing its socket. Try the
+            // socket even when discovery cleanup fails.
+            let record = record.take().map_or(Ok(()), PublishedRecord::remove);
+            let unlinked = discovery::remove_if_same(path, *dev, *ino);
+            let left: Vec<String> = [discarded, record, unlinked]
+                .into_iter()
+                .filter_map(|ended| ended.err().map(|error| error.to_string()))
+                .collect();
+            *socket = if left.is_empty() {
+                Socket::Gone
+            } else {
+                let left = left.join("; ");
+                tracing::warn!(error = %left, "the startup socket or record could not be removed");
+                Socket::Left(left)
             };
         }
         match &*socket {
@@ -256,8 +436,14 @@ fn release_after_removal(endpoint: &Arc<Endpoint>, held: Box<dyn Send>) {
 }
 
 /// Binds the daemon socket. Only a proven stale socket of this user is replaced.
+/// A refusal keeps the exit code 1.0's start gave it: an endpoint the owner
+/// must change (a parent that is not private, a socket that is not free) is
+/// invalid arguments, exit 2; anything else is a general failure.
 async fn bind(path: &Path) -> Result<(UnixListener, Endpoint)> {
-    let refused = |error: DaemonError| Error::other(error.to_string());
+    let refused = |error: DaemonError| match error {
+        DaemonError::InvalidArguments(why) => Error::invalid_arguments(why),
+        other => Error::other(other.to_string()),
+    };
     discovery::prepare_private_dir(path.parent().unwrap_or(Path::new("/"))).map_err(refused)?;
     match discovery::classify_socket(path).await.map_err(refused)? {
         SocketState::Absent => {}
@@ -265,7 +451,7 @@ async fn bind(path: &Path) -> Result<(UnixListener, Endpoint)> {
             discovery::remove_if_same(path, dev, ino).map_err(refused)?;
         }
         state => {
-            return Err(Error::other(format!(
+            return Err(Error::invalid_arguments(format!(
                 "{} is not free for the daemon socket: {state:?}",
                 path.display()
             )));
@@ -335,52 +521,220 @@ struct Bound {
     control: Arc<StopControl>,
     intake: Option<Arc<Intake>>,
     endpoint: Arc<Endpoint>,
+    /// The discovery record to write, and its worker's descriptor.
+    record: Option<(Arc<std::fs::File>, DaemonRecord)>,
     serve: Option<Serve>,
     server: Option<Arc<Server>>,
     // The supervisor took the completed runtime out of build custody.
     runtime_handed_off: bool,
+    /// The lock witness checks through drain and finishes before the composer
+    /// settles the stop and releases the directory.
+    witness: Witness,
     /// Declared last, so it goes after all the above.
     custody: Custody,
 }
 
 impl Bound {
     async fn open(front: Front, control: Arc<StopControl>, data: Arc<DataDir>) -> Result<Self> {
-        let (listener, endpoint) = bind(&front.socket).await?;
+        let (listener, mut endpoint) = bind(&front.socket).await?;
+        let record = control
+            .record
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        #[cfg(test)]
+        if let Some(fault) = control.hooks.record().before_stage.take() {
+            fault();
+        }
+        let record = match record {
+            Some(record) => match RecordStage::create(&data) {
+                Ok(stage) => {
+                    #[cfg(test)]
+                    let stage = {
+                        let mut stage = stage;
+                        stage.at_rename = control.hooks.record().at_rename.take();
+                        stage
+                    };
+                    let writer = stage.writer();
+                    endpoint.retain_stage(stage);
+                    Some((writer, record))
+                }
+                Err(error) => {
+                    // The socket goes while `data` still holds the locks.
+                    let left = endpoint.remove().err().map(|left| format!("; {left}"));
+                    return Err(Error::other(format!("{error}{}", left.unwrap_or_default())));
+                }
+            },
+            None => None,
+        };
         #[cfg(test)]
         let endpoint = control.hooks.gated(endpoint);
+        let identity = data.identity_witness();
         let custody = Custody::new(data);
         let intake = Intake::new(front.config, control.clone(), Some(custody.clone()));
         control.hold(&intake);
         intake.listen(listener);
         tokio::spawn(control.clone().expire_drain());
         tokio::spawn(control.clone().expire_storage());
+        // From the locks to the Stop: the held data lock is compared with its
+        // name. Started last, so a start that fails before here never reports
+        // a loss of a directory it is about to release anyway.
+        let witness = Witness::start(identity, &control);
         Ok(Self {
             control,
             intake: Some(intake),
             endpoint: Arc::new(endpoint),
+            record,
             serve: Some(front.serve),
             server: None,
             runtime_handed_off: false,
+            witness,
             custody,
         })
     }
 
-    /// READY: the waiting sessions go to the session layer, unless a Stop or a
-    /// loss is already visible.
-    fn hand_over(&mut self, owner: &NativeRuntime) {
-        let Some(server) = self
+    /// Builds the session layer. It comes before the publication, so that no
+    /// READY is announced without what serves it.
+    fn make_server(&mut self, owner: &NativeRuntime) {
+        self.server = self
             .serve
             .take()
-            .and_then(|serve| serve(owner, &self.control))
-        else {
-            return;
-        };
-        if let Some(intake) = &self.intake {
-            self.control
-                .step(|_, seen| seen.fresh() && intake.ready(&server));
+            .and_then(|serve| serve(owner, &self.control));
+        if let Some(server) = &self.server {
+            let _ = self.control.server.set(Arc::downgrade(server));
         }
-        let _ = self.control.server.set(Arc::downgrade(&server));
-        self.server = Some(server);
+    }
+
+    /// The publication of READY: the discovery record, when this start has one,
+    /// and then `announce`.
+    fn publication(
+        &mut self,
+        announce: impl FnOnce() -> Result<()> + Send + 'static,
+    ) -> impl FnOnce() -> Result<()> + Send + 'static {
+        let record = self.record.take();
+        let endpoint = self.endpoint.clone();
+        let control = self.control.clone();
+        #[cfg(test)]
+        let faults = std::mem::take(&mut *self.control.hooks.record());
+        move || {
+            if let Some((writer, record)) = record {
+                #[cfg(test)]
+                let writer = faults.write_to.map_or(writer, Arc::new);
+                let sync = |file: &std::fs::File| {
+                    #[cfg(test)]
+                    if let Some(hold) = faults.before_sync {
+                        hold();
+                    }
+                    #[cfg(test)]
+                    if faults.fail_sync {
+                        return Err(std::io::Error::other("invented sync failure"));
+                    }
+                    file.sync_all()
+                };
+                discovery::write_stage(&writer, &record, sync)
+                    .map_err(|error| Error::other(error.to_string()))?;
+                #[cfg(test)]
+                if let Some(hold) = faults.before_publish {
+                    hold();
+                }
+                endpoint.publish_record(&control)?;
+            }
+            announce()
+        }
+    }
+
+    /// The terminal frame and session handover are one fresh, locked step.
+    /// Stop can publish T0 independently, but its locked step and teardown
+    /// follow a confirmation that has already acquired this permit.
+    fn hand_over(
+        control: &StopControl,
+        sessions: (Option<&Intake>, Option<&Arc<Server>>),
+        dispatch: StartupDispatch,
+        confirm: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        control.book_step(|_, book, seen| {
+            let stopped = || Error::other("native startup stopped before session handover");
+            if !seen.fresh() {
+                return Err(stopped());
+            }
+            if book.sample(seen).dispatch_on != dispatch.enabled {
+                return Err(Error::other(
+                    "native startup dispatch setting did not take effect",
+                ));
+            }
+            confirm()?;
+            if let (Some(intake), Some(server)) = sessions
+                && !intake.ready(server)
+            {
+                return Err(stopped());
+            }
+            Ok(())
+        })
+    }
+
+    async fn confirm_ready(
+        &mut self,
+        signals: &mut impl StopSignals,
+        dispatch: StartupDispatch,
+        confirm: Option<Confirm>,
+    ) -> Result<()> {
+        let Some(confirm) = confirm else {
+            return Self::hand_over(
+                &self.control,
+                (self.intake.as_deref(), self.server.as_ref()),
+                dispatch,
+                || Ok(()),
+            );
+        };
+        // A queued worker can be revoked at the deadline. Once it claims the
+        // permit under the book lock, only the bounded pipe write remains.
+        let claimed = Arc::new(AtomicBool::new(false));
+        let worker_claim = Arc::clone(&claimed);
+        let deadline = Instant::now() + PUBLICATION_BOUND;
+        let control = Arc::clone(&self.control);
+        let intake = self.intake.clone();
+        let server = self.server.clone();
+        let custody = self.custody.clone();
+        let expired = || Error::other("native startup confirmation expired");
+        let permitted = control.step(|_, seen| {
+            if seen.fresh() {
+                control.publishing.store(true, Ordering::SeqCst);
+            }
+            seen.fresh()
+        });
+        if !permitted {
+            return Err(Error::other("native startup stopped before confirmation"));
+        }
+        let running = Publishing(Arc::clone(&control));
+        let mut worker = tokio::task::spawn_blocking(move || {
+            let _custody = custody;
+            let _running = running;
+            Self::hand_over(
+                &control,
+                (intake.as_deref(), server.as_ref()),
+                dispatch,
+                || {
+                    if Instant::now() >= deadline || worker_claim.swap(true, Ordering::SeqCst) {
+                        return Err(expired());
+                    }
+                    confirm(dispatch)
+                },
+            )
+        });
+        self.control
+            .watched(signals, async {
+                match timeout_at(deadline, &mut worker).await {
+                    Ok(result) => result.map_err(driver_error)?,
+                    Err(_) if claimed.swap(true, Ordering::SeqCst) => {
+                        worker.await.map_err(driver_error)?
+                    }
+                    Err(_) => {
+                        worker.abort();
+                        Err(expired())
+                    }
+                }
+            })
+            .await
     }
 
     /// An admitted Stop ends the sessions that were handed over.
@@ -391,8 +745,8 @@ impl Bound {
     }
 
     /// The socket first, then the outcome to the callers that wait for it, then
-    /// the intake, and this share of the locks last. Answers how the removal
-    /// ended.
+    /// the intake, and this share of the locks last. The witness finishes
+    /// before a normal outcome can be published. Answers how removal ended.
     async fn finish(mut self, stop_failed: bool) -> Removal {
         self.end_sessions();
         if let Some(admitted) = self.control.t0() {
@@ -400,6 +754,7 @@ impl Bound {
         }
         let first = RemoveFirst::new(&self.endpoint, Box::new(()));
         let removal = self.control.remove_endpoint(first).await;
+        self.witness.finish(&self.control).await;
         let composition = match removal {
             Ok(()) => LineEnd::Done,
             Err(_) => LineEnd::Failed,
@@ -413,6 +768,7 @@ impl Bound {
     /// Parked directory custody stays with the worker independently of intake.
     async fn finish_parked_removal(mut self, removal: JoinHandle<Removal>) -> Removal {
         self.end_sessions();
+        self.witness.finish(&self.control).await;
         let (removed, ()) = tokio::join!(removal, self.close_intake());
         removed.unwrap_or_else(|error| Err(error.to_string()))
     }
@@ -514,6 +870,7 @@ impl Composition {
     }
 
     async fn prepare(&mut self, listener: Listener) -> Result<()> {
+        crate::peer::announce_exposure(&listener.address);
         let owner = self.owner();
         self.transport = Some(
             NativePeerRuntime::prepare_with_worker(
@@ -528,13 +885,24 @@ impl Composition {
         Ok(())
     }
 
+    async fn prepare_dial_only(&mut self) -> Result<()> {
+        let owner = self.owner();
+        self.transport =
+            Some(NativePeerRuntime::prepare(owner.owner(), owner.take_issuer()?).await?);
+        Ok(())
+    }
+
     fn install(&mut self) -> Result<()> {
-        let transport = self.transport.as_mut().expect("prepared transport");
+        let Some(transport) = self.transport.as_mut() else {
+            // A start given no listener source composed no transport.
+            return Ok(());
+        };
         let owner = self.owner.as_ref().expect("composition owns the runtime");
-        owner.install_transport(
+        owner.install_transport_with_acceptance(
             transport.bridge(),
             transport.execution_authority(),
             transport.take_recovered(),
+            transport.acceptance(),
         )?;
         if let Some(listener) = transport.listener_observation() {
             owner.install_peer_listener(listener)?;
@@ -551,7 +919,9 @@ impl Composition {
 
     /// Only an installed transport starts.
     fn start(&mut self) {
-        self.transport.as_mut().expect("prepared transport").start();
+        if let Some(transport) = self.transport.as_mut() {
+            transport.start();
+        }
     }
 
     /// The retained engine loop is admitted once, only after successful
@@ -646,6 +1016,17 @@ trait StopSignals: Send + 'static {
     fn recv(&mut self) -> impl Future<Output = ()> + Send;
     /// Whether one is delivered now, without waiting.
     fn try_recv(&mut self) -> bool;
+
+    fn recv_reason(&mut self) -> impl Future<Output = &'static str> + Send {
+        async {
+            self.recv().await;
+            "stop signal"
+        }
+    }
+
+    fn try_recv_reason(&mut self) -> Option<&'static str> {
+        self.try_recv().then_some("stop signal")
+    }
 }
 
 impl StopSignals for Signals {
@@ -656,16 +1037,31 @@ impl StopSignals for Signals {
     fn try_recv(&mut self) -> bool {
         Signals::try_recv(self).is_some()
     }
+
+    async fn recv_reason(&mut self) -> &'static str {
+        Signals::recv(self).await
+    }
+
+    fn try_recv_reason(&mut self) -> Option<&'static str> {
+        Signals::try_recv(self)
+    }
 }
 
 /// A synchronous look for a delivered signal. The signal streams are Tokio
 /// watches, which answer Pending once the task has spent its cooperative budget,
 /// so the look is taken outside that budget.
 fn visible(signals: &mut impl StopSignals) -> bool {
+    pending_signal(signals).is_some()
+}
+
+fn pending_signal(signals: &mut impl StopSignals) -> Option<&'static str> {
     let look = pin!(tokio::task::coop::unconstrained(poll_fn(|_| {
-        Poll::Ready(signals.try_recv())
+        Poll::Ready(signals.try_recv_reason())
     })));
-    look.poll(&mut Context::from_waker(Waker::noop())) == Poll::Ready(true)
+    let Poll::Ready(reason) = look.poll(&mut Context::from_waker(Waker::noop())) else {
+        unreachable!("the synchronous signal look is ready");
+    };
+    reason
 }
 
 /// The callers of a Stop through the intake. Those on the list when `Accepted`
@@ -677,10 +1073,20 @@ struct Observers {
     later: watch::Sender<StopProgress>,
 }
 
+#[derive(Default)]
+struct NoticeDelivery {
+    // Either publisher (the witness or its timeout) can release the writer
+    // once T0 is visible. A delayed publisher cannot strand the only sender.
+    release: Option<std::sync::mpsc::Sender<()>>,
+    done: Option<oneshot::Receiver<()>>,
+}
+
 /// The one latch of a start and its stop. T0 and the loss of ownership are
 /// published without a lock (controls rule 2). A step then takes the control
 /// mutex, the book below it, and reads both once.
 pub(crate) struct StopControl {
+    /// The production diagnostic entry starts the retained loop after publication.
+    automatic: bool,
     controls: Arc<Controls>,
     control: Mutex<Control>,
     /// Empty before the build has returned and once the seal has run. Taken
@@ -692,16 +1098,26 @@ pub(crate) struct StopControl {
     ledger: Ledger,
     notified: Notify,
     stage: Mutex<&'static str>,
+    /// The discovery record of this start, until the startup socket is bound.
+    record: Mutex<Option<DaemonRecord>>,
+    /// The start failed by itself: no Stop had been admitted when it did.
+    start_failed: AtomicBool,
     /// The intake to tell about a Stop from any source.
     intake: OnceLock<Weak<Intake>>,
     server: OnceLock<Weak<Server>>,
     observers: Observers,
     /// From the use of the READY permit until the publication has ended.
     publishing: AtomicBool,
-    /// Opt-in automatic-loop start after publication and before serving.
-    automatic: bool,
     /// Irreversible ordinary ownership, established before ordinary removal.
     ordinary: AtomicBool,
+    /// The start lost its data lock, so however it ends it ends with a fault's
+    /// exit code. Set once, before anything else happens at the loss.
+    lock_fault: AtomicBool,
+    /// How often the lock witness looks. Fixed before the locks are taken.
+    lock_witness: Duration,
+    /// Serializes the witness and a fail-closed shutdown as they set up the
+    /// one notice. Its writer and the engine stop never run under this lock.
+    notice: Mutex<NoticeDelivery>,
     /// The first build reading is staged independently of publication. The
     /// opener and the source each replay after making their own state visible.
     source: OnceLock<(Instant, LineEnd)>,
@@ -753,6 +1169,7 @@ impl StopControl {
     /// Made before the start takes its locks.
     pub(crate) fn new() -> Self {
         Self {
+            automatic: false,
             controls: Arc::new(Controls::new(|| Instant::now().into_std())),
             control: Mutex::default(),
             seal: Mutex::default(),
@@ -760,18 +1177,37 @@ impl StopControl {
             ledger: Ledger::default(),
             notified: Notify::new(),
             stage: Mutex::new("startup"),
+            record: Mutex::default(),
+            start_failed: AtomicBool::new(false),
             intake: OnceLock::new(),
             server: OnceLock::new(),
             observers: Observers::default(),
             publishing: AtomicBool::new(false),
-            automatic: false,
             ordinary: AtomicBool::new(false),
+            lock_fault: AtomicBool::new(false),
+            lock_witness: LOCK_WITNESS,
+            notice: Mutex::default(),
             source: OnceLock::new(),
             #[cfg(test)]
             reverse_shutdown: false.into(),
             #[cfg(test)]
             hooks: Hooks::default(),
         }
+    }
+
+    /// Notes a start step that failed with no Stop admitted, which tells it
+    /// apart from a start that a Stop ended before READY.
+    fn note_failed_start(&self) {
+        if self.t0().is_none() {
+            self.start_failed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// A test's witness period, in place before the locks are taken.
+    #[cfg(test)]
+    fn witnessing_every(mut self, period: Duration) -> Self {
+        self.lock_witness = period;
+        self
     }
 
     /// The one removal of the startup socket, for a task that still has callers
@@ -842,8 +1278,10 @@ impl StopControl {
             .discovery_work
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let seal_now = self.t0().is_some();
-        *slot = Some(Arc::clone(&work));
+        // The first custody stays. A later one, which the drain would never
+        // reach, may not spawn at all.
+        let held = slot.get_or_insert_with(|| Arc::clone(&work));
+        let seal_now = !Arc::ptr_eq(held, &work) || self.t0().is_some();
         drop(slot);
         if seal_now {
             work.seal();
@@ -1138,6 +1576,8 @@ impl StopControl {
         if let Some(intake) = self.intake.get().and_then(Weak::upgrade) {
             intake.limit_replies(Instant::now() + REPLY_BOUND);
         }
+        #[cfg(test)]
+        self.hooks.outcome_published_at.get_or_init(Instant::now);
         self.observers.decided.store(true, Ordering::SeqCst);
         // The settled word also fixes whether Accepted won. Publish it with
         // the outcome even if the admission's own watch update was stalled.
@@ -1156,6 +1596,73 @@ impl StopControl {
     fn lose(&self, at: Instant) -> Instant {
         self.controls.fences().publish_loss();
         self.admit(at)
+    }
+
+    /// Publish loss before output and install the notice before waking a
+    /// loss-initiated stop. A timeout racing the witness uses the same
+    /// installation, and either caller may release the writer after T0.
+    fn lock_lost(&self, reason: &DataDirError) {
+        self.controls.fences().publish_loss();
+        let mut notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.lock_fault.swap(true, Ordering::SeqCst) {
+            #[cfg(test)]
+            if let Some(counted) = self.hooks.notice.lock().expect("notice hook").take() {
+                drop(notice);
+                self.admit(Instant::now());
+                counted();
+                return;
+            }
+            let (release, until_t0) = std::sync::mpsc::channel();
+            #[cfg(test)]
+            let destination = self
+                .hooks
+                .notice_destination
+                .lock()
+                .expect("notice destination")
+                .take();
+            #[cfg(not(test))]
+            let destination: Option<OwnedFd> = None;
+            let destination =
+                destination.or_else(|| std::io::stderr().as_fd().try_clone_to_owned().ok());
+            notice.done = write_ownership_notice(destination, reason.to_string(), until_t0);
+            if notice.done.is_some() {
+                notice.release = Some(release);
+            }
+        } else if notice.release.is_none() {
+            return;
+        }
+        drop(notice);
+        self.publish_stop(Instant::now());
+        {
+            let mut notice = self.notice.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(release) = notice.release.take() {
+                let _ = release.send(());
+            }
+        }
+        self.lock_stop();
+        self.after_stop();
+    }
+
+    /// Lets the end wait for the notice of a lost data lock, for at most
+    /// [`NOTICE_BOUND`]: a standard error that can take the line takes it
+    /// before the process goes, and one that nobody reads does not hold the
+    /// process up. A notice a test counted, or one whose thread could not be
+    /// made, has nothing to wait for.
+    async fn await_notice(&self) {
+        let finished = self
+            .notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .done
+            .take();
+        if let Some(finished) = finished {
+            let _ = timeout(NOTICE_BOUND, finished).await;
+        }
+    }
+
+    /// Whether this start lost its data lock before it ended.
+    fn lost_lock(&self) -> bool {
+        self.lock_fault.load(Ordering::SeqCst)
     }
 
     fn t0(&self) -> Option<Instant> {
@@ -1285,6 +1792,36 @@ type StartWrite = (
 #[cfg(test)]
 type UseOwner = Box<dyn FnOnce(&NativeRuntime) + Send>;
 
+/// What a test puts in place of the notice of a lost data lock.
+#[cfg(test)]
+type Notice = Box<dyn FnOnce() + Send>;
+
+/// Holds the lock witness inside one of its looks, from `arrived` until
+/// `resume`. `when_released` selects the last look, the one the let-go asks
+/// for; otherwise the next look is held.
+#[cfg(test)]
+struct LookHold {
+    when_released: bool,
+    arrived: oneshot::Sender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
+/// Faults and holds in the publication of the discovery record.
+#[cfg(test)]
+#[derive(Default)]
+struct RecordFaults {
+    /// Under the locks, before the stage is created.
+    before_stage: Option<Box<dyn FnOnce() + Send>>,
+    /// Is written instead of the stage.
+    write_to: Option<std::fs::File>,
+    before_sync: Option<Box<dyn FnOnce() + Send>>,
+    fail_sync: bool,
+    /// After the stage is written and synced, outside the endpoint mutex.
+    before_publish: Option<Box<dyn FnOnce() + Send>>,
+    /// Inside the publication, between its checks and its rename.
+    at_rename: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// Points at which a test holds or uses the supervisor. Each is used once.
 #[cfg(test)]
 #[derive(Default)]
@@ -1294,6 +1831,7 @@ struct Hooks {
     /// At each seal that ran: the phase, and whether `Accepted` was decided.
     seals: Mutex<Vec<(Phase, bool)>>,
     before_save: Mutex<Option<Pause>>,
+    record: Mutex<RecordFaults>,
     startup_receipt: Mutex<Option<StartupReceipt>>,
     /// When the composer's branch for an undecided startup save was taken.
     undecided_taken: Mutex<Option<oneshot::Sender<Instant>>>,
@@ -1325,6 +1863,12 @@ struct Hooks {
     before_automatic: Mutex<Option<Pause>>,
     /// After admission succeeds and immediately before starting the automatic loop.
     before_automatic_start: Mutex<Option<UseOwner>>,
+    /// When confirmation and session handover have both succeeded.
+    after_confirmation: Mutex<Option<UseOwner>>,
+    /// Prove an enabled fixture planned before its periodic timer could fire.
+    first_automatic_tick: Mutex<Option<oneshot::Sender<()>>>,
+    /// After sealing admission, before draining the handed-over sessions.
+    before_session_drain: Mutex<Option<Pause>>,
     /// A write to enter through the started runtime, before the ready receipt.
     after_start: Mutex<Option<StartWrite>>,
     /// After the owner takes over from the transport join and owns its stop.
@@ -1332,12 +1876,22 @@ struct Hooks {
     /// Between the engine's stop and the outcome to the intake's callers.
     after_settlement: Mutex<Option<Pause>>,
     before_storage_sweep: Mutex<Option<Pause>>,
+    /// First publication of a settled outcome, for the reply cutoff proof.
+    outcome_published_at: OnceLock<Instant>,
     /// Between that outcome and the close of the intake.
     after_outcome: Mutex<Option<Pause>>,
     /// Between the close of the intake and the release of the composer's share.
     after_close: Mutex<Option<Pause>>,
     /// Put on the socket this start binds.
     removal: Mutex<Option<Arc<RemovalGate>>>,
+    /// Replaces the stderr notice of a lost data lock, once.
+    notice: Mutex<Option<Notice>>,
+    /// A private destination for a test that runs the real notice writer.
+    notice_destination: Mutex<Option<OwnedFd>>,
+    /// Holds the lock witness inside a look, once.
+    look: Mutex<Option<LookHold>>,
+    /// Delays notice publication after the witness has found and fenced loss.
+    before_loss_notice: Mutex<Option<LookHold>>,
 }
 
 #[cfg(test)]
@@ -1402,6 +1956,27 @@ impl Hooks {
         }
     }
 
+    /// Holds the witness's thread inside the look it is in, when the test
+    /// asked for a look of that kind. Longer than any wait of a proof for what
+    /// must come meanwhile; a test that fails drops its sender, which ends the
+    /// hold too.
+    fn hold_look(hook: &Mutex<Option<LookHold>>, released: bool) {
+        let mut slot = hook.lock().expect("look hold");
+        if slot
+            .as_ref()
+            .is_some_and(|hold| hold.when_released == released)
+            && let Some(hold) = slot.take()
+        {
+            drop(slot);
+            let _ = hold.arrived.send(());
+            let _ = hold.resume.recv_timeout(STOP_BOUND + STOP_BOUND);
+        }
+    }
+
+    fn record(&self) -> std::sync::MutexGuard<'_, RecordFaults> {
+        self.record.lock().expect("record faults")
+    }
+
     fn gated(&self, mut endpoint: Endpoint) -> Endpoint {
         endpoint.gate = self.removal.lock().expect("removal hook").take();
         endpoint
@@ -1419,11 +1994,926 @@ impl Hooks {
     }
 }
 
+/// An optional terminal write using the detached child's nonblocking pipe.
+pub(crate) type Confirm = Box<dyn FnOnce(StartupDispatch) -> Result<()> + Send>;
+
+/// The foreground start of a SQLite project: the session front, the discovery
+/// record and READY. `announce` tells the caller's terminal, after the record
+/// is in place. `confirm` follows automatic-loop startup and precedes handover.
+pub(crate) async fn run_draft(
+    start: DraftStart,
+    announce: impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+    confirm: Option<Confirm>,
+) -> std::result::Result<DaemonExit, DaemonError> {
+    let mut signals = Signals::install()?;
+    let front = async {
+        tokio::task::spawn_blocking(move || {
+            let parts = draft_front(
+                &start,
+                Arc::new(SystemClock),
+                Arc::new(NanoIdGenerator::new()),
+                StopControl {
+                    automatic: true,
+                    ..StopControl::new()
+                },
+                Server::joined,
+            )?;
+            Ok::<_, DaemonError>((start, parts))
+        })
+        .await
+        .map_err(driver_error)?
+    };
+    let Some((start, parts)) = before_ready(&mut signals, front, || {}).await.transpose()? else {
+        return Ok(DaemonExit::CLEAN);
+    };
+    run_draft_with(
+        start,
+        parts.config,
+        parts.control,
+        Some(parts.record),
+        signals,
+        parts.serve,
+        (announce, confirm),
+    )
+    .await
+}
+
+/// What one start's session front is made of, before any lock is taken.
+struct DraftFront<S> {
+    config: ServerConfig,
+    record: DaemonRecord,
+    control: Arc<StopControl>,
+    serve: S,
+}
+
+type DraftFrontResult<S, E> = std::result::Result<DraftFront<S>, E>;
+
+fn draft_front<S>(
+    start: &DraftStart,
+    clock: Arc<dyn Clock>,
+    task_ids: Arc<dyn IdGenerator>,
+    control: StopControl,
+    server: S,
+) -> DraftFrontResult<
+    impl FnOnce(&NativeRuntime, Arc<DraftDisk>) -> Arc<Server> + Send + 'static + use<S>,
+    DaemonError,
+>
+where
+    S: FnOnce(ServerConfig, Arc<dyn JoinedSessions>) -> Arc<Server> + Send + 'static,
+{
+    let (project_id, _) = discovery::project_identity(&start.project_root)?;
+    let instance = NanoIdGenerator::new().generate("daemon");
+    let started_at = clock.now_iso();
+    let executable = start.image.clone();
+    let wire = |path: &Path| {
+        WirePath::new(path).map_err(|_| {
+            DaemonError::InvalidArguments(format!("{} is not a valid path", path.display()))
+        })
+    };
+    let config = ServerConfig {
+        project_root: start.project_root.clone(),
+        project_id,
+        instance: instance.clone(),
+        pid: std::process::id(),
+        protocol: orch_proto::v3::PROTOCOL,
+        binary: orch_proto::BINARY_VERSION.into(),
+        euid: nix::unistd::geteuid().as_raw(),
+    };
+    let record = DaemonRecord {
+        schema: DISCOVERY_SCHEMA,
+        project_root: wire(&start.project_root)?,
+        project_id,
+        socket: wire(&start.socket)?,
+        pid: config.pid,
+        binary: orch_proto::bounded::BoundedString::new(&config.binary)
+            .map_err(|_| DaemonError::InvalidArguments("the version is too long".into()))?,
+        protocol: config.protocol,
+        executable: wire(&executable)?,
+        started_at: crate::lifecycle::bounded_id(&started_at)?,
+        instance: crate::lifecycle::bounded_id(&instance)?,
+    };
+    let status = DaemonStatus {
+        pid: config.pid,
+        project_root: record.project_root.clone(),
+        socket: record.socket.clone(),
+        protocol: config.protocol,
+        binary: config.binary.clone(),
+        instance: instance.clone(),
+        executable: record.executable.clone(),
+        started_at,
+        // Live dispatch state comes from the book after startup.
+        dispatch: DispatchState {
+            dispatch_on: false,
+            batch_active: false,
+        },
+        running_tasks: Vec::new(),
+        sessions: 0,
+        session_cap: orch_proto::frame::limits::MAX_SESSIONS as u32,
+        busy_rejections: 0,
+        ownership: OwnershipStatus::Held,
+        removed_env: start.removed_env.clone(),
+    };
+    let global_settings = global_settings_path(&start.environment)?;
+    let control = Arc::new(control);
+    let discovery = bind_startup_discovery(
+        &control,
+        &crate::env::Snapshot {
+            base: start.environment.base.clone(),
+            removed: start.removed_env.clone(),
+        },
+        &start.project_root,
+        Some(&start.socket),
+    );
+    let project = start.project.clone();
+    let environment = start.environment.clone();
+    let welcome = config.clone();
+    let stop = Arc::clone(&control);
+    let serve = move |runtime: &NativeRuntime, disk: Arc<DraftDisk>| {
+        let composed = Composed {
+            project,
+            instance,
+            hub: Arc::default(),
+            boundary: Arc::new(OperationBoundary::new()),
+            clock: clock.clone(),
+            host: HostFacts {
+                task_ids,
+                ..served_facts(
+                    (runtime, stop),
+                    status,
+                    global_settings,
+                    discovery,
+                    disk,
+                    environment,
+                    clock,
+                )
+            },
+        };
+        server(
+            welcome,
+            joined_front(runtime.joined_request_handle(), composed),
+        )
+    };
+    Ok(DraftFront {
+        config,
+        record,
+        control,
+        serve,
+    })
+}
+
+/// The global settings file named to this start. The joined front never falls
+/// back to the home directory: without an absolute name it does not start.
+fn global_settings_path(
+    environment: &orch_infra::process::EnvSnapshot,
+) -> std::result::Result<PathBuf, DaemonError> {
+    environment
+        .base
+        .iter()
+        .find(|(name, _)| name == GLOBAL_CONFIG_PATH_ENV)
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            DaemonError::InvalidArguments(format!(
+                "SQLite startup requires an absolute {GLOBAL_CONFIG_PATH_ENV}"
+            ))
+        })
+}
+
+/// What the joined front asks of composition, all of it for the one project
+/// that `status` names and `runtime` serves. It keeps no share of the runtime.
+fn served_facts(
+    (runtime, stop): (&NativeRuntime, Arc<StopControl>),
+    status: DaemonStatus,
+    global_settings: PathBuf,
+    discovery: Arc<orch_infra::models::SnapshotDiscoveryRuntime>,
+    disk: Arc<DraftDisk>,
+    environment: orch_infra::process::EnvSnapshot,
+    clock: Arc<dyn Clock>,
+) -> HostFacts {
+    let root = status.project_root.as_path().to_path_buf();
+    HostFacts {
+        remote_files: FileRemoteStore::new(Paths::new(&root)),
+        global_config: FileGlobalConfigStore::at(global_settings).into(),
+        discovery_work: Arc::clone(discovery.spawn_work()),
+        discovery,
+        probes: doctor_probes(root.clone(), environment, clock),
+        disk: disk_measurements(disk, &root),
+        task_ids: Arc::new(NanoIdGenerator::new()),
+        peer_removal: Arc::new(runtime.joined_peer_removal()),
+        peer_registration: Arc::new(runtime.joined_peer_registration()),
+        requests: None,
+        stop,
+        status,
+    }
+}
+
+/// The doctor probes of the session front. Dropping a run ends its children.
+fn doctor_probes(
+    root: PathBuf,
+    environment: orch_infra::process::EnvSnapshot,
+    clock: Arc<dyn Clock>,
+) -> Box<dyn Fn() -> ProbeRun + Send + Sync> {
+    let diagnostics = Arc::new(orch_infra::models::SnapshotDiscoveryRuntime::new(
+        environment.clone(),
+    ));
+    let processes = Arc::new(
+        SnapshotEnvProcessManager::new(environment)
+            .with_spawn_work(Arc::clone(diagnostics.spawn_work())),
+    );
+    let runner: Arc<dyn orch_engine::review_runner::CommandRunner> =
+        Arc::new(crate::ops::SnapshotCommandRunner(diagnostics));
+    let doctor = Arc::new(DoctorService::with_runner(
+        Arc::new(build_registry_with_clock(processes, clock)),
+        root,
+        runner,
+    ));
+    Box::new(move || {
+        let doctor = Arc::clone(&doctor);
+        Box::pin(async move { doctor.run_all().await })
+    })
+}
+
+type Measurement = std::pin::Pin<
+    Box<dyn Future<Output = std::result::Result<FilesystemSpace, StoreError>> + Send>,
+>;
+
+/// Share the bounded sampler across host reads and the launch admission gate.
+struct DraftDisk {
+    data: PathBuf,
+    sampler: Option<DiskSampler>,
+}
+
+impl DraftDisk {
+    fn bind(locked: &DataDir, root: &Path) -> Self {
+        // Launch admission derives its key from the same locked database path.
+        let database = locked.database_path();
+        let data = database.parent().expect("the database has a directory");
+        let state = root.join(".orchestry");
+        let sampler = (|| {
+            let held = BoundRoot::new(data.to_owned(), locked.root())?;
+            let under =
+                BoundRoot::under(state.clone(), "workspaces", &std::fs::File::open(&state)?)?;
+            DiskSampler::new(&SamplerRoles::default(), held, under)
+        })()
+        .inspect_err(|error: &std::io::Error| {
+            tracing::warn!(%error, "disk measurements are unavailable");
+        })
+        .ok();
+        Self {
+            data: data.to_owned(),
+            sampler,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DiskProbe for DraftDisk {
+    async fn space(&self, path: &Path) -> std::io::Result<FilesystemSpace> {
+        let sampler = self
+            .sampler
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("disk measurement unavailable"))?;
+        sampler.space(path).await
+    }
+}
+
+fn disk_measurements(
+    sampler: Arc<DraftDisk>,
+    root: &Path,
+) -> Arc<dyn Fn(DiskSubject) -> Measurement + Send + Sync> {
+    let workspaces = root.join(".orchestry").join("workspaces");
+    Arc::new(move |subject| {
+        let sampler = sampler.clone();
+        let path = match subject {
+            DiskSubject::DataDirectory => sampler.data.clone(),
+            DiskSubject::ProjectWorkspaces { .. } => workspaces.clone(),
+        };
+        Box::pin(async move {
+            sampler
+                .space(&path)
+                .await
+                .map_err(|_| StoreError::Backend(Error::other("disk measurement unavailable")))
+        })
+    })
+}
+
+/// The start itself: locks, binding check, build, READY and stop.
+async fn run_draft_with(
+    start: DraftStart,
+    config: ServerConfig,
+    control: Arc<StopControl>,
+    record: Option<DaemonRecord>,
+    signals: impl StopSignals,
+    serve: impl FnOnce(&NativeRuntime, Arc<DraftDisk>) -> Arc<Server> + Send + 'static,
+    output: (
+        impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+        Option<Confirm>,
+    ),
+) -> std::result::Result<DaemonExit, DaemonError> {
+    let begun = begin_draft(
+        start,
+        config,
+        control,
+        record,
+        EngineSeams::default(),
+        signals,
+        serve,
+        output,
+    )
+    .await?;
+    let Some(startup) = begun else {
+        return Ok(DaemonExit::CLEAN);
+    };
+    finish_start(startup).await
+}
+
+/// Before READY the launcher sees a failed detached start, while the
+/// foreground command reports the same clean stop as the file start.
+async fn before_ready<T>(
+    signals: &mut impl StopSignals,
+    work: impl Future<Output = T>,
+    stop: impl FnOnce(),
+) -> Option<T> {
+    let reason = match pending_signal(signals) {
+        Some(reason) => reason,
+        None => tokio::select! {
+            biased;
+            reason = signals.recv_reason() => reason,
+            result = work => match pending_signal(signals) {
+                Some(reason) => reason,
+                None => return Some(result),
+            },
+        },
+    };
+    stop();
+    report_start_signal(reason);
+    None
+}
+
+fn report_start_signal(reason: &'static str) {
+    tracing::info!(reason, at = ?crate::lifecycle::Checkpoint::Ownership, "stopped before ready");
+}
+
+fn admit_start_step(stopped: &AtomicBool) -> std::io::Result<()> {
+    // The stop store and admission load order this step. An admitted syscall
+    // may still be in flight; the signal path never waits for it. No later
+    // step may use its completion as permission to mutate again.
+    if stopped.load(Ordering::SeqCst) {
+        return Err(std::io::Error::other(
+            "native startup stopped during ownership",
+        ));
+    }
+    Ok(())
+}
+
+async fn finish_start(mut startup: Startup) -> std::result::Result<DaemonExit, DaemonError> {
+    let ready = startup.wait_ready().await.map(|_| ());
+    if ready.is_err() {
+        startup.request_stop(Instant::now());
+    }
+    let failed = startup.control.start_failed.load(Ordering::SeqCst);
+    ended_start(&mut startup, ready, failed).await
+}
+
+/// How the start ended, read once each earlier thing is over: the stop, then
+/// the notice of a lost lock, written or given up, so that the process does
+/// not go before the notice had its time; then the verdict, which counts a
+/// loss the witness found while an ordinary stop ran, its last look included.
+async fn ended_start(
+    startup: &mut Startup,
+    ready: Result<()>,
+    failed: bool,
+) -> std::result::Result<DaemonExit, DaemonError> {
+    let control = Arc::clone(&startup.control);
+    let stopped = startup.wait_stopped().await;
+    control.await_notice().await;
+    draft_exit(ready, failed, stopped, control.lost_lock())
+}
+
+/// The admission checks and the locks, up to the running supervisor. `None`
+/// when a signal ended the start before it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one start's whole input, split from its wait"
+)]
+async fn begin_draft(
+    start: DraftStart,
+    config: ServerConfig,
+    control: Arc<StopControl>,
+    record: Option<DaemonRecord>,
+    seams: EngineSeams,
+    mut signals: impl StopSignals,
+    serve: impl FnOnce(&NativeRuntime, Arc<DraftDisk>) -> Arc<Server> + Send + 'static,
+    output: (
+        impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+        Option<Confirm>,
+    ),
+) -> std::result::Result<Option<Startup>, DaemonError> {
+    if start.accept_legacy_change {
+        return Err(DaemonError::InvalidArguments(
+            "--accept-legacy-change requires a durable baseline and dispatch reset".into(),
+        ));
+    }
+    if !start.data_dir.is_absolute() {
+        return Err(DaemonError::InvalidArguments(
+            "ORCH_DATA_DIR must be absolute".into(),
+        ));
+    }
+    if !start.image.is_absolute() {
+        return Err(DaemonError::InvalidArguments(
+            "SQLite startup requires an absolute bootstrap image".into(),
+        ));
+    }
+    discovery::validate_socket_path(&start.socket)?;
+    let project = start.project.clone();
+    let root = start.project_root.clone();
+    let session_root = config.project_root.clone();
+    let session_project = config.project_id;
+    let legacy_sockets = start.legacy_sockets;
+    let handle = Handle::current();
+    let caller = Caller {
+        project: start.project,
+        principal: Principal::Owner {
+            identity: format!("uid:{}", config.euid),
+        },
+    };
+    let check_caller = caller.clone();
+    let locked_data = start.data_dir.clone();
+    let custody = Arc::new(Mutex::new(AdmissionLocks::default()));
+    let worker_custody = Arc::clone(&custody);
+    let stopped = Arc::new(AtomicBool::new(false));
+    let worker_stopped = Arc::clone(&stopped);
+    let admission = async {
+        tokio::task::spawn_blocking(move || {
+            let (project_id, metadata) = discovery::project_identity(&root)?;
+            discovery::check_state_dir_owner(&root, &metadata)?;
+            if session_root != root || session_project != project_id {
+                return Err(DaemonError::InvalidArguments(
+                    "startup session identity differs from the selected project".into(),
+                ));
+            }
+            let holder = draft_holder()?;
+            let pointer = observe_draft_pointer(&root, &project)?;
+            let admit = || admit_start_step(&worker_stopped);
+            admit().map_err(|error| Error::other(error.to_string()))?;
+            let legacy_probe = || {
+                let answers = handle.block_on(legacy_answers(&legacy_sockets))?;
+                admit()?;
+                Ok(answers)
+            };
+            // The signal path never takes this mutex. Every acquired guard is
+            // stored here even when a later validation or mutation fails.
+            let mut locks = worker_custody
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match pointer {
+                DraftPointer::Matched => {}
+                DraftPointer::Absent => {
+                    return Err(missing_pointer_or_unfinished(
+                        &root,
+                        &locked_data,
+                        &check_caller,
+                        &mut locks,
+                        legacy_probe,
+                        admit,
+                    ));
+                }
+            }
+            locks
+                .start
+                .acquire(
+                    &root.join(".orchestry"),
+                    &locked_data,
+                    &holder,
+                    legacy_probe,
+                    admit,
+                )
+                .map_err(|error| {
+                    let mut refusal = orch_proto::error::ErrorBody::new(
+                        orch_proto::error::ErrorCode::General,
+                        &error.to_string(),
+                        orch_proto::error::Execution::NotExecuted,
+                    );
+                    refusal.exit_code = error.exit_code();
+                    DaemonError::Operation(Box::new(refusal))
+                })?;
+            let data = locks
+                .start
+                .data
+                .as_ref()
+                .expect("native startup acquired the data lock");
+            admit().map_err(|error| Error::other(error.to_string()))?;
+            check_backups_mount(data)?;
+            admit().map_err(|error| Error::other(error.to_string()))?;
+            // Bounded read-only admission under the held locks BEFORE startup
+            // socket bind, upgrade_pending writer open, backup, migration or DB creation.
+            NativeRuntime::check_start_binding(data, &check_caller).map_err(|error| {
+                let mut refusal = orch_proto::error::ErrorBody::new(
+                    orch_proto::error::ErrorCode::General,
+                    &error.to_string(),
+                    orch_proto::error::Execution::NotExecuted,
+                );
+                refusal.exit_code = error.exit_code();
+                DaemonError::Operation(Box::new(refusal))
+            })?;
+            admit().map_err(|error| Error::other(error.to_string()))?;
+            Ok::<_, DaemonError>(Arc::new(DraftDisk::bind(data, &root)))
+        })
+        .await
+        .map_err(driver_error)?
+    };
+    let Some(disk) = before_ready(&mut signals, admission, || {
+        stopped.store(true, Ordering::SeqCst);
+    })
+    .await
+    else {
+        // The worker may return during the CLI's bounded runtime shutdown.
+        // Keep even partial or refused custody until the process exits.
+        std::mem::forget(custody);
+        return Ok(None);
+    };
+    let disk = disk?;
+    let locks = Arc::into_inner(custody)
+        .expect("the admission worker has ended")
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    let locks = StartLocks {
+        data: locks
+            .start
+            .data
+            .expect("successful admission took the start locks"),
+    };
+    let host_disk = Arc::clone(&disk);
+    let front = Front {
+        socket: start.socket,
+        config,
+        serve: Box::new(move |runtime, _| Some(serve(runtime, host_disk))),
+        dispatch: start.dispatch,
+    };
+    *control
+        .record
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = record;
+    let startup = Startup::begin_with_disk(
+        control,
+        locks,
+        (
+            Some(Listen::Configured {
+                root: start.project_root.clone(),
+                listen: start.listen,
+            }),
+            front,
+        ),
+        disk,
+        signals,
+        output,
+        move |data, events| async move {
+            let root = start.project_root;
+            let check_root = root.clone();
+            let check_caller = caller.clone();
+            // A caller that composes no front names no settings file.
+            let seams = EngineSeams {
+                global_config_path: global_settings_path(&start.environment).ok(),
+                ..seams
+            };
+            NativeRuntime::build_draft_checked(
+                root,
+                data,
+                caller,
+                start.image,
+                start.environment,
+                seams,
+                events,
+                start.peer_name,
+                move |storage, imported| async move {
+                    crate::legacy_change::check(check_root.clone(), imported).await?;
+                    relocation::record_relocation(&storage, check_caller, &check_root)
+                        .await
+                        .map_err(|error| Error::other(error.to_string()))?;
+                    Ok(())
+                },
+            )
+            .await
+        },
+    );
+    Ok(Some(startup))
+}
+
+/// A test harness takes no process signal: it stops its own start by request.
+#[cfg(all(feature = "testing", target_os = "linux"))]
+struct NoSignals;
+
+#[cfg(all(feature = "testing", target_os = "linux"))]
+impl StopSignals for NoSignals {
+    async fn recv(&mut self) {
+        std::future::pending().await
+    }
+
+    fn try_recv(&mut self) -> bool {
+        false
+    }
+}
+
+/// The seams a test harness injects into one SQLite start.
+#[cfg(all(feature = "testing", target_os = "linux"))]
+pub(crate) struct TestSeams {
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) ids: Arc<dyn IdGenerator>,
+    pub(crate) claude_prompt_directory: PathBuf,
+    /// The protocol and binary announced instead of this build's.
+    pub(crate) versions: Option<(u32, String)>,
+    pub(crate) automatic_scheduling: bool,
+}
+
+/// A ready SQLite daemon that a test harness owns.
+#[cfg(all(feature = "testing", target_os = "linux"))]
+pub(crate) struct TestDraft {
+    startup: Startup,
+    pub(crate) server: Arc<Server>,
+    pub(crate) access: Box<dyn crate::testing::OwnerAccess>,
+}
+
+#[cfg(all(feature = "testing", target_os = "linux"))]
+impl TestDraft {
+    /// Ask for the stop without waiting for it.
+    pub(crate) fn request_stop(&self) {
+        self.startup.request_stop(Instant::now());
+    }
+
+    pub(crate) async fn stop(&mut self) -> Result<()> {
+        self.request_stop();
+        match self.startup.wait_stopped().await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(Error::other(error.to_string())),
+        }
+    }
+}
+
+/// The foreground start's daemon for a test harness: the same checks,
+/// locks, build and supervisor, with injected seams and no process signals.
+/// It answers once READY; a failed start is stopped and reported.
+#[cfg(all(feature = "testing", target_os = "linux"))]
+pub(crate) async fn start_for_tests(
+    start: DraftStart,
+    seams: TestSeams,
+) -> std::result::Result<TestDraft, DaemonError> {
+    // Without a named settings file the engine would look under the home
+    // directory.
+    global_settings_path(&start.environment)?;
+    let versions = seams.versions;
+    let control = StopControl {
+        automatic: seams.automatic_scheduling,
+        ..StopControl::new()
+    };
+    let parts = draft_front(
+        &start,
+        Arc::clone(&seams.clock),
+        Arc::clone(&seams.ids),
+        control,
+        move |config, front| match versions {
+            Some(versions) => Server::joined_announcing(config, front, versions),
+            None => Server::joined(config, front),
+        },
+    )?;
+    let caller = Caller {
+        project: start.project.clone(),
+        principal: Principal::Owner {
+            identity: format!("uid:{}", parts.config.euid),
+        },
+    };
+    let made = Arc::new(OnceLock::new());
+    let publish_made = Arc::clone(&made);
+    let inner = parts.serve;
+    let serve = move |runtime: &NativeRuntime, disk: Arc<DraftDisk>| {
+        let server = inner(runtime, disk);
+        let access = Composed::owner_access(runtime.joined_request_handle(), caller);
+        let _ = publish_made.set((Arc::clone(&server), access));
+        server
+    };
+    let begun = begin_draft(
+        start,
+        parts.config,
+        parts.control,
+        Some(parts.record),
+        EngineSeams {
+            clock: seams.clock,
+            ids: seams.ids,
+            global_config_path: None,
+            claude_prompt_directory: Some(seams.claude_prompt_directory),
+        },
+        NoSignals,
+        serve,
+        (|_| Ok(()), None),
+    )
+    .await?;
+    let Some(mut startup) = begun else {
+        return Err(Error::other("the test start ended before its supervisor").into());
+    };
+    if let Err(error) = startup.wait_ready().await {
+        startup.request_stop(Instant::now());
+        let _ = startup.wait_stopped().await;
+        return Err(error.into());
+    }
+    match Arc::into_inner(made).and_then(OnceLock::into_inner) {
+        Some((server, access)) => Ok(TestDraft {
+            startup,
+            server,
+            access,
+        }),
+        None => {
+            startup.request_stop(Instant::now());
+            let _ = startup.wait_stopped().await;
+            Err(Error::other("the test start is ready without a session front").into())
+        }
+    }
+}
+
+/// How a start ends, from its READY, whether it failed by itself, its stop and
+/// whether it lost its data lock. A start that lost the lock exits 1, however
+/// it was otherwise ending: a fault, not a request. A stop that was asked for
+/// stays 0.
+fn draft_exit(
+    ready: Result<()>,
+    failed: bool,
+    stopped: &StopResult,
+    lost_lock: bool,
+) -> std::result::Result<DaemonExit, DaemonError> {
+    match (ready, stopped) {
+        (_, Ok(_)) if lost_lock => Ok(DaemonExit {
+            code: LOST_LOCK_EXIT,
+            clean: true,
+        }),
+        (Ok(()), Ok(_)) => Ok(DaemonExit::CLEAN),
+        // A signal or a Stop ended the start before READY, and cleanly.
+        (Err(_), Ok(_)) if !failed => Ok(DaemonExit::CLEAN),
+        (Err(error), _) => Err(error.into()),
+        (Ok(()), Err(error)) => Err(Error::other(error.to_string()).into()),
+    }
+}
+
+fn draft_holder() -> Result<Holder> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let image = std::env::current_exe().map_err(|error| Error::other(error.to_string()))?;
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| i64::try_from(time.as_millis()).ok())
+        .ok_or_else(|| Error::other("cannot record the daemon start time"))?;
+    Ok(Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: iso_from_epoch_ms(started),
+        binary_version: orch_proto::BINARY_VERSION.into(),
+        executable: image.to_string_lossy().into_owned(),
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DraftPointer {
+    Matched,
+    Absent,
+}
+
+fn observe_draft_pointer(
+    root: &Path,
+    project: &str,
+) -> std::result::Result<DraftPointer, DaemonError> {
+    let directory = ConfinedDir::open(root)
+        .map_err(|error| DaemonError::InvalidArguments(error.to_string()))?;
+    let path = root.join(".orch-project");
+    match relocation::observe_recorded_pointer(&directory) {
+        RecordedPointer::Project(held) if held == project => Ok(DraftPointer::Matched),
+        RecordedPointer::Project(held) => Err(DaemonError::InvalidArguments(format!(
+            "{} names project {held}, but startup selected {project}",
+            path.display()
+        ))),
+        RecordedPointer::Absent => Ok(DraftPointer::Absent),
+        RecordedPointer::Indeterminate(kind) => Err(DaemonError::InvalidArguments(format!(
+            "cannot read {}: {kind}",
+            path.display()
+        ))),
+    }
+}
+
+fn missing_pointer_refusal() -> DaemonError {
+    let refusal = orch_proto::error::ErrorBody::new(
+        orch_proto::error::ErrorCode::NotInitialized,
+        "this 1.0 project has no .orch-project pointer; start with orch import --dry-run",
+        orch_proto::error::Execution::NotExecuted,
+    );
+    DaemonError::Operation(Box::new(refusal))
+}
+
+#[derive(Default)]
+struct AdmissionLocks {
+    // An import diagnostic releases the native guard before legacy.
+    import: Option<ImportGuard>,
+    start: StartCustody,
+}
+
+/// Without `.orch-project`, startup always refuses and never guesses a
+/// destination. Only when the caller-authorized `data_dir` already exists and,
+/// under read-only locks (no holder write, no directory or database creation),
+/// holds an unfinished import barrier whose recorded source matches `root`,
+/// report the resume diagnostic instead of the initial dry-run hint.
+fn missing_pointer_or_unfinished(
+    root: &Path,
+    data_dir: &Path,
+    caller: &Caller,
+    custody: &mut AdmissionLocks,
+    legacy_daemon_answers: impl FnOnce() -> std::io::Result<bool>,
+    admit: impl Fn() -> std::io::Result<()>,
+) -> DaemonError {
+    let legacy_root = root.join(".orchestry");
+    let Ok(legacy) = LegacyGuard::acquire(&legacy_root) else {
+        return missing_pointer_refusal();
+    };
+    custody.start.legacy = legacy;
+    let without_legacy = custody.start.legacy.is_none();
+    if without_legacy {
+        if !matches!(legacy_daemon_answers(), Ok(false)) {
+            return missing_pointer_refusal();
+        }
+        if !matches!(LegacyGuard::is_present(&legacy_root), Ok(false)) {
+            return missing_pointer_refusal();
+        }
+    }
+    if ImportGuard::acquire_for_start_diagnostic(
+        data_dir,
+        &mut custody.start.native,
+        &mut custody.import,
+        &admit,
+    )
+    .is_err()
+    {
+        return missing_pointer_refusal();
+    }
+    if without_legacy && !matches!(LegacyGuard::is_present(&legacy_root), Ok(false)) {
+        return missing_pointer_refusal();
+    }
+    if admit().is_err() {
+        return missing_pointer_refusal();
+    }
+    let native = custody
+        .import
+        .as_ref()
+        .expect("the import diagnostic kept custody");
+    let unfinished =
+        SqliteStorage::has_unfinished_import_for_source(native, data_dir, caller, root)
+            .unwrap_or(false);
+    if unfinished {
+        let mut refusal = orch_proto::error::ErrorBody::new(
+            orch_proto::error::ErrorCode::General,
+            &NativeRuntime::unfinished_import_refusal(&caller.project),
+            orch_proto::error::Execution::NotExecuted,
+        );
+        refusal.exit_code = orch_proto::error::exit::GENERAL;
+        DaemonError::Operation(Box::new(refusal))
+    } else {
+        missing_pointer_refusal()
+    }
+}
+
+async fn legacy_answers(sockets: &[PathBuf; 3]) -> std::io::Result<bool> {
+    for path in sockets {
+        match discovery::classify_socket(path).await {
+            Ok(SocketState::Live) => return Ok(true),
+            Ok(SocketState::Absent | SocketState::Stale { .. }) => {}
+            state => {
+                return Err(std::io::Error::other(format!(
+                    "cannot check legacy endpoint {}: {state:?}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn check_backups_mount(data: &DataDir) -> Result<()> {
+    match data.root().open_dir_no_mount("backups") {
+        Ok(_) => Ok(()),
+        Err(ConfinedError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            let cause = if matches!(&error, ConfinedError::Io(io) if io.raw_os_error() == Some(nix::libc::EXDEV))
+            {
+                "backups/ crosses the data directory's mount"
+            } else {
+                "cannot verify that backups/ shares the data directory's mount"
+            };
+            Err(Error::other(format!(
+                "{cause}: {error}. Leave restore files intact, return backups/ to the data                  directory's mount while the daemon is stopped and the directory is idle, then use                  an export archive for a copy on another disk"
+            )))
+        }
+    }
+}
+
 /// Observes the one startup supervisor. A cancelled wait leaves both the
 /// receiver and the owned startup or drain in place.
 struct Startup {
     control: Arc<StopControl>,
-    ready: oneshot::Receiver<Result<()>>,
+    ready: oneshot::Receiver<Result<StartupDispatch>>,
     driver: JoinHandle<StopResult>,
     timed_out: Option<&'static str>,
     stopped: Option<StopResult>,
@@ -1434,7 +2924,7 @@ impl Startup {
     fn begin<B, F, P>(
         control: Arc<StopControl>,
         locks: StartLocks,
-        listener: Listener,
+        listener: impl Into<Option<Listener>>,
         front: Front,
         signals: impl StopSignals,
         publish: P,
@@ -1448,10 +2938,10 @@ impl Startup {
         Self::begin_with_disk(
             control,
             locks,
-            (listener, front),
+            (listener.into().map(Listen::At), front),
             Arc::new(tests::AmpleDisk),
             signals,
-            publish,
+            (publish, None),
             move |data, _events| build(data),
         )
     }
@@ -1462,10 +2952,10 @@ impl Startup {
     fn begin_with_disk<B, F, P>(
         control: Arc<StopControl>,
         locks: StartLocks,
-        (listener, front): (Listener, Front),
+        (listener, front): (Option<Listen>, Front),
         disk: Arc<dyn DiskProbe>,
         signals: impl StopSignals,
-        publish: P,
+        output: (P, Option<Confirm>),
         build: B,
     ) -> Self
     where
@@ -1480,7 +2970,7 @@ impl Startup {
             Arc::new(locks.data),
             (listener, front, disk),
             build,
-            publish,
+            output,
             signals,
             control.clone(),
             ready,
@@ -1494,7 +2984,7 @@ impl Startup {
         }
     }
 
-    async fn wait_ready(&mut self) -> Result<()> {
+    async fn wait_ready(&mut self) -> Result<StartupDispatch> {
         (&mut self.ready)
             .await
             .map_err(|_| Error::other("native startup supervisor lost"))?
@@ -1750,7 +3240,7 @@ async fn stop_during_build(
     bound: Bound,
     admitted: Instant,
     handoff: impl Future<Output = BuildDecision> + Send + 'static,
-    mut ready: Option<oneshot::Sender<Result<()>>>,
+    mut ready: Option<oneshot::Sender<Result<StartupDispatch>>>,
 ) -> StopResult {
     let control = bound.control.clone();
     #[cfg(test)]
@@ -1892,7 +3382,10 @@ async fn stop_during_build(
     certified(outcome, removal)
 }
 
-fn answer_stopped_build(ready: Option<oneshot::Sender<Result<()>>>, decision: &BuildDecision) {
+fn answer_stopped_build(
+    ready: Option<oneshot::Sender<Result<StartupDispatch>>>,
+    decision: &BuildDecision,
+) {
     if let Some(ready) = ready {
         let error = match &decision.result {
             Err(error) | Ok((_, Err(error))) => Error::other(error.to_string()),
@@ -1916,12 +3409,12 @@ fn native_events() -> Arc<EventBus> {
 
 async fn supervise<B, F, P>(
     data: Arc<DataDir>,
-    (listener, front, disk): (Listener, Front, Arc<dyn DiskProbe>),
+    (listener, front, disk): (Option<Listen>, Front, Arc<dyn DiskProbe>),
     build: B,
-    publish: P,
+    (publish, confirm): (P, Option<Confirm>),
     mut signals: impl StopSignals,
     control: Arc<StopControl>,
-    ready: oneshot::Sender<Result<()>>,
+    ready: oneshot::Sender<Result<StartupDispatch>>,
 ) -> StopResult
 where
     B: FnOnce(Arc<DataDir>, Arc<EventBus>) -> F + Send + 'static,
@@ -1929,6 +3422,15 @@ where
     P: FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
 {
     control.reached("the startup socket");
+    if let Some(reason) = pending_signal(&mut signals) {
+        report_start_signal(reason);
+        control.admit(Instant::now());
+        if control.automatic {
+            std::mem::forget(data);
+        }
+        let _ = ready.send(Err(Error::other("native startup stopped before binding")));
+        return Ok(None);
+    }
     let requested = front.dispatch;
     let mut bound = match Bound::open(front, control.clone(), data).await {
         Ok(bound) => bound,
@@ -2062,7 +3564,17 @@ where
                         .lock()
                         .expect("peer record")
                         .push("prepare");
-                    composition.prepare(listener).await
+                    let transport = match listener {
+                        Some(listen) => Some(listen.resolve(composition.owner()).await?),
+                        None => None,
+                    };
+                    match transport {
+                        Some(PeerTransport::Listener(listener)) => {
+                            composition.prepare(listener).await
+                        }
+                        Some(PeerTransport::DialOnly) => composition.prepare_dial_only().await,
+                        None => Ok(()),
+                    }
                 };
                 control
                     .watched(&mut signals, control.until_cut(preparation))
@@ -2163,48 +3675,67 @@ where
             Hooks::use_owner(&control.hooks.with_owner, composition.owner());
             #[cfg(test)]
             Hooks::pause(&control.hooks.before_ready, composition.prepared_address()).await;
+            bound.make_server(composition.owner());
             control.look(&mut signals);
             if control.begin_publication() {
-                let publish = move || publish(dispatch);
-                match publish_ready(&control, &bound.custody, &mut signals, publish).await {
+                let publish = bound.publication(move || publish(dispatch));
+                let published =
+                    publish_ready(&control, &bound.custody, &mut signals, publish).await;
+                #[cfg(test)]
+                if published.is_ok() {
+                    Hooks::pause(&control.hooks.before_automatic, None).await;
+                }
+                #[cfg(test)]
+                let automatic_start = Instant::now();
+                let published = published.and_then(|()| {
+                    control.look(&mut signals);
+                    if control.automatic && control.step(|_, seen| seen.fresh()) {
+                        #[cfg(test)]
+                        Hooks::use_owner(
+                            &control.hooks.before_automatic_start,
+                            composition.owner(),
+                        );
+                        #[cfg(test)]
+                        control
+                            .hooks
+                            .peers
+                            .lock()
+                            .expect("peer record")
+                            .push("automatic");
+                        composition.start_automatic()?;
+                    }
+                    Ok(())
+                });
+                let published = match published {
+                    Ok(()) => bound.confirm_ready(&mut signals, dispatch, confirm).await,
+                    Err(error) => Err(error),
+                };
+                match published {
                     Ok(()) => {
                         #[cfg(test)]
-                        Hooks::pause(&control.hooks.before_automatic, None).await;
-                        let automatic = if control.automatic {
-                            control.look(&mut signals);
-                            if control.step(|_, seen| seen.fresh()) {
-                                #[cfg(test)]
-                                Hooks::use_owner(
-                                    &control.hooks.before_automatic_start,
+                        Hooks::use_owner(&control.hooks.after_confirmation, composition.owner());
+                        let _ = ready.send(Ok(dispatch));
+                        #[cfg(test)]
+                        {
+                            let first_tick = control
+                                .hooks
+                                .first_automatic_tick
+                                .lock()
+                                .expect("first automatic tick hook")
+                                .take();
+                            if let Some(first_tick) = first_tick {
+                                tests::observe_first_tick(
                                     composition.owner(),
-                                );
-                                #[cfg(test)]
-                                control
-                                    .hooks
-                                    .peers
-                                    .lock()
-                                    .expect("peer record")
-                                    .push("automatic");
-                                composition.start_automatic()
-                            } else {
-                                Ok(())
-                            }
-                        } else {
-                            Ok(())
-                        };
-                        match automatic {
-                            Ok(()) => {
-                                bound.hand_over(composition.owner());
-                                let _ = ready.send(Ok(()));
-                                control.watched(&mut signals, control.admitted()).await
-                            }
-                            Err(error) => {
-                                let _ = ready.send(Err(error));
-                                control.admit(Instant::now())
+                                    automatic_start,
+                                    first_tick,
+                                )
+                                .await;
                             }
                         }
+                        control.watched(&mut signals, control.admitted()).await
                     }
                     Err(error) => {
+                        control.note_failed_start();
                         let _ = ready.send(Err(error));
                         control.admit(Instant::now())
                     }
@@ -2215,11 +3746,14 @@ where
             }
         }
         Err(error) => {
+            control.note_failed_start();
             let _ = ready.send(Err(error));
             control.admit(Instant::now())
         }
     };
     control.lock_stop();
+    #[cfg(test)]
+    Hooks::pause(&control.hooks.before_session_drain, None).await;
     bound.end_sessions();
     if !control.ledger.build_published() {
         // Stop can also arrive after the handoff check. Drop the transport
@@ -2237,6 +3771,9 @@ where
         return stop_during_build(bound, admitted, std::future::ready(decision), None).await;
     }
     control.ordinary.store(true, Ordering::SeqCst);
+    // Let an in-flight look finish before the ordinary owner handoff when
+    // possible. The witness continues through the native drain either way.
+    bound.witness.checkpoint().await;
     let drained = Box::pin(composition.shutdown(admitted, &control, &bound.custody)).await;
     #[cfg(test)]
     Hooks::pause(&control.hooks.after_settlement, None).await;
@@ -2245,6 +3782,150 @@ where
     });
     let removal = bound.finish(outcome.is_err()).await;
     certified(outcome, removal)
+}
+
+/// A checkpoint acknowledges any look already in progress. A finish
+/// asks for a fresh look after the drain, while the directory is still held.
+enum WitnessRequest {
+    Checkpoint(oneshot::Sender<()>),
+    Finish,
+}
+
+fn witness_lock(
+    check: impl Fn() -> std::result::Result<(), DataDirError>,
+    control: Arc<StopControl>,
+    requests: std::sync::mpsc::Receiver<WitnessRequest>,
+) {
+    loop {
+        let finishing = match requests.recv_timeout(control.lock_witness) {
+            Ok(WitnessRequest::Checkpoint(done)) => {
+                let _ = done.send(());
+                continue;
+            }
+            Ok(WitnessRequest::Finish) => true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        #[cfg(test)]
+        Hooks::hold_look(&control.hooks.look, finishing);
+        if let Err(reason) = check() {
+            // Stop granting work as soon as the check reports loss.
+            control.controls.fences().publish_loss();
+            #[cfg(test)]
+            Hooks::hold_look(&control.hooks.before_loss_notice, finishing);
+            control.lock_lost(&reason);
+            return;
+        }
+        if finishing {
+            return;
+        }
+    }
+}
+
+struct Witness {
+    requests: Option<std::sync::mpsc::Sender<WitnessRequest>>,
+    finished: Option<oneshot::Receiver<()>>,
+}
+
+impl Witness {
+    fn start(
+        identity: std::result::Result<
+            impl Fn() -> std::result::Result<(), DataDirError> + Send + 'static,
+            DataDirError,
+        >,
+        control: &Arc<StopControl>,
+    ) -> Self {
+        let (requests, incoming) = std::sync::mpsc::channel();
+        let (done, finished) = oneshot::channel();
+        let watched = Arc::clone(control);
+        let thread = identity.and_then(|check| {
+            std::thread::Builder::new()
+                .name("lock-witness".into())
+                .spawn(move || {
+                    witness_lock(check, watched, incoming);
+                    let _ = done.send(());
+                })
+                .map_err(DataDirError::Io)
+        });
+        match thread {
+            Ok(_) => Self {
+                requests: Some(requests),
+                finished: Some(finished),
+            },
+            Err(error) => {
+                control.lock_lost(&error);
+                Self {
+                    requests: None,
+                    finished: None,
+                }
+            }
+        }
+    }
+
+    /// The native stop can proceed independently of a delayed look. Its
+    /// directory accounting cannot see the witness, which owns no lock share.
+    async fn checkpoint(&self) {
+        if let Some(requests) = &self.requests {
+            let (done, finished) = oneshot::channel();
+            if requests.send(WitnessRequest::Checkpoint(done)).is_ok() {
+                let _ = timeout(REPLY_BOUND, finished).await;
+            }
+        }
+    }
+
+    /// Require explicit completion after the final check and any loss
+    /// publication. Silence or a lost thread leaves ownership unverified.
+    async fn finish(&mut self, control: &StopControl) {
+        if let Some(requests) = self.requests.take() {
+            let _ = requests.send(WitnessRequest::Finish);
+        }
+        if let Some(finished) = self.finished.take() {
+            let reason = match timeout(REPLY_BOUND, finished).await {
+                Ok(Ok(())) => return,
+                Ok(Err(_)) => "the lock witness stopped without reporting its final check",
+                Err(_) => "the lock witness did not complete its final check in time",
+            };
+            control.lock_lost(&DataDirError::InvalidLocation(reason.into()));
+        }
+    }
+}
+
+/// The notice of a lost data lock on this process's stderr, from a thread of
+/// its own that first waits for T0: the notice says the daemon is stopping,
+/// which must be so when it is read. The diagnostic line follows the notice
+/// from the same thread, so a log writer blocked on a full stderr holds up
+/// neither the loss nor the stop. `destination` is a duplicate of the
+/// descriptor made before T0; without one the notice is absent and only the
+/// diagnostic line is attempted. Answers what receives once the thread has
+/// ended, or `None` when it cannot be made: then both are absent. A stderr
+/// that is full blocks neither the stop nor a request: only the end waits,
+/// for [`NOTICE_BOUND`], and a line still pending then is lost with the
+/// process.
+fn write_ownership_notice(
+    destination: Option<OwnedFd>,
+    reason: String,
+    until_t0: std::sync::mpsc::Receiver<()>,
+) -> Option<oneshot::Receiver<()>> {
+    use std::io::Write as _;
+
+    let (done, finished) = oneshot::channel();
+    // The thread owns the possibly blocking write. It never holds the
+    // process-wide stderr lock for the notice, and only the end waits for it.
+    std::thread::Builder::new()
+        .name("ownership-notice".into())
+        .spawn(move || {
+            let _ = until_t0.recv();
+            if let Some(fd) = destination {
+                let _ = writeln!(std::fs::File::from(fd), "{OWNERSHIP_LOST_NOTICE}");
+            }
+            tracing::error!(
+                reason = %reason,
+                "ownership_lost: the data directory lock is missing or belongs to something else"
+            );
+            let _ = done.send(());
+        })
+        .ok()
+        .map(|_| finished)
 }
 
 /// The actual end of a publication, by return or by panic, on its own thread.
@@ -2298,6 +3979,8 @@ async fn publish_ready(
 
 mod exit_guard;
 #[cfg(test)]
+mod front_proof;
+#[cfg(test)]
 mod shutdown_proof;
 
 #[cfg(test)]
@@ -2314,7 +3997,10 @@ mod tests {
         Witness, assert_persisted, contend, held_write, until_entered, witness,
     };
     use crate::start_locks::tests::{Entry, tree};
-    use orch_core::store::{Caller, EntityKind, Principal, Storage, StoreError};
+    use orch_core::store::{
+        Caller, ConfigEntry, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage,
+        StorageExt, StoreError, intents::IntentPayload, leases::NewLease,
+    };
     use orch_engine::container::{EngineSeams, LaunchError, NativeReadError};
     use orch_engine::disk_floor::FilesystemSpace;
     use orch_engine::maintenance::dispatch::DispatchReason;
@@ -2376,6 +4062,67 @@ mod tests {
     fn injected() -> (mpsc::UnboundedSender<()>, Injected) {
         let (raise, signals) = mpsc::unbounded_channel();
         (raise, Injected(signals))
+    }
+
+    #[tokio::test]
+    async fn a_start_signal_stops_waiting_for_blocking_admission() {
+        let (raise, mut signals) = injected();
+        let (entered, waiting) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let mut worker = tokio::task::spawn_blocking(move || {
+            entered.send(()).expect("report the held open");
+            held.recv().expect("release the test worker");
+        });
+        waiting.await.expect("the blocking worker entered");
+        let stopped = AtomicBool::new(false);
+        let mut admission = Box::pin(before_ready(&mut signals, &mut worker, || {
+            stopped.store(true, Ordering::SeqCst);
+        }));
+        poll_fn(|cx| {
+            assert!(admission.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        raise.send(()).expect("ask the waiting start to stop");
+        let result = timeout(PROOF_BOUND, admission).await;
+        assert!(stopped.load(Ordering::SeqCst));
+        release.send(()).expect("the blocking worker stayed held");
+        worker.await.expect("the blocking worker ended");
+        assert!(
+            result
+                .expect("the start stopped before the release")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_signal_wins_before_admission_work_is_polled() {
+        let (raise, mut signals) = injected();
+        raise.send(()).expect("ask the start to stop");
+        let admitted = before_ready(
+            &mut signals,
+            async { panic!("admission must stay closed") },
+            || {},
+        )
+        .await;
+        assert_eq!(admitted, None::<()>);
+    }
+
+    #[tokio::test]
+    async fn a_start_signal_wins_at_admission_result_handover() {
+        let (raise, mut signals) = injected();
+        let stopped = AtomicBool::new(false);
+        let result = before_ready(
+            &mut signals,
+            async {
+                raise.send(()).expect("signal at result handover");
+                "ready to hand over"
+            },
+            || stopped.store(true, Ordering::SeqCst),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(admit_start_step(&stopped).is_err());
     }
 
     /// A start that nothing signals, with a publication that succeeds at once.
@@ -2735,6 +4482,290 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn draft_refuses_a_missing_pointer_before_any_startup_work() {
+        let fixture = Fixture::new();
+        let start = DraftStart {
+            project_root: fixture.project.clone(),
+            project: caller().project,
+            data_dir: fixture.data.clone(),
+            socket: fixture.socket(),
+            legacy_sockets: ["legacy-record", "legacy-default", "legacy-fallback"]
+                .map(|name| fixture.root().join(name)),
+            image: fixture.project.join("inert-image"),
+            environment: EnvSnapshot {
+                base: Vec::new(),
+                forced: Vec::new(),
+            },
+            dispatch: None,
+            accept_legacy_change: false,
+            removed_env: Vec::new(),
+            listen: None,
+            peer_name: None,
+        };
+        let mut config = fixture.config();
+        config.project_id = discovery::project_identity(&fixture.project)
+            .expect("identify the invented project")
+            .0;
+        let refusal = start
+            .run(
+                config,
+                |_| panic!("a refused start must never install sessions"),
+                |_| panic!("a refused start must never publish READY"),
+            )
+            .await
+            .expect_err("the missing pointer must refuse startup");
+        assert_eq!(
+            refusal.exit_code(),
+            orch_proto::error::exit::NOT_INITIALIZED
+        );
+        assert!(refusal.to_string().contains("orch import --dry-run"));
+        fixture.assert_no_socket();
+        assert!(!fixture.data.join("orch.db").exists());
+        drop(fixture.locks());
+    }
+
+    /// DRAFT, NOT TO BE MERGED: the test callers' one way into the composer.
+    impl DraftStart {
+        async fn run(
+            self,
+            config: ServerConfig,
+            serve: impl FnOnce(&NativeRuntime) -> Arc<Server> + Send + 'static,
+            publish: impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+        ) -> std::result::Result<DaemonExit, DaemonError> {
+            let control = Arc::new(StopControl::new());
+            run_draft_with(
+                self,
+                config,
+                control,
+                None,
+                Signals::install()?,
+                move |runtime, _| serve(runtime),
+                (publish, None),
+            )
+            .await
+        }
+    }
+
+    fn draft_for(fixture: &Fixture, project: &str) -> (DraftStart, ServerConfig) {
+        let start = DraftStart {
+            project_root: fixture.project.clone(),
+            project: project.into(),
+            data_dir: fixture.data.clone(),
+            socket: fixture.socket(),
+            legacy_sockets: ["legacy-record", "legacy-default", "legacy-fallback"]
+                .map(|name| fixture.root().join(name)),
+            image: fixture.project.join("inert-image"),
+            environment: EnvSnapshot {
+                base: Vec::new(),
+                forced: Vec::new(),
+            },
+            dispatch: None,
+            accept_legacy_change: false,
+            removed_env: Vec::new(),
+            listen: None,
+            peer_name: None,
+        };
+        let mut config = fixture.config();
+        config.project_id = discovery::project_identity(&fixture.project)
+            .expect("identify the invented project")
+            .0;
+        (start, config)
+    }
+
+    fn draft_backup_names(data_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = match std::fs::read_dir(data_dir.join("backups")) {
+            Ok(entries) => entries
+                .map(|entry| {
+                    entry
+                        .expect("read backup entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("cannot read backups dir: {error}"),
+        };
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn draft_refuses_wrong_older_project_before_migration_or_backup() {
+        let fixture = Fixture::new();
+        let older = orch_infra::sqlite::migrations::SCHEMA_VERSION - 1;
+        std::fs::write(fixture.project.join(".orch-project"), b"project-a\n")
+            .expect("write pointer for project-a");
+        {
+            let data =
+                DataDir::acquire(&fixture.data, &fixture.holder).expect("acquire fixture data dir");
+            let mut writer = orch_infra::sqlite::open_connection(
+                &data,
+                orch_infra::sqlite::ConnectionRole::Writer,
+                orch_infra::sqlite::Synchronous::Normal,
+            )
+            .expect("open writer for older project-b");
+            orch_infra::sqlite::migrations::apply_migrations(
+                &data,
+                &mut writer,
+                &orch_infra::sqlite::migrations::SHIPPED_STEPS[..older],
+                orch_infra::sqlite::migrations::DiskSpace {
+                    available: 100 * 1024 * 1024 * 1024,
+                    total: 200 * 1024 * 1024 * 1024,
+                },
+            )
+            .expect("apply predecessor migrations");
+            writer
+                .execute(
+                    "INSERT INTO projects(project_id,id,name,status,created_at,revision) \
+                     VALUES('project-b','project-b','project-b','active',1,1)",
+                    [],
+                )
+                .expect("seed project-b identity");
+            writer
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .expect("checkpoint older project-b");
+        }
+        let db_before = std::fs::read(fixture.data.join("orch.db")).expect("read db bytes");
+        let backups_before = draft_backup_names(&fixture.data);
+        assert!(backups_before.is_empty());
+
+        let (start, config) = draft_for(&fixture, "project-a");
+        let refusal = start
+            .run(
+                config,
+                |_| panic!("a refused start must never install sessions"),
+                |_| panic!("a refused start must never publish READY"),
+            )
+            .await
+            .expect_err("wrong older project must refuse before migration");
+
+        let text = refusal.to_string();
+        assert!(text.contains("project-b"), "{text}");
+        assert!(text.contains("project-a"), "{text}");
+        fixture.assert_no_socket();
+        assert_eq!(
+            std::fs::read(fixture.data.join("orch.db")).expect("read db bytes after refusal"),
+            db_before
+        );
+        assert_eq!(draft_backup_names(&fixture.data), backups_before);
+        drop(fixture.locks());
+    }
+
+    #[tokio::test]
+    async fn draft_refuses_absent_database_without_creating_it() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.project.join(".orch-project"), b"project-a\n")
+            .expect("write pointer for project-a");
+        assert!(!fixture.data.join("orch.db").exists());
+
+        let (start, config) = draft_for(&fixture, "project-a");
+        let refusal = start
+            .run(
+                config,
+                |_| panic!("a refused start must never install sessions"),
+                |_| panic!("a refused start must never publish READY"),
+            )
+            .await
+            .expect_err("absent database must refuse");
+
+        assert!(
+            refusal.to_string().contains("has no database for project"),
+            "{refusal}"
+        );
+        fixture.assert_no_socket();
+        assert!(
+            !fixture.data.join("orch.db").exists(),
+            "absent database must stay absent"
+        );
+        drop(fixture.locks());
+    }
+
+    #[tokio::test]
+    async fn draft_reports_unfinished_import_only_for_authorized_matching_destination() {
+        let fixture = Fixture::new();
+        let canonical = fixture
+            .project
+            .canonicalize()
+            .expect("canonical project root");
+        let progress = serde_json::json!({
+            "source": canonical.to_str().expect("utf8 project root"),
+            "status": "unfinished"
+        })
+        .to_string();
+        {
+            let data =
+                DataDir::acquire(&fixture.data, &fixture.holder).expect("acquire fixture data dir");
+            let mut writer = orch_infra::sqlite::open_connection(
+                &data,
+                orch_infra::sqlite::ConnectionRole::Writer,
+                orch_infra::sqlite::Synchronous::Normal,
+            )
+            .expect("open writer for unfinished import");
+            orch_infra::sqlite::migrations::migrate(&data, &mut writer)
+                .expect("migrate synthetic unfinished db");
+            writer
+                .execute(
+                    "INSERT INTO daemon_config(key,value,revision) \
+                     VALUES('import:synthetic-composer',?1,1)",
+                    [&progress],
+                )
+                .expect("insert unfinished import barrier");
+            writer
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .expect("checkpoint unfinished barrier");
+        }
+        let lock_before = std::fs::read(fixture.data.join("orch.lock")).expect("read lock bytes");
+        let db_before = std::fs::read(fixture.data.join("orch.db")).expect("read db bytes");
+
+        // No .orch-project pointer, authorized matching destination -> resume text.
+        let (start, config) = draft_for(&fixture, "synthetic-composer");
+        let refusal = start
+            .run(
+                config,
+                |_| panic!("a refused start must never install sessions"),
+                |_| panic!("a refused start must never publish READY"),
+            )
+            .await
+            .expect_err("unfinished import must refuse with resume guidance");
+
+        assert_eq!(refusal.exit_code(), orch_proto::error::exit::GENERAL);
+        assert!(
+            refusal.to_string().contains("orch import --resume"),
+            "{refusal}"
+        );
+        fixture.assert_no_socket();
+        assert_eq!(
+            std::fs::read(fixture.data.join("orch.lock")).expect("lock bytes unchanged"),
+            lock_before
+        );
+        assert_eq!(
+            std::fs::read(fixture.data.join("orch.db")).expect("db bytes unchanged"),
+            db_before
+        );
+
+        // Selecting a different project ID preserves missing-pointer dry-run refusal.
+        let (other_start, other_config) = draft_for(&fixture, "other-project");
+        let other_refusal = other_start
+            .run(
+                other_config,
+                |_| panic!("a refused start must never install sessions"),
+                |_| panic!("a refused start must never publish READY"),
+            )
+            .await
+            .expect_err("mismatched missing-pointer destination must keep dry-run refusal");
+        assert_eq!(
+            other_refusal.exit_code(),
+            orch_proto::error::exit::NOT_INITIALIZED
+        );
+        assert!(
+            other_refusal.to_string().contains("orch import --dry-run"),
+            "{other_refusal}"
+        );
+        drop(fixture.locks());
+    }
+
     fn caller() -> Caller {
         Caller {
             project: "synthetic-composer".into(),
@@ -2892,6 +4923,487 @@ mod tests {
             .await
             .as_ref()
             .expect("close the inactive native runtime");
+    }
+
+    #[tokio::test]
+    async fn a_listener_beyond_loopback_is_announced_before_its_bind() {
+        #[cfg(not(feature = "testing"))]
+        use crate::test_output::capture_test_output;
+        #[cfg(feature = "testing")]
+        use crate::testing::capture_test_output;
+        use std::os::fd::AsFd;
+
+        if capture_test_output(
+            "composition::tests::a_listener_beyond_loopback_is_announced_before_its_bind",
+        ) {
+            return;
+        }
+        // TEST-NET-1 is never a local address: that bind fails, so nothing is
+        // exposed, and a warning written for it was written before the bind.
+        for (address, exposed) in [("192.0.2.1:7690", true), ("127.0.0.1:0", false)] {
+            let fixture = Fixture::new();
+            let locks = fixture.locks();
+            let mut composition = Composition::new(
+                build(fixture.project.clone(), Arc::new(locks.data), false)
+                    .await
+                    .expect("build fixture owner"),
+            );
+            let listener = Listener {
+                address: address.to_owned(),
+                ..fixture.listener()
+            };
+            let saved = std::io::stderr()
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("save capture descriptor");
+            let path = fixture.root().join("prepare.stderr");
+            let captured = std::fs::File::create(&path).expect("private stderr capture");
+            nix::unistd::dup2_stderr(&captured).expect("capture stderr");
+            let prepared = composition.prepare(listener).await;
+            nix::unistd::dup2_stderr(&saved).expect("restore stderr");
+
+            assert_eq!(prepared.is_err(), exposed, "{address}");
+            let output = std::fs::read_to_string(path).expect("read the captured stderr");
+            let expected: Vec<String> = orch_peer::exposure_warning(address)
+                .map(|warning| format!("  ⚠ {warning}"))
+                .into_iter()
+                .collect();
+            assert_eq!(expected.len(), usize::from(exposed), "{address}");
+            assert_eq!(output.lines().collect::<Vec<_>>(), expected, "{address}");
+            drop(composition);
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_listens_on_the_flag_then_on_the_stored_address() {
+        // Nothing binds here: only the address a start would take is read.
+        for stored in [Some("192.0.2.1:7690"), None] {
+            let fixture = Fixture::new();
+            let locks = fixture.locks();
+            let data = Arc::new(locks.data);
+            if let Some(address) = stored {
+                let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+                    .expect("initialize invented storage");
+                open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                    .expect("open the invented database")
+                    .execute(
+                        "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+                         VALUES (?1, ?1, 'invented P5', 'active', 0, 1)",
+                        [&caller().project],
+                    )
+                    .expect("seed the invented project");
+                let value = format!("\"{address}\"");
+                storage
+                    .transaction(caller(), Lane::Entities, move |unit| {
+                        unit.create(Entity::Config(ConfigEntry {
+                            key: "peer.listen".into(),
+                            value,
+                        }))
+                    })
+                    .await
+                    .expect("store the listen address");
+                storage.close().await.expect("close the seeded storage");
+            }
+            let owner = build(fixture.project.clone(), data, false)
+                .await
+                .expect("build fixture owner");
+            let taken = |flag: Option<&str>| Listen::Configured {
+                root: fixture.project.clone(),
+                listen: flag.map(str::to_owned),
+            };
+            // An empty registry, then one registered remote: neither changes
+            // the answer. As in 1.0, a start with nothing to listen on keeps
+            // the outbound manager, so a remote added later is still dialed.
+            let registry = FileRemoteStore::new(Paths::new(&fixture.project));
+            for registered in [false, true] {
+                if registered {
+                    registry
+                        .add(orch_domain::RemoteConfig {
+                            alias: "invented".into(),
+                            addr: "127.0.0.1:1".into(),
+                            added_at: "2020-01-01T00:00:00Z".into(),
+                        })
+                        .await
+                        .expect("register the invented remote");
+                }
+                assert_eq!(
+                    registry.list().await.expect("read the registry").len(),
+                    usize::from(registered)
+                );
+                for (flag, expected) in [(None, stored), (Some("127.0.0.1:0"), Some("127.0.0.1:0"))]
+                {
+                    match (
+                        taken(flag).resolve(&owner).await.expect("resolve"),
+                        expected,
+                    ) {
+                        (PeerTransport::Listener(listener), Some(address)) => {
+                            assert_eq!(listener.address, address);
+                            assert_eq!(listener.status, fixture.status());
+                        }
+                        (PeerTransport::DialOnly, None) => {}
+                        _ => panic!("unexpected transport for {flag:?}, {stored:?}"),
+                    }
+                }
+            }
+            owner
+                .stop()
+                .wait()
+                .await
+                .as_ref()
+                .expect("close the inactive native runtime");
+        }
+    }
+
+    // These DraftStart cases run only in hosted CI.
+    async fn seed_peer_start(
+        fixture: &Fixture,
+        name: Option<&str>,
+        listen: Option<&str>,
+    ) -> (DraftStart, ServerConfig) {
+        seed_peer_start_as(fixture, None, name, listen).await
+    }
+
+    /// As `seed_peer_start`, for a project whose imported `project.name`
+    /// row is `project` (absent, so the default, when `None`).
+    async fn seed_peer_start_as(
+        fixture: &Fixture,
+        project: Option<&str>,
+        name: Option<&str>,
+        listen: Option<&str>,
+    ) -> (DraftStart, ServerConfig) {
+        std::fs::write(
+            fixture.project.join(".orch-project"),
+            format!("{}\n", caller().project),
+        )
+        .expect("the invented pointer");
+        let data = Arc::new(fixture.locks().data);
+        let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+            .expect("initialize invented storage");
+        let database = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open the invented database");
+        database
+            .execute(
+                "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+                 VALUES (?1, ?1, 'invented P5', 'active', 0, 1)",
+                [&caller().project],
+            )
+            .expect("seed the invented project");
+        // A start refuses a database that records no project directory.
+        database
+            .execute(
+                "INSERT INTO daemon_config(key, value, revision)
+                 VALUES ('project-directory', ?1, 1)",
+                [fixture.project.to_str().expect("a text project path")],
+            )
+            .expect("record the invented project directory");
+        drop(database);
+        let settings = [
+            ("project.name", project),
+            ("peer.name", name),
+            ("peer.listen", listen),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| value.map(|value| (key, serde_json::json!(value).to_string())))
+        .collect::<Vec<_>>();
+        storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                for (key, value) in settings {
+                    unit.create(Entity::Config(ConfigEntry {
+                        key: key.into(),
+                        value,
+                    }))?;
+                }
+                Ok(())
+            })
+            .await
+            .expect("store invented peer settings");
+        storage.close().await.expect("close the seeded storage");
+
+        let (mut start, config) = draft_for(fixture, &caller().project);
+        start.dispatch = Some(false);
+        start.environment.base = vec![
+            ("HOME".into(), fixture.project.clone().into()),
+            (
+                GLOBAL_CONFIG_PATH_ENV.into(),
+                fixture.project.join("global.yml").into(),
+            ),
+        ];
+        (start, config)
+    }
+
+    fn stale_peer_start_transfer(fixture: &Fixture) -> PathBuf {
+        let transfers = fixture.data.join("run").join("transfers");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&transfers)
+            .expect("create private transfer directory");
+        let stale = transfers.join("before-start.part");
+        std::fs::write(&stale, b"invented abandoned transfer").expect("seed recovery evidence");
+        stale
+    }
+
+    async fn ready_peer_start(
+        start: DraftStart,
+        config: ServerConfig,
+        before_ready: impl FnOnce(Option<std::net::SocketAddr>),
+    ) -> Startup {
+        let control = Arc::new(StopControl::new());
+        let (arrive, arrived) = oneshot::channel();
+        let (proceed, proceeded) = oneshot::channel();
+        *control.hooks.before_ready.lock().expect("ready hook") = Some((arrive, proceeded));
+        let server = Server::joined(
+            config.clone(),
+            Arc::new(StopSessions {
+                latch: control.clone(),
+                lingers: Duration::ZERO,
+                ended: Arc::new(AtomicBool::new(false)),
+                reply_padding: 0,
+                callers: None,
+            }),
+        );
+        let (published, receipt) = oneshot::channel();
+        let mut startup = begin_draft(
+            start,
+            config,
+            control,
+            None,
+            EngineSeams::default(),
+            injected().1,
+            move |_, _| server,
+            (
+                move |dispatch| {
+                    published.send(dispatch).expect("observe READY publication");
+                    Ok(())
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("begin invented startup")
+        .expect("the supervisor starts");
+        before_ready(
+            within(arrived)
+                .await
+                .expect("transport reached READY boundary"),
+        );
+        proceed.send(()).expect("continue to READY");
+        within(startup.wait_ready()).await.expect("composed READY");
+        assert_eq!(
+            within(receipt).await.expect("READY receipt"),
+            StartupDispatch {
+                enabled: false,
+                reason: DispatchReason::Override
+            },
+        );
+        startup
+    }
+
+    #[tokio::test]
+    async fn a_sqlite_start_with_only_a_peer_name_reaches_ready_after_recovery() {
+        let fixture = Fixture::new();
+        let (mut start, config) = seed_peer_start(&fixture, None, None).await;
+        let stale = stale_peer_start_transfer(&fixture);
+        assert!(saved_row(&fixture).is_none());
+        start.peer_name = Some("standalone".into());
+        let mut startup = ready_peer_start(start, config, |address| {
+            assert!(
+                address.is_none(),
+                "standalone startup did not bind a peer listener"
+            );
+            assert!(
+                !stale.exists(),
+                "recovery removed stale scratch before READY"
+            );
+        })
+        .await;
+        assert!(
+            !fixture.status().exists(),
+            "there is no listener publication"
+        );
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+    }
+
+    #[tokio::test]
+    async fn a_sqlite_dial_only_start_sends_the_effective_name_in_hello() {
+        for (flag, expected) in [(Some("flag-name"), "flag-name"), (None, "stored-name")] {
+            let fixture = Fixture::new();
+            let (mut start, config) = seed_peer_start(&fixture, Some("stored-name"), None).await;
+            let remote = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind only the invented remote");
+            FileRemoteStore::new(Paths::new(&fixture.project))
+                .add(orch_domain::RemoteConfig {
+                    alias: "invented".into(),
+                    addr: remote.local_addr().expect("remote address").to_string(),
+                    added_at: "2020-01-01T00:00:00Z".into(),
+                })
+                .await
+                .expect("register the invented remote");
+            start.peer_name = flag.map(str::to_owned);
+            let mut startup = ready_peer_start(start, config, |address| {
+                assert!(address.is_none(), "the daemon has no peer listener");
+            })
+            .await;
+            let (socket, _) = within(remote.accept())
+                .await
+                .expect("accept the outbound dial");
+            let mut reader = BufReader::new(socket);
+            let hello = within(orch_peer::codec::read_frame(&mut reader))
+                .await
+                .expect("decode the outgoing peer hello");
+            assert!(
+                matches!(&hello, Some(orch_peer::protocol::Frame::Hello { name, .. }) if name == expected),
+                "{hello:?}"
+            );
+            assert!(!fixture.status().exists());
+            startup.request_stop(Instant::now());
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sqlite_start_refuses_invalid_peer_names_and_stored_listeners() {
+        for (name, listen, code, diagnostic) in [
+            (
+                Some("bad@name"),
+                None,
+                orch_proto::error::exit::INVALID_ARGUMENTS,
+                "Invalid native peer identity",
+            ),
+            (
+                Some(""),
+                Some("127.0.0.1:0"),
+                orch_proto::error::exit::INVALID_ARGUMENTS,
+                "Invalid native peer identity",
+            ),
+            (
+                Some("valid-name"),
+                Some("127.0.0.1:bad-port"),
+                orch_proto::error::exit::GENERAL,
+                "Listen on 127.0.0.1:bad-port:",
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let (mut start, config) = seed_peer_start(&fixture, None, listen).await;
+            start.peer_name = name.map(str::to_owned);
+            let refusal = within(start.run(
+                config,
+                |_| panic!("an invalid peer start must never install sessions"),
+                |_| panic!("an invalid peer start must never publish READY"),
+            ))
+            .await
+            .expect_err("invalid peer settings refuse startup");
+            assert_eq!(refusal.exit_code(), code, "{refusal}");
+            assert!(refusal.to_string().starts_with(diagnostic), "{refusal}");
+            assert!(!fixture.status().exists());
+            fixture.released().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sqlite_start_hands_its_listen_flag_to_the_transport() {
+        #[cfg(not(feature = "testing"))]
+        use crate::test_output::capture_test_output;
+        #[cfg(feature = "testing")]
+        use crate::testing::capture_test_output;
+        use std::os::fd::AsFd;
+
+        if capture_test_output(
+            "composition::tests::a_sqlite_start_hands_its_listen_flag_to_the_transport",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let (mut start, config) = seed_peer_start(&fixture, None, Some("127.0.0.1:0")).await;
+        let stale = stale_peer_start_transfer(&fixture);
+        assert!(saved_row(&fixture).is_none());
+        // The explicit TEST-NET-1 address wins over the bindable stored address.
+        let address = "192.0.2.1:7690";
+        start.listen = Some(address.into());
+        let saved = std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("save capture descriptor");
+        let path = fixture.root().join("start.stderr");
+        let captured = std::fs::File::create(&path).expect("private stderr capture");
+        nix::unistd::dup2_stderr(&captured).expect("capture stderr");
+        let ended = start
+            .run(
+                config,
+                |_| panic!("a failed bind must never install sessions"),
+                |_| panic!("a failed bind must never publish READY"),
+            )
+            .await;
+        nix::unistd::dup2_stderr(&saved).expect("restore stderr");
+
+        let refusal = ended.expect_err("an address that cannot be bound fails the start");
+        let bind_error = std::io::Error::from_raw_os_error(nix::errno::Errno::EADDRNOTAVAIL as i32);
+        assert_eq!(refusal.exit_code(), orch_proto::error::exit::GENERAL);
+        assert_eq!(
+            refusal.to_string(),
+            format!("Listen on {address}: {bind_error}")
+        );
+        let output = std::fs::read_to_string(path).expect("read the captured stderr");
+        let warning = orch_peer::exposure_warning(address).expect("exposed");
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.contains(&warning))
+                .count(),
+            1,
+            "{output}"
+        );
+        fixture.released().await;
+        assert!(!fixture.status().exists());
+        assert!(
+            !stale.exists(),
+            "startup recovery persists after the bind refusal"
+        );
+        assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+    }
+
+    #[tokio::test]
+    async fn a_sqlite_start_with_a_stored_loopback_listener_is_quiet() {
+        #[cfg(not(feature = "testing"))]
+        use crate::test_output::capture_test_output;
+        #[cfg(feature = "testing")]
+        use crate::testing::capture_test_output;
+        use std::os::fd::AsFd;
+
+        if capture_test_output(
+            "composition::tests::a_sqlite_start_with_a_stored_loopback_listener_is_quiet",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+        let (start, config) = seed_peer_start(&fixture, None, Some("127.0.0.1:0")).await;
+        let saved = std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("save capture descriptor");
+        let path = fixture.root().join("loopback.stderr");
+        let captured = std::fs::File::create(&path).expect("private stderr capture");
+        nix::unistd::dup2_stderr(&captured).expect("capture stderr");
+        let mut startup = ready_peer_start(start, config, |address| {
+            let address = address.expect("the stored listener was prepared");
+            assert!(address.ip().is_loopback(), "{address}");
+            assert_ne!(address.port(), 0);
+        })
+        .await;
+        fixture.listener_published().await;
+        nix::unistd::dup2_stderr(&saved).expect("restore stderr");
+        let output = std::fs::read_to_string(path).expect("read the captured stderr");
+        assert!(output.is_empty(), "{output}");
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert!(!fixture.status().exists());
     }
 
     async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -3640,9 +6152,9 @@ mod tests {
             let fixture = Fixture::with_legacy_lock_file();
             let called = Arc::new(AtomicBool::new(false));
             let builder = called.clone();
-            let start = watched(&fixture, move |_| async move {
+            let start = watched(&fixture, move |_| {
                 builder.store(true, Ordering::SeqCst);
-                Err(Error::other("no build was admitted"))
+                async { Err(Error::other("no build was admitted")) }
             });
             // The current-thread supervisor has not run yet.
             let (driver, waiter) = raise(source, start.startup, &start.signal);
@@ -3652,7 +6164,21 @@ mod tests {
             );
             assert!(!called.load(Ordering::SeqCst), "{source:?}");
             assert_eq!(start.published.load(Ordering::SeqCst), 0, "{source:?}");
-            assert_refused(waiter, "before build").await;
+            let reason = match source {
+                Source::Signal => {
+                    assert!(
+                        !fixture
+                            .root()
+                            .join("run")
+                            .try_exists()
+                            .expect("inspect the socket directory"),
+                        "an already pending signal must prevent even socket preparation"
+                    );
+                    "before binding"
+                }
+                Source::Owner | Source::Waiter | Source::Loss => "before build",
+            };
+            assert_refused(waiter, reason).await;
             fixture.released().await;
             contend(&fixture.project, "legacy-free").await;
             contend(fixture.root(), "native-free").await;
@@ -3914,6 +6440,866 @@ mod tests {
         // No source of its own: the failure admits the stop.
         assert_clean(within(startup.wait_stopped()).await);
         fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn native_detach_does_not_confirm_after_automatic_start_fails() {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        use tokio::io::BufReader;
+
+        let fixture = Fixture::with_legacy_lock_file();
+        let socket = fixture.socket();
+        let (reader, writer) = UnixStream::pair().expect("invented readiness channel");
+        reader
+            .set_nonblocking(true)
+            .expect("async readiness reader");
+        let reader = tokio::net::UnixStream::from_std(reader).expect("watch readiness");
+        let mut announcement = writer.try_clone().expect("same readiness channel");
+        let (announced, observed) = oneshot::channel();
+        let startup = late_failure_start(
+            &fixture,
+            move |dispatch| {
+                assert!(!dispatch.enabled, "the empty fixture starts off");
+                writeln!(announcement, "listening {}", socket.display()).expect("write listening");
+                writeln!(announcement, "dispatch off ({})", dispatch.reason.as_str())
+                    .expect("write dispatch");
+                announced.send(()).expect("observe both lines");
+            },
+            Box::new(move |dispatch| crate::detach::confirm_native(writer, dispatch.enabled)),
+        );
+        let result = tokio::spawn(finish_start(startup));
+        within(observed)
+            .await
+            .expect("both announcement lines were written");
+        let error = within(result)
+            .await
+            .expect("startup task returned")
+            .expect_err("automatic startup failed after announcement");
+        assert!(
+            error
+                .to_string()
+                .contains("start native automatic dispatch"),
+            "{error}"
+        );
+        assert_ne!(error.exit_code(), 0);
+        let mut announced = false;
+        assert!(
+            within(crate::detach::native_ready(
+                BufReader::new(reader),
+                &mut announced
+            ))
+            .await
+            .is_none()
+        );
+        assert!(announced, "the parent consumed both announcements");
+        assert_start_cleaned_up(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn stop_before_terminal_confirmation_prevents_the_write() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let control = Arc::new(StopControl::new());
+        let (announced, reached) = oneshot::channel();
+        let (release, paused) = std::sync::mpsc::channel();
+        let mut startup = confirmation_start(
+            &fixture,
+            Arc::clone(&control),
+            move |_| {
+                announced.send(()).expect("watch the open announcement");
+                paused
+                    .recv_timeout(PROOF_BOUND)
+                    .expect("release announcement");
+                Ok(())
+            },
+            Box::new(|_| panic!("Stop won before the terminal write")),
+        );
+        within(reached).await.expect("announcement began");
+        assert!(fixture.data.join("run/daemon.json").exists());
+        fixture.assert_held();
+        assert!(matches!(
+            LegacyGuard::acquire(&Paths::new(&fixture.project).root()),
+            Err(DataDirError::LegacyHeld)
+        ));
+        startup.request_stop(Instant::now());
+        release.send(()).expect("finish announcement");
+        within(startup.wait_ready())
+            .await
+            .expect_err("no terminal success");
+        assert_clean(within(startup.wait_stopped()).await);
+        assert_start_cleaned_up(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_confirmation_precedes_stop_and_holds_both_locks() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let control = Arc::new(StopControl::new());
+        let writing = Arc::clone(&control);
+        let data = fixture.data.clone();
+        let holder = fixture.holder.clone();
+        let legacy = Paths::new(&fixture.project).root().to_owned();
+        let (entered, confirming) = oneshot::channel();
+        let (release, paused) = std::sync::mpsc::channel();
+        let mut startup = confirmation_start(
+            &fixture,
+            Arc::clone(&control),
+            |_| Ok(()),
+            Box::new(move |_| {
+                assert!(writing.publishing.load(Ordering::SeqCst));
+                assert!(writing.t0().is_none());
+                assert!(matches!(
+                    DataDir::acquire(&data, &holder),
+                    Err(DataDirError::Held(_))
+                ));
+                assert!(matches!(
+                    LegacyGuard::acquire(&legacy),
+                    Err(DataDirError::LegacyHeld)
+                ));
+                entered.send(()).expect("confirm while publication is held");
+                paused
+                    .recv_timeout(PROOF_BOUND)
+                    .expect("finish the terminal write");
+                Ok(())
+            }),
+        );
+        within(confirming).await.expect("terminal writer entered");
+        let stopping = Arc::clone(&control);
+        let stop = tokio::task::spawn_blocking(move || stopping.admit(Instant::now()));
+        within(control.admitted()).await;
+        assert!(matches!(
+            startup.ready.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(fixture.data.join("run/daemon.json").exists());
+        fixture.assert_held();
+        assert!(matches!(
+            LegacyGuard::acquire(&Paths::new(&fixture.project).root()),
+            Err(DataDirError::LegacyHeld)
+        ));
+        assert!(!stop.is_finished(), "locked Stop waits for confirmation");
+        release.send(()).expect("finish terminal confirmation");
+        within(startup.wait_ready())
+            .await
+            .expect("confirmation won before Stop");
+        within(stop).await.expect("the Stop step finished");
+        assert_clean(within(startup.wait_stopped()).await);
+        assert_start_cleaned_up(&fixture).await;
+    }
+
+    #[test]
+    fn terminal_confirmation_rejects_a_live_latch_mismatch() {
+        let control = StopControl::new();
+        let error = Bound::hand_over(
+            &control,
+            (None, None),
+            StartupDispatch {
+                enabled: true,
+                reason: DispatchReason::Override,
+            },
+            || panic!("a mismatched latch must not write confirmation"),
+        )
+        .expect_err("the live latch is closed");
+        assert!(
+            error
+                .to_string()
+                .contains("dispatch setting did not take effect")
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_terminal_write_shuts_down_before_ready() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let (reader, writer) = std::io::pipe().expect("invented readiness pipe");
+        drop(reader);
+        let startup = confirmation_start(
+            &fixture,
+            Arc::new(StopControl::new()),
+            |_| Ok(()),
+            Box::new(move |dispatch| crate::detach::confirm_native(writer, dispatch.enabled)),
+        );
+        let error = within(finish_start(startup))
+            .await
+            .expect_err("a broken readiness pipe fails startup");
+        assert_ne!(error.exit_code(), 0);
+        assert!(
+            error
+                .to_string()
+                .contains("write native dispatch confirmation")
+        );
+        assert_start_cleaned_up(&fixture).await;
+    }
+
+    // Re-execute the test harness as a parent and its owned detached child.
+    // Only this cfg(test) fixture can occupy the second automatic-start slot.
+    #[tokio::test]
+    async fn detached_parent_exits_nonzero_after_announced_start_failure() {
+        use std::io::Write as _;
+        use std::process::Stdio;
+
+        const ROLE: &str = "P15_READINESS_FIXTURE";
+        const EXACT: &str =
+            "composition::tests::detached_parent_exits_nonzero_after_announced_start_failure";
+        fn process(role: &str, root: &Path) -> tokio::process::Command {
+            let executable = std::env::current_exe().expect("locate test executable");
+            let mut command = crate::detach::detached_command(executable);
+            command
+                .args(["--exact", EXACT, "--nocapture"])
+                .env_clear()
+                .env(ROLE, role)
+                .env("HOME", root)
+                .env("TMPDIR", root)
+                .current_dir(root)
+                .kill_on_drop(true);
+            command
+        }
+
+        match std::env::var(ROLE).as_deref() {
+            Ok("parent") => {
+                let root = tempfile::tempdir().expect("private detached parent directory");
+                std::fs::create_dir(root.path().join(".orchestry")).expect("private log directory");
+                let log = crate::detach::open_log(root.path()).expect("open the parent's log");
+                let child = process("child", root.path())
+                    .stderr(Stdio::from(log.try_clone().expect("share the log")))
+                    .spawn()
+                    .expect("spawn the owned detached child");
+                let exit = within(crate::detach::wait_detached(
+                    child,
+                    log,
+                    0,
+                    root.path(),
+                    true,
+                ))
+                .await
+                .expect("the detached parent translates the startup failure");
+                assert!(!exit.clean);
+                root.close().expect("remove the parent's private directory");
+                std::process::exit(exit.code);
+            }
+            Ok("child") => {
+                crate::detach::enter_own_session().expect("real detached session");
+                let fixture = Fixture::with_legacy_lock_file();
+                let log = crate::detach::DetachedLog::capture(&fixture.project)
+                    .expect("capture child log");
+                let socket = fixture.socket();
+                let startup = late_failure_start(
+                    &fixture,
+                    move |dispatch| {
+                        let mut out = std::io::stdout().lock();
+                        writeln!(out, "\nlistening {}", socket.display()).expect("announce socket");
+                        writeln!(out, "dispatch off ({})", dispatch.reason.as_str())
+                            .expect("announce dispatch");
+                        out.flush().expect("flush both announcements");
+                    },
+                    Box::new(|dispatch| {
+                        crate::detach::confirm_native(std::io::stdout(), dispatch.enabled)
+                    }),
+                );
+                let error = within(finish_start(startup))
+                    .await
+                    .expect_err("late start failure");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("start native automatic dispatch")
+                );
+                assert_start_cleaned_up(&fixture).await;
+                eprintln!(
+                    "{}\n{error}\nlate failure cleanup observed",
+                    "x".repeat(8 * 1024)
+                );
+                drop(log);
+                drop(fixture);
+                std::process::exit(error.exit_code());
+            }
+            _ => {}
+        }
+
+        let root = tempfile::tempdir().expect("private harness directory");
+        let output = within(
+            process("parent", root.path())
+                .stderr(Stdio::piped())
+                .output(),
+        )
+        .await
+        .expect("collect the detached parent's actual process exit");
+        assert_eq!(output.status.code(), Some(orch_proto::error::exit::GENERAL));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.lines().any(|line| {
+                line.starts_with("listening ")
+                    || line.starts_with("dispatch ")
+                    || line.starts_with("log ")
+            }),
+            "{stdout}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("missing or invalid native dispatch confirmation"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("start native automatic dispatch"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("late failure cleanup observed"), "{stderr}");
+        assert!(
+            output.stderr.len() < 4 * 1024 + 512,
+            "bounded log tail and diagnostic"
+        );
+    }
+
+    fn late_failure_start(
+        fixture: &Fixture,
+        announce: impl FnOnce(StartupDispatch) + Send + 'static,
+        confirm: Confirm,
+    ) -> Startup {
+        let control = Arc::new(StopControl {
+            automatic: true,
+            ..StopControl::new()
+        });
+        let (installed, handle) = std::sync::mpsc::channel();
+        *control.hooks.with_owner.lock().expect("owner hook") = Some(Box::new(move |owner| {
+            assert!(installed.send(owner.joined_request_handle()).is_ok());
+        }));
+        let record = fixture.data.join("run/daemon.json");
+        confirmation_start(
+            fixture,
+            control,
+            move |dispatch| {
+                assert!(record.exists(), "discovery published before announcement");
+                announce(dispatch);
+                // Occupy the loop's one start slot after both announcements.
+                handle
+                    .try_recv()
+                    .expect("the installed runtime")
+                    .start_automatic()
+                    .expect("occupy the automatic loop");
+                Ok(())
+            },
+            confirm,
+        )
+    }
+
+    fn confirmation_start(
+        fixture: &Fixture,
+        control: Arc<StopControl>,
+        announce: impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+        confirm: Confirm,
+    ) -> Startup {
+        let project = fixture.project.clone();
+        *control.record.lock().expect("record") = Some(fixture_record(fixture));
+        Startup::begin_with_disk(
+            control,
+            fixture.locks(),
+            (Some(Listen::At(fixture.listener())), fixture.front()),
+            Arc::new(AmpleDisk),
+            injected().1,
+            (announce, Some(confirm)),
+            move |data, _events| build(project, data, false),
+        )
+    }
+
+    async fn assert_start_cleaned_up(fixture: &Fixture) {
+        fixture.assert_no_socket();
+        assert!(!fixture.data.join("run/daemon.json").exists());
+        fixture.released().await;
+        drop(fixture.locks()); // Reacquire both locks.
+    }
+
+    /// A start that publishes an invented discovery record.
+    fn begin_recording(
+        fixture: &Fixture,
+        publish: impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+    ) -> Startup {
+        begin_faulted(fixture, RecordFaults::default(), publish)
+    }
+
+    fn fixture_record(fixture: &Fixture) -> DaemonRecord {
+        let wire = |path: &Path| WirePath::new(path).expect("an invented path");
+        let id = |text: &str| crate::lifecycle::bounded_id(text).expect("an invented id");
+        DaemonRecord {
+            schema: DISCOVERY_SCHEMA,
+            project_root: wire(&fixture.project),
+            project_id: ProjectId { dev: 7, ino: 11 },
+            socket: wire(&fixture.socket()),
+            pid: std::process::id(),
+            binary: orch_proto::bounded::BoundedString::new("fixture").expect("short"),
+            protocol: orch_proto::v3::PROTOCOL,
+            executable: wire(&fixture.project.join("inert-image")),
+            started_at: id("2026-01-01T00:00:00Z"),
+            instance: id("daemon_fixture"),
+        }
+    }
+
+    fn begin_faulted(
+        fixture: &Fixture,
+        faults: RecordFaults,
+        publish: impl FnOnce(StartupDispatch) -> Result<()> + Send + 'static,
+    ) -> Startup {
+        let control = Arc::new(StopControl::new());
+        *control.hooks.record() = faults;
+        *control.record.lock().expect("record") = Some(fixture_record(fixture));
+        let project = fixture.project.clone();
+        Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            publish,
+            move |data| build(project, data, false),
+        )
+    }
+
+    #[tokio::test]
+    async fn ready_follows_the_record_and_stop_takes_it_back() {
+        let fixture = Fixture::new();
+        let record = fixture.data.join("run/daemon.json");
+        let seen = record.clone();
+        let mut startup = begin_recording(&fixture, move |_| {
+            assert!(seen.exists(), "announced before the record was published");
+            Ok(())
+        });
+        within(startup.wait_ready()).await.expect("READY");
+        assert!(record.exists());
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        assert!(!record.exists(), "a stop leaves no record");
+        fixture.assert_no_socket();
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn stop_against_a_held_publication_leaves_no_record() {
+        let fixture = Fixture::new();
+        let record = fixture.data.join("run/daemon.json");
+        let (entered, entry) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let mut startup = begin_recording(&fixture, move |_| {
+            entered.send(()).expect("report the publication");
+            let _ = blocked.recv_timeout(STOP_BOUND + PROOF_BOUND);
+            Ok(())
+        });
+        within(entry).await.expect("publication began");
+        assert!(record.exists(), "the rename precedes the announcement");
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        assert!(!record.exists(), "removed while the announcement is held");
+        fixture.assert_no_socket();
+        fixture.assert_held();
+        release.send(()).expect("the publication is still blocked");
+        fixture.released().await;
+    }
+
+    /// The names in `run/` of the invented data directory.
+    fn run_names(fixture: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(fixture.data.join("run"))
+            .expect("list run/")
+            .map(|entry| {
+                let name = entry.expect("an entry of run/").file_name();
+                name.to_string_lossy().into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn bounded_stop_discards_only_its_stage_while_sync_is_held() {
+        for replaced in [false, true] {
+            let fixture = Fixture::new();
+            let data = Arc::new(fixture.locks().data);
+            let run = fixture.data.join("run");
+            let visible = run.join("daemon.json");
+            let mut previous = RecordStage::create(&data).expect("stage a prior record");
+            let mut record = fixture_record(&fixture);
+            record.instance = crate::lifecycle::bounded_id("daemon_prior").expect("fixture id");
+            discovery::write_stage(&previous.writer(), &record, std::fs::File::sync_all)
+                .expect("sync the prior record");
+            let _previous = previous.publish().expect("publish the prior record");
+            let prior = std::fs::read(&visible).expect("read the prior record");
+
+            let stage = RecordStage::create(&data).expect("stage the new record");
+            let path = run.join(
+                run_names(&fixture)
+                    .into_iter()
+                    .find(|name| name.ends_with(".tmp"))
+                    .expect("find the new stage"),
+            );
+            let writer = stage.writer();
+            let mut endpoint = Endpoint::bound(&fixture.socket(), 0, 0);
+            endpoint.retain_stage(stage);
+            let control = Arc::new(StopControl::new());
+            let (entered, entry) = oneshot::channel();
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            control.hooks.record().before_sync = Some(Box::new(move || {
+                entered.send(()).expect("the writer reached sync");
+                let _ = blocked.recv_timeout(PROOF_BOUND);
+            }));
+            let mut bound = Bound {
+                control: control.clone(),
+                intake: None,
+                endpoint: Arc::new(endpoint),
+                record: Some((writer, fixture_record(&fixture))),
+                serve: None,
+                server: None,
+                runtime_handed_off: false,
+                witness: super::Witness::start(data.identity_witness(), &control),
+                custody: Custody::new(data),
+            };
+            control.publishing.store(true, Ordering::SeqCst);
+            let (signal, mut signals) = injected();
+            let announced = Arc::new(AtomicBool::new(false));
+            let announce = announced.clone();
+            let publish = bound.publication(move || {
+                announce.store(true, Ordering::SeqCst);
+                Ok(())
+            });
+            let writing = control.clone();
+            let stopped = tokio::spawn(async move {
+                let result = publish_ready(&writing, &bound.custody, &mut signals, publish).await;
+                (result, bound.finish(false).await)
+            });
+            within(entry).await.expect("sync is held");
+            assert!(path.exists(), "the stage exists before Stop");
+            if replaced {
+                std::fs::remove_file(&path).expect("clear the original name");
+                std::fs::write(&path, b"replacement").expect("place a different inode");
+            }
+            signal.send(()).expect("stop the publication");
+            let (publication, removal) = within(stopped).await.expect("bounded stop ended");
+            assert!(
+                publication
+                    .expect_err("publication did not finish")
+                    .to_string()
+                    .contains("stopped while publishing READY")
+            );
+            assert!(
+                control.publishing.load(Ordering::SeqCst),
+                "sync is still held"
+            );
+            if replaced {
+                assert!(
+                    removal
+                        .expect_err("report cleanup failure")
+                        .contains("stage was replaced")
+                );
+                assert_eq!(
+                    std::fs::read(&path).expect("retain replacement"),
+                    b"replacement"
+                );
+            } else {
+                removal.expect("clean stop");
+                assert!(
+                    !path.exists(),
+                    "stop unlinks the stage before the writer returns"
+                );
+            }
+            assert_eq!(std::fs::read(&visible).expect("retain prior record"), prior);
+
+            release.send(()).expect("release the held sync");
+            within(async {
+                while control.publishing.load(Ordering::SeqCst) {
+                    sleep(POLL).await;
+                }
+            })
+            .await;
+            assert!(
+                !announced.load(Ordering::SeqCst),
+                "late writer cannot announce"
+            );
+            assert_eq!(path.exists(), replaced);
+            assert_eq!(std::fs::read(&visible).expect("retain prior record"), prior);
+        }
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("set the mode of an invented directory");
+    }
+
+    /// A start whose publication fails: not READY, a failed start, a clean
+    /// stop, nothing left and both locks free. Answers the READY error.
+    async fn publication_failure(fixture: &Fixture, faults: RecordFaults) -> String {
+        let mut startup = begin_faulted(fixture, faults, |_| panic!("nothing may be announced"));
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("READY was not published")
+            .to_string();
+        assert!(startup.control.start_failed.load(Ordering::SeqCst));
+        // No source of its own: the failure admits the stop.
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.assert_no_socket();
+        fixture.released().await;
+        error
+    }
+
+    #[tokio::test]
+    async fn a_directory_at_the_record_is_not_ready() {
+        let fixture = Fixture::new();
+        // Refused by the check ahead of the rename.
+        drop(fixture.locks());
+        let record = fixture.data.join("run/daemon.json");
+        std::fs::create_dir(&record).expect("block the record name");
+        publication_failure(&fixture, RecordFaults::default()).await;
+        assert!(record.is_dir(), "what is not ours is left alone");
+        assert_eq!(run_names(&fixture), ["daemon.json"], "no stage is left");
+    }
+
+    #[tokio::test]
+    async fn a_failed_stage_creation_is_not_ready() {
+        let fixture = Fixture::new();
+        drop(fixture.locks());
+        let run = fixture.data.join("run");
+        let closed = run.clone();
+        let faults = RecordFaults {
+            before_stage: Some(Box::new(move || set_mode(&closed, 0o500))),
+            ..RecordFaults::default()
+        };
+        let mut startup = begin_faulted(&fixture, faults, |_| panic!("nothing may be announced"));
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("no stage, no READY")
+            .to_string();
+        set_mode(&run, 0o700);
+        assert!(error.contains("native run/daemon.json"), "{error}");
+        startup.request_stop(Instant::now());
+        let outcome = within(startup.wait_stopped()).await;
+        assert!(matches!(outcome, Err(StopFailure::Build(_))), "{outcome:?}");
+        fixture.assert_no_socket();
+        assert!(run_names(&fixture).is_empty());
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_record_write_is_not_ready() {
+        let fixture = Fixture::new();
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open the full device");
+        let faults = RecordFaults {
+            write_to: Some(full),
+            ..RecordFaults::default()
+        };
+        let error = publication_failure(&fixture, faults).await;
+        assert!(error.contains("write discovery stage"), "{error}");
+        assert!(run_names(&fixture).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_record_sync_is_not_ready() {
+        let fixture = Fixture::new();
+        let faults = RecordFaults {
+            fail_sync: true,
+            ..RecordFaults::default()
+        };
+        let error = publication_failure(&fixture, faults).await;
+        assert!(error.contains("invented sync failure"), "{error}");
+        assert!(run_names(&fixture).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_record_rename_is_not_ready() {
+        let fixture = Fixture::new();
+        let record = fixture.data.join("run/daemon.json");
+        let blocked = record.clone();
+        // The checks have passed: the rename itself meets the directory.
+        let faults = RecordFaults {
+            at_rename: Some(Box::new(move || {
+                std::fs::create_dir(blocked).expect("block the record name");
+            })),
+            ..RecordFaults::default()
+        };
+        let error = publication_failure(&fixture, faults).await;
+        assert!(error.contains("native run/daemon.json"), "{error}");
+        assert!(record.is_dir());
+        assert_eq!(run_names(&fixture), ["daemon.json"], "no stage is left");
+    }
+
+    #[tokio::test]
+    async fn a_stop_ahead_of_the_rename_withholds_the_record() {
+        let fixture = Fixture::with_legacy_lock_file();
+        let legacy_before = fixture.legacy_lock();
+        let (entered, entry) = oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let faults = RecordFaults {
+            before_publish: Some(Box::new(move || {
+                entered.send(()).expect("report the publication");
+                let _ = blocked.recv_timeout(STOP_BOUND + PROOF_BOUND);
+            })),
+            ..RecordFaults::default()
+        };
+        let mut startup = begin_faulted(&fixture, faults, |_| panic!("nothing may be announced"));
+        within(entry).await.expect("the stage is written");
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.assert_no_socket();
+        fixture.assert_held();
+        // The held worker keeps the 1.0 lock as well as the native one.
+        fixture.assert_both_held(&legacy_before).await;
+        release.send(()).expect("the publication is still blocked");
+        fixture.released().await;
+        assert_eq!(fixture.legacy_lock(), legacy_before);
+        contend(&fixture.project, "legacy-free").await;
+        contend(fixture.root(), "native-free").await;
+        assert!(
+            run_names(&fixture).is_empty(),
+            "no record and no stage after the worker ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_record_removal_makes_the_stop_unclean() {
+        let fixture = Fixture::new();
+        let run = fixture.data.join("run");
+        let mut startup = begin_recording(&fixture, |_| Ok(()));
+        within(startup.wait_ready()).await.expect("READY");
+        set_mode(&run, 0o500);
+        startup.request_stop(Instant::now());
+        let outcome = within(startup.wait_stopped()).await;
+        set_mode(&run, 0o700);
+        assert!(
+            matches!(outcome, Err(StopFailure::Endpoint(left)) if left.contains("daemon.json")),
+            "{outcome:?}"
+        );
+        // The socket is tried whatever becomes of the record.
+        fixture.assert_no_socket();
+        assert_eq!(run_names(&fixture), ["daemon.json"]);
+        fixture.released().await;
+    }
+
+    #[test]
+    fn only_a_failed_or_unclean_start_exits_with_an_error() {
+        let clean: StopResult = Ok(None);
+        let unclean: StopResult = Err(StopFailure::Endpoint("invented".into()));
+        let not_ready = || Err(Error::other("invented"));
+        assert_eq!(
+            draft_exit(Ok(()), false, &clean, false).expect("an ordinary stop"),
+            DaemonExit::CLEAN
+        );
+        assert_eq!(
+            draft_exit(not_ready(), false, &clean, false).expect("a Stop"),
+            DaemonExit::CLEAN
+        );
+        assert!(draft_exit(not_ready(), true, &clean, false).is_err());
+        assert!(draft_exit(not_ready(), false, &unclean, false).is_err());
+        assert!(draft_exit(Ok(()), false, &unclean, false).is_err());
+    }
+
+    /// A start that lost its data lock exits 1, however it was otherwise
+    /// ending: after READY, before it, or stopped by a request meanwhile. An
+    /// unclean stop is still an error, and the lock changes nothing there.
+    #[test]
+    fn a_start_that_lost_its_data_lock_exits_one_however_it_ends() {
+        let clean: StopResult = Ok(None);
+        let unclean: StopResult = Err(StopFailure::Endpoint("invented".into()));
+        let not_ready = || Err(Error::other("invented"));
+        let fault = DaemonExit {
+            code: LOST_LOCK_EXIT,
+            clean: true,
+        };
+        for (ready, failed) in [(Ok(()), false), (not_ready(), false), (not_ready(), true)] {
+            assert_eq!(
+                draft_exit(ready, failed, &clean, true).expect("a fault, not an error"),
+                fault
+            );
+        }
+        assert!(
+            fault.code != DaemonExit::CLEAN.code,
+            "a fault is not a request"
+        );
+        assert!(draft_exit(Ok(()), false, &unclean, true).is_err());
+        assert!(draft_exit(not_ready(), true, &unclean, true).is_err());
+    }
+
+    /// Every run, lease and pending intent the project's database holds.
+    async fn given_out(fixture: &Fixture) -> [String; 3] {
+        let storage =
+            SqliteStorage::open(Arc::new(fixture.locks().data), StorageOptions::default())
+                .expect("open the invented database");
+        let snapshot = storage.read(caller()).await.expect("read it");
+        let every_run = Filter::Runs {
+            task: None,
+            agent: None,
+            finished_since: None,
+        };
+        let runs = snapshot
+            .list(&every_run, &PageRequest::default())
+            .await
+            .expect("list the runs")
+            .items;
+        let leases = snapshot.read_leases().await.expect("list the leases");
+        let intents = snapshot
+            .read_pending_intents(0, 1000)
+            .await
+            .expect("list the intents");
+        drop(snapshot);
+        storage.close().await.expect("close the invented database");
+        [
+            format!("{runs:?}"),
+            format!("{leases:?}"),
+            format!("{intents:?}"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_start_and_its_stop_give_nothing_out() {
+        let fixture = Fixture::new();
+        let before = given_out(&fixture).await;
+        fixture.released().await;
+        let mut startup = begin_recording(&fixture, |_| Ok(()));
+        within(startup.wait_ready()).await.expect("READY");
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(given_out(&fixture).await, before);
+
+        // The comparison sees a row of each kind, written through storage.
+        fixture.released().await;
+        let storage =
+            SqliteStorage::open(Arc::new(fixture.locks().data), StorageOptions::default())
+                .expect("open the invented database");
+        storage
+            .transaction(caller(), Lane::Claims, |unit| {
+                unit.claim_lease(
+                    &NewLease {
+                        task: "tsk_invented".into(),
+                        agent: "agt_invented".into(),
+                        run: "run_invented".into(),
+                    },
+                    0,
+                )?;
+                unit.create(Entity::Run(Box::new(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "run_invented", "task_id": "tsk_invented",
+                        "agent_id": "agt_invented", "attempt": 1, "status": "preparing",
+                        "started_at": "2026-01-01T00:00:00Z", "workspace_path": "",
+                        "prompt": "invented"
+                    }))
+                    .expect("an invented run"),
+                )))?;
+                unit.add_intent(
+                    &IntentPayload::WorkspaceRemove {
+                        task: "tsk_invented".into(),
+                    },
+                    1,
+                )?;
+                Ok(())
+            })
+            .await
+            .expect("write the invented rows");
+        storage.close().await.expect("close the invented database");
+        // `close` only borrows: the handle still keeps the directory.
+        drop(storage);
+        fixture.released().await;
+        let after = given_out(&fixture).await;
+        for (kind, (after, before)) in ["runs", "leases", "intents"]
+            .into_iter()
+            .zip(after.iter().zip(&before))
+        {
+            assert_ne!(after, before, "{kind}");
+        }
     }
 
     #[tokio::test]
@@ -4252,6 +7638,919 @@ mod tests {
         assert!(server.wait_idle(PROOF_BOUND).await);
         drop(server);
         assert_eq!(daemon.running.shutdown().await.code, 0);
+    }
+
+    // These start the dormant composer over a synthetic project and exercise
+    // the real JoinedHost. They are selected on hosted Linux only.
+    mod joined_host {
+        use super::*;
+        use crate::ops::authorization::fixture_facts;
+        use crate::session::intake::{CutoffTrace, trace_wait};
+        use orch_core::store::{ConfigEntry, Entity};
+        use orch_engine::container::OperationBoundary;
+        use serde_json::{Value, json};
+
+        struct RoomyDisk;
+
+        #[async_trait::async_trait]
+        impl DiskProbe for RoomyDisk {
+            async fn space(&self, _: &Path) -> std::io::Result<FilesystemSpace> {
+                Ok(FilesystemSpace {
+                    available_bytes: 1 << 40,
+                    total_bytes: 1 << 41,
+                })
+            }
+        }
+
+        fn wire_owner(fixture: &Fixture, uid: u32) -> Caller {
+            Caller {
+                project: fixture
+                    .project
+                    .to_str()
+                    .expect("an invented UTF-8 root")
+                    .into(),
+                principal: Principal::Owner {
+                    identity: format!("uid:{uid}"),
+                },
+            }
+        }
+
+        mod db_prune;
+        mod db_query;
+        mod db_reads;
+
+        async fn start(
+            fixture: &Fixture,
+            control: Arc<StopControl>,
+            requested: Option<bool>,
+            caller_uid: u32,
+        ) -> (Startup, Arc<OperationBoundary>) {
+            start_with(fixture, control, requested, caller_uid, |_, _, _| {
+                Box::pin(async {})
+            })
+            .await
+        }
+
+        /// [`start`] with one step on the built and seeded runtime, before the
+        /// composer goes on to READY. The step keeps no share of the directory.
+        async fn start_with(
+            fixture: &Fixture,
+            control: Arc<StopControl>,
+            requested: Option<bool>,
+            caller_uid: u32,
+            setup: impl for<'a> FnOnce(
+                &'a NativeRuntime,
+                Arc<DataDir>,
+                Caller,
+            ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>
+            + Send
+            + 'static,
+        ) -> (Startup, Arc<OperationBoundary>) {
+            let boundary = Arc::new(OperationBoundary::new());
+            // Make using a new or default boundary visible on the wire.
+            let _ = boundary.run(true, async {}).await;
+            let project = fixture.project.clone();
+            let served = project.clone();
+            let caller = wire_owner(fixture, caller_uid);
+            let publish_boundary = Arc::clone(&boundary);
+            let mut front = fixture.front().with_joined(move |stop| {
+                let host =
+                    fixture_facts(&served, Box::new(|| Box::pin(std::future::pending())), stop);
+                Composed {
+                    project: served.to_str().expect("an invented UTF-8 root").into(),
+                    instance: "composer-test".into(),
+                    hub: Arc::default(),
+                    boundary: publish_boundary,
+                    clock: Arc::new(orch_infra::clock::SystemClock),
+                    host,
+                }
+            });
+            front.dispatch = requested;
+            let (published, startup_dispatch) = oneshot::channel();
+            let mut startup = Startup::begin_with_disk(
+                control,
+                fixture.locks(),
+                (Some(Listen::At(fixture.listener())), front),
+                Arc::new(RoomyDisk),
+                injected().1,
+                (
+                    move |receipt| {
+                        published
+                            .send(receipt)
+                            .expect("the test owns the READY receipt");
+                        Ok(())
+                    },
+                    None,
+                ),
+                move |data, _events| async move {
+                    let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+                        .expect("initialize invented storage");
+                    open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                        .expect("open the invented database")
+                        .execute(
+                            "INSERT INTO projects (project_id, id, name, status, created_at, revision)
+                             VALUES (?1, ?1, 'invented P6', 'active', 0, 1)",
+                            [&caller.project],
+                        )
+                        .expect("install the invented project's row");
+                    storage.close().await.expect("close fixture initialization");
+                    drop(storage);
+                    let step_data = Arc::clone(&data);
+                    let native = build_as(project, data, caller.clone(), async { Ok(()) }).await?;
+                    native
+                        .write(
+                            caller.clone(),
+                            Box::new(|unit| {
+                                unit.create(Entity::Config(ConfigEntry {
+                                    key: "project.name".into(),
+                                    value: json!("invented P6 project").to_string(),
+                                }))?;
+                                unit.create(Entity::Config(ConfigEntry {
+                                    key: "defaults.agent.adapter".into(),
+                                    value: json!("codex").to_string(),
+                                }))?;
+                                unit.create(Entity::Config(ConfigEntry {
+                                    key: "defaults.agent.prompt_mode".into(),
+                                    value: json!("eco").to_string(),
+                                }))?;
+                                Ok(())
+                            }),
+                        )
+                        .await
+                        .expect("the fixture writer answers")
+                        .result
+                        .expect("seed bootstrap data");
+                    setup(&native, step_data, caller).await;
+                    Ok(native)
+                },
+            );
+            within(startup.wait_ready()).await.expect("composed READY");
+            let receipt = within(startup_dispatch)
+                .await
+                .expect("the dispatch receipt");
+            assert_eq!(receipt.enabled, requested.unwrap_or(true));
+            (startup, boundary)
+        }
+
+        async fn ready(client: &mut (impl AsyncBufReadExt + Unpin)) {
+            assert!(matches!(reply(client).await, Reply::Welcome(w) if w.compatible));
+        }
+
+        async fn send_request(
+            client: &mut (impl AsyncWriteExt + Unpin),
+            id: u64,
+            operation: &str,
+            args: Value,
+        ) {
+            let mut line = json!({"id": id, "req": {"op": operation, "args": args}}).to_string();
+            line.push('\n');
+            within(client.write_all(line.as_bytes()))
+                .await
+                .expect("send request");
+        }
+
+        async fn frame(client: &mut (impl AsyncBufReadExt + Unpin), id: u64) -> Value {
+            let mut line = String::new();
+            within(client.read_line(&mut line))
+                .await
+                .expect("read reply");
+            let reply: Value = serde_json::from_str(&line).expect("a complete reply frame");
+            assert_eq!(reply["id"], id, "{reply}");
+            reply
+        }
+
+        async fn ask(
+            client: &mut (impl AsyncBufReadExt + AsyncWriteExt + Unpin),
+            id: u64,
+            operation: &str,
+            args: Value,
+        ) -> Value {
+            send_request(client, id, operation, args).await;
+            frame(client, id).await
+        }
+
+        async fn session(fixture: &Fixture) -> Client {
+            let mut session = connect(fixture, Some(joined_hello(&fixture.config()))).await;
+            ready(&mut session).await;
+            session
+        }
+
+        /// A composed SQLite start behind the front the production start
+        /// composes, so a client's request takes the actual route. The hook
+        /// observes the prepared listener address at the READY boundary.
+        async fn served_peer_start(
+            start: DraftStart,
+            before_ready: impl FnOnce(Option<std::net::SocketAddr>),
+        ) -> (Startup, ServerConfig) {
+            let seams = EngineSeams::default();
+            let parts = draft_front(
+                &start,
+                seams.clock.clone(),
+                seams.ids.clone(),
+                StopControl::new(),
+                Server::joined,
+            )
+            .expect("compose the production front");
+            let (arrive, arrived) = oneshot::channel();
+            let (proceed, proceeded) = oneshot::channel();
+            *parts.control.hooks.before_ready.lock().expect("ready hook") =
+                Some((arrive, proceeded));
+            let (published, receipt) = oneshot::channel();
+            let mut startup = begin_draft(
+                start,
+                parts.config.clone(),
+                parts.control,
+                Some(parts.record),
+                seams,
+                injected().1,
+                parts.serve,
+                (
+                    move |dispatch| {
+                        published.send(dispatch).expect("observe READY publication");
+                        Ok(())
+                    },
+                    None,
+                ),
+            )
+            .await
+            .expect("begin invented startup")
+            .expect("the supervisor starts");
+            before_ready(
+                within(arrived)
+                    .await
+                    .expect("transport reached READY boundary"),
+            );
+            proceed.send(()).expect("continue to READY");
+            within(startup.wait_ready()).await.expect("composed READY");
+            assert_eq!(
+                within(receipt).await.expect("READY receipt"),
+                StartupDispatch {
+                    enabled: false,
+                    reason: DispatchReason::Override
+                },
+            );
+            (startup, parts.config)
+        }
+
+        #[tokio::test]
+        async fn owner_switch_off_and_reads_share_the_served_state() {
+            let fixture = Fixture::new();
+            let control = Arc::new(StopControl::new());
+            let (mut startup, boundary) =
+                start(&fixture, control, Some(true), fixture.config().euid).await;
+            let mut client = session(&fixture).await;
+            let before = ask(&mut client, 30, "daemon.status", json!({})).await;
+            assert_eq!(before["ok"]["dispatch"]["dispatch_on"], true, "{before}");
+            let before = ask(&mut client, 31, "ui.bootstrap", json!({})).await;
+            assert_eq!(before["ok"]["dispatch_on"], true, "{before}");
+
+            let config = fixture.config();
+            let caller = WireCaller {
+                kind: CallerKind::Cli,
+                agent_id: None,
+                pid: None,
+            };
+            let mut hello = Hello::session(
+                root(&config),
+                config.project_id,
+                &caller,
+                SessionMode::ReadOnly,
+            );
+            hello.protocol = orch_proto::v3::PROTOCOL;
+            let mut read_only = connect(&fixture, Some(hello)).await;
+            ready(&mut read_only).await;
+            let denied = ask(
+                &mut read_only,
+                32,
+                "dispatch.set",
+                json!({"dispatch":"off"}),
+            )
+            .await;
+            assert_eq!(denied["err"]["code"], "not_permitted", "{denied}");
+            assert_eq!(denied["err"]["execution"], "not_executed", "{denied}");
+            let status = ask(&mut client, 33, "daemon.status", json!({})).await;
+            assert_eq!(status["ok"]["dispatch"]["dispatch_on"], true, "{status}");
+            let reply = ask(&mut client, 4107, "dispatch.set", json!({"dispatch":"off"})).await;
+            let idle = json!({"dispatch_on": false, "batch_active": false});
+            assert_eq!(reply["ok"], idle, "{reply}");
+            assert_eq!(
+                reply["commit_seq"],
+                boundary.current_commit_seq(),
+                "{reply}"
+            );
+            let status = ask(&mut client, 35, "daemon.status", json!({})).await;
+            let bootstrap = ask(&mut client, 36, "ui.bootstrap", json!({})).await;
+            assert_eq!(status["ok"]["dispatch"], idle, "{status}");
+            assert_eq!(bootstrap["ok"]["dispatch_on"], false, "{bootstrap}");
+            assert_eq!(status["commit_seq"], reply["commit_seq"]);
+            assert_eq!(bootstrap["commit_seq"], reply["commit_seq"]);
+
+            drop((client, read_only));
+            startup.request_stop(Instant::now());
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            assert_eq!(saved_row(&fixture).as_deref(), Some("off:2"));
+        }
+
+        /// Hosted Linux only: a composed SQLite start, a real session and one
+        /// loopback dial. As in 1.0, a daemon that started with no listener,
+        /// name or remote keeps its link manager, so the first remote added
+        /// through `remote.add` is dialed by the same start, without a
+        /// restart. The Hello carries the stored name, else the short host
+        /// name as in 1.0: never the project name, which an import may bring
+        /// with `@` and which is no peer name.
+        #[tokio::test]
+        async fn a_sqlite_start_without_peers_dials_the_first_remote_added_after_ready() {
+            let fallback = orch_infra::storage::remote::default_peer_name();
+            for (project, stored, expected) in [
+                (None, None, fallback.clone()),
+                (None, Some("stored-name"), "stored-name".to_owned()),
+                (Some("team@east"), None, fallback),
+            ] {
+                let fixture = Fixture::new();
+                let (start, _) = seed_peer_start_as(&fixture, project, stored, None).await;
+                assert!(
+                    !Paths::new(&fixture.project).remotes_path().exists(),
+                    "no remote is registered before the start"
+                );
+                let remote = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind only the invented remote");
+                let (mut startup, config) = served_peer_start(start, |address| {
+                    assert!(
+                        address.is_none(),
+                        "the unconfigured start bound no peer listener"
+                    );
+                })
+                .await;
+                assert!(!fixture.status().exists(), "no listener was published");
+                let mut client = connect(&fixture, Some(joined_hello(&config))).await;
+                ready(&mut client).await;
+                let before = ask(&mut client, 7, "remote.list", json!({})).await;
+                assert_eq!(before["ok"], json!([]), "{before}");
+                // An empty registry opens nothing: the manager only reads it.
+                assert!(
+                    timeout(Duration::from_millis(600), remote.accept())
+                        .await
+                        .is_err(),
+                    "a remote was dialed before one was registered"
+                );
+                let addr = remote
+                    .local_addr()
+                    .expect("invented remote address")
+                    .to_string();
+                let added = ask(
+                    &mut client,
+                    8,
+                    "remote.add",
+                    json!({"alias": "late", "addr": addr}),
+                )
+                .await;
+                assert_eq!(added["ok"]["alias"], "late", "{added}");
+                assert_eq!(added["ok"]["addr"], addr, "{added}");
+                let listed = ask(&mut client, 9, "remote.list", json!({})).await;
+                assert_eq!(listed["ok"].as_array().map(Vec::len), Some(1), "{listed}");
+                // The same start dials it: no restart and still no listener.
+                let (socket, _) = within(remote.accept())
+                    .await
+                    .expect("accept the outbound dial");
+                let mut reader = BufReader::new(socket);
+                let hello = within(orch_peer::codec::read_frame(&mut reader))
+                    .await
+                    .expect("decode the outgoing peer hello");
+                // Not the frame: the fallback is the short host name, which
+                // a failure message must not print.
+                assert!(
+                    matches!(&hello, Some(orch_peer::protocol::Frame::Hello { name, .. }) if *name == expected),
+                    "the first Hello of the {project:?} round does not carry the start's name"
+                );
+                assert!(
+                    !fixture.status().exists(),
+                    "still no listener after the dial"
+                );
+                drop(client);
+                startup.request_stop(Instant::now());
+                assert_clean(within(startup.wait_stopped()).await);
+                fixture.released().await;
+                assert_eq!(saved_row(&fixture).as_deref(), Some("off:1"));
+            }
+        }
+
+        #[tokio::test]
+        async fn switch_rejects_a_session_caller_other_than_the_runtime_owner() {
+            let fixture = Fixture::new();
+            let control = Arc::new(StopControl::new());
+            let (mut startup, _) = start(
+                &fixture,
+                control,
+                Some(true),
+                fixture.config().euid.wrapping_add(1),
+            )
+            .await;
+            let mut client = session(&fixture).await;
+            let denied = ask(&mut client, 51, "dispatch.set", json!({"dispatch":"off"})).await;
+            assert_eq!(denied["err"]["code"], "not_permitted", "{denied}");
+            assert_eq!(denied["err"]["execution"], "not_executed", "{denied}");
+            drop(client);
+            startup.request_stop(Instant::now());
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            assert_eq!(saved_row(&fixture).as_deref(), Some("on:1"));
+        }
+
+        #[tokio::test]
+        async fn switch_off_reports_a_failed_save_from_the_real_host() {
+            let fixture = saved_off().await;
+            database(&fixture, |db| {
+                db.execute(
+                    "UPDATE daemon_config SET value = 'on', revision = 9223372036854775807
+                     WHERE key = 'dispatch'",
+                    [],
+                )
+                .expect("seed an exhausted dispatch revision on the invented database");
+            });
+            let (mut startup, _) = start(
+                &fixture,
+                Arc::new(StopControl::new()),
+                None,
+                fixture.config().euid,
+            )
+            .await;
+            let mut client = session(&fixture).await;
+            let reply = ask(&mut client, 61, "dispatch.set", json!({"dispatch":"off"})).await;
+            assert_eq!(reply["err"]["code"], "general", "{reply}");
+            assert_eq!(reply["err"]["execution"], "not_executed", "{reply}");
+            assert_eq!(
+                reply["err"]["message"],
+                "Automatic starts are paused in this daemon only. The saved setting could not be changed.",
+                "{reply}",
+            );
+            let status = ask(&mut client, 62, "daemon.status", json!({})).await;
+            assert_eq!(status["ok"]["dispatch"]["dispatch_on"], false, "{status}");
+            drop(client);
+            startup.request_stop(Instant::now());
+            let _ = within(startup.wait_stopped()).await;
+            fixture.released().await;
+            assert_eq!(
+                saved_row(&fixture).as_deref(),
+                Some("on:9223372036854775807")
+            );
+        }
+
+        #[tokio::test]
+        async fn disconnected_switch_caller_leaves_its_admitted_off_owed() {
+            let fixture = Fixture::new();
+            let control = Arc::new(StopControl::new());
+            let (write, release) = held_write();
+            let uid = fixture.config().euid;
+            *control.hooks.after_start.lock().expect("writer hook") =
+                Some((wire_owner(&fixture, uid), write));
+            let (mut startup, _) = start(&fixture, control, Some(true), uid).await;
+            let mut caller = session(&fixture).await;
+            let mut observer = session(&fixture).await;
+            let before = ask(&mut observer, 110, "daemon.status", json!({})).await;
+            assert_eq!(before["ok"]["dispatch"]["dispatch_on"], true, "{before}");
+
+            send_request(&mut caller, 111, "dispatch.set", json!({"dispatch":"off"})).await;
+            within(async {
+                // The live switch closes at admission while the independent
+                // held transaction still prevents the saved row from changing.
+                for id in 112.. {
+                    let status = ask(&mut observer, id, "daemon.status", json!({})).await;
+                    assert!(
+                        status["ok"]["dispatch"]["dispatch_on"].is_boolean(),
+                        "{status}"
+                    );
+                    if status["ok"]["dispatch"]["dispatch_on"] == false {
+                        break;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await;
+            drop(caller);
+            release
+                .send(())
+                .expect("let the retained save enter the writer");
+            let stopped = ask(&mut observer, 112_000, "daemon.stop", json!({})).await;
+            assert_eq!(stopped["ok"], json!({"clean": true}), "{stopped}");
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+            assert_eq!(saved_row(&fixture).as_deref(), Some("off:2"));
+        }
+
+        #[tokio::test]
+        async fn all_four_launch_routes_reach_the_served_runtime() {
+            let fixture = Fixture::new();
+            let launched = fixture.mark_launches();
+            let (mut startup, _) = start(
+                &fixture,
+                Arc::new(StopControl::new()),
+                Some(false),
+                fixture.config().euid,
+            )
+            .await;
+            let mut client = session(&fixture).await;
+            let tick = ask(&mut client, 71, "dispatch.tick", json!({})).await;
+            assert_eq!(tick["ok"], json!({"launched":[]}), "{tick}");
+            let task = ask(
+                &mut client,
+                72,
+                "dispatch.run_task",
+                json!({"task_id":"tsk_fake"}),
+            )
+            .await;
+            assert_eq!(task["err"]["code"], "conflict", "{task}");
+            assert_eq!(
+                task["err"]["message"], "task is not eligible for launch",
+                "{task}"
+            );
+            let all = ask(&mut client, 73, "dispatch.run_all", json!({})).await;
+            assert_eq!(all["ok"], json!({"tasks":[], "exit_code":0}), "{all}");
+            let batch = ask(&mut client, 74, "dispatch.until_terminal", json!({})).await;
+            assert_eq!(batch["ok"], "all_done", "{batch}");
+            assert!(!launched.try_exists().expect("read the fake launch marker"));
+            drop(client);
+            startup.request_stop(Instant::now());
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+        }
+
+        #[tokio::test]
+        async fn two_owner_sessions_get_one_stop_outcome_under_both_locks() {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let control = Arc::new(StopControl::new());
+            let (draining, allow_drain) = arm(&control.hooks.before_session_drain);
+            let (outcome, allow_finish) = arm(&control.hooks.after_outcome);
+            let (mut startup, _) = start(
+                &fixture,
+                control.clone(),
+                Some(false),
+                fixture.config().euid,
+            )
+            .await;
+            let mut first = session(&fixture).await;
+            let mut second = session(&fixture).await;
+            let mut lost = session(&fixture).await;
+            let mut switch = session(&fixture).await;
+            send_request(&mut lost, 81, "daemon.stop", json!({})).await;
+            within(draining)
+                .await
+                .expect("Stop is sealed before session drain");
+            drop(lost);
+            send_request(&mut first, 82, "daemon.stop", json!({})).await;
+            send_request(&mut second, 83, "daemon.stop", json!({})).await;
+            within(async {
+                while control.observers.later.receiver_count() < 2 {
+                    sleep(POLL).await;
+                }
+            })
+            .await;
+
+            let refused = ask(&mut switch, 84, "dispatch.set", json!({"dispatch":"off"})).await;
+            assert_eq!(refused["err"]["code"], "shutting_down", "{refused}");
+            assert_eq!(refused["err"]["execution"], "not_executed", "{refused}");
+            allow_drain.send(()).expect("allow the driver to drain");
+            within(outcome).await.expect("the one outcome is published");
+            assert_eq!(frame(&mut first, 82).await["ok"], json!({"clean": true}));
+            assert_eq!(frame(&mut second, 83).await["ok"], json!({"clean": true}));
+            fixture.assert_both_held(&legacy_before).await;
+            assert_eq!(control.hooks.seals.lock().expect("seal record").len(), 1);
+            allow_finish.send(()).expect("allow the driver to finish");
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+        }
+
+        #[tokio::test]
+        async fn an_incomplete_stop_through_the_owner_session_is_unknown() {
+            let fixture = Fixture::with_legacy_lock_file();
+            let control = Arc::new(StopControl::new());
+            let (blocked, release) = held_removal(&control);
+            let (mut startup, _) =
+                start(&fixture, control, Some(false), fixture.config().euid).await;
+            let mut client = session(&fixture).await;
+            send_request(&mut client, 91, "daemon.stop", json!({})).await;
+            within(blocked).await.expect("socket removal is held");
+            let reply = frame(&mut client, 91).await;
+            assert_eq!(reply["err"]["code"], "general", "{reply}");
+            assert_eq!(reply["err"]["execution"], "unknown", "{reply}");
+            fixture.assert_held();
+            release
+                .send(())
+                .expect("finish removing the fixture socket");
+            let _ = within(startup.wait_stopped()).await;
+            fixture.released().await;
+        }
+
+        struct BlockReply {
+            stream: Option<DuplexStream>,
+            trace: Arc<CutoffTrace>,
+            destroyed: Option<oneshot::Sender<()>>,
+            blocked: Arc<AtomicBool>,
+            pending: Option<oneshot::Sender<()>>,
+        }
+
+        impl Drop for BlockReply {
+            fn drop(&mut self) {
+                drop(self.stream.take());
+                self.trace.record("server duplex destroyed", None);
+                if let Some(destroyed) = self.destroyed.take() {
+                    let _ = destroyed.send(());
+                }
+            }
+        }
+
+        impl AsyncRead for BlockReply {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.stream.as_mut().expect("live duplex stream")).poll_read(cx, buf)
+            }
+        }
+
+        impl AsyncWrite for BlockReply {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                bytes: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.blocked.load(Ordering::SeqCst) {
+                    if let Some(pending) = self.pending.take() {
+                        self.trace.record("first blocked write", None);
+                        let _ = pending.send(());
+                    }
+                    return Poll::Pending;
+                }
+                Pin::new(self.stream.as_mut().expect("live duplex stream")).poll_write(cx, bytes)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.stream.as_mut().expect("live duplex stream")).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(self.stream.as_mut().expect("live duplex stream")).poll_shutdown(cx)
+            }
+        }
+
+        struct BackpressuredSession {
+            client: BufReader<DuplexStream>,
+            trace: Arc<CutoffTrace>,
+            backpressured: oneshot::Receiver<()>,
+            destruction: oneshot::Receiver<()>,
+        }
+
+        async fn backpressured_session(
+            startup: &Startup,
+            config: &ServerConfig,
+        ) -> BackpressuredSession {
+            let (client, stream) = tokio::io::duplex(4096);
+            let blocked = Arc::new(AtomicBool::new(false));
+            let (pending, backpressured) = oneshot::channel();
+            let trace = Arc::new(CutoffTrace::new());
+            let (destroyed, destruction) = oneshot::channel();
+            intake_of(startup).admit_observed(
+                BlockReply {
+                    stream: Some(stream),
+                    trace: Arc::clone(&trace),
+                    destroyed: Some(destroyed),
+                    blocked: blocked.clone(),
+                    pending: Some(pending),
+                },
+                Peer {
+                    uid: Some(config.euid),
+                    pid: None,
+                },
+                Arc::clone(&trace),
+            );
+            let mut client = BufReader::new(client);
+            send_hello(&mut client, joined_hello(config)).await;
+            ready(&mut client).await;
+            blocked.store(true, Ordering::SeqCst);
+            BackpressuredSession {
+                client,
+                trace,
+                backpressured,
+                destruction,
+            }
+        }
+
+        #[tokio::test]
+        async fn early_stop_outcome_cuts_backpressure_before_teardown() {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let control = Arc::new(StopControl::new());
+            let (outcome, finish) = arm(&control.hooks.after_outcome);
+            let (mut startup, _) =
+                start(&fixture, control, Some(false), fixture.config().euid).await;
+            let BackpressuredSession {
+                mut client,
+                trace,
+                backpressured,
+                destruction,
+            } = backpressured_session(&startup, &fixture.config()).await;
+            send_request(&mut client, 101, "daemon.stop", json!({})).await;
+            let outcome = timeout(PROOF_BOUND, outcome).await;
+            let early = startup
+                .control
+                .t0()
+                .map(|t0| t0.elapsed() < STOP_BOUND - REPLY_BOUND);
+            let mut bytes = Vec::new();
+            let mut reply = None;
+            let mut ack = None;
+            if matches!(outcome, Ok(Ok(_))) && early == Some(true) {
+                let ack_deadline = Instant::now() + REPLY_BOUND;
+                ack = Some(timeout_at(ack_deadline, backpressured).await);
+                if matches!(ack, Some(Ok(Ok(())))) {
+                    // EOF proves ordering under the teardown hold. The
+                    // installed cutoff, checked below, proves the reply budget.
+                    let deadline = Instant::now() + PROOF_BOUND;
+                    trace.record("watchdog armed", Some(deadline));
+                    let mut read = std::pin::pin!(client.read_to_end(&mut bytes));
+                    let observed_read = std::future::poll_fn(|cx| {
+                        let polled = read.as_mut().poll(cx);
+                        trace.record(
+                            match polled {
+                                Poll::Pending => "read pending",
+                                Poll::Ready(Ok(_)) => "read EOF",
+                                Poll::Ready(Err(_)) => "read I/O error",
+                            },
+                            None,
+                        );
+                        polled
+                    });
+                    let result = trace_wait(
+                        timeout_at(deadline, observed_read),
+                        &trace,
+                        "watchdog poll",
+                        "watchdog task wake",
+                        Some(deadline),
+                    )
+                    .await;
+                    trace.record(
+                        match result {
+                            Ok(Ok(_)) => "watchdog returned EOF",
+                            Ok(Err(_)) => "watchdog returned I/O error",
+                            Err(_) => "watchdog elapsed",
+                        },
+                        Some(deadline),
+                    );
+                    reply = Some(result);
+                } else {
+                    trace.record("blocked write acknowledgement failed", Some(ack_deadline));
+                }
+            } else {
+                trace.record("early outcome check failed", None);
+            }
+            // Capture late evidence under the same hold. Neither the
+            // original outcome nor the original reply budget is retried.
+            if !matches!(timeout(REPLY_BOUND, destruction).await, Ok(Ok(()))) {
+                trace.record("destruction not observed under hold", None);
+            }
+            trace.report();
+            outcome
+                .expect("fixture proof timed out")
+                .expect("early outcome published");
+            assert!(early.expect("T0"));
+            ack.expect("blocked write acknowledgement checked")
+                .expect("the Stop reply reached the writer before its cutoff")
+                .expect("the Stop reply was backpressured");
+            let read = match reply.expect("original read checked") {
+                Ok(read) => read,
+                Err(error) => panic!(
+                    "{}\nEOF within the proof bound with teardown held: {error:?}",
+                    trace.format_report(" | ")
+                ),
+            };
+            read.expect("the synthetic socket is readable");
+            assert!(bytes.is_empty(), "the blocked reply must not be sent");
+            let outcome_at = *startup
+                .control
+                .hooks
+                .outcome_published_at
+                .get()
+                .expect("the settled outcome was published");
+            let cutoff = trace.selected_installed_cutoff().unwrap_or_else(|| {
+                panic!(
+                    "{}\nexpected the installed cutoff to close the stream",
+                    trace.format_report(" | ")
+                )
+            });
+            assert!(
+                cutoff <= outcome_at + REPLY_BOUND,
+                "{}\ninstalled cutoff exceeds the outcome reply budget",
+                trace.format_report(" | ")
+            );
+            fixture.assert_both_held(&legacy_before).await;
+            finish.send(()).expect("allow teardown only after EOF");
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+        }
+
+        #[tokio::test]
+        async fn held_stop_outcome_keeps_backpressure_on_the_general_cutoff() {
+            let fixture = Fixture::with_legacy_lock_file();
+            let legacy_before = fixture.legacy_lock();
+            let control = Arc::new(StopControl::new());
+            let (settled, publish) = arm(&control.hooks.after_settlement);
+            let (outcome, finish) = arm(&control.hooks.after_outcome);
+            let (mut startup, _) = start(
+                &fixture,
+                control.clone(),
+                Some(false),
+                fixture.config().euid,
+            )
+            .await;
+            let BackpressuredSession {
+                mut client,
+                trace,
+                backpressured,
+                destruction,
+            } = backpressured_session(&startup, &fixture.config()).await;
+
+            // A reply unrelated to Stop gets the writer blocked before any
+            // Stop outcome is available. The same session can still send Stop.
+            send_request(&mut client, 101, "daemon.status", json!({})).await;
+            within(backpressured)
+                .await
+                .expect("status reply is backpressured before Stop");
+            send_request(&mut client, 102, "daemon.stop", json!({})).await;
+            within(settled).await.expect("the outcome is held");
+
+            let general = control.t0().expect("Stop admitted") + WIRE_BOUND;
+            assert!(control.hooks.outcome_published_at.get().is_none());
+            assert_eq!(
+                trace.latest_installed_cutoff(),
+                Some(general),
+                "{}\nexpected the general cutoff while the outcome is held",
+                trace.format_report(" | ")
+            );
+            assert!(
+                timeout(QUIET, client.fill_buf()).await.is_err(),
+                "{}\nthe blocked stream must stay open and empty",
+                trace.format_report(" | ")
+            );
+            assert!(
+                general > Instant::now() + REPLY_BOUND,
+                "{}\nthe general cutoff must still be more than a reply budget away",
+                trace.format_report(" | ")
+            );
+            trace.record("outcome hold released", Some(general));
+            publish.send(()).expect("release the held outcome");
+
+            within(outcome)
+                .await
+                .expect("teardown is held after outcome");
+            let outcome_at = *control
+                .hooks
+                .outcome_published_at
+                .get()
+                .expect("the settled outcome was published");
+            let cutoff = trace.latest_installed_cutoff().unwrap_or_else(|| {
+                panic!(
+                    "{}\nexpected an installed cutoff",
+                    trace.format_report(" | ")
+                )
+            });
+            assert!(
+                cutoff < general && cutoff <= outcome_at + REPLY_BOUND,
+                "{}\nexpected the outcome to shorten the installed cutoff",
+                trace.format_report(" | ")
+            );
+            let mut bytes = Vec::new();
+            let read = timeout(PROOF_BOUND, client.read_to_end(&mut bytes)).await;
+            trace.report();
+            read.unwrap_or_else(|error| {
+                panic!(
+                    "{}\nEOF within the proof bound with teardown held: {error:?}",
+                    trace.format_report(" | ")
+                )
+            })
+            .expect("the synthetic socket is readable");
+            assert!(bytes.is_empty(), "no blocked reply bytes should escape");
+            within(destruction)
+                .await
+                .expect("the server stream was destroyed");
+            assert_eq!(
+                trace.selected_installed_cutoff(),
+                Some(cutoff),
+                "{}\nexpected the shortened cutoff to close the stream",
+                trace.format_report(" | ")
+            );
+            fixture.assert_both_held(&legacy_before).await;
+            finish.send(()).expect("allow teardown only after EOF");
+            assert_clean(within(startup.wait_stopped()).await);
+            fixture.released().await;
+        }
     }
 
     /// A session front that answers `daemon.stop` on the composer's own latch,
@@ -7605,6 +11904,90 @@ mod tests {
         fixture.released().await;
     }
 
+    /// 1.0's start contract for the endpoint: a missing parent is created
+    /// private and the socket ends 0600; a parent the owner must change is
+    /// refused with exit 2 and left as it was; a parent that cannot be made
+    /// is a general failure.
+    #[tokio::test]
+    async fn the_startup_socket_keeps_the_start_refusals_and_their_exit_codes() {
+        let temp = tempfile::tempdir().expect("invented endpoint directories");
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .expect("mode")
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        async fn refused(path: &Path) -> Error {
+            bind(path).await.err().expect("the endpoint is refused")
+        }
+
+        // A missing parent: created private, bound 0600, removed with its endpoint.
+        let fresh = temp.path().join("fresh");
+        let socket = fresh.join("s");
+        let (listener, endpoint) = bind(&socket).await.expect("a missing parent is created");
+        assert_eq!(mode(&fresh), 0o700, "the created parent");
+        assert_eq!(mode(&socket), 0o600, "the socket");
+        drop(listener);
+        drop(endpoint);
+        assert!(!socket.exists(), "the bound socket goes with its endpoint");
+
+        // A parent that is not private: exit 2, unchanged, nothing bound.
+        let open = temp.path().join("open");
+        std::fs::create_dir(&open).expect("a directory the owner made");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = refused(&open.join("s")).await;
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(
+            error.to_string().contains("must be owned by uid"),
+            "{error}"
+        );
+        assert_eq!(mode(&open), 0o755, "the directory was chmodded");
+        assert!(!open.join("s").exists(), "nothing is bound there");
+
+        // A link where the parent should be: refused the same way.
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&open, &link).unwrap();
+        let error = refused(&link.join("s")).await;
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert!(
+            !open.join("s").exists(),
+            "the link's target gained a socket"
+        );
+
+        // A socket that is not free: exit 2, and it stays.
+        let private = temp.path().join("private");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&private)
+            .expect("a private parent");
+        std::fs::write(private.join("s"), b"invented").expect("occupy the endpoint");
+        let error = refused(&private.join("s")).await;
+        assert_eq!(error.exit_code(), 2, "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("is not free for the daemon socket"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(private.join("s")).unwrap(), b"invented");
+
+        // A parent that cannot be made in one step: a general failure that
+        // creates nothing, as in 1.0.
+        let deeper = temp.path().join("deeper/still");
+        let error = refused(&deeper.join("s")).await;
+        assert_eq!(error.exit_code(), 1, "{error}");
+        assert!(
+            !temp.path().join("deeper").exists(),
+            "a step of the way was created"
+        );
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"not a directory").expect("a regular file");
+        let error = refused(&file.join("below/s")).await;
+        assert_eq!(error.exit_code(), 1, "{error}");
+    }
+
     /// One composed start with `--dispatch` as `requested`, stopped again.
     /// Answers what READY was published with, or why the start failed.
     async fn dispatch_start(
@@ -7638,7 +12021,10 @@ mod tests {
         }
         fixture.released().await;
         match ready {
-            Ok(()) => Ok(published.try_recv().expect("READY was published")),
+            Ok(dispatch) => {
+                assert_eq!(dispatch, published.try_recv().expect("READY was published"));
+                Ok(dispatch)
+            }
             Err(error) => {
                 assert!(published.try_recv().is_err(), "READY despite {error}");
                 Err(error.to_string())
@@ -7780,10 +12166,10 @@ mod tests {
             let mut startup = Startup::begin_with_disk(
                 Arc::new(StopControl::new()),
                 fixture.locks(),
-                (fixture.listener(), front),
+                (Some(Listen::At(fixture.listener())), front),
                 disk.clone(),
                 injected().1,
-                |_| Ok(()),
+                (|_| Ok(()), None),
                 move |data, events| async move {
                     owned
                         .send(data.clone())
@@ -9280,6 +13666,1193 @@ mod tests {
         assert!(late.spawn_work().is_sealed());
     }
 
+    #[test]
+    fn draft_settings_file_must_be_named_and_never_comes_from_home() {
+        let root = tempfile::tempdir().expect("invented project root");
+        let environment = |settings: Option<&Path>| {
+            let mut base = vec![("HOME".into(), root.path().as_os_str().to_owned())];
+            if let Some(settings) = settings {
+                base.push((GLOBAL_CONFIG_PATH_ENV.into(), settings.as_os_str().into()));
+            }
+            EnvSnapshot {
+                base,
+                forced: Vec::new(),
+            }
+        };
+        let named = root.path().join("global.yml");
+        assert_eq!(
+            global_settings_path(&environment(Some(&named))).expect("a named file"),
+            named
+        );
+        for refused in [None, Some(Path::new("")), Some(Path::new("global.yml"))] {
+            let error = global_settings_path(&environment(refused))
+                .expect_err("no home directory fallback");
+            assert!(
+                error.to_string().contains(GLOBAL_CONFIG_PATH_ENV),
+                "{refused:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_discovery_binding_does_not_displace_the_first() {
+        let root = tempfile::tempdir().expect("invented project root");
+        let snapshot = crate::env::Snapshot::default();
+        let control = StopControl::new();
+        let first = bind_startup_discovery(&control, &snapshot, root.path(), None);
+        let second = bind_startup_discovery(&control, &snapshot, root.path(), None);
+        assert!(!first.spawn_work().is_sealed());
+        assert!(
+            second.spawn_work().is_sealed(),
+            "custody that Stop would not reach must not spawn"
+        );
+
+        control.admit(Instant::now());
+        assert!(first.spawn_work().is_sealed());
+    }
+
+    #[tokio::test]
+    async fn aliased_locked_data_directory_is_measured_by_host_and_launch() {
+        let fixture = Fixture::new();
+        let alias = fixture.project.join("../data");
+        let locked = crate::start_locks::take(
+            &Paths::new(&fixture.project).root(),
+            &alias,
+            &fixture.holder,
+            || Ok(false),
+        )
+        .expect("lock the invented data directory through its alias");
+        let database = locked.data.database_path();
+        let launch_path = database.parent().expect("the database has a directory");
+        assert_ne!(alias, launch_path);
+        assert_eq!(
+            launch_path,
+            fixture.data.canonicalize().expect("canonical fixture data")
+        );
+
+        let disk = Arc::new(DraftDisk::bind(&locked.data, &fixture.project));
+        let host = disk_measurements(Arc::clone(&disk), &fixture.project);
+        let observed = within(host(DiskSubject::DataDirectory))
+            .await
+            .expect("the host measures the locked directory");
+        let launch_sample = within(disk.space(launch_path))
+            .await
+            .expect("the launch probe measures the locked directory");
+        assert!(observed.total_bytes > 0);
+        assert_eq!(observed.total_bytes, launch_sample.total_bytes);
+        within(disk.space(&Paths::new(&fixture.project).root().join("workspaces")))
+            .await
+            .expect("launch also measures where workspaces would be created");
+
+        let sampler = disk.sampler.as_ref().expect("bound sampler");
+        assert!(
+            sampler
+                .join_until(Instant::now() + Duration::from_secs(5))
+                .await
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn unavailable_disk_sampler_refuses_host_and_launch_measurements() {
+        let fixture = Fixture::new();
+        let locked = fixture.locks();
+        // A missing state directory prevents binding the pair of measurements.
+        let absent_project = fixture.root().join("missing-project");
+        let disk = Arc::new(DraftDisk::bind(&locked.data, &absent_project));
+        let host = disk_measurements(Arc::clone(&disk), &absent_project);
+        let database = locked.data.database_path();
+        let launch_path = database.parent().expect("the database has a directory");
+
+        assert!(matches!(
+            within(host(DiskSubject::DataDirectory)).await,
+            Err(StoreError::Backend(_))
+        ));
+        let error = within(disk.space(launch_path))
+            .await
+            .expect_err("launch admission must get a failed measurement");
+        assert_eq!(error.to_string(), "disk measurement unavailable");
+    }
+
+    #[tokio::test]
+    async fn served_host_facts_cover_one_project_and_keep_no_runtime() {
+        let fixture = Fixture::new();
+        let settings = fixture.root().join("settings.yml");
+        let owner = within(build(
+            fixture.project.clone(),
+            Arc::new(fixture.locks().data),
+            false,
+        ))
+        .await
+        .expect("build the invented runtime");
+        let control = Arc::new(StopControl::new());
+        let discovery = bind_startup_discovery(
+            &control,
+            &crate::env::Snapshot::default(),
+            &fixture.project,
+            Some(&fixture.socket()),
+        );
+        let status = DaemonStatus {
+            pid: std::process::id(),
+            project_root: WirePath::new(&fixture.project).expect("project path"),
+            socket: WirePath::new(fixture.socket()).expect("socket path"),
+            protocol: orch_proto::v3::PROTOCOL,
+            binary: "test".into(),
+            instance: "daemon_invented".into(),
+            executable: WirePath::new(fixture.project.join("inert-image")).expect("image path"),
+            started_at: "2026-01-01T00:00:00.000Z".into(),
+            dispatch: DispatchState {
+                dispatch_on: false,
+                batch_active: false,
+            },
+            running_tasks: Vec::new(),
+            sessions: 0,
+            session_cap: 1,
+            busy_rejections: 0,
+            ownership: OwnershipStatus::Held,
+            removed_env: Vec::new(),
+        };
+        let facts = served_facts(
+            (&owner, Arc::clone(&control)),
+            status,
+            settings.clone(),
+            Arc::clone(&discovery),
+            Arc::new(DraftDisk {
+                data: fixture.data.clone(),
+                sampler: None,
+            }),
+            EnvSnapshot {
+                base: Vec::new(),
+                forced: Vec::new(),
+            },
+            Arc::new(SystemClock),
+        );
+
+        assert!(Arc::ptr_eq(&facts.discovery_work, discovery.spawn_work()));
+        control.admit(Instant::now());
+        assert!(facts.discovery_work.is_sealed());
+
+        facts
+            .remote_files
+            .add_bounded(
+                orch_domain::RemoteConfig {
+                    alias: "peer".into(),
+                    addr: "example.invalid:7690".into(),
+                    added_at: "synthetic".into(),
+                },
+                (facts.peer_registration)(),
+            )
+            .await
+            .expect("add an invented remote");
+        assert!(Paths::new(&fixture.project).remotes_path().is_file());
+
+        // The edit touches no file: only the runtime's decision is under test.
+        let answer = |caller: Caller| {
+            (facts.peer_removal)(
+                caller,
+                "peer".into(),
+                Box::new(|_| Box::pin(std::future::ready(Ok(())))),
+            )
+        };
+        assert!(matches!(
+            within(answer(caller())).await,
+            Ok(RemoveAnswer::Removed)
+        ));
+        assert!(Paths::new(&fixture.project).remotes_path().is_file());
+        let other = Caller {
+            project: "another-project".into(),
+            ..caller()
+        };
+        assert!(matches!(
+            within(answer(other)).await,
+            Err(orch_engine::NativeReadError::NotPermitted)
+        ));
+
+        within(owner.shutdown()).await;
+        assert!(matches!(
+            within(answer(caller())).await,
+            Err(orch_engine::NativeReadError::Stopping)
+        ));
+        drop(owner);
+        // The facts are still held, and the data directory is free.
+        fixture.released().await;
+        assert!(matches!(
+            within(answer(caller())).await,
+            Err(orch_engine::NativeReadError::Stopping)
+        ));
+    }
+
+    /// Counts, in place of writing, the notices of a lost data lock.
+    fn noticing(control: &Arc<StopControl>) -> Arc<AtomicUsize> {
+        let notices = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&notices);
+        *control.hooks.notice.lock().expect("notice hook") = Some(Box::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        notices
+    }
+
+    /// A start nothing signals, whose lock witness looks every `period` and
+    /// whose notice of a lost lock is counted instead of written.
+    fn witnessing<B, F>(
+        period: Duration,
+        locks: StartLocks,
+        listener: Listener,
+        front: Front,
+        build: B,
+    ) -> (Startup, Arc<AtomicUsize>)
+    where
+        B: FnOnce(Arc<DataDir>) -> F + Send + 'static,
+        F: Future<Output = Result<NativeRuntime>> + Send + 'static,
+    {
+        let control = Arc::new(StopControl::new().witnessing_every(period));
+        let notices = noticing(&control);
+        let startup = Startup::begin(
+            control,
+            locks,
+            listener,
+            front,
+            injected().1,
+            |_| Ok(()),
+            build,
+        );
+        (startup, notices)
+    }
+
+    async fn awaited_notices(notices: &AtomicUsize) {
+        within(async {
+            while notices.load(Ordering::SeqCst) == 0 {
+                sleep(POLL).await;
+            }
+        })
+        .await;
+    }
+
+    /// A stop that ended with nothing failed: a built owner's clean report, or
+    /// nothing left to settle.
+    fn assert_nothing_failed(outcome: &StopResult) {
+        match outcome {
+            Ok(Some(_)) => assert_clean(outcome),
+            Ok(None) => {}
+            Err(error) => panic!("the stop after the loss failed: {error:?}"),
+        }
+    }
+
+    /// What the end of a witnessed loss is: the loss and T0 through the one
+    /// latch, no permission left, the ordinary clean stop that ends with the
+    /// fault's exit code, one notice, and the socket gone.
+    async fn assert_lost_lock_ends_cleanly(startup: &mut Startup, notices: &AtomicUsize) {
+        let control = Arc::clone(&startup.control);
+        awaited_notices(notices).await;
+        assert_eq!(notices.load(Ordering::SeqCst), 1, "one notice");
+        assert!(
+            control.lost_lock(),
+            "the start ends with the fault's exit code"
+        );
+        assert!(control.t0().is_some(), "the loss published T0");
+        assert!(control.step(|_, seen| seen.lost()), "the loss is published");
+        assert!(
+            !control.may_decide_dispatch(),
+            "no dispatch is decided after a loss"
+        );
+        assert!(
+            !control.begin_publication(),
+            "no READY is published after a loss"
+        );
+        assert_nothing_failed(within(startup.wait_stopped()).await);
+        assert_eq!(
+            notices.load(Ordering::SeqCst),
+            1,
+            "the stop writes no second notice"
+        );
+    }
+
+    /// P14: a data lock whose name is removed while the daemon runs is a loss.
+    /// An intact name ends nothing and keeps a second owner out; the lost one
+    /// ends the start in the ordinary clean stop, with one notice, and is
+    /// neither recreated nor reacquired.
+    #[tokio::test]
+    async fn a_removed_data_lock_name_ends_the_start_cleanly_with_one_notice() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        sleep(20 * POLL).await;
+        assert!(
+            startup.control.t0().is_none(),
+            "an intact lock ends nothing"
+        );
+        assert!(startup.control.may_decide_dispatch());
+        fixture.assert_held();
+
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the held lock's name");
+        assert_lost_lock_ends_cleanly(&mut startup, &notices).await;
+        fixture.assert_no_socket();
+        assert!(
+            !fixture.data.join("orch.lock").exists(),
+            "the lost name is not recreated"
+        );
+        // Custody went with the stop, and only with it.
+        fixture.released().await;
+    }
+
+    /// P14: another inode at the name is a loss. The replacement is left as it
+    /// was found.
+    #[tokio::test]
+    async fn a_replaced_data_lock_name_ends_the_start_cleanly_and_leaves_the_replacement() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        let held = fixture.root().join("moved.lock");
+        std::fs::rename(fixture.data.join("orch.lock"), &held).expect("move the held inode aside");
+        let replacement = fixture.data.join("orch.lock");
+        std::fs::write(&replacement, b"replacement").expect("put another inode at the name");
+        std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o600))
+            .expect("make the replacement private");
+
+        assert_lost_lock_ends_cleanly(&mut startup, &notices).await;
+        assert_eq!(
+            std::fs::read(&replacement).expect("read the replacement"),
+            b"replacement",
+            "the replacement is neither rewritten nor removed"
+        );
+        assert!(held.exists(), "the held inode is not moved back");
+        fixture.released().await;
+    }
+
+    /// P14: a name that cannot be checked, here a link, is a loss. The link is
+    /// not followed and not replaced.
+    #[tokio::test]
+    async fn a_data_lock_name_that_cannot_be_checked_ends_the_start_cleanly() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        let moved = fixture.root().join("moved.lock");
+        std::fs::rename(fixture.data.join("orch.lock"), &moved).expect("move the held inode aside");
+        std::os::unix::fs::symlink(&moved, fixture.data.join("orch.lock"))
+            .expect("put a link at the name");
+
+        assert_lost_lock_ends_cleanly(&mut startup, &notices).await;
+        assert!(
+            std::fs::symlink_metadata(fixture.data.join("orch.lock"))
+                .expect("the link is still there")
+                .file_type()
+                .is_symlink(),
+            "the link at the name is not replaced"
+        );
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the link");
+        fixture.released().await;
+    }
+
+    /// P14: a lock lost before READY refuses the start. Nothing of it is
+    /// published, its stop is clean, and the notice is written once.
+    #[tokio::test]
+    async fn a_lock_lost_before_ready_refuses_the_start_and_stops_cleanly() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (open, opened) = oneshot::channel::<()>();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| async move {
+                opened.await.expect("the test opens the gate");
+                build(project, data, false).await
+            },
+        );
+        // The build waits behind the gate; the name goes meanwhile.
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the held lock's name");
+        awaited_notices(&notices).await;
+        assert!(
+            startup.control.t0().is_some(),
+            "the loss stopped the start before READY"
+        );
+        open.send(()).expect("open the gate");
+        let error = within(startup.wait_ready())
+            .await
+            .expect_err("the start was lost before READY");
+        assert!(error.to_string().contains("stopped"), "{error}");
+        assert!(startup.control.lost_lock(), "a fault, not a Stop");
+        assert_nothing_failed(within(startup.wait_stopped()).await);
+        assert_eq!(notices.load(Ordering::SeqCst), 1, "one notice");
+        fixture.assert_no_socket();
+        assert!(
+            !fixture.data.join("orch.lock").exists(),
+            "the lost name is not recreated"
+        );
+        drop(startup);
+        fixture.released().await;
+    }
+
+    /// P14: a loss found while an ordinary stop already runs. The stop goes on
+    /// as it was, clean; the loss is still noticed: one notice, and the fault's
+    /// exit code rather than the 0 of a stop that was asked for.
+    #[tokio::test]
+    async fn a_lock_lost_during_an_ordinary_stop_ends_with_the_fault_and_one_notice() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new().witnessing_every(POLL));
+        let notices = noticing(&control);
+        let (tell, told) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        *control
+            .hooks
+            .before_session_drain
+            .lock()
+            .expect("drain hook") = Some((tell, resumed));
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            |_| Ok(()),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        assert!(!control.lost_lock(), "nothing is lost before the stop");
+        startup.request_stop(Instant::now());
+        // The asked-for stop is held before it drains the sessions.
+        within(told).await.expect("the stop reached its drain");
+        assert!(!control.lost_lock(), "an ordinary stop is no loss");
+
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the held lock's name");
+        awaited_notices(&notices).await;
+        assert_eq!(notices.load(Ordering::SeqCst), 1, "one notice");
+        assert!(control.lost_lock(), "the fault is observed during the stop");
+        resume.send(()).expect("the stop goes on");
+        assert_nothing_failed(within(startup.wait_stopped()).await);
+        assert_eq!(
+            notices.load(Ordering::SeqCst),
+            1,
+            "the stop writes no second notice"
+        );
+        fixture.assert_no_socket();
+        assert!(
+            !fixture.data.join("orch.lock").exists(),
+            "the lost name is not recreated"
+        );
+        drop(startup);
+        fixture.released().await;
+    }
+
+    /// Arms a hold inside a look of the witness: `told` once the witness is in
+    /// that look until `resume`. The last
+    /// look, the one the let-go asks for, when `when_released`; else the next.
+    fn holding_a_look(
+        control: &Arc<StopControl>,
+        when_released: bool,
+    ) -> (oneshot::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (arrived, told) = oneshot::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *control.hooks.look.lock().expect("look hold") = Some(LookHold {
+            when_released,
+            arrived,
+            resume: resumed,
+        });
+        (told, resume)
+    }
+
+    /// SR-2: an asked-for stop that begins while the witness is inside a look
+    /// takes the data directory over only once that look is over. The engine's
+    /// stop then finds no other owner, and the start ends as a request does,
+    /// with 0.
+    #[tokio::test]
+    async fn a_stop_during_a_witness_look_takes_the_directory_over_after_it_and_exits_zero() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        let control = Arc::clone(&startup.control);
+        let (begun_at, mut begun) = oneshot::channel();
+        *control.hooks.owner_stop_started.lock().expect("owner hook") = Some(begun_at);
+        let (in_look, resume) = holding_a_look(&control, false);
+        within(in_look).await.expect("the witness is inside a look");
+
+        startup.request_stop(Instant::now());
+        // The look is under way, so the engine's stop has not been given the
+        // directory meanwhile, though the stop had time to reach it.
+        sleep(40 * POLL).await;
+        assert!(
+            matches!(begun.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "the stop waits for the look before the engine takes the directory"
+        );
+        assert!(
+            !control.lost_lock(),
+            "an intact name, looked at during a stop, is no loss"
+        );
+        resume.send(()).expect("the look goes on");
+        let exit = within(ended_start(&mut startup, Ok(()), false))
+            .await
+            .expect("an asked-for stop");
+        assert_eq!(
+            exit,
+            DaemonExit::CLEAN,
+            "0, as for a stop that was asked for"
+        );
+        assert_clean(
+            startup
+                .stopped
+                .as_ref()
+                .expect("the stop's outcome is recorded"),
+        );
+        assert!(
+            begun.try_recv().is_ok(),
+            "the engine's stop ran, after the look"
+        );
+        assert_eq!(notices.load(Ordering::SeqCst), 0, "no notice");
+        fixture.assert_no_socket();
+        drop(startup);
+        fixture.released().await;
+    }
+
+    /// SR-2: a loss the witness's last look finds, just as an asked-for stop
+    /// is about to take the data directory over, still ends the start with the
+    /// fault's exit code and one notice: the verdict is read after that look.
+    #[tokio::test]
+    async fn a_loss_found_by_the_witness_s_last_look_as_a_stop_takes_over_exits_one() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        let control = Arc::clone(&startup.control);
+        let (last_look, resume) = holding_a_look(&control, true);
+        startup.request_stop(Instant::now());
+        within(last_look)
+            .await
+            .expect("the witness takes its last look as it is let go");
+        assert!(
+            !control.lost_lock(),
+            "nothing is lost while the name is intact"
+        );
+
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the held lock's name");
+        resume.send(()).expect("the last look goes on");
+        awaited_notices(&notices).await;
+        assert_eq!(notices.load(Ordering::SeqCst), 1, "one notice");
+        let exit = within(ended_start(&mut startup, Ok(()), false))
+            .await
+            .expect("a fault, not an error");
+        assert_eq!(
+            exit,
+            DaemonExit {
+                code: LOST_LOCK_EXIT,
+                clean: true
+            },
+            "1, not the 0 of a stop that was asked for"
+        );
+        assert_nothing_failed(
+            startup
+                .stopped
+                .as_ref()
+                .expect("the stop's outcome is recorded"),
+        );
+        assert_eq!(
+            notices.load(Ordering::SeqCst),
+            1,
+            "the stop writes no second notice"
+        );
+        fixture.assert_no_socket();
+        assert!(
+            !fixture.data.join("orch.lock").exists(),
+            "the lost name is not recreated"
+        );
+        drop(startup);
+        fixture.released().await;
+    }
+
+    async fn final_witness_timeout(remove_name: bool) {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            STOP_BOUND,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready()).await.expect("READY");
+        let control = Arc::clone(&startup.control);
+        let (checking, resume) = holding_a_look(&control, true);
+        let inode =
+            std::fs::File::open(fixture.data.join("orch.lock")).expect("open the held inode");
+        startup.request_stop(Instant::now());
+        within(checking).await.expect("final look reached");
+        fixture.assert_held();
+        if remove_name {
+            std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the lock name");
+        }
+        let exit = within(ended_start(&mut startup, Ok(()), false))
+            .await
+            .expect("the native drain completed");
+        assert_eq!(
+            exit.code, LOST_LOCK_EXIT,
+            "an unverified lock cannot exit cleanly"
+        );
+        assert_nothing_failed(startup.stopped.as_ref().expect("recorded native stop"));
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        fixture.assert_no_socket();
+        assert!(
+            nix::fcntl::Flock::lock(inode, nix::fcntl::FlockArg::LockExclusiveNonblock).is_ok(),
+            "the original inode is free while the witness is still held"
+        );
+        resume.send(()).expect("let the late look return");
+    }
+
+    #[tokio::test]
+    async fn an_intact_final_look_stalled_past_the_bound_fails_closed_without_retaining_custody() {
+        final_witness_timeout(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_lost_final_look_stalled_past_the_bound_fails_closed_without_retaining_custody() {
+        final_witness_timeout(true).await;
+    }
+
+    #[tokio::test]
+    async fn an_intact_periodic_look_can_outlast_the_handoff_bound_and_still_exit_zero() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready()).await.expect("READY");
+        let control = Arc::clone(&startup.control);
+        let (checking, resume) = holding_a_look(&control, false);
+        let (started, draining) = oneshot::channel();
+        *control.hooks.owner_stop_started.lock().expect("owner hook") = Some(started);
+        let (settled, close) = arm(&control.hooks.after_settlement);
+        within(checking).await.expect("periodic look reached");
+        let t0 = Instant::now();
+        startup.request_stop(t0);
+        let started = within(draining).await.expect("handoff after its bound");
+        assert!(started >= t0 + REPLY_BOUND);
+        within(settled)
+            .await
+            .expect("the native stop returned custody");
+        fixture.assert_held();
+        resume.send(()).expect("allow the witness to finish");
+        close.send(()).expect("allow composer settlement");
+        let exit = within(ended_start(&mut startup, Ok(()), false))
+            .await
+            .expect("the native drain completed");
+        assert_eq!(exit, DaemonExit::CLEAN);
+        assert_nothing_failed(startup.stopped.as_ref().expect("recorded native stop"));
+        assert_eq!(notices.load(Ordering::SeqCst), 0);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_fenced_loss_with_delayed_notice_publication_still_reports_once() {
+        use std::io::Read;
+
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new().witnessing_every(STOP_BOUND));
+        let (reader, destination) = nix::unistd::pipe().expect("private notice pipe");
+        *control
+            .hooks
+            .notice_destination
+            .lock()
+            .expect("notice destination") = Some(destination);
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            |_| Ok(()),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready()).await.expect("READY");
+        let (arrived, fenced) = oneshot::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *control.hooks.before_loss_notice.lock().expect("loss hook") = Some(LookHold {
+            when_released: true,
+            arrived,
+            resume: resumed,
+        });
+        let (checking, inspect) = holding_a_look(&control, true);
+        startup.request_stop(Instant::now());
+        within(checking).await.expect("final look reached");
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the lock name");
+        inspect.send(()).expect("check the missing lock");
+        within(fenced)
+            .await
+            .expect("loss fenced before notice publication");
+        assert!(control.step(|_, seen| seen.lost()));
+        assert!(!control.may_decide_dispatch());
+        assert!(
+            control
+                .notice
+                .lock()
+                .expect("notice delivery")
+                .done
+                .is_none()
+        );
+        let exit = within(ended_start(&mut startup, Ok(()), false))
+            .await
+            .expect("the native drain completed");
+        assert_eq!(exit.code, LOST_LOCK_EXIT);
+        assert!(
+            control
+                .hooks
+                .notice_destination
+                .lock()
+                .expect("notice destination")
+                .is_none()
+        );
+        let captured = within(tokio::task::spawn_blocking(move || {
+            let mut captured = String::new();
+            std::fs::File::from(reader)
+                .read_to_string(&mut captured)
+                .expect("read the notice");
+            captured
+        }))
+        .await
+        .expect("notice reader completed");
+        assert_eq!(captured, format!("{OWNERSHIP_LOST_NOTICE}\n"));
+        resume.send(()).expect("let the late publisher proceed");
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_witness_completion_channel_lost_before_settlement_fails_closed() {
+        let control = Arc::new(StopControl::new());
+        let notices = noticing(&control);
+        let (done, finished) = oneshot::channel();
+        drop(done);
+        let mut witness = super::Witness {
+            requests: None,
+            finished: Some(finished),
+        };
+        witness.finish(&control).await;
+        assert!(control.lost_lock());
+        assert!(control.step(|_, seen| seen.lost()));
+        assert!(control.t0().is_some());
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lock_lost_while_the_native_writer_drains_is_noticed_before_settlement() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new().witnessing_every(POLL));
+        let notices = noticing(&control);
+        let (write, commit) = held_write();
+        *control.hooks.after_start.lock().expect("writer hook") = Some((caller(), write));
+        let (started, draining) = oneshot::channel();
+        *control.hooks.owner_stop_started.lock().expect("owner hook") = Some(started);
+        let mut startup = Startup::begin(
+            control.clone(),
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            |_| Ok(()),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an admitted write");
+        startup.request_stop(Instant::now());
+        within(draining)
+            .await
+            .expect("the owner stop is waiting on the writer");
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the lock name");
+
+        awaited_notices(&notices).await;
+        assert!(control.ledger.line_is_open(Line::StorageClose));
+        assert_eq!(control.ledger.outcome(), None);
+        commit.send(()).expect("let the drained write finish");
+        let exit = within(ended_start(&mut startup, Ok(()), false))
+            .await
+            .expect("the native drain completed");
+        assert_eq!(exit.code, LOST_LOCK_EXIT);
+        assert_nothing_failed(startup.stopped.as_ref().expect("recorded native stop"));
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_lock_lost_after_a_stop_overtakes_the_build_is_noticed_while_it_waits() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let (started, building) = oneshot::channel();
+        let (resume, resumed) = oneshot::channel();
+        let (mut startup, notices) = witnessing(
+            POLL,
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            move |data| async move {
+                started.send(()).expect("tell that the build began");
+                resumed.await.expect("let the build proceed");
+                build(project, data, false).await
+            },
+        );
+        within(building).await.expect("the build began");
+        let control = startup.control.clone();
+        let (waiting, stopping) = oneshot::channel();
+        *control.hooks.handoff_waiting.lock().expect("handoff hook") = Some(waiting);
+        startup.request_stop(Instant::now());
+        within(stopping).await.expect("the stop took build custody");
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the lock name");
+
+        awaited_notices(&notices).await;
+        assert_eq!(control.ledger.outcome(), None);
+        resume.send(()).expect("let the build finish");
+        let ready = within(startup.wait_ready()).await;
+        assert!(ready.is_err());
+        let exit = within(ended_start(&mut startup, ready.map(|_| ()), false))
+            .await
+            .expect("the overtaken build drained");
+        assert_eq!(exit.code, LOST_LOCK_EXIT);
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        fixture.released().await;
+    }
+
+    #[tokio::test]
+    async fn a_bound_start_ending_without_a_build_still_checks_the_lock() {
+        let fixture = Fixture::new();
+        let control = Arc::new(StopControl::new().witnessing_every(STOP_BOUND));
+        let notices = noticing(&control);
+        let bound = Bound::open(
+            fixture.front(),
+            control.clone(),
+            Arc::new(fixture.locks().data),
+        )
+        .await
+        .expect("bind without building an owner");
+        let (checking, resume) = holding_a_look(&control, true);
+        let finish = tokio::spawn(bound.finish(false));
+        within(checking).await.expect("final look reached");
+        fixture.assert_no_socket();
+        fixture.assert_held();
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the lock name");
+        resume.send(()).expect("complete the last look");
+
+        within(finish)
+            .await
+            .expect("the bound start ended")
+            .expect("remove the endpoint");
+        assert!(control.lost_lock());
+        assert_eq!(notices.load(Ordering::SeqCst), 1);
+        fixture.released().await;
+    }
+
+    /// I1 and SR-1: what holds when the notice goes out. The fault, the loss
+    /// and T0 are published first, so nothing that could wait on output, the
+    /// notice included, comes before the fence; once it is up no dispatch is
+    /// decided and no READY published.
+    #[tokio::test]
+    async fn the_loss_and_t0_are_published_before_the_notice_goes_out() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl::new().witnessing_every(POLL));
+        let observed = Arc::clone(&control);
+        let (seen, saw) = oneshot::channel();
+        *control.hooks.notice.lock().expect("notice hook") = Some(Box::new(move || {
+            let _ = seen.send((
+                observed.lost_lock(),
+                observed.step(|_, seen| seen.lost()),
+                observed.t0().is_some(),
+                observed.may_decide_dispatch(),
+                observed.begin_publication(),
+            ));
+        }));
+        let mut startup = Startup::begin(
+            Arc::clone(&control),
+            fixture.locks(),
+            fixture.listener(),
+            fixture.front(),
+            injected().1,
+            |_| Ok(()),
+            move |data| build(project, data, false),
+        );
+        within(startup.wait_ready())
+            .await
+            .expect("READY with an intact lock");
+        std::fs::remove_file(fixture.data.join("orch.lock")).expect("remove the held lock's name");
+
+        let (fault, lost, t0, dispatch, ready) = within(saw).await.expect("one notice");
+        assert!(fault, "the fault is set when the notice goes out");
+        assert!(lost, "the loss is published when the notice goes out");
+        assert!(t0, "T0 is published when the notice goes out");
+        assert!(!dispatch, "no dispatch is decided when the notice goes out");
+        assert!(!ready, "no READY is published when the notice goes out");
+        assert_nothing_failed(within(startup.wait_stopped()).await);
+        drop(startup);
+        fixture.released().await;
+    }
+
+    /// A pipe filled until its write end would block, in blocking mode again:
+    /// genuinely full from then on, holding `filled` bytes of filler.
+    fn saturated_pipe() -> (std::io::PipeReader, OwnedFd, usize) {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+        use std::io::Write;
+
+        let (reader, mut filler) = std::io::pipe().expect("a pipe");
+        let flags = OFlag::from_bits_retain(
+            fcntl(&filler, FcntlArg::F_GETFL).expect("read the pipe's descriptor flags"),
+        );
+        fcntl(&filler, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))
+            .expect("make the write end nonblocking");
+        let mut filled = 0;
+        for size in [4096, 1] {
+            let bytes = vec![b'x'; size];
+            loop {
+                match filler.write(&bytes) {
+                    Ok(n) => filled += n,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) => panic!("fill the pipe: {error}"),
+                }
+            }
+        }
+        fcntl(&filler, FcntlArg::F_SETFL(flags)).expect("restore the write end's flags");
+        (reader, OwnedFd::from(filler), filled)
+    }
+
+    /// I1: the notice's thread writes nothing before T0, then the line once,
+    /// to the destination fixed before T0 rather than to whatever the standard
+    /// error is by then, and nothing after the line.
+    #[tokio::test]
+    async fn the_notice_waits_for_t0_then_reaches_once_the_destination_secured_before_it() {
+        use std::io::{BufRead, BufReader, Read};
+
+        let (reader, filler) = std::io::pipe().expect("a pipe for the destination");
+        let (released, until_t0) = std::sync::mpsc::channel::<()>();
+        let mut finished =
+            write_ownership_notice(Some(OwnedFd::from(filler)), "invented".into(), until_t0)
+                .expect("the notice's thread");
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        let (rest_tx, rest_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buffered = BufReader::new(reader);
+            let mut line = String::new();
+            buffered.read_line(&mut line).expect("read the notice");
+            let _ = line_tx.send(line);
+            let mut rest = String::new();
+            buffered
+                .read_to_string(&mut rest)
+                .expect("read to the pipe's end");
+            let _ = rest_tx.send(rest);
+        });
+        assert!(
+            matches!(
+                line_rx.recv_timeout(20 * POLL),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "nothing reaches the destination before T0"
+        );
+        assert!(
+            timeout(20 * POLL, &mut finished).await.is_err(),
+            "the thread waits for T0"
+        );
+
+        released.send(()).expect("T0");
+        assert_eq!(
+            line_rx
+                .recv_timeout(PROOF_BOUND)
+                .expect("the notice once T0 is published"),
+            format!("{OWNERSHIP_LOST_NOTICE}\n")
+        );
+        // The thread ended, closing its end of the pipe with it.
+        assert_eq!(
+            rest_rx.recv_timeout(PROOF_BOUND).expect("the pipe's end"),
+            "",
+            "nothing follows the one notice"
+        );
+        timeout(PROOF_BOUND, finished)
+            .await
+            .expect("the thread ends")
+            .expect("the thread's end is told");
+    }
+
+    /// I2: fill the pipe before releasing T0, then check delivery on drain:
+    /// the filler, the notice once, and EOF. The completion timeout does
+    /// not distinguish a pending write from a writer yet to be scheduled.
+    #[tokio::test]
+    async fn a_notice_blocked_behind_a_full_pipe_is_delivered_once_the_pipe_is_read() {
+        use std::io::{BufRead, BufReader, Read};
+
+        let (reader, destination, filled) = saturated_pipe();
+        let (released, until_t0) = std::sync::mpsc::channel::<()>();
+        let mut finished = write_ownership_notice(Some(destination), "invented".into(), until_t0)
+            .expect("the notice's thread");
+        released
+            .send(())
+            .expect("T0 at once: the pipe holds the line, not the wait for T0");
+        assert!(
+            timeout(20 * POLL, &mut finished).await.is_err(),
+            "the notice waits behind the filler"
+        );
+
+        let read = tokio::task::spawn_blocking(move || {
+            let mut reader = BufReader::new(reader);
+            let mut captured = vec![0; filled];
+            reader.read_exact(&mut captured).expect("read the filler");
+            assert!(captured.iter().all(|byte| *byte == b'x'));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read the notice");
+            let mut rest = String::new();
+            reader
+                .read_to_string(&mut rest)
+                .expect("read to the pipe's end");
+            (line, rest)
+        });
+        let (line, rest) = within(read).await.expect("the reading ends");
+        assert_eq!(line, format!("{OWNERSHIP_LOST_NOTICE}\n"));
+        assert_eq!(rest, "", "nothing follows the one notice");
+        // The notice completed by the time the reader reached EOF.
+        timeout(PROOF_BOUND, finished)
+            .await
+            .expect("the thread ends with the reading")
+            .expect("the thread's end is told");
+    }
+
+    /// A notice nobody can read holds the end only until its bound: then the
+    /// start goes without the line, and the thread is left to the process's end.
+    #[tokio::test]
+    async fn the_end_waits_for_a_blocked_notice_only_until_its_bound() {
+        let (_reader, destination, _filled) = saturated_pipe();
+        let (released, until_t0) = std::sync::mpsc::channel::<()>();
+        let control = StopControl::new();
+        control.notice.lock().expect("notice done").done =
+            write_ownership_notice(Some(destination), "invented".into(), until_t0);
+        released.send(()).expect("T0");
+
+        let begun = Instant::now();
+        within(control.await_notice()).await;
+        assert!(
+            begun.elapsed() >= NOTICE_BOUND,
+            "the end gave the notice its whole bound: {:?}",
+            begun.elapsed()
+        );
+        let again = Instant::now();
+        control.await_notice().await;
+        assert!(
+            again.elapsed() < NOTICE_BOUND,
+            "nothing is left to wait for"
+        );
+    }
+
+    /// Observe the scheduler's own sample on the fresh enabled fixture. The
+    /// default poll interval is ten seconds, so only the publication wake can
+    /// produce a sample before this deadline.
+    pub(super) async fn observe_first_tick(
+        owner: &NativeRuntime,
+        started: Instant,
+        first_tick: oneshot::Sender<()>,
+    ) {
+        timeout_at(started + Duration::from_secs(5), async {
+            while owner
+                .last_tick(&caller())
+                .expect("read the scheduler sample")
+                .is_none()
+            {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("the first automatic round plans before the periodic timer");
+        first_tick
+            .send(())
+            .expect("report the automatic scheduler sample");
+    }
+
+    #[tokio::test]
+    async fn enabled_start_plans_an_automatic_round_before_the_periodic_timer() {
+        let fixture = Fixture::new();
+        let project = fixture.project.clone();
+        let control = Arc::new(StopControl {
+            automatic: true,
+            ..StopControl::new()
+        });
+        let (first_tick, observed) = oneshot::channel();
+        *control
+            .hooks
+            .first_automatic_tick
+            .lock()
+            .expect("first tick hook") = Some(first_tick);
+        let mut front = fixture.front();
+        front.dispatch = Some(true);
+        let mut startup = Startup::begin(
+            control,
+            fixture.locks(),
+            fixture.listener(),
+            front,
+            injected().1,
+            |dispatch| {
+                assert!(dispatch.enabled);
+                Ok(())
+            },
+            move |data| build(project, data, false),
+        );
+        assert!(
+            within(startup.wait_ready())
+                .await
+                .expect("publish enabled fixture")
+                .enabled
+        );
+        within(observed)
+            .await
+            .expect("the startup wake produced a scheduler sample");
+        startup.request_stop(Instant::now());
+        assert_clean(within(startup.wait_stopped()).await);
+        fixture.released().await;
+        assert_eq!(saved_row(&fixture).as_deref(), Some("on:1"));
+    }
+
     #[tokio::test]
     async fn automatic_loop_starts_once_after_publication_and_before_serving() {
         let fixture = Fixture::new();
@@ -9330,43 +14903,41 @@ mod tests {
         };
 
         let serve_order = order.clone();
-        let disk = Arc::new(MaintenanceDisk {
-            data: fixture.data.clone(),
-            sampled: tokio::sync::Notify::new(),
-        });
-        let mut front = fixture.front();
-        front.serve = Box::new(move |owner, stop| {
-            assert_eq!(
-                *stop.hooks.peers.lock().expect("peer record"),
-                ["prepare", "install", "start", "automatic"]
-            );
+        *control
+            .hooks
+            .after_confirmation
+            .lock()
+            .expect("confirmation hook") = Some(Box::new(move |owner| {
             assert!(
                 matches!(
                     owner.start_automatic_dispatch(),
                     Err(LaunchError::Runtime(NativeReadError::NotPermitted))
                 ),
-                "composer already started the automatic loop once before serving"
+                "composer already started the automatic loop once before handing sessions over"
             );
-            serve_order.lock().expect("order").push("serve");
-            None
-        });
+            serve_order.lock().expect("order").push("handed_over");
+        }));
 
-        let mut startup = Startup::begin_with_disk(
+        let mut startup = Startup::begin(
             control.clone(),
             fixture.locks(),
-            (fixture.listener(), front),
-            disk.clone(),
+            fixture.listener(),
+            fixture.front(),
             injected().1,
             publish,
-            move |data, _| build(project, data, false),
+            move |data| build(project, data, false),
         );
         within(startup.wait_ready())
             .await
             .expect("automatic composition reaches READY");
-        within(disk.sampled.notified()).await;
         assert_eq!(
             *order.lock().expect("order"),
-            ["before_publish", "publish", "before_automatic", "serve"]
+            [
+                "before_publish",
+                "publish",
+                "before_automatic",
+                "handed_over"
+            ]
         );
         assert_eq!(
             *control.hooks.peers.lock().expect("peer record"),
@@ -9398,10 +14969,14 @@ mod tests {
         let control = Arc::new(StopControl::new());
         let served = Arc::new(AtomicBool::new(false));
         let served_flag = served.clone();
-        let mut front = fixture.front();
-        front.serve = Box::new(move |owner, stop| {
+        let stopped = control.clone();
+        *control
+            .hooks
+            .after_confirmation
+            .lock()
+            .expect("confirmation hook") = Some(Box::new(move |owner| {
             assert_eq!(
-                *stop.hooks.peers.lock().expect("peer record"),
+                *stopped.hooks.peers.lock().expect("peer record"),
                 ["prepare", "install", "start"]
             );
             owner
@@ -9412,14 +14987,13 @@ mod tests {
                 Err(LaunchError::Runtime(NativeReadError::NotPermitted))
             ));
             served_flag.store(true, Ordering::SeqCst);
-            None
-        });
+        }));
 
         let mut startup = Startup::begin(
             control.clone(),
             fixture.locks(),
             fixture.listener(),
-            front,
+            fixture.front(),
             injected().1,
             |_| Ok(()),
             move |data| build(project, data, false),
@@ -9560,13 +15134,18 @@ mod tests {
                     .start_automatic_dispatch()
                     .expect("occupy the automatic loop slot as a failing control");
             }));
-            let mut front = fixture.front();
-            front.serve = Box::new(|_, _| panic!("failed automatic start must not serve"));
+            *control
+                .hooks
+                .after_confirmation
+                .lock()
+                .expect("confirmation hook") = Some(Box::new(|_| {
+                panic!("failed automatic start must not serve")
+            }));
             let mut startup = Startup::begin(
                 control,
                 fixture.locks(),
                 fixture.listener(),
-                front,
+                fixture.front(),
                 injected().1,
                 |_| Ok(()),
                 move |data| build(project, data, false),
@@ -9610,13 +15189,18 @@ mod tests {
                 .expect("before_automatic_start hook") = Some(Box::new(move |_| {
                 race_control.admit(Instant::now());
             }));
-            let mut front = fixture.front();
-            front.serve = Box::new(|_, _| panic!("raced Stop at automatic start must not serve"));
+            *control
+                .hooks
+                .after_confirmation
+                .lock()
+                .expect("confirmation hook") = Some(Box::new(|_| {
+                panic!("raced Stop at automatic start must not serve")
+            }));
             let mut startup = Startup::begin(
                 control,
                 fixture.locks(),
                 fixture.listener(),
-                front,
+                fixture.front(),
                 injected().1,
                 |_| Ok(()),
                 move |data| build(project, data, false),

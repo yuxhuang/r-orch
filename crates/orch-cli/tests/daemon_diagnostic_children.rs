@@ -1,12 +1,14 @@
 //! Diagnostic children use the daemon snapshot; their output stays off logs.
 mod daemon_support;
 
-use daemon_support::{CALL, DaemonChild, Sandbox, output_with_deadline, text};
-use serde_json::{Value, json};
+use daemon_support::{CALL, DaemonChild, Sandbox, native, output_with_deadline, text};
+use orch_domain::AdapterKind;
+use orch_proto::{
+    bounded::BoundedVec,
+    ops::args::{DoctorRunArgs, ModelsCatalogArgs},
+};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const CANARY: &str = "DETACHED_STDERR_CANARY";
@@ -23,44 +25,18 @@ const DENIED: &[&str] = &[
 ];
 
 fn script(path: &Path, body: &str) {
-    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        path,
+        format!("#!/bin/sh\n: \"${{FIXTURE_PROJECT:?missing fixture project}}\"\n{body}\n"),
+    )
+    .expect("write diagnostic stand-in");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .expect("make diagnostic stand-in executable");
 }
 
-struct Client(BufReader<UnixStream>);
-impl Client {
-    fn open(sandbox: &Sandbox) -> Self {
-        let socket = UnixStream::connect(sandbox.socket()).unwrap();
-        socket.set_read_timeout(Some(CALL)).unwrap();
-        let mut client = Self(BufReader::new(socket));
-        let state = fs::metadata(sandbox.state_dir()).unwrap();
-        client.send(json!({"hello": {
-            "protocol": orch_proto::LOCAL_PROTOCOL,
-            "binary": orch_proto::BINARY_VERSION,
-            "project_root": {"utf8": sandbox.root()},
-            "project_id": {"dev": state.dev(), "ino": state.ino()},
-            "caller": {"kind": "cli"}, "mode": "normal"
-        }}));
-        assert_eq!(client.read()["welcome"]["compatible"], true);
-        client
-    }
-    fn send(&mut self, value: Value) {
-        writeln!(self.0.get_mut(), "{value}").unwrap();
-    }
-    fn read(&mut self) -> Value {
-        let mut line = String::new();
-        assert_ne!(self.0.read_line(&mut line).unwrap(), 0);
-        serde_json::from_str(&line).unwrap()
-    }
-    fn request(&mut self, id: u64, op: &str, args: Value) -> Value {
-        self.send(json!({"id": id, "req": {"op": op, "args": args}}));
-        loop {
-            let reply = self.read();
-            if reply["id"] == id && (reply.get("ok").is_some() || reply.get("err").is_some()) {
-                assert!(reply.get("ok").is_some(), "{reply}");
-                return reply["ok"].clone();
-            }
-        }
+fn catalog_args() -> ModelsCatalogArgs {
+    ModelsCatalogArgs {
+        adapters: Some(BoundedVec::new(vec![AdapterKind::Opencode]).expect("one adapter")),
     }
 }
 
@@ -78,7 +54,7 @@ fn diagnostic_environment(doctor: bool) {
     let sandbox = Sandbox::new();
     sandbox.init_project();
     let bin = sandbox.root().join("bin");
-    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).expect("diagnostic stand-in directory");
     // Every diagnostic executable is a stand-in, including git and bash.
     for name in [
         "claude",
@@ -91,18 +67,30 @@ fn diagnostic_environment(doctor: bool) {
         "bash",
         "git",
     ] {
+        let mut checks = String::new();
+        for denied in DENIED {
+            checks.push_str(&format!(
+                "if [ \"${{{denied}+x}}\" = x ]; then printf '%s\\n' {denied}; fi\n"
+            ));
+        }
         script(
             &bin.join(name),
             &format!(
-                "/usr/bin/env > '{}/{name}-env'\nprintf 'diagnostic-ok\\n'",
-                sandbox.root().display()
+                "{{ {checks}\n\
+                 [ \"$KEPT_OWNER_VALUE\" = retained ] || printf '%s\\n' KEPT_OWNER_VALUE\n\
+                 [ \"$ORCH_PROJECT_ROOT\" = \"$FIXTURE_PROJECT\" ] || printf '%s\\n' ORCH_PROJECT_ROOT\n\
+                 [ -n \"$FIXTURE_SOCKET\" ] && [ \"$ORCH_SOCKET\" = \"$FIXTURE_SOCKET\" ] || printf '%s\\n' ORCH_SOCKET\n\
+                 printf '%s\\n' checked; }} > \"$FIXTURE_PROJECT/{name}-checks\"\n\
+                 printf 'diagnostic-ok\\n'"
             ),
         );
     }
     let mut command = sandbox.start_cmd(&["--from-agent"]);
     command
         .env("PATH", &bin)
-        .env("KEPT_OWNER_VALUE", "retained");
+        .env("KEPT_OWNER_VALUE", "retained")
+        .env("FIXTURE_PROJECT", sandbox.root())
+        .env("FIXTURE_SOCKET", sandbox.socket());
     for name in DENIED
         .iter()
         .filter(|name| **name != "ORCH_DAEMON_DETACHED_CHILD")
@@ -118,10 +106,22 @@ fn diagnostic_environment(doctor: bool) {
     }
     let mut daemon = DaemonChild::spawn(command, sandbox.root().join("stderr"));
     daemon.expect_ready(&sandbox.socket());
-    let mut client = Client::open(&sandbox);
-    if doctor {
-        client.request(1, "doctor.run", json!({}));
-        for name in [
+    native::with_client(&sandbox.root(), &sandbox.socket(), async |client| {
+        if doctor {
+            tokio::time::timeout(CALL, client.doctor_run(DoctorRunArgs {}))
+                .await
+                .expect("doctor deadline")
+                .expect("doctor reply");
+        } else {
+            tokio::time::timeout(CALL, client.models_catalog(catalog_args()))
+                .await
+                .expect("catalogue deadline")
+                .expect("catalogue reply");
+        }
+    });
+
+    let probes: &[&str] = if doctor {
+        &[
             "git",
             "claude",
             "codex",
@@ -131,38 +131,20 @@ fn diagnostic_environment(doctor: bool) {
             "opencode",
             "pi",
             "bash",
-        ] {
-            assert_environment(&sandbox.root().join(format!("{name}-env")));
-        }
+        ]
     } else {
-        client.request(1, "models.catalog", json!({"adapters": ["opencode"]}));
-        assert_environment(&sandbox.root().join("opencode-env"));
-    }
-    drop(client);
-    assert!(sandbox.run(&["daemon", "stop"]).status.success());
-    assert!(daemon.wait_exit(CALL).success());
-}
-
-fn assert_environment(path: &Path) {
-    let env = fs::read_to_string(path).unwrap();
-    for name in DENIED {
-        assert!(
-            !env.lines()
-                .any(|line| line.starts_with(&format!("{name}="))),
-            "{path:?}: leaked {name}"
+        &["opencode"]
+    };
+    for name in probes {
+        let checks = sandbox.root().join(format!("{name}-checks"));
+        assert_eq!(
+            fs::read_to_string(&checks).expect("diagnostic stand-in ran"),
+            "checked\n",
+            "{name}: named environment checks failed"
         );
     }
-    assert!(env.contains("KEPT_OWNER_VALUE=retained"), "{env}");
-    let root = path.parent().unwrap();
-    assert!(
-        env.lines()
-            .any(|line| line == format!("ORCH_PROJECT_ROOT={}", root.display())),
-        "trusted project routing missing"
-    );
-    assert!(
-        env.lines().any(|line| line.starts_with("ORCH_SOCKET=")),
-        "trusted socket routing missing"
-    );
+    assert!(sandbox.run(&["daemon", "stop"]).status.success());
+    assert!(daemon.wait_exit(CALL).success());
 }
 
 #[test]
@@ -170,13 +152,16 @@ fn detached_diagnostic_stderr_never_reaches_daemon_log() {
     let sandbox = Sandbox::new();
     sandbox.init_project();
     let bin = sandbox.root().join("bin");
-    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&bin).expect("diagnostic stand-in directory");
     script(
         &bin.join("opencode"),
-        &format!("printf {CANARY} >&2\nexit 2"),
+        &format!("printf {CANARY} >&2\n: > \"$FIXTURE_PROJECT/small-ran\"\nexit 2"),
     );
     let mut command = sandbox.start_cmd(&["--detach"]);
-    command.env("PATH", &bin).env("RUST_LOG", "trace");
+    command
+        .env("PATH", &bin)
+        .env("RUST_LOG", "trace")
+        .env("FIXTURE_PROJECT", sandbox.root());
     let started = output_with_deadline(command, CALL);
     assert!(started.status.success(), "{}", text(&started.stderr));
     // Own cleanup even if an assertion fails after detached READY.
@@ -187,17 +172,34 @@ fn detached_diagnostic_stderr_never_reaches_daemon_log() {
         }
     }
     let _stop = Stop(&sandbox);
-    let mut client = Client::open(&sandbox);
-    client.request(1, "models.catalog", json!({"adapters": ["opencode"]}));
-    // Reuse the reviewer's 12 MiB noisy-stderr vector.
-    script(
-        &bin.join("opencode"),
-        &format!("/usr/bin/yes {CANARY} | /usr/bin/head -c 12582912 >&2\nexit 2"),
-    );
-    client.request(2, "models.catalog", json!({"adapters": ["opencode"]}));
-    client.request(3, "doctor.run", json!({}));
-    drop(client);
-    let log = fs::read_to_string(sandbox.state_dir().join("daemon.log")).unwrap();
+    native::with_client(&sandbox.root(), &sandbox.socket(), async |client| {
+        tokio::time::timeout(CALL, client.models_catalog(catalog_args()))
+            .await
+            .expect("small-stderr catalogue deadline")
+            .expect("small-stderr catalogue reply");
+        assert!(sandbox.root().join("small-ran").is_file());
+        // Reuse the reviewer's 12 MiB noisy-stderr vector.
+        script(
+            &bin.join("opencode"),
+            &format!(
+                ": > \"$FIXTURE_PROJECT/noisy-ran\"\n\
+                 /usr/bin/yes {CANARY} | /usr/bin/head -c 12582912 >&2\nexit 2"
+            ),
+        );
+        tokio::time::timeout(CALL, client.models_catalog(catalog_args()))
+            .await
+            .expect("noisy-stderr catalogue deadline")
+            .expect("noisy-stderr catalogue reply");
+        let noisy = sandbox.root().join("noisy-ran");
+        fs::remove_file(&noisy).expect("noisy catalogue stand-in ran");
+        tokio::time::timeout(CALL, client.doctor_run(DoctorRunArgs {}))
+            .await
+            .expect("noisy-stderr doctor deadline")
+            .expect("noisy-stderr doctor reply");
+        assert!(noisy.is_file(), "noisy doctor stand-in ran");
+    });
+    let log =
+        fs::read_to_string(sandbox.state_dir().join("daemon.log")).expect("detached daemon log");
     assert!(
         !log.contains(CANARY),
         "diagnostic stderr reached daemon.log"

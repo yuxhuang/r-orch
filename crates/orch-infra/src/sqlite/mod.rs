@@ -365,8 +365,8 @@ pub use storage::{
     DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES,
     MAX_ATTACHED_WRITE_BYTES, PeerRoute, PendingBlobPage, PublishedAttachments, RetainedWrite,
     SavedDispatch, SavedDispatchStore, SnapshotRetirement, SqliteStorage, SqliteTickSnapshot,
-    StagedRunPrompt, StorageOptions, VerifiedFacts, VerifiedStatus, VerifyOptions, WriteAttempt,
-    import_working_bytes,
+    StagedRunPrompt, StartBinding, StorageOptions, VerifiedFacts, VerifiedStatus, VerifyOptions,
+    WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]

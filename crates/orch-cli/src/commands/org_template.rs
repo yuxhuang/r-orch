@@ -203,11 +203,18 @@ pub(crate) async fn dispatch(
     cwd: &Path,
     args: &TemplateCmd,
 ) -> Result<ExitCode> {
-    let ctx = CliContext::resolve(cwd, cli.output(), cli.quiet, cli.no_color, cli.ascii, env);
     let Some(command) = &args.command else {
         return Ok(crate::print_group_help(&["org", "template"]));
     };
     let engine = Rpc::connect(cli, cwd).await?;
+    let ctx = CliContext::new(
+        engine.project_root.clone(),
+        cli.output(),
+        cli.quiet,
+        cli.no_color,
+        cli.ascii,
+        env,
+    );
     match command {
         TemplateSub::List => return list(&engine, &ctx, env).await,
         TemplateSub::Show { selector, resolved } => {
@@ -664,7 +671,7 @@ mod tests {
 #[cfg(test)]
 mod rpc_tests {
     use super::*;
-    use orch_client::{Client, Project};
+    use orch_client::{Project, lane::Connection};
     use orch_daemon::testing::DaemonHarness;
     use orch_proto::handshake::{Caller, CallerKind, SessionMode};
     use serde_json::json;
@@ -672,7 +679,7 @@ mod rpc_tests {
     pub(super) async fn fixture() -> (DaemonHarness, Rpc) {
         let harness = DaemonHarness::builder().start().await.unwrap();
         let project = Project::discover(harness.project_root(), None).unwrap();
-        let client = Client::from_stream(
+        let client = Connection::from_stream(
             project,
             harness.connect().await.unwrap().into_stream(),
             Caller {
@@ -684,7 +691,7 @@ mod rpc_tests {
         )
         .await
         .unwrap();
-        let rpc = Rpc::from_client(harness.project_root().to_path_buf(), client);
+        let rpc = Rpc::from_connection(harness.project_root().to_path_buf(), client);
         (harness, rpc)
     }
 

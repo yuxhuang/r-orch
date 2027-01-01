@@ -3355,3 +3355,241 @@ async fn reassignment_finishes(address: &str, expected: &str) {
     );
     Box::pin(stop_and_reopen(runtime, &data_path)).await;
 }
+
+async fn exercise_task_created_event_post_commit_invariants() {
+    use orch_domain::OrchestratorEvent;
+    use orch_engine::container::OperationBoundary;
+    use orch_engine::container::commit::{CommitAction, CommitChange, CommitStore, Publication};
+
+    let fixture = Fixture::new(vec![agent_row("agt_owner", None)]).await;
+    let boundary = Arc::new(OperationBoundary::new());
+    let publications = Arc::new(Mutex::new(Vec::<Publication>::new()));
+    let published = Arc::clone(&publications);
+    boundary.set_publisher(Some(Arc::new(move |publication| {
+        published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(publication.clone());
+    })));
+
+    let take_publications = || {
+        std::mem::take(
+            &mut *publications
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    };
+
+    // 1. Fresh commit emits Commit (entity-level Created) then Bus(TaskCreated) once.
+    let fresh = request(
+        "task.create",
+        "event-post-commit-fresh",
+        json!({"title": "Observed task", "assignee": "agt_owner", "goal_id": "goal_p13"}),
+    );
+    let ids: Arc<dyn IdGenerator> = Scripted::new(["tsk_p13_one"]);
+    let outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.create(fixture.admit(&fresh), Arc::clone(&ids), ROOMY),
+    )
+    .await;
+    let Some(Executed::Applied(reply)) = outcome.value.expect("fresh task.create commits") else {
+        panic!("fresh task.create must apply");
+    };
+    let created = decoded(&reply).entity;
+    assert_eq!(created.id, "tsk_p13_one");
+
+    let emitted = take_publications();
+    assert_eq!(
+        emitted.len(),
+        2,
+        "commit must publish Commit then Bus(TaskCreated) once: {emitted:?}"
+    );
+    let Publication::Commit(record) = &emitted[0] else {
+        panic!("first publication must be Commit: {:?}", emitted[0]);
+    };
+    assert_eq!(record.changes.len(), 1, "one entity change: {record:?}");
+    assert_eq!(record.changes[0].store, CommitStore::Tasks);
+    assert_eq!(record.changes[0].id.as_deref(), Some("tsk_p13_one"));
+    assert_eq!(record.changes[0].action, CommitAction::Created);
+    assert_eq!(
+        record.changes[0]
+            .new
+            .as_ref()
+            .and_then(|m| m.goal_id.as_deref()),
+        Some("goal_p13")
+    );
+    assert_eq!(
+        record.changes[0]
+            .new
+            .as_ref()
+            .and_then(|m| m.agent_id.as_deref()),
+        Some("agt_owner")
+    );
+    assert!(
+        matches!(
+            &emitted[1],
+            Publication::Bus(event)
+                if matches!(
+                    event.as_ref(),
+                    OrchestratorEvent::TaskCreated { task }
+                        if task.id == "tsk_p13_one" && task.title == "Observed task"
+                )
+        ),
+        "second publication must be Bus(TaskCreated): {:?}",
+        emitted[1]
+    );
+
+    // 2. Replay of the same request key emits zero TaskCreated events and zero commits.
+    let replay_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.create(
+            fixture.admit(&fresh),
+            Scripted::new(["tsk_p13_unused"]),
+            ROOMY,
+        ),
+    )
+    .await;
+    assert_eq!(
+        replay_outcome.value.expect("replay succeeds"),
+        Some(Executed::Replayed(Some(reply.clone())))
+    );
+    assert!(
+        take_publications().is_empty(),
+        "replay must emit no publication"
+    );
+
+    // 3. Rollback / refusal: blank title, disk floor shortage, and key mismatch emit zero events.
+    let blank = request(
+        "task.create",
+        "event-rollback-blank",
+        json!({"title": "   "}),
+    );
+    let blank_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.create(
+            fixture.admit(&blank),
+            Scripted::new(["tsk_p13_blank"]),
+            ROOMY,
+        ),
+    )
+    .await;
+    refused(blank_outcome.value, ErrorCode::InvalidArguments);
+    assert!(
+        take_publications().is_empty(),
+        "blank title rollback emits no publication"
+    );
+
+    let full = request(
+        "task.create",
+        "event-rollback-disk",
+        json!({"title": "No disk"}),
+    );
+    let full_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.create(fixture.admit(&full), Scripted::new(["tsk_p13_full"]), FULL),
+    )
+    .await;
+    refused(full_outcome.value, ErrorCode::QuotaExceeded);
+    assert!(
+        take_publications().is_empty(),
+        "disk shortage rollback emits no publication"
+    );
+
+    let mismatch = request(
+        "task.create",
+        "event-post-commit-fresh",
+        json!({"title": "Different body"}),
+    );
+    let mismatch_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.create(
+            fixture.admit(&mismatch),
+            Scripted::new(["tsk_p13_mismatch"]),
+            ROOMY,
+        ),
+    )
+    .await;
+    refused(mismatch_outcome.value, ErrorCode::Conflict);
+    assert!(
+        take_publications().is_empty(),
+        "key mismatch emits no publication"
+    );
+
+    // 4. Writer failures (stopping, backend failure, and unknown/lost receipt) emit zero TaskCreated.
+    let stopping_req = request(
+        "task.create",
+        "event-fail-stopping",
+        json!({"title": "Stop"}),
+    );
+    let stopping_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.admit(&stopping_req).run_local_task_create(
+            Scripted::new(["tsk_p13_stop"]),
+            async move |_| Ok(ROOMY),
+            |_, _| async { Err(NativeReadError::Stopping) },
+        ),
+    )
+    .await;
+    refused(stopping_outcome.value, ErrorCode::ShuttingDown);
+    assert!(
+        take_publications().is_empty(),
+        "stopping failure emits no publication"
+    );
+
+    let failed_req = request(
+        "task.create",
+        "event-fail-storage",
+        json!({"title": "Fail"}),
+    );
+    let failed_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.admit(&failed_req).run_local_task_create(
+            Scripted::new(["tsk_p13_fail"]),
+            async move |_| Ok(ROOMY),
+            |_, _| async { Err(NativeReadError::Store(backend())) },
+        ),
+    )
+    .await;
+    refused(failed_outcome.value, ErrorCode::General);
+    assert!(
+        take_publications().is_empty(),
+        "not-started write failure emits no publication"
+    );
+
+    let lost_req = request(
+        "task.create",
+        "event-fail-unknown",
+        json!({"title": "Lost"}),
+    );
+    let lost_outcome = crate::ops::authorization::joined_router::with_task_created_boundary(
+        &boundary,
+        fixture.unreceipted(&lost_req),
+    )
+    .await;
+    let lost_err = lost_outcome
+        .value
+        .expect_err("unknown write must return error");
+    assert_eq!(lost_err.execution, Execution::Unknown);
+    let lost_publications = take_publications();
+    assert!(
+        lost_publications
+            .iter()
+            .all(|p| !matches!(p, Publication::Bus(_))),
+        "unknown outcome must never publish a Bus event: {lost_publications:?}"
+    );
+    assert!(
+        lost_publications.iter().any(|p| matches!(
+            p,
+            Publication::Commit(record) if record.changes == [CommitChange::store_wide(CommitStore::Tasks)]
+        )),
+        "unknown outcome retains store-wide cache invalidation: {lost_publications:?}"
+    );
+
+    let (_root, data, project) = fixture.finish().await;
+    assert_work(&data, &project, 0, 0, 0);
+}
+
+#[test]
+fn joined_task_create_emits_post_commit_once_and_never_on_rollback_failure_or_replay() {
+    within(exercise_task_created_event_post_commit_invariants);
+}

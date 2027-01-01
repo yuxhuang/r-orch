@@ -15,12 +15,14 @@ use orch_core::store::attention::DiskSubject;
 use orch_core::store::leases::Lease;
 use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
-use orch_domain::OrchestratorEvent;
 use orch_domain::goal::GoalStatus;
+use orch_domain::{OrchestratorEvent, Task};
+use orch_engine::container::commit::{CommitAction, CommitChange, CommitStore, Membership};
 use orch_engine::container::{
     LaunchError, LaunchKind, LaunchTicket, NativeEvents, OperationBoundary, Round, RoundResult,
 };
 use orch_engine::disk_floor::FilesystemSpace;
+use orch_engine::events::EventBus;
 use orch_engine::peer_facade::{
     PeerListenerSnapshot, RegistrationNote, RegistryEdit, RemoveAnswer,
 };
@@ -1495,7 +1497,10 @@ impl<'a> Call<'a> {
         };
         // Boxed per family, as the reads are in `run`.
         let result = match change {
-            Change::TaskCreate | Change::TaskEdit if joined_changes::attaches(&request.req) => {
+            Change::TaskCreate if joined_changes::attaches(&request.req) => {
+                scope_task_created(self.boundary, Box::pin(self.attach(ctx, runtime, host))).await
+            }
+            Change::TaskEdit if joined_changes::attaches(&request.req) => {
                 Box::pin(self.attach(ctx, runtime, host)).await
             }
             Change::Context => {
@@ -1518,7 +1523,11 @@ impl<'a> Call<'a> {
                 return Box::pin(admit()?.run_complete_onboarding(write)).await;
             }
             Change::TaskCreate => {
-                Box::pin(admit()?.run_local_task_create(host.task_ids(), sample(), write)).await
+                scope_task_created(
+                    self.boundary,
+                    Box::pin(admit()?.run_local_task_create(host.task_ids(), sample(), write)),
+                )
+                .await
             }
             Change::TaskEdit => Box::pin(admit()?.run_local_task_edit(write)).await,
             Change::TaskCancel => {
@@ -1538,7 +1547,13 @@ impl<'a> Call<'a> {
             }
             Change::Goal => Box::pin(admit()?.run_goal_change(sample(), write)).await,
             Change::Message => Box::pin(admit()?.run_message_change(write)).await,
-            Change::PeerTaskCreate => Box::pin(peers::create_task(self, runtime, host)).await,
+            Change::PeerTaskCreate => {
+                scope_task_created(
+                    self.boundary,
+                    Box::pin(peers::create_task(self, runtime, host)),
+                )
+                .await
+            }
             Change::PeerTaskAssign => Box::pin(peers::assign_task(admit()?, runtime, host)).await,
             Change::PeerMessage => Box::pin(peers::send_message(admit()?, runtime, host)).await,
             Change::PeerAgentStop => {
@@ -1603,6 +1618,55 @@ mod template_writes;
 pub(crate) use host::{HostFacts, HostGlobalConfig, ProbeRun};
 #[allow(unused_imports, reason = "composition is inactive until T24")]
 pub(crate) use runtime::{Composed, joined_front};
+
+tokio::task_local! {
+    static TASK_CREATED_BOUNDARY: Arc<OperationBoundary>;
+}
+
+#[inline(never)]
+fn scope_task_created<'a, T: 'a>(
+    boundary: &Arc<OperationBoundary>,
+    future: Pin<Box<dyn Future<Output = T> + Send + 'a>>,
+) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
+    Box::pin(TASK_CREATED_BOUNDARY.scope(Arc::clone(boundary), future))
+}
+
+/// Publish post-commit `task.create` entity metadata and domain event inside
+/// the active operation boundary. Must only be called for `Executed::Applied`.
+pub(super) fn publish_task_created(task: Task) {
+    let _ = TASK_CREATED_BOUNDARY.try_with(|boundary| {
+        boundary.record_change(CommitChange {
+            store: CommitStore::Tasks,
+            id: Some(task.id.clone()),
+            action: CommitAction::Created,
+            old: None,
+            new: Some(Membership {
+                goal_id: task.goal_id.clone(),
+                agent_id: task.assignee.clone(),
+                recipient_id: None,
+            }),
+        });
+        // Buffer onto the active OperationBoundary so OperationGuard::finish()
+        // publishes Commit and Bus(TaskCreated) in commit order after releasing
+        // the project permit.
+        EventBus::with_capacity(1).emit(OrchestratorEvent::TaskCreated {
+            task: Box::new(task),
+        });
+    });
+}
+
+#[cfg(test)]
+pub(super) async fn with_task_created_boundary<T>(
+    boundary: &Arc<OperationBoundary>,
+    work: impl Future<Output = T>,
+) -> orch_engine::container::OperationOutcome<T> {
+    TASK_CREATED_BOUNDARY
+        .scope(
+            Arc::clone(boundary),
+            controls::with_write_hints(boundary, work),
+        )
+        .await
+}
 
 #[cfg(test)]
 mod tests;

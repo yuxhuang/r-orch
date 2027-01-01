@@ -188,15 +188,7 @@ impl CallContext {
         identity: Identity,
         agent_context: bool,
     ) -> CallContext {
-        Self::on_session(
-            Arc::new(move || {
-                let client = connector();
-                Box::pin(async move { client.await.map(Connection::from_v2) })
-            }),
-            project_root,
-            identity,
-            agent_context,
-        )
+        Self::on_session(connector, project_root, identity, agent_context)
     }
 
     /// A call whose sessions `connector` opens as they are: the bridge hands

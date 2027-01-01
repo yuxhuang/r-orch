@@ -154,7 +154,7 @@ where
     }
 
     /// Check the exact context on the writer, after replay and before effects.
-    pub(crate) fn plan_context_is_current(&self, evidence: &PlanEvidence) -> bool {
+    pub(crate) fn plan_context_is_current<A>(&self, evidence: &PlanEvidence<A>) -> bool {
         self.admission.stands()(&evidence.admitted)
     }
 
@@ -330,6 +330,7 @@ mod tests {
                         caller: &caller,
                         request: Request::Tick,
                         pass: &pass,
+                        remote: &[],
                         page_limit: 1,
                         now_ms: NOW,
                     },
@@ -409,6 +410,7 @@ mod tests {
                         caller: &caller,
                         request: Request::Tick,
                         pass: &pass,
+                        remote: &[],
                         page_limit: 1,
                         now_ms: NOW,
                     },
@@ -445,6 +447,89 @@ mod tests {
                 .expect("identical facts are refreshed");
             assert!(!provider.plan_context_is_current(&evidence));
         }
+    }
+
+    #[tokio::test]
+    async fn an_offline_projection_does_not_hide_an_independent_local_candidate() {
+        use crate::scheduler::stored::RemoteCandidate;
+        use orch_domain::RemoteRef;
+
+        let store = FakeStorage::default();
+        let mut projected = make_agent();
+        projected.id = "remote@worker".into();
+        projected.capabilities = vec!["synthetic-platform".into()];
+        projected.remote = Some(RemoteRef {
+            alias: "worker".into(),
+            online: false,
+        });
+        let mut projection = RemoteCandidate {
+            agent: projected,
+            generation: (2, 5),
+            instance: "synthetic-worker".into(),
+        };
+        let mut assigned = make_task();
+        assigned.id = "tsk_peer".into();
+        assigned.priority = 1;
+        assigned.assignee = Some(projection.agent.id.clone());
+        assigned.labels = vec!["cap:synthetic-platform".into()];
+        let unassigned = make_task();
+        let local = make_agent();
+        let local_pair = (unassigned.id.clone(), local.id.clone());
+        store
+            .transaction(owner(), Lane::Entities, move |unit| {
+                unit.create(Entity::Task(Box::new(assigned)))?;
+                unit.create(Entity::Task(Box::new(unassigned)))?;
+                unit.create(Entity::Agent(Box::new(local)))?;
+                Ok(())
+            })
+            .await
+            .expect("seed tasks and the local agent");
+        let caller = owner();
+        let provider =
+            Provider::bind(&store, caller.clone(), AdmissionPolicy::new()).expect("an owner");
+        let skips = BTreeSet::new();
+        let pass = Pass {
+            origin: Origin::Automatic,
+            controller: None,
+            below_disk_floor: false,
+            skip_tasks: &skips,
+            skip_agents: &skips,
+        };
+        let plan = async |remote: &[RemoteCandidate]| {
+            provider
+                .plan_admitted(
+                    LegacyScheduler,
+                    PlanInput {
+                        caller: &caller,
+                        request: Request::Tick,
+                        pass: &pass,
+                        remote,
+                        page_limit: 1,
+                        now_ms: NOW,
+                    },
+                )
+                .await
+                .expect("a complete planning snapshot")
+        };
+
+        let AdmittedPlan::Proposed(local) = plan(std::slice::from_ref(&projection)).await else {
+            panic!("an independent local pair should be proposed");
+        };
+        assert_eq!((local.pair.task_id, local.pair.agent_id), local_pair);
+
+        projection
+            .agent
+            .remote
+            .as_mut()
+            .expect("the projection is remote")
+            .online = true;
+        let AdmittedPlan::Remote(selected) = plan(std::slice::from_ref(&projection)).await else {
+            panic!("the now eligible remote pair should be proposed first");
+        };
+        assert_eq!(selected.pair.task_id, "tsk_peer");
+        assert_eq!(selected.pair.agent_id, projection.agent.id);
+        assert_eq!(selected.agent.generation, (2, 5));
+        assert_eq!(selected.agent.instance, "synthetic-worker");
     }
 
     fn subjects() -> [DiskSubject; 2] {

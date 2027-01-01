@@ -38,6 +38,11 @@ pub use super::event_reply::events_reply as dispatch_events_reply;
 pub use super::get_reply::get_reply as dispatch_get_reply;
 pub use super::read_reply::ReadReply;
 
+#[cfg(test)]
+pub(crate) fn available_query_bytes() -> usize {
+    super::read_reply::QueryBytes::of_daemon().available()
+}
+
 use super::authorization::{Authority, Subject, authorize, same_lease_holder, work_admission};
 use super::read_reply;
 use super::write_evidence;
@@ -345,25 +350,23 @@ pub fn entity_value(entity: &Entity) -> Result<Value, ErrorBody> {
 /// the owner alone; for any other reader the record has no such field. Every
 /// protocol 3 read that returns an agent's configuration goes through here, and
 /// `reader` is the principal of this call, never of the one that issued a cursor.
+/// A local agent carries the host capability in the read view (R142).
 pub(super) fn readable_agent(stored: &Agent, reader: &Principal) -> Agent {
     let mut read = stored.clone();
     match reader {
         Principal::Owner { .. } => {}
         Principal::Task { .. } | Principal::Worker { .. } => read.config.env = None,
     }
+    project_local_capability(&mut read);
     read
 }
 
 /// An entity as a read returns it to `reader`, with the `revision` of its row
-/// (R48). An agent is [`readable_agent`]; a local one carries the host's
-/// capability, as 1.0 read it, and its row keeps what was stored (R142). The
-/// reply to a change is not built here.
+/// (R48). An agent is projected through [`readable_agent`].
 pub fn versioned(record: &Record, reader: &Principal) -> Result<Versioned<Value>, ErrorBody> {
     let entity = match &record.entity {
         Entity::Agent(stored) => {
-            let mut read = Box::new(readable_agent(stored, reader));
-            project_local_capability(&mut read);
-            entity_value(&Entity::Agent(read))?
+            entity_value(&Entity::Agent(Box::new(readable_agent(stored, reader))))?
         }
         entity => entity_value(entity)?,
     };

@@ -13,14 +13,18 @@
 //!   clients dial. `ORCH_TEST_SOCKET_ROOT=<short>` makes the client refuse any
 //!   socket outside that directory, so a stray environment cannot send a
 //!   fixture to someone else's daemon.
-//! * A fixture's child commands get exactly those two variables through
-//!   [`TestDaemon::apply`]; nothing else about their environment is changed.
+//! * [`TestDaemon::apply`] gives child commands the fixture's socket and data
+//!   home and clears an inherited data-directory override. The project,
+//!   `HOME` and data home layout is [`native`]'s; a project is prepared by it
+//!   before `orch init`, or the daemon here cannot find it.
 //!
 //! # Lifecycle
 //!
 //! [`TestDaemon::start`] spawns a **foreground** `orch daemon start` in its
 //! own process group (dispatch stays OFF, the daemon default), waits for its
-//! `listening <socket>` line, and fails fast if the child exits first.
+//! `listening <socket>` line, and fails fast if the child exits first. It
+//! fails before that spawn if the project's record is not in the data home it
+//! is about to pass, which means `init` ran with another one.
 //! [`TestDaemon::shutdown`] (also run by `Drop`) sends SIGTERM (the daemon's
 //! documented clean exit, ~0.1 s; `orch daemon stop` polls for ~1 s, which adds
 //! minutes to fixtures that start hundreds of daemons), falls back to SIGKILL
@@ -79,9 +83,15 @@
 //!   the socket env.
 #![allow(dead_code, reason = "each test crate uses a subset of this module")]
 
+#[path = "switch_fixture.rs"]
+pub mod switch_fixture;
+
+#[path = "native.rs"]
+pub mod native;
+
 use std::fs;
-use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{BufRead, BufReader, Read};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -91,6 +101,29 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use orch_proto::error::{ErrorBody, ErrorCode};
+use sha2::{Digest, Sha256};
+
+/// Deliberately path-free: the startup report withholds paths.
+const OTHER_DATA_HOME: &str = "fixture init used another data home";
+
+/// A pointed project is found through its record in the data home, so `init`
+/// must have been given the data home the daemon will get. A project without a
+/// pointer keeps its state in `.orchestry/` and has no record.
+fn check_project_record(root: &Path, data_home: &Path) -> Result<(), &'static str> {
+    let Ok(pointer) = fs::read_to_string(root.join(".orch-project")) else {
+        return Ok(());
+    };
+    let id = pointer.strip_suffix('\n').unwrap_or(&pointer);
+    let record = data_home
+        .join("projects")
+        .join(format!("{:x}", Sha256::digest(id.as_bytes())));
+    if record.is_file() {
+        Ok(())
+    } else {
+        Err(OTHER_DATA_HOME)
+    }
+}
 
 /// Upper bound on readiness, `daemon stop` and group exit. Finite so a daemon
 /// regression fails the test instead of hanging CI; generous because the whole
@@ -129,8 +162,12 @@ impl TestDaemon {
     /// it may override `PATH`): for fixtures whose agents are fakes on a
     /// private `PATH`, which a daemon-spawned agent will need to find.
     pub fn start_with_env(root: &Path, home: &Path, extra: &[(&str, &Path)]) -> TestDaemon {
+        switch_fixture::require_hosted_ci();
         let root = root.canonicalize().expect("project root exists");
-        fs::create_dir_all(home).expect("fixture HOME");
+        if let Err(why) = check_project_record(&root, &switch_fixture::data_home(&root)) {
+            panic!("{why}");
+        }
+        native::private_dir(home);
         let home = home.canonicalize().expect("fixture HOME exists");
         let (short, socket) = short_socket();
         let err_path = short.path().join("daemon.err");
@@ -152,6 +189,7 @@ impl TestDaemon {
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&err_path).expect("daemon stderr file"))
             .process_group(0);
+        switch_fixture::apply_paths(&mut command, &root);
         let child = command.spawn().expect("spawn `orch daemon start`");
         // The guard is in place before anything else can fail.
         let mut daemon = TestDaemon {
@@ -171,36 +209,39 @@ impl TestDaemon {
     fn await_ready(&mut self, lines: &Receiver<Option<String>>, err_path: &Path) {
         let deadline = Instant::now() + WAIT;
         let want = format!("listening {}", self.socket.display());
+        let mut stdout_closed = false;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match lines.recv_timeout(left.min(POLL)) {
-                Ok(Some(line)) if line == want => return,
-                Ok(Some(_)) => {}
-                Ok(None) | Err(RecvTimeoutError::Disconnected) => break,
-                Err(RecvTimeoutError::Timeout) => {
-                    if matches!(observe(&mut self.child.0), Leader::Exited | Leader::Lost) {
-                        // A readiness line printed just before exit may still
-                        // be queued; the loop above would have taken it.
-                        break;
-                    }
-                    assert!(
-                        left > Duration::ZERO,
-                        "test daemon not ready within {WAIT:?}: {}",
-                        fs::read_to_string(err_path).unwrap_or_default()
-                    );
+            if stdout_closed {
+                // EOF and process exit are separate events.
+                std::thread::sleep(left.min(POLL));
+            } else {
+                match lines.recv_timeout(left.min(POLL)) {
+                    Ok(Some(line)) if line == want => return,
+                    Ok(Some(_)) if left > Duration::ZERO => continue,
+                    Ok(Some(_)) | Err(RecvTimeoutError::Timeout) => {}
+                    Ok(None) | Err(RecvTimeoutError::Disconnected) => stdout_closed = true,
                 }
             }
+            if matches!(observe(&mut self.child.0), Leader::Exited | Leader::Lost) {
+                // Keep custody of the group until teardown has checked it.
+                self.kill_group();
+                let status = self.teardown(false);
+                let (code, line) = startup_error_from_file(err_path);
+                match status {
+                    Some(status) => {
+                        panic!("{}", startup_exit_message(status, code, line.as_deref()));
+                    }
+                    None => panic!(
+                        "could not check test daemon readiness (exit status: unavailable, error CODE: unavailable, first error: unavailable)"
+                    ),
+                }
+            }
+            assert!(
+                left > Duration::ZERO,
+                "test daemon not ready within {WAIT:?} (exit status: unavailable, error CODE: unavailable, first error: unavailable)"
+            );
         }
-        // Watched, not reaped: a leftover group is still the daemon's to end.
-        self.wait_exit(deadline.saturating_duration_since(Instant::now()));
-        self.kill_group();
-        let status = self
-            .teardown(false)
-            .map_or_else(|| "status lost".to_owned(), |status| status.to_string());
-        panic!(
-            "test daemon exited before readiness ({status}): {}",
-            fs::read_to_string(err_path).unwrap_or_default()
-        );
     }
 
     /// The isolated socket every client of this daemon must dial.
@@ -222,9 +263,9 @@ impl TestDaemon {
         self.child.0.id()
     }
 
-    /// Point `command` at this daemon: `ORCH_SOCKET`, `ORCH_TEST_SOCKET_ROOT`
-    /// and the developmental gate. Touches nothing else in its environment.
+    /// Point `command` at this daemon's socket and private data home.
     pub fn apply(&self, command: &mut Command) {
+        switch_fixture::apply_paths(command, &self.root);
         apply_env(command, &self.socket, self.short.path());
     }
 
@@ -234,6 +275,10 @@ impl TestDaemon {
         vec![
             format!("ORCH_SOCKET={}", self.socket.display()),
             format!("ORCH_TEST_SOCKET_ROOT={}", self.short.path().display()),
+            format!(
+                "ORCH_DATA_HOME={}",
+                switch_fixture::data_home(&self.root).display()
+            ),
         ]
     }
 
@@ -481,8 +526,9 @@ pub fn apply_for(cwd: &Path, command: &mut Command) {
         .unwrap()
         .iter()
         .find(|(root, _, _)| cwd.starts_with(root))
-        .map(|(_, socket, dir)| (socket.clone(), dir.clone()));
-    if let Some((socket, dir)) = found {
+        .cloned();
+    if let Some((root, socket, dir)) = found {
+        switch_fixture::apply_paths(command, &root);
         apply_env(command, &socket, &dir);
     }
 }
@@ -496,10 +542,14 @@ pub fn env_pairs_for(cwd: &Path) -> Vec<String> {
         .unwrap()
         .iter()
         .find(|(root, _, _)| cwd.starts_with(root))
-        .map(|(_, socket, dir)| {
+        .map(|(root, socket, dir)| {
             vec![
                 format!("ORCH_SOCKET={}", socket.display()),
                 format!("ORCH_TEST_SOCKET_ROOT={}", dir.display()),
+                format!(
+                    "ORCH_DATA_HOME={}",
+                    switch_fixture::data_home(root).display()
+                ),
             ]
         })
         .unwrap_or_default()
@@ -519,7 +569,8 @@ pub struct OwnedDir {
     // Declared first: dropped first.
     daemon: Option<TestDaemon>,
     home: PathBuf,
-    dir: tempfile::TempDir,
+    root: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl OwnedDir {
@@ -531,18 +582,30 @@ impl OwnedDir {
 
     /// [`adopt`](Self::adopt) with the HOME at `<dir>/<home>`.
     pub fn adopt_with_home(dir: tempfile::TempDir, home: &str) -> OwnedDir {
-        let home = dir.path().join(home);
-        let daemon = TestDaemon::start(dir.path(), &home);
-        register_project(dir.path(), &daemon);
+        let root = dir.path().to_path_buf();
+        Self::adopt_root(dir, root, home)
+    }
+
+    /// Adopt a switch fixture whose project and data home are siblings.
+    pub fn adopt_switch(dir: switch_fixture::ProjectDir) -> OwnedDir {
+        let (scratch, root) = dir.into_parts();
+        Self::adopt_root(scratch, root, "home")
+    }
+
+    fn adopt_root(dir: tempfile::TempDir, root: PathBuf, home: &str) -> OwnedDir {
+        let home = root.join(home);
+        let daemon = TestDaemon::start(&root, &home);
+        register_project(&root, &daemon);
         OwnedDir {
             daemon: Some(daemon),
             home,
-            dir,
+            root,
+            _dir: dir,
         }
     }
 
     pub fn path(&self) -> &Path {
-        self.dir.path()
+        &self.root
     }
 
     pub fn daemon(&self) -> &TestDaemon {
@@ -553,21 +616,21 @@ impl OwnedDir {
     /// project, then start a fresh daemon on a new isolated socket and
     /// re-register it. The new daemon re-reads everything `edit` wrote.
     pub fn with_daemon_stopped(&mut self, edit: impl FnOnce(&Path)) {
-        unregister_project(self.dir.path());
+        unregister_project(&self.root);
         self.daemon
             .take()
             .expect("the daemon is running")
             .shutdown();
-        edit(self.dir.path());
-        let daemon = TestDaemon::start(self.dir.path(), &self.home);
-        register_project(self.dir.path(), &daemon);
+        edit(&self.root);
+        let daemon = TestDaemon::start(&self.root, &self.home);
+        register_project(&self.root, &daemon);
         self.daemon = Some(daemon);
     }
 }
 
 impl Drop for OwnedDir {
     fn drop(&mut self) {
-        unregister_project(self.dir.path());
+        unregister_project(&self.root);
     }
 }
 
@@ -681,6 +744,98 @@ pub fn read_lines(stdout: std::process::ChildStdout) -> Receiver<Option<String>>
         let _ = tx.send(None);
     });
     rx
+}
+
+fn startup_exit_message(status: ExitStatus, code: Option<ErrorCode>, line: Option<&str>) -> String {
+    let code = code.map_or_else(|| "unavailable".to_owned(), |code| format!("{code:?}"));
+    let line = line.unwrap_or("unavailable");
+    format!(
+        "test daemon exited before readiness ({status}, error CODE: {code}, first error: {line})"
+    )
+}
+
+fn startup_error_from_file(path: &Path) -> (Option<ErrorCode>, Option<String>) {
+    let Ok(file) = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    else {
+        return (None, None);
+    };
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return (None, None);
+    }
+    startup_error(file)
+}
+
+/// Read a bounded snapshot of the private stderr file without waiting for pipe EOF.
+fn startup_error(stderr: impl Read) -> (Option<ErrorCode>, Option<String>) {
+    const LIMIT: usize = 8 * 1024;
+    let mut bytes = Vec::new();
+    if stderr
+        .take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return (None, None);
+    }
+    let (first, complete_capture) = match bytes.iter().position(|&byte| byte == b'\n') {
+        Some(end) if end < LIMIT => (&bytes[..end], bytes.len() <= LIMIT),
+        _ if bytes.len() <= LIMIT => (&bytes[..], true),
+        _ => return (None, None),
+    };
+    let line = std::str::from_utf8(first).ok().and_then(first_error_line);
+    let code = complete_capture
+        .then(|| startup_error_code(&bytes))
+        .flatten();
+    (code, line)
+}
+
+fn startup_error_code(bytes: &[u8]) -> Option<ErrorCode> {
+    let mut bodies = bytes
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| serde_json::from_slice::<ErrorBody>(line).ok());
+    let code = bodies.next()?.code;
+    (bodies.next().is_none()).then_some(code)
+}
+
+fn first_error_line(text: &str) -> Option<String> {
+    let line = text
+        .split(['\r', '\u{85}', '\u{2028}', '\u{2029}'])
+        .next()?;
+    // The foreground CLI prints C0/C1 controls as \u{...}. Strip
+    // those too, treating an escaped line break as the end of the detail.
+    let mut clean = String::new();
+    let mut chunks = line.split(r"\u{");
+    clean.extend(chunks.next()?.chars().filter(|c| !c.is_control()));
+    for chunk in chunks {
+        let control = chunk.split_once('}').and_then(|(hex, rest)| {
+            let c = char::from_u32(u32::from_str_radix(hex, 16).ok()?)?;
+            (c.is_control() && hex == format!("{:x}", u32::from(c))).then_some((c, rest))
+        });
+        if matches!(control, Some(('\n' | '\r' | '\u{85}', _))) {
+            break;
+        }
+        let rest = if let Some((_, rest)) = control {
+            rest
+        } else {
+            clean.push_str(r"\u{");
+            chunk
+        };
+        clean.extend(rest.chars().filter(|c| !c.is_control()));
+    }
+    let clean = clean.trim();
+    let clean = clean.strip_prefix("✕ ").unwrap_or(clean).trim_start();
+    // Structured records contribute only an allowlisted code.
+    if clean.is_empty() || clean == "✕" || clean.starts_with(['{', '[']) {
+        return None;
+    }
+    // A displayed Unix path can contain spaces and punctuation with no
+    // delimiters. Redact through end of line when its end is ambiguous.
+    let redacted = clean
+        .split_once('/')
+        .map_or_else(|| clean.to_owned(), |(prefix, _)| format!("{prefix}<path>"));
+    Some(redacted.chars().take(160).collect())
 }
 
 /// Run to completion under a deadline; on timeout kill the whole group.
@@ -866,4 +1021,219 @@ pub fn process_table() -> Vec<Proc> {
             Some(Proc { pid, ppid, pgid })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod project_record_tests {
+    use super::*;
+
+    /// A pointed project whose record the product's own writer put in
+    /// `<scratch>/<home>`. No `init` and no daemon.
+    fn pointed_project(scratch: &Path, home: &str) -> PathBuf {
+        let project = scratch.join("p");
+        let data = scratch.join("data");
+        native::private_dir(&project);
+        native::private_dir(&data);
+        fs::write(project.join(".orch-project"), "invented-1\n").expect("pointer");
+        orch_infra::data_dir::paths::write_project_record(&scratch.join(home), "invented-1", &data)
+            .expect("project record");
+        project
+    }
+
+    #[test]
+    fn a_record_in_the_passed_data_home_is_accepted() {
+        let scratch = native::scratch("orch-record-");
+        let project = pointed_project(scratch.path(), "p-data");
+
+        let checked = check_project_record(&project, &scratch.path().join("p-data"));
+
+        assert_eq!(checked, Ok(()));
+    }
+
+    #[test]
+    fn a_record_in_another_data_home_is_refused_without_naming_a_path() {
+        let scratch = native::scratch("orch-record-");
+        let project = pointed_project(scratch.path(), "elsewhere");
+
+        let checked = check_project_record(&project, &scratch.path().join("p-data"));
+
+        assert_eq!(checked, Err("fixture init used another data home"));
+    }
+
+    #[test]
+    fn a_project_without_a_pointer_needs_no_record() {
+        let scratch = native::scratch("orch-record-");
+
+        let checked = check_project_record(scratch.path(), &scratch.path().join("p-data"));
+
+        assert_eq!(checked, Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod startup_error_tests {
+    use super::*;
+
+    fn structured_error(code: ErrorCode) -> String {
+        use orch_proto::error::Execution;
+        serde_json::to_string(&ErrorBody::new(
+            code,
+            "private diagnostic",
+            Execution::NotExecuted,
+        ))
+        .expect("serialize the synthetic daemon error")
+    }
+
+    #[test]
+    fn startup_stderr_reports_only_the_structured_code() {
+        let body = structured_error(ErrorCode::StorageUnavailable);
+        let stderr = format!("unstructured warning\n{body}\n");
+        assert_eq!(
+            startup_error(stderr.as_bytes()).0,
+            Some(ErrorCode::StorageUnavailable)
+        );
+    }
+
+    #[test]
+    fn startup_exit_message_keeps_status_and_code_on_one_line() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = ExitStatus::from_raw(4 << 8);
+        assert_eq!(
+            startup_exit_message(status, Some(ErrorCode::LockConflict), None),
+            "test daemon exited before readiness (exit status: 4, error CODE: LockConflict, first error: unavailable)"
+        );
+    }
+
+    #[test]
+    fn startup_exit_message_marks_a_missing_code_unavailable() {
+        use std::os::unix::process::ExitStatusExt;
+        let status = ExitStatus::from_raw(1 << 8);
+        assert_eq!(
+            startup_exit_message(status, None, None),
+            "test daemon exited before readiness (exit status: 1, error CODE: unavailable, first error: unavailable)"
+        );
+    }
+
+    #[test]
+    fn startup_stderr_rejects_a_malformed_error() {
+        let body = structured_error(ErrorCode::StorageUnavailable);
+        assert_eq!(startup_error(body.trim_end_matches('}').as_bytes()).0, None);
+    }
+
+    #[test]
+    fn startup_stderr_rejects_an_oversized_capture_with_a_valid_prefix() {
+        let body = structured_error(ErrorCode::StorageUnavailable);
+        let stderr = format!("{body}\n{}", "x".repeat(8 * 1024));
+        assert_eq!(startup_error(stderr.as_bytes()).0, None);
+    }
+
+    #[test]
+    fn startup_stderr_without_output_has_no_code() {
+        assert_eq!(startup_error(&b""[..]).0, None);
+    }
+
+    #[test]
+    fn startup_stderr_rejects_an_unlisted_code() {
+        let body = structured_error(ErrorCode::StorageUnavailable)
+            .replace("storage_unavailable", "arbitrary_token");
+        assert_eq!(startup_error(body.as_bytes()).0, None);
+    }
+
+    #[test]
+    fn startup_stderr_does_not_extract_codes_from_non_error_data() {
+        let stderr = br#"StorageUnavailable
+{"code":"storage_unavailable"}
+{"message":"storage_unavailable"}"#;
+        assert_eq!(startup_error(&stderr[..]).0, None);
+    }
+
+    #[test]
+    fn startup_stderr_has_no_code_when_two_errors_are_present() {
+        let first = structured_error(ErrorCode::StorageUnavailable);
+        let second = structured_error(ErrorCode::InvalidArguments);
+        let stderr = format!("{first}\n{second}\n");
+        assert_eq!(startup_error(stderr.as_bytes()).0, None);
+    }
+    #[test]
+    fn startup_panic_reports_plain_foreground_stderr() {
+        use std::os::unix::process::ExitStatusExt;
+        let (code, line) = startup_error("  ✕ database could not open\n".as_bytes());
+        assert_eq!(
+            startup_exit_message(ExitStatus::from_raw(1 << 8), code, line.as_deref()),
+            "test daemon exited before readiness (exit status: 1, error CODE: unavailable, first error: database could not open)"
+        );
+    }
+
+    #[test]
+    fn startup_stderr_reports_only_the_first_line() {
+        let stderr = "  ✕ first\u{2028}hidden\nsecond";
+        assert_eq!(startup_error(stderr.as_bytes()).1.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn startup_stderr_stops_at_a_foreground_escaped_newline() {
+        let stderr = r"  ✕ first\u{a}hidden";
+        assert_eq!(startup_error(stderr.as_bytes()).1.as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn startup_stderr_strips_controls() {
+        assert_eq!(
+            startup_error(b"da\x00ta\tba\\u{1b}se\x1b\x7f\r\n".as_slice())
+                .1
+                .as_deref(),
+            Some("database")
+        );
+    }
+
+    #[test]
+    fn startup_stderr_redacts_the_entire_path_with_spaces() {
+        let stderr = "could not open /invented/path with spaces/data.db: missing";
+        assert_eq!(
+            startup_error(stderr.as_bytes()).1.as_deref(),
+            Some("could not open <path>")
+        );
+    }
+
+    #[test]
+    fn startup_stderr_truncates_unicode_after_path_redaction() {
+        let prefix = "界".repeat(157);
+        let stderr = format!("{prefix}/invented/path with spaces");
+        assert_eq!(
+            startup_error(stderr.as_bytes()).1,
+            Some(format!("{prefix}<pa"))
+        );
+    }
+
+    #[test]
+    fn startup_stderr_does_not_skip_a_blank_first_line() {
+        assert_eq!(startup_error(&b"\nsecond"[..]).1, None);
+    }
+
+    #[test]
+    fn startup_stderr_does_not_fall_back_from_invalid_utf8() {
+        assert_eq!(startup_error(&b"\xff\nsecond"[..]).1, None);
+    }
+
+    #[test]
+    fn startup_stderr_does_not_print_a_malformed_record() {
+        assert_eq!(startup_error(&b"{\"message\":\"private\""[..]).1, None);
+    }
+
+    #[test]
+    fn startup_stderr_keeps_complete_first_line_with_an_oversized_tail() {
+        let stderr = format!("first\n{}", "x".repeat(8 * 1024));
+        assert_eq!(
+            startup_error(stderr.as_bytes()),
+            (None, Some("first".to_owned()))
+        );
+    }
+
+    #[test]
+    fn startup_stderr_does_not_print_a_partial_line_at_the_read_bound() {
+        assert_eq!(
+            startup_error("x".repeat(8 * 1024 + 1).as_bytes()),
+            (None, None)
+        );
+    }
 }

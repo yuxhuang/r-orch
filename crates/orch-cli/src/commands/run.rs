@@ -21,7 +21,12 @@ use std::pin::Pin;
 use std::process::ExitCode;
 
 pub async fn report_startup_diagnostics(engine: &Rpc, styles: &Styles) -> Result<()> {
-    let bootstrap = engine.request(args::UiBootstrapArgs {}).await?;
+    let bootstrap = engine
+        .lane()
+        .await
+        .launch_context()
+        .await
+        .map_err(client_error)?;
     for warning in bootstrap.startup_warnings {
         eprintln!("  {} {warning}", styles.paint(Color::Yellow, "⚠"));
     }
@@ -127,7 +132,13 @@ pub async fn serve_once(engine: &Rpc, flags: &crate::tree::ServeCmd) -> Result<E
 /// never break the JSON stream. A failed read is logged and does not stop the
 /// batch; dispatch's own preflight decides.
 async fn log_startup_diagnostics(engine: &Rpc, logger: &crate::serve::StructuredLogger) {
-    let warnings = match engine.request(args::UiBootstrapArgs {}).await {
+    let warnings = match engine
+        .lane()
+        .await
+        .launch_context()
+        .await
+        .map_err(client_error)
+    {
         Ok(bootstrap) => bootstrap.startup_warnings,
         Err(error) => {
             logger.log(

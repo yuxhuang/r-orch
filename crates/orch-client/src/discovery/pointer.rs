@@ -1,12 +1,10 @@
-//! Which project a 1.1 client is in (spec R34, R107, R135). **Inactive**:
-//! nothing calls it until the switch (plan T24); the live search stays
-//! [`Project::discover`]. It only reads.
+//! Read-only 1.1 project selection (spec R34, R107, R135).
 //!
 //! The order is 1.0's. `ORCH_SOCKET` picks the endpoint and never the
 //! project; the project is `ORCH_PROJECT_ROOT`, else the nearest ancestor of
 //! the working directory holding the pointer file.
 
-use super::{Project, validate_socket};
+use super::{Project, validate_socket, validate_start_socket};
 use crate::{ClientConfig, ClientError, NoDaemon};
 use nix::dir::Dir;
 use nix::errno::Errno;
@@ -74,6 +72,7 @@ pub(crate) enum PointerError {
     Client(#[from] ClientError),
 }
 
+#[cfg(test)]
 impl PointerError {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
@@ -88,10 +87,42 @@ impl PointerError {
     }
 }
 
+impl From<PointerError> for ClientError {
+    fn from(error: PointerError) -> Self {
+        use orch_proto::error::{ErrorBody, ErrorCode, Execution};
+        match error {
+            PointerError::Refused { .. } => Self::InvalidArguments(error.to_string()),
+            PointerError::Unimported { .. } => Self::Remote(
+                ErrorBody::new(
+                    ErrorCode::NotInitialized,
+                    &error.to_string(),
+                    Execution::NotExecuted,
+                )
+                .with_hint(IMPORT_HINT),
+            ),
+            PointerError::Client(error) => error,
+        }
+    }
+}
+
 /// Resolve the project of `config` without creating or changing anything.
 pub(crate) fn resolve(config: &ClientConfig) -> Result<Selection, PointerError> {
+    resolve_endpoint(config, validate_socket)
+}
+
+/// [`resolve`] for an explicit start, whose `ORCH_SOCKET` may name a parent
+/// that does not exist yet: the daemon creates it private (1.0's start
+/// contract).
+pub(crate) fn resolve_for_start(config: &ClientConfig) -> Result<Selection, PointerError> {
+    resolve_endpoint(config, validate_start_socket)
+}
+
+fn resolve_endpoint(
+    config: &ClientConfig,
+    validate: fn(&Path, Option<&Path>) -> Result<(), ClientError>,
+) -> Result<Selection, PointerError> {
     if let Some(socket) = &config.socket {
-        validate_socket(socket, config.test_socket_root.as_deref())?;
+        validate(socket, config.test_socket_root.as_deref())?;
     }
     let (root, id) = match &config.project_root {
         // As named: no walk, no fallback and no redirect out of a checkout.
@@ -324,6 +355,7 @@ fn parse_pointer(bytes: &[u8]) -> Option<String> {
 }
 
 mod record;
+pub(super) use record::{RunError, open_data_directory, open_run_below, open_run_directory};
 
 /// Resolve the data directory of an already selected project (R33, R107).
 /// Takes explicit inputs so callers and tests need no process-global settings.

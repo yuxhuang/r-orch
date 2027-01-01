@@ -1,3 +1,7 @@
+#[path = "support/isolated_project.rs"]
+mod isolated_project;
+use isolated_project::isolated_project_case;
+
 use orch_client::{Client, ClientConfig, ClientError, NoDaemon, Project};
 use orch_proto::bounded::{BoundedString, Id};
 use orch_proto::error::NoDaemonDetail;
@@ -10,7 +14,6 @@ use orch_proto::ops::{Request, args};
 use orch_proto::path::WirePath;
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-use std::process::Command;
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -450,35 +453,18 @@ fn assert_outcome_unknown(error: &ClientError) {
     assert_eq!(error.exit_code(), 7);
 }
 
+isolated_project_case!(
+    lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame,
+    isolated_lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame,
+    true
+);
+
 /// The daemon has read the whole `dispatch.run_task` frame when the reply is
 /// lost. A real socket and `connect`, so that a second dial would be seen.
 #[tokio::test]
-async fn lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame() {
-    const CHILD: &str = "ORCH_TEST_LOST_DISPATCH_REPLY_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::Builder::new()
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()
-            .unwrap();
-        // Set a permissive umask only in the child running this one test.
-        let status = Command::new("/bin/sh")
-            .args(["-c", "umask 000 && exec \"$@\"", "sh"])
-            .arg(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame",
-                "--nocapture",
-                "--test-threads",
-                "1",
-            ])
-            .env(CHILD, "1")
-            .env("TMPDIR", root.path())
-            .status()
-            .unwrap();
-        assert!(status.success(), "reply-loss fixture child exited {status}");
-        return;
-    }
-
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_frame() {
+    isolated_project::create_discovery_run();
     let dir = tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()
@@ -492,6 +478,11 @@ async fn lost_dispatch_run_task_reply_is_unknown_with_one_connection_and_one_fra
         .mode(0o700)
         .create(dir.path().join(".orchestry"))
         .unwrap();
+    fs::write(
+        dir.path().join(".orch-project"),
+        "proj_lost_reply_fixture\n",
+    )
+    .expect("write the invented project pointer");
     let socket = dir.path().join("s");
     let listener = UnixListener::bind(&socket).unwrap();
     fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();

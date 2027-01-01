@@ -191,6 +191,43 @@ pub(crate) fn joined_front(
     })
 }
 
+/// A test harness's direct reach into the served project: snapshot reads and
+/// units of work as one fixed caller. It holds the weak handle only, so it
+/// exposes no runtime, launch or raw SQL, and is refused once a Stop began.
+#[cfg(all(feature = "testing", target_os = "linux"))]
+struct ProjectAccess {
+    handle: JoinedRequestHandle,
+    caller: Caller,
+}
+
+#[cfg(all(feature = "testing", target_os = "linux"))]
+impl crate::testing::OwnerAccess for ProjectAccess {
+    fn read(
+        &self,
+        work: crate::testing::AccessRead,
+    ) -> crate::testing::Accessed<std::result::Result<(), NativeReadError>> {
+        Box::pin(self.handle.read(self.caller.clone(), work))
+    }
+
+    fn write(
+        &self,
+        work: WriteWork,
+    ) -> crate::testing::Accessed<std::result::Result<(), NativeReadError>> {
+        let attempt = self.handle.write(self.caller.clone(), work);
+        Box::pin(async move { attempt.await?.result.map_err(NativeReadError::Store) })
+    }
+}
+
+#[cfg(all(feature = "testing", target_os = "linux"))]
+impl Composed {
+    pub(crate) fn owner_access(
+        handle: JoinedRequestHandle,
+        caller: Caller,
+    ) -> Box<dyn crate::testing::OwnerAccess> {
+        Box::new(ProjectAccess { handle, caller })
+    }
+}
+
 impl Runtime for HandleRuntime {
     type LogStream = NativeEvents;
 

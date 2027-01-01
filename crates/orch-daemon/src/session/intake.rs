@@ -147,12 +147,148 @@ pub(crate) struct Intake {
     reply_cutoff: watch::Sender<Option<Instant>>,
     #[cfg(test)]
     before_claim: Mutex<Option<Pause>>,
+    #[cfg(test)]
+    cutoff_trace: Mutex<Option<Arc<CutoffTrace>>>,
 }
 
 /// Reports that a whole first frame has been read, then waits for the test
 /// before the claim.
 #[cfg(test)]
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+#[cfg(test)]
+pub(crate) use cutoff_observation::{CutoffTrace, trace_wait};
+
+#[cfg(test)]
+mod cutoff_observation {
+    use super::{Arc, Context, Instant, Mutex, lock};
+    use std::fmt::Write as _;
+    use std::future::Future;
+    use std::time::Duration;
+
+    /// Private trace for one synthetic connection. Store events in memory so CI
+    /// output cannot block either side of the watchdog race.
+    pub(crate) struct CutoffTrace {
+        origin: Instant,
+        events: Mutex<(Vec<CutoffEvent>, usize)>,
+    }
+
+    type CutoffEvent = (Duration, &'static str, Option<Duration>);
+
+    impl CutoffTrace {
+        pub(crate) fn new() -> Self {
+            Self {
+                origin: Instant::now(),
+                events: Mutex::new((Vec::with_capacity(128), 0)),
+            }
+        }
+
+        pub(crate) fn record(&self, event: &'static str, deadline: Option<Instant>) {
+            let mut events = lock(&self.events);
+            if events.0.len() == 128 {
+                events.1 += 1;
+                return;
+            }
+            events.0.push((
+                self.origin.elapsed(),
+                event,
+                deadline.map(|by| by.duration_since(self.origin)),
+            ));
+        }
+
+        pub(crate) fn format_report(&self, separator: &str) -> String {
+            let events = lock(&self.events);
+            let mut report = String::new();
+            for (sequence, (elapsed, event, deadline)) in events.0.iter().enumerate() {
+                write!(
+                    report,
+                    "new-1 {sequence:03} +{elapsed:?} {event} deadline={deadline:?}{separator}"
+                )
+                .expect("format cutoff event");
+            }
+            write!(report, "new-1 omitted={}", events.1).expect("format cutoff omission count");
+            report
+        }
+
+        pub(crate) fn report(&self) {
+            eprintln!("{}", self.format_report("\n"));
+        }
+
+        /// The latest deadline the intake installed, even before a close.
+        pub(crate) fn latest_installed_cutoff(&self) -> Option<Instant> {
+            let events = lock(&self.events);
+            let &(_, _, deadline) = events
+                .0
+                .iter()
+                .rfind(|&&(_, event, _)| event == "installed minimum")?;
+            Some(self.origin + deadline?)
+        }
+
+        /// Find the installed deadline that the connection actually selected.
+        pub(crate) fn selected_installed_cutoff(&self) -> Option<Instant> {
+            let events = lock(&self.events);
+            let selected = events
+                .0
+                .iter()
+                .position(|&(_, event, _)| event == "cutoff selected")?;
+            let before_selection = &events.0[..selected];
+            let (_, _, deadline) = before_selection
+                .iter()
+                .rfind(|&&(_, event, _)| event == "cutoff poll")?;
+            let deadline = (*deadline)?;
+            before_selection
+                .iter()
+                .any(|&(_, event, installed)| {
+                    event == "installed minimum" && installed == Some(deadline)
+                })
+                .then_some(self.origin + deadline)
+        }
+    }
+
+    struct TraceWake {
+        trace: Arc<CutoffTrace>,
+        event: &'static str,
+        deadline: Option<Instant>,
+        original: std::task::Waker,
+    }
+
+    impl std::task::Wake for TraceWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.trace.record(self.event, self.deadline);
+            self.original.wake_by_ref();
+        }
+    }
+
+    pub(crate) async fn trace_wait<F: Future>(
+        future: F,
+        trace: &Arc<CutoffTrace>,
+        poll: &'static str,
+        wake: &'static str,
+        deadline: Option<Instant>,
+    ) -> F::Output {
+        let mut future = std::pin::pin!(future);
+        let mut observer: Option<Arc<TraceWake>> = None;
+        std::future::poll_fn(|cx| {
+            trace.record(poll, deadline);
+            let next = match observer.take() {
+                Some(existing) if existing.original.will_wake(cx.waker()) => existing,
+                _ => Arc::new(TraceWake {
+                    trace: Arc::clone(trace),
+                    event: wake,
+                    deadline,
+                    original: cx.waker().clone(),
+                }),
+            };
+            let waker = std::task::Waker::from(Arc::clone(observer.insert(next)));
+            future.as_mut().poll(&mut Context::from_waker(&waker))
+        })
+        .await
+    }
+}
 
 impl Intake {
     pub(crate) fn new(
@@ -171,6 +307,8 @@ impl Intake {
             reply_cutoff: watch::channel(None).0,
             #[cfg(test)]
             before_claim: Mutex::default(),
+            #[cfg(test)]
+            cutoff_trace: Mutex::default(),
         })
     }
 
@@ -211,6 +349,33 @@ impl Intake {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
+        self.admit_connection(
+            stream,
+            peer,
+            #[cfg(test)]
+            None,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn admit_observed(
+        self: &Arc<Self>,
+        stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+        peer: Peer,
+        trace: Arc<CutoffTrace>,
+    ) {
+        *lock(&self.cutoff_trace) = Some(Arc::clone(&trace));
+        self.admit_connection(stream, peer, Some(trace));
+    }
+
+    fn admit_connection<S>(
+        self: &Arc<Self>,
+        stream: S,
+        peer: Peer,
+        #[cfg(test)] trace: Option<Arc<CutoffTrace>>,
+    ) where
+        S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    {
         if peer.uid != Some(self.config.euid) {
             tracing::debug!(peer_uid = ?peer.uid, peer_pid = ?peer.pid, "peer credential rejected");
             return;
@@ -233,8 +398,22 @@ impl Intake {
         let connection = async move {
             tokio::select! {
                 biased;
-                () = reply_cutoff(&mut cutoff) => {}
-                () = task => {}
+                () = reply_cutoff(
+                    &mut cutoff,
+                    #[cfg(test)]
+                    trace.as_ref(),
+                ) => {
+                    #[cfg(test)]
+                    if let Some(trace) = &trace {
+                        trace.record("cutoff selected", None);
+                    }
+                }
+                () = task => {
+                    #[cfg(test)]
+                    if let Some(trace) = &trace {
+                        trace.record("session selected", None);
+                    }
+                }
             }
         };
         state.tasks.spawn(under_custody((connection, custody)));
@@ -243,11 +422,21 @@ impl Intake {
     /// The latch gives all writers one absolute deadline, shortened when the
     /// outcome becomes available. Repeated publication cannot extend it.
     pub(crate) fn limit_replies(&self, cutoff: Instant) {
+        #[cfg(test)]
+        let trace = lock(&self.cutoff_trace).clone();
         self.reply_cutoff.send_if_modified(|current| {
             if current.is_some_and(|previous| previous <= cutoff) {
+                #[cfg(test)]
+                if let Some(trace) = &trace {
+                    trace.record("retained minimum", *current);
+                }
                 return false;
             }
             *current = Some(cutoff);
+            #[cfg(test)]
+            if let Some(trace) = &trace {
+                trace.record("installed minimum", *current);
+            }
             true
         });
     }
@@ -300,7 +489,11 @@ impl Intake {
             let deadline = Instant::now() + bound;
             tokio::select! {
                 biased;
-                () = reply_cutoff(&mut cutoff) => {}
+                () = reply_cutoff(
+                    &mut cutoff,
+                    #[cfg(test)]
+                    None,
+                ) => {}
                 () = sleep_until(deadline) => {}
                 () = async { while tasks.join_next().await.is_some() {} } => return,
             }
@@ -639,13 +832,41 @@ fn busy(message: &str, cap: Option<u32>) -> HandshakeReply {
 }
 
 /// Observe a deadline even when an idle socket has no I/O to wake it.
-async fn reply_cutoff(cutoff: &mut watch::Receiver<Option<Instant>>) {
+async fn reply_cutoff(
+    cutoff: &mut watch::Receiver<Option<Instant>>,
+    #[cfg(test)] trace: Option<&Arc<CutoffTrace>>,
+) {
     loop {
         let deadline = *cutoff.borrow_and_update();
+        #[cfg(test)]
+        if let Some(trace) = trace {
+            trace.record("cutoff poll", deadline);
+        }
         let elapsed = async {
             match deadline {
-                Some(deadline) if Instant::now() < deadline => sleep_until(deadline).await,
-                Some(_) => {}
+                Some(deadline) if Instant::now() < deadline => {
+                    let sleep = sleep_until(deadline);
+                    #[cfg(test)]
+                    if let Some(trace) = trace {
+                        trace_wait(
+                            sleep,
+                            trace,
+                            "deadline poll",
+                            "deadline wake",
+                            Some(deadline),
+                        )
+                        .await;
+                        return;
+                    }
+                    sleep.await;
+                }
+                Some(_) =>
+                {
+                    #[cfg(test)]
+                    if let Some(trace) = trace {
+                        trace.record("deadline already elapsed on poll", deadline);
+                    }
+                }
                 None => std::future::pending().await,
             }
         };
@@ -653,6 +874,13 @@ async fn reply_cutoff(cutoff: &mut watch::Receiver<Option<Instant>>) {
             biased;
             () = elapsed => return,
             changed = cutoff.changed() => {
+                #[cfg(test)]
+                if let Some(trace) = trace {
+                    trace.record(
+                        if changed.is_ok() { "watch change received" } else { "watch closed" },
+                        *cutoff.borrow(),
+                    );
+                }
                 if changed.is_err() {
                     return;
                 }

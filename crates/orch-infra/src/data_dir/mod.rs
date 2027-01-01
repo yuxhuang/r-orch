@@ -3,7 +3,7 @@ pub mod backup;
 pub mod confined;
 pub mod destination;
 mod init;
-pub use init::{InitError, Initialized};
+pub use init::{InitError, InitSettings, Initialized};
 pub mod paths;
 #[cfg(target_os = "linux")]
 mod provenance;
@@ -101,6 +101,30 @@ pub fn init(
             holder,
         },
         scan_legacy,
+        &mut |_| Ok(()),
+    )
+}
+
+/// Create a CLI project with its authored files and initial settings.
+pub fn init_with_settings(
+    project_dir: &Path,
+    data_home: &Path,
+    data_dir: Option<&Path>,
+    agent_context: bool,
+    holder: &Holder,
+    scan_legacy: fn(std::os::fd::BorrowedFd<'_>, &Path) -> Result<bool, String>,
+    settings: &InitSettings<'_>,
+) -> Result<Initialized, InitError> {
+    init::initialize_with_settings(
+        &init::InitRequest {
+            project_dir,
+            data_home,
+            data_dir,
+            agent_context,
+            holder,
+        },
+        scan_legacy,
+        Some(settings),
         &mut |_| Ok(()),
     )
 }
@@ -470,20 +494,48 @@ impl DataDir {
         &self.root
     }
 
-    /// The held root and lock are still what their names lead to, and still
-    /// private.
-    pub(crate) fn check_identity(&self) -> Result<(), DataDirError> {
+    /// The lock witness of a running holder: the held root and lock are still
+    /// what their names lead to, and still private. Every error means the held
+    /// name is missing, replaced or cannot be checked, and the holder has no
+    /// way to tell that from a loss: it must withdraw. The look opens the name
+    /// read-only, follows no symbolic link and refuses a lock that has a
+    /// second name, so it repairs, recreates and rewrites nothing, and it does
+    /// not reacquire.
+    pub fn check_identity(&self) -> Result<(), DataDirError> {
         private_dir(&self.root)?;
         same_inode(&self.root, &ConfinedDir::open(&self.path)?)?;
-        let named = self.root.open_file("orch.lock", FileAccess::Untrusted)?;
-        private_file(&named)?;
-        same_inode(&*self._lock, &named)
+        check_lock_name(&self.root, &fstat(&*self._lock).map_err(io::Error::from)?)
+    }
+
+    /// Capture a read-only identity check with no reference to the held
+    /// directory or either lock. The caller pins both inodes by keeping the
+    /// original DataDir until its final check.
+    pub fn identity_witness(
+        &self,
+    ) -> Result<impl Fn() -> Result<(), DataDirError> + use<>, DataDirError> {
+        let path = self.path.clone();
+        let root = fstat(&self.root).map_err(io::Error::from)?;
+        let lock = fstat(&*self._lock).map_err(io::Error::from)?;
+        Ok(move || {
+            let named_root = ConfinedDir::open(&path)?;
+            let identity = fstat(&named_root).map_err(io::Error::from)?;
+            private_entry(&identity)?;
+            same_identity(&root, &identity)?;
+            check_lock_name(&named_root, &lock)
+        })
     }
 
     /// SQLite's fixed-path exception to R102. The root remains locked and private.
     pub fn database_path(&self) -> PathBuf {
         self.path.join("orch.db")
     }
+}
+
+fn check_lock_name(root: &ConfinedDir, lock: &FileStat) -> Result<(), DataDirError> {
+    let named = root.open_file("orch.lock", FileAccess::Untrusted)?;
+    let named = fstat(&named).map_err(io::Error::from)?;
+    private_entry(&named)?;
+    same_identity(lock, &named)
 }
 
 #[cfg(target_os = "macos")]
@@ -891,5 +943,221 @@ mod existing_only_tests {
             "{error:?}"
         );
         assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+    }
+}
+
+/// The running holder's witness ([`DataDir::check_identity`]): what its name
+/// must still lead to, and that a lost name is reported and never repaired.
+#[cfg(test)]
+mod lock_witness_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn holder(pid: u32) -> Holder {
+        Holder {
+            kind: LockKind::Daemon,
+            pid,
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "test".into(),
+        }
+    }
+
+    fn private(path: &Path) {
+        std::fs::create_dir(path).expect("create the synthetic directory");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .expect("make the synthetic directory private");
+    }
+
+    fn lock(path: &Path) -> PathBuf {
+        path.join("orch.lock")
+    }
+
+    /// Each entry of the directory with what a look could change: device,
+    /// inode, mode and the times of its last changes.
+    fn layout(path: &Path) -> BTreeMap<String, (u64, u64, u32, i64, i64)> {
+        std::fs::read_dir(path)
+            .expect("read the synthetic data directory")
+            .map(|entry| {
+                let entry = entry.expect("a readable entry");
+                let metadata = entry.metadata().expect("the entry's metadata");
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    (
+                        metadata.dev(),
+                        metadata.ino(),
+                        metadata.mode(),
+                        metadata.mtime(),
+                        metadata.ctime(),
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    fn free(path: &Path) -> bool {
+        Flock::lock(
+            File::open(path).expect("open the named lock"),
+            FlockArg::LockExclusiveNonblock,
+        )
+        .is_ok()
+    }
+
+    #[test]
+    fn an_intact_lock_passes_every_look_and_nothing_changes() {
+        let temp = tempfile::tempdir().expect("a synthetic data directory");
+        let path = temp.path().join("data");
+        let data = DataDir::acquire(&path, &holder(11)).expect("acquire the lock");
+        let before = layout(&path);
+        let record = std::fs::read(lock(&path)).expect("read the holder record");
+        for look in 0..3 {
+            data.check_identity()
+                .unwrap_or_else(|error| panic!("look {look} of an intact lock: {error:?}"));
+        }
+        assert_eq!(layout(&path), before, "a look changes nothing");
+        assert_eq!(
+            std::fs::read(lock(&path)).expect("read the holder record again"),
+            record
+        );
+        assert!(!free(&lock(&path)), "the lock is still held");
+        drop(data);
+        assert!(free(&lock(&path)), "released with its holder");
+    }
+
+    #[test]
+    fn a_removed_lock_name_is_a_loss_that_is_never_repaired() {
+        let temp = tempfile::tempdir().expect("a synthetic data directory");
+        let path = temp.path().join("data");
+        let data = DataDir::acquire(&path, &holder(11)).expect("acquire the lock");
+        std::fs::remove_file(lock(&path)).expect("remove the held lock's name");
+        for look in 0..2 {
+            let error = data.check_identity().expect_err("a missing name is a loss");
+            assert!(
+                matches!(
+                    &error,
+                    DataDirError::Confined(ConfinedError::Io(e))
+                        if e.kind() == io::ErrorKind::NotFound
+                ),
+                "look {look}: {error:?}"
+            );
+        }
+        assert!(
+            !lock(&path).exists(),
+            "the witness does not recreate the lost name"
+        );
+        drop(data);
+        assert!(!lock(&path).exists(), "nothing is left for a successor");
+    }
+
+    #[test]
+    fn a_replaced_lock_name_is_a_loss_and_the_replacement_is_left_alone() {
+        let temp = tempfile::tempdir().expect("a synthetic data directory");
+        let path = temp.path().join("data");
+        let data = DataDir::acquire(&path, &holder(11)).expect("acquire the lock");
+        let held = path.join("old.lock");
+        std::fs::rename(lock(&path), &held).expect("move the held inode aside");
+        std::fs::write(lock(&path), b"replacement").expect("put another inode at the name");
+        std::fs::set_permissions(lock(&path), std::fs::Permissions::from_mode(0o600))
+            .expect("make the replacement private");
+
+        let error = data
+            .check_identity()
+            .expect_err("a replaced name is a loss");
+        assert!(
+            matches!(error, DataDirError::InvalidLocation(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read(lock(&path)).expect("read the replacement"),
+            b"replacement",
+            "the witness rewrites nothing at the name"
+        );
+        assert!(held.exists(), "the held inode is not moved back");
+        // Custody of the held inode stays with its holder until it lets go.
+        assert!(!free(&held), "the held inode is still locked");
+        drop(data);
+        assert!(free(&held), "released with its holder");
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_checked_is_a_loss() {
+        let temp = tempfile::tempdir().expect("a synthetic data directory");
+        let path = temp.path().join("data");
+        let data = DataDir::acquire(&path, &holder(11)).expect("acquire the lock");
+        let moved = temp.path().join("moved.lock");
+
+        // A link at the name is never followed.
+        std::fs::rename(lock(&path), &moved).expect("move the held inode aside");
+        std::os::unix::fs::symlink(&moved, lock(&path)).expect("put a link at the name");
+        assert!(
+            data.check_identity().is_err(),
+            "a link at the name is a loss"
+        );
+
+        // A replacement the holder did not make private.
+        std::fs::remove_file(lock(&path)).expect("remove the link");
+        std::fs::write(lock(&path), b"replacement").expect("put another inode at the name");
+        std::fs::set_permissions(lock(&path), std::fs::Permissions::from_mode(0o644))
+            .expect("leave the replacement public");
+        assert!(
+            matches!(
+                data.check_identity()
+                    .expect_err("a public replacement is a loss"),
+                DataDirError::Permissions
+            ),
+            "a public replacement is a loss"
+        );
+
+        // The held inode at the name again, but through a second link: the
+        // confined look refuses a file that has more than one name.
+        std::fs::remove_file(lock(&path)).expect("remove the public replacement");
+        std::fs::hard_link(&moved, lock(&path)).expect("lead the name to the held inode");
+        assert!(
+            matches!(
+                data.check_identity()
+                    .expect_err("a second name for the lock is a loss"),
+                DataDirError::Confined(ConfinedError::HardLink(_))
+            ),
+            "a second name for the lock is a loss"
+        );
+        std::fs::remove_file(&moved).expect("leave the held inode one name");
+        data.check_identity()
+            .expect("the held inode under its one name again");
+        assert!(!free(&lock(&path)), "still held");
+
+        // A directory that is no longer private.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make the data directory public");
+        assert!(
+            matches!(
+                data.check_identity()
+                    .expect_err("a public directory is a loss"),
+                DataDirError::Permissions
+            ),
+            "a public directory is a loss"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("make the data directory private again");
+        assert!(data.check_identity().is_ok());
+
+        // Another directory at the held root's name.
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::rename(&path, &elsewhere).expect("move the held root aside");
+        private(&path);
+        let error = data
+            .check_identity()
+            .expect_err("a replaced root is a loss");
+        assert!(
+            matches!(error, DataDirError::InvalidLocation(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&path)
+                .expect("read the replacement root")
+                .count(),
+            0,
+            "the witness writes nothing into a replacement root"
+        );
     }
 }

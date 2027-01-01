@@ -249,6 +249,7 @@ struct Pending {
     carried: u64,
     confirmed: bool,
     outcome: Option<Arc<RemoteOutcome>>,
+    original_submission: bool,
 }
 
 /// A proof lives for less than 5,000 ms in all. The producer's wait and the
@@ -392,10 +393,31 @@ impl PeerLink for PeerLinkHandle {
         self.challenge_aged(request, &mut || Some(0))
     }
 
+    fn challenge_original_terminal(
+        &self,
+        request: PeerTransition,
+    ) -> store::Result<Box<dyn PeerChallenge>> {
+        if request.action != PeerAction::Terminal {
+            return Err(StoreError::StaleEpoch);
+        }
+        self.issue(request, &mut || Some(0), true)
+    }
+
     fn challenge_aged(
         &self,
         request: PeerTransition,
         age: &mut dyn FnMut() -> Option<u64>,
+    ) -> store::Result<Box<dyn PeerChallenge>> {
+        self.issue(request, age, false)
+    }
+}
+
+impl PeerLinkHandle {
+    fn issue(
+        &self,
+        request: PeerTransition,
+        age: &mut dyn FnMut() -> Option<u64>,
+        original_submission: bool,
     ) -> store::Result<Box<dyn PeerChallenge>> {
         let mut state = self.state.lock().map_err(|_| StoreError::StaleEpoch)?;
         let started = state.sample()?;
@@ -443,6 +465,7 @@ impl PeerLink for PeerLinkHandle {
             carried,
             confirmed: false,
             outcome: None,
+            original_submission,
         });
         Ok(Box::new(PeerChallengeHandle {
             state: Arc::downgrade(&self.state),
@@ -574,6 +597,26 @@ pub(super) fn verified<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
     proof: Proof<'_>,
     operation: impl FnOnce(U, orch_domain::TaskStatus) -> store::Result<T>,
 ) -> store::Result<T> {
+    verified_origin(
+        access,
+        current,
+        prior,
+        lease,
+        evidence,
+        proof,
+        |unit, status, _| operation(unit, status),
+    )
+}
+
+pub(super) fn verified_origin<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
+    access: U,
+    current: &RestartSession,
+    prior: Option<&RestartSession>,
+    lease: &Lease,
+    evidence: &ExecutionIdentity,
+    proof: Proof<'_>,
+    operation: impl FnOnce(U, orch_domain::TaskStatus, bool) -> store::Result<T>,
+) -> store::Result<T> {
     let unit = access.borrow();
     active(unit, current)?;
     let action = match proof {
@@ -586,7 +629,7 @@ pub(super) fn verified<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
             return Err(StoreError::StaleEpoch);
         }
         crate::clock::verify_execution(evidence).map_err(|_| StoreError::StaleEpoch)?;
-        return operation(access, orch_domain::TaskStatus::InProgress);
+        return operation(access, orch_domain::TaskStatus::InProgress, false);
     }
     let state = unit
         .shared
@@ -663,7 +706,7 @@ pub(super) fn verified<'a, 'b: 'a, T, U: Borrow<Unit<'a, 'b>>>(
     if expired(pending.carried, pending.started, state.sample()?) {
         return Err(StoreError::StaleEpoch);
     }
-    let result = operation(access, task.status);
+    let result = operation(access, task.status, pending.original_submission);
     drop(state);
     result
 }

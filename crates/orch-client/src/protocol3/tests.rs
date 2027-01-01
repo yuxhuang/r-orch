@@ -1,3 +1,5 @@
+use crate::agent_change::isolated_project::{self, isolated_project_case};
+
 use super::*;
 use orch_proto::bounded::{BoundedString, BoundedVec, Id, ShortText, Text};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -2117,10 +2119,20 @@ async fn assign_treats_an_inconsistent_terminal_frame_as_unknown() {
     }
 }
 
+isolated_project_case!(
+    assign_over_the_project_socket_reports_that_no_daemon_answers,
+    isolated_assign_over_the_project_socket_reports_that_no_daemon_answers,
+    false
+);
+
 #[tokio::test]
-async fn assign_over_the_project_socket_reports_that_no_daemon_answers() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_assign_over_the_project_socket_reports_that_no_daemon_answers() {
+    isolated_project::create_discovery_run();
     let harness = Harness::new();
     let root = harness._root.path().to_path_buf();
+    std::fs::write(root.join(".orch-project"), "proj_assign_fixture\n")
+        .expect("write the invented project pointer");
     let config = ClientConfig {
         cwd: root.clone(),
         project_root: Some(root.clone()),
@@ -2132,6 +2144,8 @@ async fn assign_over_the_project_socket_reports_that_no_daemon_answers() {
     };
     let error = assign::invoke(&config, assignment(None)).await.unwrap_err();
     assert!(matches!(error, ClientError::Connection(_)), "{error:?}");
+    // Exit 3, a directory that is no project, is a connection failure too.
+    assert_eq!(error.exit_code(), 7, "{error:?}");
 }
 
 // -- the task change entry ---------------------------------------------------
@@ -2431,9 +2445,22 @@ fn without_a_daemon(harness: &Harness) -> ClientConfig {
     }
 }
 
+isolated_project_case!(
+    task_changes_over_the_project_socket_report_that_no_daemon_answers,
+    isolated_task_changes_over_the_project_socket_report_that_no_daemon_answers,
+    false
+);
+
 #[tokio::test]
-async fn task_changes_over_the_project_socket_report_that_no_daemon_answers() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_task_changes_over_the_project_socket_report_that_no_daemon_answers() {
+    isolated_project::create_discovery_run();
     let harness = Harness::new();
+    std::fs::write(
+        harness._root.path().join(".orch-project"),
+        "proj_task_change_fixture\n",
+    )
+    .expect("write the invented project pointer");
     let config = without_a_daemon(&harness);
     for (change, wire) in task_changes(Some(12)) {
         let error = task_change::invoke(&config, keyed(change))
@@ -2443,6 +2470,7 @@ async fn task_changes_over_the_project_socket_report_that_no_daemon_answers() {
             matches!(error, ClientError::Connection(_)),
             "{wire}: {error:?}"
         );
+        assert_eq!(error.exit_code(), 7, "{wire}: {error:?}");
     }
 }
 

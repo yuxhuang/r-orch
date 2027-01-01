@@ -1,3 +1,7 @@
+#[path = "support/isolated_project.rs"]
+mod isolated_project;
+use isolated_project::isolated_project_case;
+
 use orch_client::{ClientConfig, Project};
 use orch_proto::handshake::{Caller, CallerKind, SessionMode};
 use std::fs;
@@ -81,9 +85,19 @@ fn discovery_rejects_unsafe_modes_symlinks_fifos_and_oversize_without_hanging() 
     assert!(project.read_record().is_err());
 }
 
+isolated_project_case!(
+    test_root_confinement_checks_components_and_resolves_symlink_parents,
+    isolated_test_root_confinement_checks_components_and_resolves_symlink_parents,
+    false
+);
+
 #[tokio::test]
-async fn test_root_confinement_checks_components_and_resolves_symlink_parents() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_test_root_confinement_checks_components_and_resolves_symlink_parents() {
+    isolated_project::create_discovery_run();
     let p = project();
+    fs::write(p.path().join(".orch-project"), "proj_boundary_fixture\n")
+        .expect("write the invented project pointer");
     let base = tempfile::Builder::new().prefix("oc-").tempdir().unwrap();
     let allowed = base.path().join("allowed");
     let sibling = base.path().join("allowed-sibling");
