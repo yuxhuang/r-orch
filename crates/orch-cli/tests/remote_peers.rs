@@ -27,6 +27,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use orch_client::{Project, protocol3::call::Session};
 use orch_proto::{
+    error::ErrorCode,
     handshake::{Caller, CallerKind, SessionMode},
     ops::{
         Request,
@@ -4105,13 +4106,66 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
         &[&controller, &worker],
         || worker.path("started").exists(),
     );
-    controller.ok(&["remote", "remove", "w1"]);
-    controller.wait_task(
-        &task,
-        "failed",
-        "removed link task failed",
-        &[&controller, &worker],
-    );
+    let final_status = if controller.joined() {
+        let peers = [&controller, &worker];
+        let running = controller.runs(&task);
+        assert_eq!(running.len(), 1);
+        let run = running[0]["id"].as_str().expect("the controller run ID");
+        for (args, reason) in [
+            (
+                &["remote", "remove", "w1"][..],
+                "The end of these runs is not confirmed:",
+            ),
+            (
+                &["remote", "remove", "w1", "--assume-stopped"][..],
+                "These runs are still open:",
+            ),
+        ] {
+            let output = controller.cli(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(ErrorCode::Conflict.exit_code()),
+                "remote remove {args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("Remote w1 cannot be removed. {reason} {run}.")),
+                "remote remove {args:?}: {stderr}"
+            );
+            assert_eq!(controller.json(&["remote", "list"])[0]["alias"], "w1");
+            assert_eq!(controller.status("w1")["online"], true);
+            let value = controller.task_value(&task);
+            assert_eq!(value["status"], "in_progress");
+            assert_eq!(value["attempts"], 1);
+            let runs = controller.runs(&task);
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0]["id"], run);
+            assert!(!worker.path("effect").exists());
+        }
+        release(&worker);
+        let value = controller.wait_task(&task, "done", "remote task done once", &peers);
+        assert_eq!(value["attempts"], 1);
+        let runs = controller.runs(&task);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["id"], run);
+        assert_eq!(worker.tasks().len(), 1);
+        assert_eq!(text(worker.path("effect")), "effect\n");
+        assert!(
+            controller
+                .ok(&["remote", "remove", "w1", "--assume-stopped"])
+                .contains("orch could not check")
+        );
+        "done"
+    } else {
+        controller.ok(&["remote", "remove", "w1"]);
+        controller.wait_task(
+            &task,
+            "failed",
+            "removed link task failed",
+            &[&controller, &worker],
+        );
+        "failed"
+    };
     wait(
         "worker sees disconnected controller",
         &[&controller, &worker],
@@ -4126,12 +4180,14 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
     );
     let runs = controller.runs(&task);
     assert_eq!(runs.len(), 1);
-    assert!(
-        runs[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("outcome unknown")
-    );
+    if !controller.joined() {
+        assert!(
+            runs[0]["error"]
+                .as_str()
+                .expect("the removed link's run error")
+                .contains("outcome unknown")
+        );
+    }
     controller.stop(Signal::SIGTERM);
     controller.start(None);
     assert!(
@@ -4141,7 +4197,8 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
             .unwrap()
             .is_empty()
     );
-    assert_eq!(controller.task_value(&task)["status"], "failed");
+    assert_eq!(controller.task_value(&task)["status"], final_status);
+    assert_eq!(controller.runs(&task).len(), 1);
 }
 
 #[test]
