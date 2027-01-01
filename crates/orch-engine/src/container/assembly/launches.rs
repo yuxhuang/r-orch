@@ -24,7 +24,7 @@ use crate::orchestrator::claim_v2::Refusal as ClaimRefusal;
 use crate::orchestrator::lifecycle_v2::assembly::{
     Began, Lifecycle, Request, StartDisposition, StartRefusal, admission::DiskAdmission,
 };
-use crate::orchestrator::lifecycle_v2::outbound::{Dispatched, Outbound};
+use crate::orchestrator::lifecycle_v2::outbound::{Dispatched, Outbound, PlannedError};
 use crate::peer_facade::inbound::Inbound;
 use crate::scheduler::{
     LegacyScheduler,
@@ -634,9 +634,14 @@ impl Routes {
                     };
                     let provider = self.port.provider.clone();
                     let projection = self.remote_projection.clone();
-                    let Some(answer) = within_replan(
-                        replanning,
-                        self.outbound.dispatch_planned(
+                    if replanning.is_some_and(|deadline| Instant::now() >= deadline) {
+                        return Ok(None);
+                    }
+                    // Once a remote claim starts, its answer can carry custody.
+                    // The replan cutoff must not drop that answer.
+                    let answer = self
+                        .outbound
+                        .dispatch_planned(
                             request,
                             launch.clone(),
                             acceptance.clone(),
@@ -645,12 +650,8 @@ impl Routes {
                                 provider.plan_context_is_current(evidence)
                                     && projection.current_candidate(&evidence.agent, task)
                             },
-                        ),
-                    )
-                    .await
-                    else {
-                        return Ok(None);
-                    };
+                        )
+                        .await;
                     match answer {
                         Ok(Dispatched::Blocked(
                             reason @ ("shutting_down" | "ownership_lost" | "interrupted"
@@ -665,12 +666,21 @@ impl Routes {
                         ) => {
                             skips.agents.insert(agent);
                         }
+                        Ok(Dispatched::Refused(ClaimRefusal::Held(lease)))
+                            if lease.agent == agent && lease.task != task =>
+                        {
+                            skips.agents.insert(agent);
+                        }
                         // A submitted run is queued. Held and replayed runs
                         // already have custody and are never submitted here.
                         Ok(_) => {
                             skips.tasks.insert(task);
                         }
-                        Err(error) => {
+                        Err(PlannedError::BeforeClaim(error)) => {
+                            tracing::warn!(%error, "automatic remote start failed before its claim");
+                            skips.tasks.insert(task);
+                        }
+                        Err(PlannedError::Lost(error)) => {
                             tracing::warn!(%error, "automatic remote start lost its answer");
                             return Err(LaunchError::Lost);
                         }
