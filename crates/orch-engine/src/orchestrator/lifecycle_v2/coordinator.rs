@@ -5172,7 +5172,7 @@ fn finish_record(
         || (status == RunStatus::Cancelled && completion_override == Some(TaskStatus::Failed));
     let retry = if follow_failure_rule && task.attempts < task.max_attempts {
         let delay = orch_domain::calculate_retry_delay(
-            task.attempts,
+            task.attempts.saturating_sub(1),
             deps.config.scheduling.retry_base_delay_ms,
             deps.config.scheduling.retry_max_delay_ms,
         );
