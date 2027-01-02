@@ -1174,14 +1174,18 @@ async fn backup_with_peer_history(root: &Path, data: &Path, caller: Caller) -> s
 async fn restored_peer_history_keeps_its_alias_until_the_owner_confirms() {
     use orch_core::store::leases::restart::PeerReservationState;
     use orch_domain::RunStatus;
-    use std::os::unix::fs::PermissionsExt;
+    use orch_infra::sqlite::migrations::migrate;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     let temp = tempfile::tempdir().expect("an invented project");
     let root = temp.path().canonicalize().expect("its canonical directory");
     std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
         .expect("make the project private");
     let paths = Paths::new(&root);
-    std::fs::create_dir(paths.root()).expect("initialize the invented project");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(paths.root())
+        .expect("initialize the invented project privately");
     let files = FileRemoteStore::new(paths.clone());
     files
         .add_bounded(
@@ -1202,9 +1206,30 @@ async fn restored_peer_history_keeps_its_alias_until_the_owner_confirms() {
     std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o600))
         .expect("make the pointer private");
     let scratch = root.join("tmp");
-    std::fs::create_dir(&scratch).expect("private restore scratch");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&scratch)
+        .expect("private restore scratch");
     let data = root.join("data");
-    let backup = backup_with_peer_history(&root, &data, caller.clone()).await;
+    let backup = backup_with_peer_history(&root, &root.join("backup-source"), caller.clone()).await;
+    // The open reservation belongs to the backup. The replacement must be a
+    // readable database bound to the same project, with no open reservations.
+    {
+        let directory = DataDir::acquire(&data, &holder()).expect("the replacement directory");
+        let mut db = open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open the replacement database");
+        migrate(&directory, &mut db).expect("initialize the replacement schema");
+        db.execute(
+            "INSERT INTO projects VALUES (?1,?1,'synthetic','active',0,1)",
+            [&caller.project],
+        )
+        .expect("register the replacement project");
+        db.execute(
+            "INSERT INTO daemon_config(key,value,revision) VALUES('project-directory',?1,1)",
+            [root.to_str().expect("a text project path")],
+        )
+        .expect("bind the replacement database to the project");
+    }
     let restored = crate::restore_offline(
         crate::OfflinePlace {
             project: root.clone(),
@@ -1213,7 +1238,12 @@ async fn restored_peer_history_keeps_its_alias_until_the_owner_confirms() {
             tmp_dir: scratch,
             socket: None,
         },
-        crate::RestoreRequest::Restore { backup, yes: true },
+        crate::RestoreRequest::Restore {
+            backup,
+            yes: true,
+            stop_runs: false,
+            assume_stopped: Vec::new(),
+        },
         &mut |_| Ok(true),
     )
     .await;
