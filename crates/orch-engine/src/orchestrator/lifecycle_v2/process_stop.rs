@@ -188,19 +188,7 @@ pub(crate) async fn replay_page(
     after: u64,
     limit: usize,
 ) -> Result<ReplayPage> {
-    check_bound(limit)?;
-    let view = storage.read(caller.clone()).await?;
-    let rows = view.read_pending_intents(after, limit).await?;
-    if rows.len() > limit
-        || rows
-            .iter()
-            .any(|row| row.id <= after || row.done_at.is_some())
-        || rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
-    {
-        return Err(StoreError::InvalidIntent(
-            "invalid pending intent page".into(),
-        ));
-    }
+    let rows = pending_page(storage, caller, after, limit).await?;
     let mut report = ReplayPage {
         next: rows
             .last()
@@ -208,8 +196,6 @@ pub(crate) async fn replay_page(
             .map(|row| row.id),
         ..ReplayPage::default()
     };
-    drop(view);
-
     for row in rows {
         if !matches!(row.payload, IntentPayload::ProcessStop { .. }) {
             continue;
@@ -223,6 +209,53 @@ pub(crate) async fn replay_page(
         }
     }
     Ok(report)
+}
+
+/// One live page, bounded by the round's sampled last ID. Re-read each intent
+/// through the same attempt owner as live cancellations.
+pub(crate) async fn retry_page(
+    storage: &dyn Storage,
+    caller: &Caller,
+    lifecycle: &super::assembly::Lifecycle,
+    after: u64,
+    through: u64,
+    limit: usize,
+) -> Result<Option<u64>> {
+    let rows = pending_page(storage, caller, after, limit).await?;
+    let next = rows
+        .last()
+        .filter(|row| rows.len() == limit && row.id < through)
+        .map(|row| row.id);
+    for row in rows.into_iter().take_while(|row| row.id <= through) {
+        if let IntentPayload::ProcessStop { run } = row.payload
+            && !lifecycle.stop_cancelled(&(row.id, run)).await
+        {
+            tracing::warn!(intent_id = row.id, "process.stop intent retained");
+        }
+    }
+    Ok(next)
+}
+
+async fn pending_page(
+    storage: &dyn Storage,
+    caller: &Caller,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Intent>> {
+    check_bound(limit)?;
+    let view = storage.read(caller.clone()).await?;
+    let rows = view.read_pending_intents(after, limit).await?;
+    if rows.len() > limit
+        || rows
+            .iter()
+            .any(|row| row.id <= after || row.done_at.is_some())
+        || rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
+    {
+        return Err(StoreError::InvalidIntent(
+            "invalid pending intent page".into(),
+        ));
+    }
+    Ok(rows)
 }
 
 async fn perform(

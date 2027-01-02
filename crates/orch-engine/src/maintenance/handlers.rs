@@ -5,7 +5,7 @@
 //! builds one.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -94,6 +94,105 @@ impl Handlers {
         };
         Ok(Ran::Completed { next_due_at })
     }
+
+    async fn delete_finished_intents(&self) -> store::Result<usize> {
+        finished_intents::delete(
+            self.storage.as_ref(),
+            self.caller.clone(),
+            self.clock.now_ms(),
+        )
+        .await
+    }
+}
+
+#[async_trait]
+pub(crate) trait PendingStopPages: Send + Sync {
+    async fn highest_pending(&self) -> store::Result<Option<u64>>;
+    async fn retry_page(&self, after: u64, through: u64) -> store::Result<Option<u64>>;
+}
+
+/// A due round walks one bounded page per driver turn, then prunes finished
+/// rows. Retained stops and rows beyond the sample wait for the next round.
+pub(crate) struct WithPendingStops<'a> {
+    jobs: &'a dyn Jobs,
+    handlers: &'a Handlers,
+    pages: &'a dyn PendingStopPages,
+    step: Mutex<StopStep>,
+}
+
+#[derive(Clone, Copy)]
+enum StopStep {
+    Start,
+    Scan { after: u64, through: u64 },
+    Prune,
+}
+
+impl<'a> WithPendingStops<'a> {
+    pub(crate) fn new(
+        jobs: &'a dyn Jobs,
+        handlers: &'a Handlers,
+        pages: &'a dyn PendingStopPages,
+    ) -> Self {
+        Self {
+            jobs,
+            handlers,
+            pages,
+            step: Mutex::new(StopStep::Start),
+        }
+    }
+
+    fn advance(&self, step: StopStep) {
+        *self.step.lock().expect("replace the stop walk step") = step;
+    }
+}
+
+#[async_trait]
+impl Jobs for WithPendingStops<'_> {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        if job != Job::PerformIntents {
+            return self.jobs.run(job).await;
+        }
+        let step = *self.step.lock().expect("read the stop walk step");
+        let step = match step {
+            StopStep::Start => {
+                let step = match self.pages.highest_pending().await? {
+                    Some(through) => StopStep::Scan { after: 0, through },
+                    None => StopStep::Prune,
+                };
+                self.advance(step);
+                step
+            }
+            step => step,
+        };
+        if let StopStep::Scan { after, through } = step {
+            if let Some(after) = self.pages.retry_page(after, through).await? {
+                self.advance(StopStep::Scan { after, through });
+                return Ok(Ran::Continue);
+            }
+            self.advance(StopStep::Prune);
+        }
+        let deleted = self.handlers.delete_finished_intents().await?;
+        if deleted == intents::MAX_ROWS {
+            return Ok(Ran::Continue);
+        }
+        let ran = self
+            .handlers
+            .after_batch(deleted, intents::MAX_ROWS, INTENTS_PERIOD_MS)?;
+        self.advance(StopStep::Start);
+        Ok(ran)
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        self.jobs.look().await
+    }
+
+    async fn checkpoint(&self, trigger: CheckpointTrigger) -> Result<i64, JobError> {
+        self.jobs.checkpoint(trigger).await
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.jobs.save_due(job, due_at).await
+    }
 }
 
 struct AttentionExpiry<'a> {
@@ -181,14 +280,9 @@ impl Jobs for Handlers {
             Job::LeaseExpiry => Ok(Ran::Saved {
                 next_due_at: self.expiry.pass().await?,
             }),
-            // The retention step only: nothing replays a pending intent yet.
+            // A binding without a live stop owner can do retention only.
             Job::PerformIntents => {
-                let deleted = finished_intents::delete(
-                    self.storage.as_ref(),
-                    self.caller.clone(),
-                    self.clock.now_ms(),
-                )
-                .await?;
+                let deleted = self.delete_finished_intents().await?;
                 self.after_batch(deleted, intents::MAX_ROWS, INTENTS_PERIOD_MS)
             }
             Job::ExpireRequestKeys => {
