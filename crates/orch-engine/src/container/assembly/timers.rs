@@ -565,6 +565,7 @@ async fn noting_pending(wait: impl Future<Output = ()>, pending: &tokio::sync::N
 /// The timer of one inactive runtime.
 pub(super) struct Timers {
     clock: Arc<dyn Clock>,
+    pub(super) completions: crate::maintenance::driver::JobCompletions,
     handover: Handover,
     expiry: OnceLock<Arc<TimerExpiry>>,
     driver: tokio::sync::Mutex<Option<JoinHandle<Stopped>>>,
@@ -576,6 +577,7 @@ impl Timers {
     pub(super) fn new(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
+            completions: Default::default(),
             handover: Handover::default(),
             expiry: OnceLock::new(),
             driver: Default::default(),
@@ -752,6 +754,7 @@ impl Inactive {
         let deletions = Fenced::new(self.storage.clone(), &handover);
         let caller = self.caller.clone();
         let stop = handover.stop.clone();
+        let completions = self.timers.completions.clone();
         #[cfg(test)]
         let observed = self.timers.observed.clone();
         *driver = Some(tokio::spawn(async move {
@@ -785,6 +788,7 @@ impl Inactive {
             // Every admitted operation is kept by the handover, so the driver
             // need not wait for a checkpoint of its own.
             let mut driver = Driver::with_defaults(loaded, first)
+                .recording(completions)
                 // The driver knows no period for these two. Told one, it pulls a
                 // stored time that is further ahead than that back in, and keeps
                 // the stored time beside the pulled one.

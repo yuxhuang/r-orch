@@ -535,6 +535,22 @@ impl JoinedRequestHandle {
         detached(self.owner.lend(|runtime| runtime.database_records(caller)))
     }
 
+    /// Read the inactive status suppliers after local owner session admission.
+    #[cfg(target_os = "linux")]
+    pub fn status_suppliers(
+        &self,
+        caller: Caller,
+        origin: crate::db_status::Origin,
+        timeout: std::time::Duration,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+    ) -> impl Future<Output = Result<super::StatusSuppliers, NativeReadError>> + Send + 'static
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.status_suppliers(caller, origin, timeout, now)),
+        )
+    }
+
     pub fn verify_database(
         &self,
         caller: Caller,
@@ -611,5 +627,34 @@ mod tests {
             Err(NativeReadError::Stopping)
         ));
         assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn status_suppliers_refuse_stop_before_sampling_the_clock() {
+        let gate = Arc::new(RequestGate::default());
+        gate.close();
+        let handle = JoinedRequestHandle::new(RequestOwner {
+            gate,
+            owner: Weak::new(),
+            upgrades: Default::default(),
+        });
+        let caller = Caller {
+            project: "synthetic".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        assert!(matches!(
+            handle
+                .status_suppliers(
+                    caller,
+                    crate::db_status::Origin::Local,
+                    std::time::Duration::from_secs(5),
+                    || panic!("refused read sampled its clock")
+                )
+                .await,
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 0);
     }
 }

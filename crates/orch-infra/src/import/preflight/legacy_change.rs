@@ -15,6 +15,11 @@ use std::io::{self, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+#[cfg(target_os = "linux")]
+mod status;
+#[cfg(target_os = "linux")]
+pub use status::{BoundLegacyState, LegacyFileStatus, LegacyState, LegacyStatusError};
+
 /// Why the comparison has no answer. A caller must not read any of these as "unchanged".
 /// Paths are the fixed ones relative to `.orchestry/`, or a directory on the way to one,
 /// the project's own included.

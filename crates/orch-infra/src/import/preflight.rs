@@ -47,6 +47,8 @@ mod state_values;
 pub(crate) use legacy_change::observe_legacy_files;
 #[cfg(test)]
 pub(crate) use legacy_change::set_observe_entry_hook;
+#[cfg(target_os = "linux")]
+pub use legacy_change::{BoundLegacyState, LegacyFileStatus, LegacyState, LegacyStatusError};
 pub use legacy_change::{LegacyChangeError, changed_legacy_files};
 pub use probe::{ProcessProbe, SystemProbe};
 pub use report::{

@@ -50,6 +50,13 @@ pub struct ConfinedDir {
     file: File,
 }
 
+/// Resolve an inode already held by this process. The caller keeps the
+/// descriptor live until the kernel has resolved its name.
+#[cfg(target_os = "linux")]
+fn held_descriptor_path(file: &impl AsFd) -> String {
+    format!("/proc/self/fd/{}", file.as_fd().as_raw_fd())
+}
+
 fn component(name: &OsStr) -> Result<()> {
     let b = name.as_bytes();
     if b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') || b.contains(&0) {
@@ -436,7 +443,7 @@ impl ConfinedDir {
                 #[cfg(test)]
                 step(OwnedDirStep::Chmod)?;
                 std::fs::set_permissions(
-                    format!("/proc/self/fd/{}", entry.as_raw_fd()),
+                    held_descriptor_path(entry),
                     std::os::unix::fs::PermissionsExt::from_mode(0o700),
                 )?;
                 let dir = self.open_dir(name)?;
@@ -916,6 +923,39 @@ impl ConfinedDir {
         let name = name.as_ref();
         self.open_file_if_present(name, access)?
             .ok_or_else(|| error(name, nix::errno::Errno::ENOENT))
+    }
+
+    /// Open the validated inode itself, so replacing the name between the
+    /// listing and the data open cannot cause a special file to be opened.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_legacy_file_preserving_atime(&self, name: &OsStr) -> Result<File> {
+        component(name)?;
+        let held = openat(
+            self,
+            name,
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| error(name, e))?;
+        let stat = fstat(&held).map_err(io::Error::from)?;
+        match SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT {
+            SFlag::S_IFLNK => return Err(ConfinedError::Symlink(name.to_owned())),
+            SFlag::S_IFREG => {}
+            _ => return Err(ConfinedError::WrongType(name.to_owned())),
+        }
+        if stat.st_nlink != 1 {
+            return Err(ConfinedError::HardLink(name.to_owned()));
+        }
+        // The kernel resolves this process's live descriptor. No input
+        // supplies any part of this name, and held outlives the reopen.
+        let path = held_descriptor_path(&held);
+        let read = open(
+            path.as_str(),
+            OFlag::O_RDONLY | OFlag::O_NOATIME | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io::Error::from)?;
+        Ok(File::from(read))
     }
 
     /// `open_file`, except that a name the open does not find is `Ok(None)`.

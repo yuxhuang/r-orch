@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -116,9 +117,31 @@ pub struct Stopped {
 
 /// The single maintenance timer.
 pub struct Driver {
+    completions: JobCompletions,
     due: BTreeMap<Job, Deadline>,
     /// Periods from the caller, for jobs that [`period_ms`] gives none.
     periods: BTreeMap<Job, NonZeroU64>,
+}
+
+/// The last completed pass of each job in this runtime. An empty sample means
+/// no job has completed since its owner started.
+#[derive(Clone, Default)]
+pub(crate) struct JobCompletions(Arc<Mutex<BTreeMap<Job, i64>>>);
+
+impl JobCompletions {
+    fn record(&self, job: Job, completed_at: i64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(job, completed_at);
+    }
+
+    pub(crate) fn sample(&self) -> BTreeMap<Job, i64> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 struct Deadline {
@@ -157,9 +180,15 @@ impl Driver {
             });
         }
         Self {
+            completions: JobCompletions::default(),
             due,
             periods: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn recording(mut self, completions: JobCompletions) -> Self {
+        self.completions = completions;
+        self
     }
 
     /// Supply the period that the caller runs `job` by, where the driver knows
@@ -254,6 +283,9 @@ impl Driver {
                     if let Some(due) = result.due {
                         self.due.insert(result.job, due);
                     }
+                    if let Some(at) = result.completed_at {
+                        self.completions.record(result.job, at);
+                    }
                     // The next step of a round is eligible at once, ordered
                     // behind what is due now.
                     let (pause, pause_ms) = if result.continues {
@@ -267,6 +299,7 @@ impl Driver {
                     wal.checkpoint = None;
                     match result {
                         Ok(due) => {
+                            self.completions.record(Job::CheckpointWal, clock.now_ms());
                             wal.next_due = Some(due);
                             wal.save_requested = true;
                         }
@@ -311,7 +344,7 @@ impl Driver {
                     }
                     if let Some((_, job)) = candidate {
                         running.insert(job);
-                        passes.push(Box::pin(run_pass(jobs, &stop, job, self.due[&job].stored)));
+                        passes.push(Box::pin(run_pass(jobs, clock, &stop, job, self.due[&job].stored)));
                     }
                     wal.start_save(jobs, &stop);
                 }
@@ -325,8 +358,11 @@ impl Driver {
             let _ = timeout(look_grace, async {
                 let checkpoint = async {
                     if let Some(call) = wal.checkpoint.as_mut() {
-                        if let Err(error) = call.await {
-                            tracing::warn!(%error, "write-ahead-log checkpoint failed");
+                        match call.await {
+                            Ok(_) => self.completions.record(Job::CheckpointWal, clock.now_ms()),
+                            Err(error) => {
+                                tracing::warn!(%error, "write-ahead-log checkpoint failed")
+                            }
                         }
                         wal.checkpoint = None;
                     }
@@ -374,10 +410,12 @@ struct PassResult {
     due: Option<Deadline>,
     unwired: bool,
     continues: bool,
+    completed_at: Option<i64>,
 }
 
 async fn run_pass(
     jobs: &dyn Jobs,
+    clock: &dyn Clock,
     stop: &CancellationToken,
     job: Job,
     stored_due: Option<i64>,
@@ -387,6 +425,7 @@ async fn run_pass(
         due: None,
         unwired: false,
         continues: false,
+        completed_at: None,
     };
     if stop.is_cancelled() {
         return result;
@@ -404,9 +443,11 @@ async fn run_pass(
             });
         }
         Ok(ran) => {
+            let at = clock.now_ms();
             result.due = accept(jobs, stop, job, stored_due, ran)
                 .await
                 .map(Deadline::confirmed);
+            result.completed_at = result.due.is_some().then_some(at);
         }
         Err(error) => tracing::warn!(?job, %error, "maintenance pass is incomplete"),
     }
@@ -784,6 +825,29 @@ mod tests {
         assert_eq!(fake.runs(), [(0, job), (10, job), (20, job)]);
         assert_eq!(fake.saves(), [(job, 30 + HOUR)]);
         assert_eq!(stopped.due[&job], 30 + HOUR);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_records_only_confirmed_passes_since_start() {
+        let clock = Utc::new();
+        let good = Job::ExpireContext;
+        let failed = Job::ExpireMessages;
+        let fake = Fake::new(
+            &clock,
+            [(good, after(10, round(2))), (failed, does(Act::Fail))],
+        );
+        let stop = CancellationToken::new();
+        let completions = JobCompletions::default();
+        let driver = Driver::new([(good, 0), (failed, 0)].into()).recording(completions.clone());
+        tokio::join!(driver.run(&fake, &clock, stop.clone(), GRACE), async {
+            assert!(completions.sample().is_empty());
+            sleep(Duration::from_millis(15)).await;
+            assert!(completions.sample().is_empty());
+            sleep(Duration::from_millis(30)).await;
+            assert_eq!(completions.sample(), [(good, 20)].into());
+            stop.cancel();
+        });
+        assert_eq!(completions.sample(), [(good, 20)].into());
     }
 
     #[tokio::test(start_paused = true)]

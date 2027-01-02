@@ -445,6 +445,131 @@ async fn a_status_fact_that_cannot_be_read_keeps_the_findings() {
     storage.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn each_damaged_status_record_keeps_its_type_without_the_stored_value() {
+    use DamagedStatusRecord::*;
+    for (record, damage) in [
+        (
+            Generation,
+            "UPDATE daemon_config SET value='planted value' WHERE key='generation'",
+        ),
+        (
+            Import,
+            "UPDATE daemon_config SET value='planted value' WHERE key='import-complete:v1:p'",
+        ),
+        (
+            LeaseExpiry,
+            "UPDATE maintenance_jobs SET lineage='planted value' WHERE job='leases.expire'",
+        ),
+        (
+            LeaseLineage,
+            "UPDATE daemon_config SET value='planted value' WHERE key='lineage'",
+        ),
+    ] {
+        let (_temp, data, storage) = database();
+        task(&storage, "fixture-task").await;
+        change_every_record(&data.database_path());
+        let connection =
+            rusqlite::Connection::open(data.database_path()).expect("synthetic database");
+        connection
+            .pragma_update(None, "ignore_check_constraints", true)
+            .expect("plant a damaged record");
+        connection.execute_batch(damage).expect("damage one record");
+        assert_eq!(connection.changes(), 1);
+        let error = storage
+            .database_records(owner())
+            .await
+            .expect_err("whole snapshot refused");
+        assert_eq!(DamagedStatusRecord::from_store_error(&error), Some(record));
+        assert!(!format!("{error:?}").contains("planted value"));
+        assert_eq!(storage.owner.shared.active_reads.oldest(), None);
+        storage.close().await.expect("close synthetic storage");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_writer_commits_after_status_snapshot_retirement_while_legacy_read_waits() {
+    use crate::import::preflight::{BoundLegacyState, LegacyState};
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
+
+    let (_temp, data, storage) = database();
+    task(&storage, "fixture-task").await;
+    let project = tempfile::tempdir().expect("invented project");
+    let legacy = project.path().join(".orchestry");
+    std::fs::create_dir(&legacy).expect("create legacy directory");
+    std::fs::write(legacy.join("state.json"), b"recorded").expect("write fixture file");
+    let binding = BoundLegacyState::bind(project.path()).expect("bind legacy directory");
+    let file = LegacyFile {
+        path: "state.json".into(),
+        size: 8,
+        sha256: format!("{:x}", Sha256::digest(b"recorded")),
+    };
+    let writer = rusqlite::Connection::open(data.database_path()).expect("open synthetic database");
+    writer.execute(
+        r#"INSERT INTO daemon_config(key,value,revision)
+         VALUES('import-complete:v1:p','{"version":1,"project_id":"p","project_dir_dev":1,"project_dir_ino":2,"completed_at":3,"legacy_files":["state.json"]}',1)"#,
+        [],
+    ).expect("seed import marker");
+    writer
+        .execute(
+            "INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at)
+         VALUES('p','legacy_file_v1',?1,?2,3)",
+            (file.entity_id().expect("manifest id"), file.sha256),
+        )
+        .expect("seed recorded file");
+    drop(writer);
+
+    let records = storage
+        .database_records(owner())
+        .await
+        .expect("read one snapshot");
+    assert_eq!(storage.owner.shared.active_reads.oldest(), None);
+    let (_, files) = records.import.expect("recorded import");
+    let (entered, mut comparing) = tokio::sync::mpsc::unbounded_channel();
+    let (release, wait) = std::sync::mpsc::sync_channel(1);
+    let scan = tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        let checked = Cell::new(false);
+        binding.compare(
+            &files,
+            start + Duration::from_secs(5),
+            || {
+                if !checked.replace(true) {
+                    entered.send(()).expect("signal held comparison");
+                    wait.recv_timeout(Duration::from_secs(5))
+                        .expect("release held comparison");
+                }
+                start
+            },
+            || false,
+        )
+    });
+    tokio::time::timeout(Duration::from_secs(5), comparing.recv())
+        .await
+        .expect("legacy worker entered")
+        .expect("entry signal");
+    task(&storage, "committed-before-legacy-read").await;
+    release.send(()).expect("release legacy worker");
+    let answer = scan
+        .await
+        .expect("legacy worker joined")
+        .expect("legacy comparison");
+    assert_eq!(answer[0].state, LegacyState::Unchanged { bytes: 8 });
+    assert_eq!(records.status.tasks, 1);
+    assert_eq!(
+        storage
+            .database_records(owner())
+            .await
+            .expect("read after commit")
+            .status
+            .tasks,
+        2
+    );
+    storage.close().await.expect("close synthetic database");
+}
+
 /// A walk that ends at its own limit leaves the pin sound, so the facts are read
 /// and the stop says what is missing.
 #[tokio::test]
