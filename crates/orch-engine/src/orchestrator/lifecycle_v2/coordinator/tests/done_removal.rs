@@ -1794,6 +1794,8 @@ async fn project_git_identity_refusal_settles_review_without_pausing_admission()
     tokio::time::timeout(HANG_GUARD, entered.notified())
         .await
         .expect("merge attempted");
+    let parked = rows(storage.as_ref(), None).await;
+    assert!(only_run(&parked).pending_workspace_merge().is_some());
     release.notify_one();
     assert!(
         !tokio::time::timeout(HANG_GUARD, job.wait())
@@ -1828,6 +1830,18 @@ async fn project_git_identity_refusal_settles_review_without_pausing_admission()
             .as_deref()
             .expect("identity diagnostic")
             .starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX)
+    );
+    let refusal = orch_core::Error::WorkspaceMergeIdentity {
+        branch: branch.to_owned(),
+    }
+    .to_string();
+    assert_eq!(run.error.as_deref(), Some(refusal.as_str()));
+    assert_eq!(
+        crate::peer_facade::inbound::derive_outcome(finished, Some(run)),
+        Some(orch_core::remote::RemoteOutcome::IntegrationFailed {
+            info: summary.into(),
+            summary: summary.into(),
+        })
     );
     assert!(after.leases.is_empty());
     assert_eq!(after.retries, [None, None]);

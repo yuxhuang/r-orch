@@ -3992,6 +3992,7 @@ async fn execute(
         let mut configuration = None;
         let mut criteria = None;
         let mut merge_diagnostic = None;
+        let mut merge_identity_refusal = None;
         let terminal_status = |withdrawn: bool| {
             let interrupted_by_shutdown = !completed_by_provider
                 && !token.is_cancelled()
@@ -4259,6 +4260,13 @@ async fn execute(
                         merge_diagnostic =
                             Some(format!("{}{info}", super::completion::MERGE_CONFLICT));
                     }
+                    super::completion::WorkspaceOutcome::MergeError(
+                        refusal @ orch_core::Error::WorkspaceMergeIdentity { .. },
+                    ) => {
+                        // Git refused before merging. Keep the full recovery
+                        // instructions and settle without closing admission.
+                        merge_identity_refusal = Some(refusal.to_string());
+                    }
                     super::completion::WorkspaceOutcome::MergeError(source) => {
                         merge_diagnostic = Some(format!(
                             "{}{}",
@@ -4276,21 +4284,6 @@ async fn execute(
             })
         }
         .await;
-        let (effects, merge_identity_refusal) = match effects {
-            Err(Error::Process(ref refusal @ orch_core::Error::WorkspaceMergeIdentity { .. })) => {
-                // Git did not start the merge. Settle the successful run and
-                // its Review diagnostic without closing worker admission.
-                (
-                    Ok(super::completion::Effects {
-                        branch: None,
-                        approved: false,
-                        remove: false,
-                    }),
-                    Some(refusal.to_string()),
-                )
-            }
-            effects => (effects, None),
-        };
         let effects = reaped_finish_handoff(&control, &finish, terminal.is_some(), effects)?;
         if effects.is_err() && output_stream_ended {
             // Capture can fail before the normal EOF mark. The handoff has
