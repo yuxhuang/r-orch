@@ -717,3 +717,103 @@ fn a_result_without_a_run_is_not_reported_and_an_out_of_range_token_count_is() {
         );
     }
 }
+
+/// R117: the index is what it enforces, however its statement is spelled.
+#[test]
+fn the_fold_index_is_judged_by_its_uniqueness_keys_and_collation() {
+    for (ddl, sound) in [
+        (
+            "create unique index tasks_id_ascii_case
+             on tasks (\"project_id\" asc, id collate nocase)",
+            true,
+        ),
+        (
+            "CREATE INDEX tasks_id_ascii_case ON tasks(project_id, id COLLATE NOCASE)",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case ON tasks(project_id, id COLLATE NOCASE)
+             WHERE status <> 'done'",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case ON tasks(id COLLATE NOCASE, project_id)",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case ON tasks(project_id, id)",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case
+             ON tasks(project_id, id COLLATE NOCASE, status)",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case
+             ON tasks(project_id COLLATE NOCASE, id COLLATE NOCASE)",
+            false,
+        ),
+    ] {
+        let (_temp, data) = database();
+        seed(&data, &["a"]);
+        let conn = writer(&data.database_path());
+        conn.execute_batch("DROP INDEX tasks_id_ascii_case")
+            .unwrap();
+        conn.execute_batch(ddl).unwrap();
+        drop(conn);
+        let report = check(&data, false, &FailureState::new());
+        let expected: &[Finding] = if sound {
+            &[]
+        } else {
+            &[Finding::MissingTaskFoldIndex {}]
+        };
+        assert_eq!(report.findings.items, expected, "{ddl}");
+        assert_complete(&report);
+    }
+}
+
+/// A registration whose digest cannot be read has no finding of its own: the
+/// object check stays unfinished, the other findings stay, and the stored text
+/// is in neither.
+#[test]
+fn a_registration_with_an_unreadable_digest_leaves_the_object_check_unfinished() {
+    let (_temp, data) = database();
+    seed(&data, &["a"]);
+    let conn = writer(&data.database_path());
+    let absent = BlobHash::of(b"absent").to_string();
+    conn.execute(
+        "INSERT INTO blobs VALUES ('p',?1,6,'disk',0,NULL),('p','stored-marker',1,'disk',0,NULL)",
+        [&absent],
+    )
+    .unwrap();
+    drop(conn);
+    let failure = FailureState::new();
+    let report = check(&data, true, &failure);
+    assert_eq!(report.pending, [Check::BlobBytes]);
+    assert_eq!(report.stop, Some(Stop::ChecksMissing));
+    assert_eq!(
+        report.findings.items,
+        [Finding::MissingBlob { hash: absent }]
+    );
+    let text = serde_json::to_string(&report.findings.items).unwrap();
+    assert!(!text.contains("stored-marker"), "{text}");
+    assert!(failure.failure().is_none());
+}
+
+/// R140: the reader that proves a fault observes it, once. The walk only stops.
+#[test]
+fn a_fatal_admission_result_is_not_observed_a_second_time() {
+    let caller = owner();
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let options = request(&caller, &failure, &active, IntegrityMode::Quick);
+    let error = SqliteError::Sql(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+        None,
+    ));
+    failure.observe(FailureSource::Tool, &error);
+    let stop = super::super::records::admitted(&options, Err(error)).err();
+    assert_eq!(stop, Some(Stop::ReadFailed));
+    assert_eq!(failure.fatal_observations(), 1);
+}

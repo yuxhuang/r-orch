@@ -28,7 +28,7 @@ use rusqlite::{Connection, Transaction, config::DbConfig, ffi};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ConnectionRole, FailureSource, FailureState, SqliteError, Synchronous,
+    ConnectionRole, FailureSource, FailureState, Observation, SqliteError, Synchronous,
     blob_delete::ObjectLock,
     connection::verify::{IntegrityFailure, IntegrityMode, check_integrity},
     leases::verify as leases,
@@ -289,6 +289,12 @@ fn open_reader(data: &DataDir) -> super::Result<Connection> {
 impl Request<'_> {
     fn observe(&self, error: &SqliteError, fallback: Stop) -> Stop {
         let observed = self.failure.observe(FailureSource::Tool, error);
+        self.stopped_by(&observed, fallback)
+    }
+
+    /// Why a walk ends on an error of this class. A fatal one keeps its own
+    /// reason even when a bound has also run out.
+    fn stopped_by(&self, observed: &Observation, fallback: Stop) -> Stop {
         if observed.is_fatal() {
             fallback
         } else {

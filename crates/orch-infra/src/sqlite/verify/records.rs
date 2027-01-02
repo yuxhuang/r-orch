@@ -8,7 +8,7 @@ use super::{Finding, Findings, Name, Request, Stop, positions::row_name};
 use crate::{
     blob::{BlobError, BlobHash, DiskBlobStore, INLINE_TEXT_MAX_BYTES, MAX_BLOB_BYTES},
     sqlite::{
-        FailureSource, SqliteError, agent_team_run, cctg, entity_router,
+        FailureSource, SqliteError, agent_team_run, cctg, classify, entity_router,
         retry_message::MessageReader, task_sql::TaskSql,
     },
 };
@@ -25,9 +25,15 @@ const UNREGISTERED: &str = "SELECT n.sha256 FROM (
     WHERE NOT EXISTS (SELECT 1 FROM main.blobs b WHERE b.project_id = ?1 AND b.sha256 = n.sha256)
     ORDER BY n.sha256";
 
-/// The index of schema 001 that keeps R117's fold keys unique.
-const FOLD_INDEX: &str =
-    "CREATE UNIQUE INDEX tasks_id_ascii_case ON tasks(project_id, id COLLATE NOCASE)";
+/// Whether the index of schema 001 still keeps R117's fold keys unique: over
+/// every row, on these keys in this order and with these collations.
+const FOLD_INDEX: &str = "SELECT EXISTS(
+        SELECT 1 FROM pragma_index_list('tasks', 'main')
+            WHERE name = 'tasks_id_ascii_case' AND \"unique\" AND NOT partial)
+    AND (SELECT group_concat(key, ',') FROM (
+        SELECT name || ' ' || upper(coll) AS key
+            FROM pragma_index_xinfo('tasks_id_ascii_case', 'main')
+            WHERE \"key\" ORDER BY seqno)) IS 'project_id BINARY,id NOCASE'";
 
 /// (detail family, table, identity column).
 const ENTITIES: [(&str, &str, &str); 8] = [
@@ -121,12 +127,7 @@ pub(super) fn fold_keys(
     findings: &mut Findings,
 ) -> Result<(), Stop> {
     let indexed: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                WHERE type = 'index' AND name = 'tasks_id_ascii_case' AND sql = ?1)",
-            [FOLD_INDEX],
-            |row| row.get(0),
-        )
+        .query_row(FOLD_INDEX, [], |row| row.get(0))
         .map_err(|error| request.sql(error))?;
     if !indexed {
         findings.push(Finding::MissingTaskFoldIndex {})?;
@@ -145,22 +146,26 @@ pub(super) fn fold_keys(
 }
 
 /// What one record's admission read established.
-enum Admitted {
+pub(super) enum Admitted {
     Sound,
     Invalid,
     /// An object could not be read, so the record is neither.
     Unread,
 }
 
-fn admitted(request: &Request<'_>, read: Result<bool, SqliteError>) -> Result<Admitted, Stop> {
+pub(super) fn admitted(
+    request: &Request<'_>,
+    read: Result<bool, SqliteError>,
+) -> Result<Admitted, Stop> {
     let error = match read {
         Ok(true) => return Ok(Admitted::Sound),
         // A row of this pin that its own reader does not find.
         Ok(false) => return Ok(Admitted::Invalid),
         Err(error) => error,
     };
-    // R140: a live record proved corrupt latches, whoever reads it.
-    request.failure.observe(FailureSource::Tool, &error);
+    // The reader that met the error has observed it (R140): observing it again
+    // would count one result twice.
+    let stopped = request.stopped_by(&classify(&error), Stop::ReadFailed);
     match error {
         SqliteError::TaskCorrupt { .. }
         | SqliteError::EntityCorrupt { .. }
@@ -168,9 +173,15 @@ fn admitted(request: &Request<'_>, read: Result<bool, SqliteError>) -> Result<Ad
         SqliteError::TaskAccess(_) | SqliteError::EntityAccess(_) | SqliteError::Io(_) => {
             Ok(Admitted::Unread)
         }
-        SqliteError::Sql(error) => Err(request.sql(error)),
-        _ => Err(Stop::ReadFailed),
+        _ => Err(stopped),
     }
+}
+
+/// An identity that no writer stores proves its live record corrupt, before any
+/// reader is asked (R140). The stored key stays out of the error.
+fn invalid_identity(request: &Request<'_>, error: SqliteError) -> Admitted {
+    request.failure.observe(FailureSource::Tool, &error);
+    Admitted::Invalid
 }
 
 /// Every task through the live admission read, then the rows of no task.
@@ -201,7 +212,14 @@ pub(super) fn tasks(
         };
         let outcome = match read {
             Some(id) => admitted(request, admission.get(id).map(|record| record.is_some()))?,
-            None => Admitted::Invalid,
+            None => invalid_identity(
+                request,
+                SqliteError::TaskCorrupt {
+                    task: String::new(),
+                    check: "identity",
+                    locator: "id",
+                },
+            ),
         };
         match outcome {
             Admitted::Sound => Ok(()),
@@ -276,9 +294,24 @@ pub(super) fn entities(
             };
             let outcome = match stored {
                 Some(stored) => {
-                    admitted(request, entity(tx, blobs, project, family, form, stored))?
+                    // Unlike the Task reader, these observe nothing themselves.
+                    let read = entity(tx, blobs, project, family, form, stored);
+                    if let Err(error) = &read {
+                        request.failure.observe(FailureSource::Tool, error);
+                    }
+                    admitted(request, read)?
                 }
-                None => Admitted::Invalid,
+                // A message's corruption stays an ordinary result.
+                None if family == "message" => Admitted::Invalid,
+                None => invalid_identity(
+                    request,
+                    SqliteError::EntityCorrupt {
+                        family,
+                        form,
+                        check: "identity",
+                        locator: "id".into(),
+                    },
+                ),
             };
             match outcome {
                 Admitted::Sound => Ok(()),

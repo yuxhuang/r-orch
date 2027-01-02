@@ -695,3 +695,48 @@ fn a_stop_is_passed_on_and_an_unfinished_check_names_none() {
     let error = wire_stop(Some(VerifyStop::Refused)).expect_err("a refusal is no report");
     assert_eq!(error.code, ErrorCode::NotPermitted);
 }
+
+/// A registration whose digest cannot be read has no finding kind. The answer
+/// is not clean, which is the command's nonzero exit, keeps the other findings
+/// and carries none of the stored text.
+#[tokio::test]
+async fn an_unreadable_registration_is_an_incomplete_answer_that_keeps_the_other_findings() {
+    let absent = "0".repeat(64);
+    let planted = absent.clone();
+    let Fixture {
+        storage,
+        root: _root,
+    } = fixture_with(move |data| {
+        open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("the fixture database opens")
+            .execute_batch(&format!(
+                "INSERT INTO blobs VALUES
+                   ('{PROJECT}','{planted}',1,'disk',0,NULL),
+                   ('{PROJECT}','stored-marker',1,'disk',0,NULL)"
+            ))
+            .expect("the registrations are planted");
+    });
+    let asked = args(false, true);
+
+    let frame = ask(
+        &storage,
+        SessionMode::Normal,
+        asked,
+        limits(),
+        &AtomicU64::new(1),
+    )
+    .await;
+
+    let result = report(&frame);
+    assert!(!result.is_clean_for(asked));
+    assert_eq!(result.stop(), Some(Stop::ReadFailed));
+    let checks = result.checks();
+    assert!(checks.integrity && checks.foreign_keys && checks.invariants);
+    assert!(!checks.blobs);
+    assert_eq!(
+        body(&frame)["findings"],
+        json!([{"kind": "missing_blob", "hash": absent}])
+    );
+    assert!(!frame.ok.get().contains("stored-marker"));
+    storage.close().await.expect("the storage closes");
+}
