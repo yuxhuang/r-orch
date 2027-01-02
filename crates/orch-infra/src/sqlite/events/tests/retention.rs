@@ -11,10 +11,183 @@ use orch_core::store::Entity;
 use orch_core::store::events::PruneResult;
 use orch_domain::Run;
 use rusqlite::{Connection, Transaction, params};
+use std::sync::Arc;
 
 const DAY: i64 = 86_400_000;
 // 2026-01-01 UTC; threshold values below are independent arithmetic in whole days.
 const FINISH: i64 = 1_767_225_600_000;
+
+#[tokio::test]
+async fn an_event_alone_keeps_its_blob_after_attachment_deletion_and_reopen() {
+    use crate::sqlite::blob_delete::sweep::GRACE_MS;
+    use crate::sqlite::{BlobRetirement, DeletionExclusion, SqliteStorage, StorageOptions};
+    use orch_core::store::{Caller, Principal, events::SequencedEvent};
+    use rusqlite::OptionalExtension;
+
+    let mut f = Fixture::new();
+    f.seed("p", "r", "succeeded", Some("2026-01-01T00:00:00Z"), 1);
+    let make_event = |text: &str| orch_domain::RunEvent {
+        timestamp: "2026-01-01T00:00:00Z".into(),
+        event_type: orch_domain::RunEventType::AgentOutput,
+        data: serde_json::json!({ "text": text.repeat(65_536) }),
+    };
+    let event = make_event("x");
+    let bytes = serde_json::to_string(&event).expect("serialize the synthetic event");
+    let neighbor =
+        serde_json::to_string(&make_event("y")).expect("serialize the attachment-only bytes");
+    let event_hash = BlobHash::of(bytes.as_bytes());
+    let neighbor_hash = BlobHash::of(neighbor.as_bytes());
+    let reference = serde_json::json!(["orch.event.blob.v1", event_hash.to_string()]);
+    {
+        let tx = f.conn.transaction().expect("begin fixture publication");
+        let stored = crate::sqlite::events::stored_payload(&tx, "p", &bytes, FINISH, Some(&f.disk))
+            .expect("publish the event object");
+        assert_eq!(
+            tx.execute(
+                "UPDATE run_events SET payload=?1 WHERE project_id='p' AND run_id='r' AND seq=1",
+                [stored],
+            )
+            .expect("store the event reference"),
+            1
+        );
+        assert_eq!(
+            f.disk
+                .put(neighbor.as_bytes())
+                .expect("publish the neighbor"),
+            neighbor_hash
+        );
+        crate::blob::BlobReferences::register_published(
+            &tx,
+            "p",
+            &neighbor_hash,
+            neighbor.len() as i64,
+            FINISH,
+        )
+        .expect("register the neighbor");
+        tx.execute(
+            "INSERT INTO task_attachments VALUES ('p','t','event',?1),('p','t','neighbor',?2)",
+            params![event_hash.to_string(), neighbor_hash.to_string()],
+        )
+        .expect("give each object an attachment name");
+        tx.commit()
+            .expect("commit both attachment names and the event");
+    }
+    assert_eq!(
+        f.conn
+            .execute(
+                "DELETE FROM task_attachments WHERE project_id='p' AND task_id='t'",
+                []
+            )
+            .expect("delete both attachment names"),
+        2
+    );
+    f.conn
+        .close()
+        .expect("close the original SQLite connection");
+    f.conn = Connection::open(f.data.database_path()).expect("reopen the same database");
+
+    let check_event = |conn: &Connection| {
+        let stored: String = conn
+            .query_row(
+                "SELECT payload FROM run_events WHERE project_id='p' AND run_id='r' AND seq=1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read back the event reference");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&stored).expect("decode the reference"),
+            reference
+        );
+        assert_eq!(
+            f.disk.get(&event_hash).expect("read the exact event bytes"),
+            bytes.as_bytes()
+        );
+        assert_eq!(
+            crate::sqlite::events::read_with_blobs(conn, "p", "r", 0, 2, Some(&f.disk))
+                .expect("hydrate the single event"),
+            [SequencedEvent {
+                seq: 1,
+                event: event.clone()
+            }]
+        );
+    };
+    let mark = |conn: &Connection, hash: &BlobHash| -> Option<Option<i64>> {
+        conn.query_row(
+            "SELECT unreferenced_since FROM blobs WHERE project_id='p' AND sha256=?1",
+            [hash.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .expect("read the registration and its grace mark")
+    };
+    check_event(&f.conn);
+    assert_eq!(mark(&f.conn, &event_hash), Some(None));
+    assert_eq!(mark(&f.conn, &neighbor_hash), Some(None));
+
+    let storage = SqliteStorage::open(Arc::clone(&f.data), StorageOptions::default())
+        .expect("open retirement against the reopened database");
+    let caller = Caller {
+        project: "p".into(),
+        principal: Principal::Owner {
+            identity: "synthetic".into(),
+        },
+    };
+    let exclusion = DeletionExclusion::default();
+    let sweep = |now, retired| {
+        let (storage, caller, exclusion) = (&storage, caller.clone(), exclusion.clone());
+        async move {
+            let page = loop {
+                let page = storage
+                    .retire_blob_page(caller.clone(), exclusion.clone(), None, now)
+                    .await
+                    .expect("sweep the synthetic registrations");
+                if page != BlobRetirement::Checking {
+                    break page;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(
+                page,
+                BlobRetirement::Page {
+                    retired,
+                    next: None
+                },
+                "sweep at {now}"
+            );
+        }
+    };
+    let first = FINISH + DAY;
+    sweep(first, 0).await;
+    assert_eq!(
+        mark(&f.conn, &event_hash),
+        Some(None),
+        "the event is the remaining name"
+    );
+    assert_eq!(mark(&f.conn, &neighbor_hash), Some(Some(first)));
+    sweep(first + GRACE_MS, 1).await;
+    assert_eq!(
+        mark(&f.conn, &neighbor_hash),
+        None,
+        "only the unnamed neighbor retired"
+    );
+    assert_eq!(mark(&f.conn, &event_hash), Some(None));
+    check_event(&f.conn);
+
+    let prune_at = FINISH + 91 * DAY;
+    let answer = f
+        .prune("p", "r", prune_at, EventRetention::default(), 1)
+        .expect("prune the old event")
+        .expect("the finished run is eligible");
+    assert_eq!((answer.deleted, answer.complete), (1, true));
+    assert_eq!(f.state("p", "r"), (0, Some(1), Some(prune_at)));
+    assert_eq!(mark(&f.conn, &event_hash), Some(None));
+    sweep(prune_at, 0).await;
+    assert_eq!(mark(&f.conn, &event_hash), Some(Some(prune_at)));
+    sweep(prune_at + GRACE_MS - 1, 0).await;
+    sweep(prune_at + GRACE_MS, 1).await;
+    assert_eq!(mark(&f.conn, &event_hash), None);
+    storage.close().await.expect("close synthetic storage");
+}
 
 /// One run in one borrowed Maintenance transaction, at one time for both
 /// eligibility and stamp. `None` means not eligible.
@@ -36,7 +209,7 @@ fn prune_retained_events(
 
 struct Fixture {
     _temp: tempfile::TempDir,
-    data: crate::data_dir::DataDir,
+    data: Arc<crate::data_dir::DataDir>,
     disk: DiskBlobStore,
     conn: Connection,
     /// Actual SQLite row changes of the last `prune` call, as the writer counts them.
@@ -53,7 +226,7 @@ impl Fixture {
         let conn = Connection::open(data.database_path()).unwrap();
         Self {
             _temp: temp,
-            data,
+            data: Arc::new(data),
             disk,
             conn,
             changes: 0,

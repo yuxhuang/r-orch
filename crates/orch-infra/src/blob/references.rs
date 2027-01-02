@@ -333,6 +333,147 @@ mod tests {
             assert_eq!(rows(&tx), before);
         });
     }
+
+    #[tokio::test]
+    async fn another_projects_prompt_alone_keeps_blob_until_fresh_grace() {
+        use crate::sqlite::{BlobRetirement, DeletionExclusion, SqliteStorage, StorageOptions};
+        use orch_core::store::{Caller, Principal};
+        use std::{sync::Arc, time::Duration};
+
+        const GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        let bytes = b"invented shared prompt";
+        let root = tempfile::tempdir().expect("create an invented data directory");
+        let data = Arc::new(
+            DataDir::acquire(
+                &root.path().join("data"),
+                &Holder {
+                    kind: LockKind::Daemon,
+                    pid: std::process::id(),
+                    started_at: "synthetic".into(),
+                    binary_version: "test".into(),
+                    executable: "test".into(),
+                },
+            )
+            .expect("lock invented storage"),
+        );
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open invented database");
+        migrate(&data, &mut conn).expect("migrate invented database");
+        let disk = DiskBlobStore::open(data.root()).expect("open invented objects");
+        let mut tx = conn.transaction().expect("start fixture transaction");
+        tx.execute(
+            "INSERT INTO projects VALUES ('p','p','owner','active',0,1),
+                                         ('q','q','other','active',0,1)",
+            [],
+        )
+        .expect("seed both invented projects");
+        tx.execute(
+            "INSERT INTO tasks(project_id,id,title,description,status,priority,
+             attempts,max_attempts,position,created_by_kind,created_at,updated_at,revision)
+             VALUES ('p','task','invented','','todo',2,0,3,1,'owner',0,0,1)",
+            [],
+        )
+        .expect("seed the attachment owner");
+        let hash = BlobReferences::new(&disk, "p")
+            .store_attachment(&mut tx, "task", "prompt", bytes, 1)
+            .expect("publish and register the shared bytes in p");
+        // Seed only the legacy prompt projection in q. No registration or chunk in q
+        // can carry the keep decision independently of this prompt field.
+        tx.execute(
+            "INSERT INTO runs(project_id,id,task_id,agent_id,status,revision,prompt_sha256)
+             VALUES ('q','run','task','agent','done',1,?1)",
+            [hash.to_string()],
+        )
+        .expect("name the same bytes from q");
+        tx.commit().expect("commit the two names");
+        assert_eq!(
+            conn.execute("DELETE FROM task_attachments WHERE project_id='p'", [])
+                .expect("remove the original attachment"),
+            1
+        );
+        conn.execute(
+            "UPDATE blobs SET unreferenced_since=1 WHERE project_id='p' AND sha256=?1",
+            [hash.to_string()],
+        )
+        .expect("seed an old mark for the sweep to recheck against the remaining name");
+        drop(conn);
+
+        let storage = SqliteStorage::open(Arc::clone(&data), StorageOptions::default())
+            .expect("open storage for sweep");
+        let caller = Caller {
+            project: "p".into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        let sweep = |now| {
+            let storage = &storage;
+            let caller = caller.clone();
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        let page = storage
+                            .retire_blob_page(
+                                caller.clone(),
+                                DeletionExclusion::default(),
+                                None,
+                                now,
+                            )
+                            .await
+                            .expect("sweep the attachment project's registrations");
+                        if page != BlobRetirement::Checking {
+                            break page;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("finish the naming walk")
+            }
+        };
+        let page = |retired| BlobRetirement::Page {
+            retired,
+            next: None,
+        };
+        let reader = open_connection(&data, ConnectionRole::Reader, Synchronous::Normal)
+            .expect("read committed sweep state");
+        let observed_at = GRACE_MS + 1;
+        assert_eq!(sweep(observed_at).await, page(0));
+        assert_eq!(
+            rows(&reader),
+            [(
+                "p".into(),
+                hash.to_string(),
+                bytes.len() as i64,
+                "disk".into(),
+                1,
+                None
+            )]
+        );
+        assert_eq!(disk.get(&hash).expect("the prompt keeps the bytes"), bytes);
+
+        // Repeat the same sweep after changing just the prompt; keep the run and registration.
+        {
+            let control = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("open the prompt-only fixture control");
+            assert_eq!(
+                control
+                    .execute(
+                        "UPDATE runs SET prompt_sha256=NULL WHERE project_id='q' AND id='run'",
+                        [],
+                    )
+                    .expect("commit removal of only the prompt name"),
+                1
+            );
+        }
+        assert_eq!(sweep(observed_at).await, page(0));
+        assert_eq!(rows(&reader)[0].5, Some(observed_at));
+        assert_eq!(sweep(observed_at + GRACE_MS - 1).await, page(0));
+        assert_eq!(disk.get(&hash).expect("bytes remain during grace"), bytes);
+        assert_eq!(sweep(observed_at + GRACE_MS).await, page(1));
+        assert!(rows(&reader).is_empty());
+        storage.close().await.expect("close invented storage");
+    }
 }
 
 #[cfg(test)]
