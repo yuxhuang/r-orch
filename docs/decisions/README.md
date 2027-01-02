@@ -74,5 +74,6 @@ What gets easier, what gets harder, what must change as a result.
 | [0038](0038-db-export-wire.md) | Define the inactive protocol 3 database export wire contract | accepted for the inactive wire codec |
 | [0039](0039-attention-expiry-deadlines.md) | Store separate deadlines for attention expiry queues | accepted for the inactive due-time adapter |
 | [0041](0041-owner-confirmed-remote-removal.md) | The owner may confirm that a remote's closed runs ended | accepted |
+| [0042](0042-project-git-identity-for-checked-merges.md) | A checked merge without a project Git identity is its own error kind | accepted |
 
 `docs/reviews/` holds historical gate reviews from the early port-era work; new material does not go there.
