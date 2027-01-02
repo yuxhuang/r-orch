@@ -12,6 +12,7 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use orch_core::store::wal::WalBacklog;
@@ -23,11 +24,11 @@ use crate::scheduler::metrics::TickSample;
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::switch_writer::SwitchWriter;
 use super::{
-    ActiveClaim, Arc, AttachedWork, AttachmentRead, Caller, CancelTask, DatabaseRecords,
-    DeletionExclusion, EventPrunePass, NativeEvents, NativeReadError, OwnedSemaphorePermit, Page,
-    PageRequest, PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner,
-    SnapshotWork, SqliteStorage, Staging, StoreError, TaskCancelled, VerifiedStatus, VerifyOptions,
-    WalFigures, WriteAttempt, WriteWork, write,
+    ActiveClaim, Arc, AttachedWork, AttachmentRead, BackupRefused, Caller, CancelTask,
+    DatabaseRecords, DeletionExclusion, EventPrunePass, ExportRefused, ExportReport, NativeEvents,
+    NativeReadError, OwnedSemaphorePermit, Page, PageRequest, PublishedAttachments, QueryError,
+    QuerySink, ReadSnapshot, Record, RequestOwner, SnapshotWork, SqliteStorage, Staging, StoreError,
+    TaskCancelled, VerifiedStatus, VerifyOptions, WalFigures, WriteAttempt, WriteWork, write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -600,6 +601,37 @@ impl JoinedRequestHandle {
         )
     }
 
+    /// Admit a standalone backup under the owner gate and return its reply.
+    ///
+    /// Dropping the reply leaves the admitted copy with the runtime.
+    pub fn back_up(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<Result<String, BackupRefused>, NativeReadError>> + Send + 'static
+    {
+        detached(self.owner.lend(|runtime| runtime.back_up(caller)))
+    }
+
+    /// Admit an archive export under the owner gate and return its reply.
+    ///
+    /// The export retains its destination and settles even if the reply is dropped.
+    pub fn export_archive<S>(
+        &self,
+        caller: Caller,
+        to: PathBuf,
+        started: S,
+    ) -> impl Future<Output = Result<Result<ExportReport, ExportRefused>, NativeReadError>>
+    + Send
+    + 'static
+    where
+        S: FnOnce(&str) -> std::io::Result<()> + Send + 'static,
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.export_archive(caller, to, started)),
+        )
+    }
+
     /// The prune gate owns the pass and any submitted batch through Stop.
     pub fn begin_event_prune(&self, caller: Caller) -> Result<EventPrunePass, NativeReadError> {
         self.owner
@@ -614,6 +646,41 @@ mod tests {
     use orch_core::store::Principal;
     use std::sync::Weak;
     use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn copies_refuse_a_dropped_owner_and_a_closed_gate() {
+        let gate = Arc::new(RequestGate::default());
+        let handle = JoinedRequestHandle::new(RequestOwner {
+            gate: gate.clone(),
+            owner: Weak::new(),
+            upgrades: Default::default(),
+        });
+        let caller = Caller {
+            project: "invented".into(),
+            principal: Principal::Owner {
+                identity: "local_owner".into(),
+            },
+        };
+        for close in [false, true] {
+            if close {
+                gate.close();
+            }
+            assert!(matches!(
+                handle.back_up(caller.clone()).await,
+                Err(NativeReadError::Stopping)
+            ));
+            assert!(matches!(
+                handle
+                    .export_archive(
+                        caller.clone(),
+                        PathBuf::from("/invented/archive.tar"),
+                        |_| panic!("a stopped export gave a notice"),
+                    )
+                    .await,
+                Err(NativeReadError::Stopping)
+            ));
+        }
+    }
 
     #[test]
     fn last_tick_refuses_a_dropped_owner_and_a_closed_gate() {

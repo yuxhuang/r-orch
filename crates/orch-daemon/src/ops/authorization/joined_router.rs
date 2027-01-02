@@ -4,7 +4,7 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -32,8 +32,9 @@ use orch_infra::process::gate::SpawnWork;
 #[cfg(not(target_os = "linux"))]
 use orch_infra::sqlite::DatabaseRecords;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, EventPrunePass,
-    PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
+    ActiveClaim, AttachedWork, AttachmentRead, BackupRefused, DeletionExclusion, EventPrunePass,
+    ExportRefused, ExportReport, PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions,
+    WriteAttempt,
 };
 use orch_infra::storage::global_config::FileGlobalConfigStore;
 use orch_infra::storage::paths::Paths;
@@ -420,6 +421,24 @@ pub(super) trait Runtime: Sync {
         std::future::ready(Err(super::joined_reads::native_error(
             NativeReadError::Stopping,
         )))
+    }
+
+    fn back_up(
+        &self,
+        _caller: Caller,
+    ) -> impl Future<Output = Result<Result<String, BackupRefused>, NativeReadError>> + Send + 'static
+    {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+
+    fn export_archive(
+        &self,
+        _caller: Caller,
+        _to: PathBuf,
+    ) -> impl Future<Output = Result<Result<ExportReport, ExportRefused>, NativeReadError>>
+    + Send
+    + 'static {
+        std::future::ready(Err(NativeReadError::Stopping))
     }
 
     fn begin_event_prune(&self, _caller: Caller) -> Result<EventPrunePass, NativeReadError> {
@@ -1624,6 +1643,9 @@ pub(crate) use runtime::{Composed, joined_front};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(super) use tests::copy_front;
 
 #[cfg(test)]
 pub(crate) use host::tests::fixture_facts;

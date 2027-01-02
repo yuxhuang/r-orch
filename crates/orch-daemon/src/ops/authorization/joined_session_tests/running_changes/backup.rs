@@ -15,6 +15,7 @@ use super::super::{BOUND, seed};
 use super::*;
 use crate::ops::authorization::db_backup::DbBackupBinding;
 use crate::ops::authorization::db_export::DbExportBinding;
+use crate::ops::authorization::joined_router::copy_front;
 
 const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
 
@@ -1341,4 +1342,237 @@ fn stored_generation(data: &Path) -> Option<(String, i64)> {
             )
             .expect("observe the stored generation");
     id.zip(revision)
+}
+
+struct CopyWire {
+    reader: orch_proto::ndjson::FrameReader<
+        tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    >,
+    writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+}
+
+fn copy_wire(
+    front: Arc<dyn crate::session::JoinedSessions>,
+) -> (CopyWire, tokio::task::JoinHandle<()>) {
+    let (client, server) = tokio::io::duplex(4096);
+    let (read, write) = tokio::io::split(server);
+    let server = tokio::spawn(async move {
+        let (_keep_open, drain) = tokio::sync::watch::channel(false);
+        front
+            .serve(crate::session::JoinedConnection {
+                reader: orch_proto::ndjson::FrameReader::new(tokio::io::BufReader::new(Box::new(
+                    read,
+                ))),
+                write: Box::new(write),
+                session: session(CallerKind::Cli, SessionMode::Normal).session,
+                peer: crate::session::Peer {
+                    uid: Some(1000),
+                    pid: None,
+                },
+                uid: 1000,
+                drain,
+            })
+            .await
+            .expect("the synthetic owner session serves");
+    });
+    let (read, writer) = tokio::io::split(client);
+    let reader = orch_proto::ndjson::FrameReader::new(tokio::io::BufReader::new(read));
+    (CopyWire { reader, writer }, server)
+}
+
+const WIRED_BACKUP: &str = r#"{"id":41,"req":{"op":"db.backup","args":{}}}"#;
+
+fn wired_export(id: u64, to: &Path) -> String {
+    json!({"id":id, "req":{"op":"db.export","args":{"to":to}}}).to_string()
+}
+
+async fn send_copy(wire: &mut CopyWire, request: &str) {
+    use tokio::io::AsyncWriteExt;
+    let client = &mut wire.writer;
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("send request");
+    client.write_all(b"\n").await.expect("end request");
+}
+
+async fn copy_answer(wire: &mut CopyWire) -> Value {
+    wire.reader
+        .read(orch_proto::frame::MAX_FRAME_BYTES)
+        .await
+        .expect("copy reply decodes")
+        .expect("one terminal frame")
+}
+
+#[test]
+fn owner_wire_backup_ignores_the_workspaces_floor_that_refuses_new_work() {
+    within(|| async {
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let runtime = Arc::new(Box::pin(start(root.path(), &data, &served)).await);
+        let front = copy_front(
+            root.path(),
+            &served.key,
+            true,
+            {
+                let runtime = Arc::downgrade(&runtime);
+                move |caller| {
+                    Box::pin(
+                        runtime
+                            .upgrade()
+                            .expect("the runtime is live")
+                            .back_up(caller),
+                    )
+                }
+            },
+            |_, _| panic!("this session does not export"),
+        );
+        let (mut wire, server) = copy_wire(front);
+
+        send_copy(&mut wire, r#"{"id":40,"key":"invented-work-001","req":{"op":"task.create","args":{"title":"refuse this work"}}}"#).await;
+        let refused = copy_answer(&mut wire).await;
+        assert_eq!(refused["id"], 40, "{refused}");
+        assert_eq!(refused["err"]["code"], "quota_exceeded", "{refused}");
+        assert_eq!(refused["err"]["execution"], "not_executed", "{refused}");
+
+        send_copy(&mut wire, WIRED_BACKUP).await;
+        let answer = copy_answer(&mut wire).await;
+        assert_eq!(answer["id"], 41, "{answer}");
+        assert!(answer.get("replayed").is_none(), "{answer}");
+        let result: orch_proto::v3::db_backup::DbBackupResult =
+            serde_json::from_value(answer["ok"].clone()).expect("one backup name");
+        let kept = backups(&data);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            serde_json::to_value(result.name).expect("the backup name encodes"),
+            kept[0]
+                .file_name()
+                .and_then(|name| name.to_str())
+                .expect("a generated name")
+        );
+        assert!(kept[0].join("manifest.json").is_file());
+        drop(wire);
+        server.await.expect("the server joins");
+        Box::pin(stop_and_reopen(
+            Arc::try_unwrap(runtime).ok().expect("no runtime owners"),
+            &data,
+        ))
+        .await;
+        assert_no_intents(&data, &served.key).await;
+    });
+}
+
+#[test]
+fn owner_wire_copy_turn_survives_disconnect_and_stop_keeps_its_certainty() {
+    within(|| async {
+        let (root, served) = project();
+        let data = root.path().join("data");
+        seed_generation(&root, &served.key, false).await;
+        let runtime = Arc::new(Box::pin(start(root.path(), &data, &served)).await);
+        let front = copy_front(
+            root.path(),
+            &served.key,
+            false,
+            {
+                let runtime = Arc::downgrade(&runtime);
+                move |caller| {
+                    Box::pin(
+                        runtime
+                            .upgrade()
+                            .expect("the runtime is live")
+                            .back_up(caller),
+                    )
+                }
+            },
+            {
+                let runtime = Arc::downgrade(&runtime);
+                move |caller, to| {
+                    Box::pin(
+                        runtime
+                            .upgrade()
+                            .expect("the runtime is live")
+                            .export_archive(caller, to, |_| Ok(())),
+                    )
+                }
+            },
+        );
+        let out = destinations(root.path());
+        let dropped = out.join("dropped.tar");
+        let (mut abandoned, abandoned_server) = copy_wire(front.clone());
+        let (mut observer, observer_server) = copy_wire(front);
+        let (mut at, release) = hold_at(&data, "keeper ready", false, Meets::default());
+        send_copy(&mut abandoned, &wired_export(42, &dropped)).await;
+        at.recv().await.expect("the first export holds the turn");
+        drop(abandoned);
+
+        send_copy(&mut observer, WIRED_BACKUP).await;
+        let busy = copy_answer(&mut observer).await;
+        assert_eq!(busy["id"], 41, "{busy}");
+        assert_eq!(busy["err"]["code"], "overloaded", "{busy}");
+        assert_eq!(busy["err"]["execution"], "not_executed", "{busy}");
+        release.send(()).expect("the first export can settle");
+        abandoned_server
+            .await
+            .expect("the disconnected session joins");
+        // Reacquire the copy turn explicitly. A disconnected session can finish
+        // its own drain before storage has finished the copy.
+        let durable = out.join("durable.tar");
+        let mut id = 42;
+        let answer = loop {
+            send_copy(&mut observer, &wired_export(id, &durable)).await;
+            let answer = copy_answer(&mut observer).await;
+            assert_eq!(answer["id"], id, "{answer}");
+            if answer["err"]["code"] != "overloaded" {
+                break answer;
+            }
+            assert_eq!(answer["err"]["execution"], "not_executed", "{answer}");
+            id += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(dropped.is_file());
+        assert!(backups(&data).is_empty());
+        assert!(answer.get("replayed").is_none(), "{answer}");
+        let result: DbExportResult =
+            serde_json::from_value(answer["ok"].clone()).expect("the export publication");
+        assert_eq!(
+            result.publication,
+            orch_proto::v3::db_export::Publication::Durable
+        );
+        assert_eq!(result.backup, BackupState::Removed { name: () });
+        assert_eq!(
+            result.bytes,
+            durable.metadata().expect("the published archive").len()
+        );
+
+        let (mut at, release) = hold_at(&data, "keeper ready", true, Meets::default());
+        let stopped = out.join("stopped.tar");
+        id += 1;
+        send_copy(&mut observer, &wired_export(id, &stopped)).await;
+        at.recv().await.expect("the second export holds the turn");
+        let mut stop = Arc::try_unwrap(runtime)
+            .ok()
+            .expect("no runtime owners")
+            .stop();
+        tokio::select! {
+            told = at.recv() => told.expect("storage close begins"),
+            _ = stop.wait() => panic!("Stop completed before the admitted copy settled"),
+        }
+        assert!(matches!(
+            DataDir::acquire(&data, &holder()),
+            Err(DataDirError::Held(_))
+        ));
+        release.send(()).expect("the stopped export can settle");
+        let refusal = copy_answer(&mut observer).await;
+        assert_eq!(refusal["id"], id, "{refusal}");
+        assert_eq!(refusal["err"]["code"], "shutting_down", "{refusal}");
+        assert_eq!(refusal["err"]["execution"], "not_executed", "{refusal}");
+        assert!(!stopped.exists());
+        assert!(backups(&data).is_empty());
+        let outcome = stop.wait().await.as_ref().expect("the runtime stops");
+        assert!(outcome.workspace_outstanding.is_empty());
+        drop(observer);
+        observer_server.await.expect("the observing session joins");
+        assert_no_intents(&data, &served.key).await;
+    });
 }
