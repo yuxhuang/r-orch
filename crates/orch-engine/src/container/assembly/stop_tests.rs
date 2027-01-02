@@ -2472,6 +2472,9 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
         .verified_status(caller(), &caller().project, options)
         .await
         .unwrap_err();
+    let wal = storage
+        .wal_figures(caller())
+        .expect_err("closed storage refuses WAL figures");
 
     for (joined, standalone) in [
         (
@@ -2485,6 +2488,12 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
                 .unwrap_err(),
             verify,
         ),
+        (
+            runtime
+                .wal_figures(&caller())
+                .expect_err("unsealed owner surfaces the closed storage error"),
+            wal,
+        ),
     ] {
         let (NativeReadError::Store(StoreError::Backend(joined)), StoreError::Backend(standalone)) =
             (joined, standalone)
@@ -2493,6 +2502,20 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
         };
         assert_eq!(joined.to_string(), standalone.to_string());
     }
+    runtime.inner.work.seal();
+    assert!(matches!(
+        runtime.wal_figures(&caller()),
+        Err(NativeReadError::Stopping)
+    ));
+    // The project is refused first: a sealed owner tells another one nothing.
+    let other = Caller {
+        project: "other-synthetic-project".into(),
+        ..caller()
+    };
+    assert!(matches!(
+        runtime.wal_figures(&other),
+        Err(NativeReadError::NotPermitted)
+    ));
 }
 
 impl Inactive {

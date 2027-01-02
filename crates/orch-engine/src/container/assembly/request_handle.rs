@@ -27,7 +27,7 @@ use super::{
     DeletionExclusion, EventPrunePass, NativeEvents, NativeReadError, OwnedSemaphorePermit, Page,
     PageRequest, PublishedAttachments, QueryError, QuerySink, ReadSnapshot, Record, RequestOwner,
     SnapshotWork, SqliteStorage, Staging, StoreError, TaskCancelled, VerifiedStatus, VerifyOptions,
-    WriteAttempt, WriteWork, write,
+    WalFigures, WriteAttempt, WriteWork, write,
 };
 
 /// A non-owning handle onto one joined runtime. It holds the request gate and
@@ -249,6 +249,11 @@ impl JoinedRequestHandle {
     /// Copy the last scheduler tick for the admitted caller without retaining the owner.
     pub fn last_tick(&self, caller: &Caller) -> Result<Option<TickSample>, NativeReadError> {
         self.owner.lend(|runtime| runtime.last_tick(caller))?
+    }
+
+    /// Read the served owner's WAL figures without retaining the runtime.
+    pub fn wal_figures(&self, caller: &Caller) -> Result<WalFigures, NativeReadError> {
+        self.owner.lend(|runtime| runtime.wal_figures(caller))?
     }
 
     pub fn read_attachment(
@@ -591,11 +596,20 @@ mod tests {
             Err(NativeReadError::Stopping)
         ));
         assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            handle.wal_figures(&caller),
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 2);
         gate.close();
         assert!(matches!(
             handle.last_tick(&caller),
             Err(NativeReadError::Stopping)
         ));
-        assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            handle.wal_figures(&caller),
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 2);
     }
 }
