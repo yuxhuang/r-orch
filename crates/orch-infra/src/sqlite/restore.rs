@@ -62,6 +62,7 @@ mod recover;
 mod stop_intents;
 pub(crate) mod swap;
 mod sweep;
+pub use sweep::{Swept, sweep};
 
 /// R138's crash witness: a restore says what it is about to change on the disk
 /// and that it has changed it, beside the gate of each step where there is one.

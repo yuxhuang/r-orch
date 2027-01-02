@@ -1,10 +1,12 @@
 //! The two locks an SQLite start takes (spec R30, R31): the 1.0 owner lock,
 //! then the data directory. In this order a refusal over a 1.0 daemon comes
 //! before anything in the data directory is opened, and neither step creates a
-//! missing directory or a 1.0 file.
+//! missing directory or a 1.0 file. Under both, what an abandoned restore left
+//! before its marker is removed (R138).
 
 use orch_infra::data_dir::confined::ConfinedError;
 use orch_infra::data_dir::{DataDir, DataDirError, Holder, LegacyGuard};
+use orch_infra::sqlite::{RestoreSwept, SqliteError, sweep_restore_scratch};
 use orch_proto::error::exit;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,12 +29,14 @@ pub(crate) enum StartRefusal {
     LegacyLockAppeared,
     #[error(transparent)]
     Lock(#[from] DataDirError),
+    #[error("abandoned restore scratch could not be removed: {0}")]
+    Sweep(#[from] SqliteError),
 }
 
 impl StartRefusal {
     pub(crate) fn exit_code(&self) -> i32 {
         match self {
-            Self::NoDataDirectory(_) => exit::GENERAL,
+            Self::NoDataDirectory(_) | Self::Sweep(_) => exit::GENERAL,
             Self::LegacyAnswers | Self::LegacyLockAppeared => exit::LOCK_CONFLICT,
             Self::Lock(error) => error.exit_code(),
         }
@@ -42,7 +46,8 @@ impl StartRefusal {
 /// Takes both locks or keeps neither. `legacy_daemon_answers` is asked only
 /// where there is no 1.0 lock file to decide (R31). The caller checks all three
 /// legacy endpoints and returns an error if any answer is uncertain.
-/// The data lock also guards the restore marker check before SQLite open.
+/// The data lock also guards the restore marker check before SQLite open, and
+/// the removal of abandoned restore scratch, which comes after every refusal.
 pub(crate) fn take(
     legacy_root: &Path,
     data_dir: &Path,
@@ -84,6 +89,15 @@ fn take_with(
     if without_legacy {
         require_legacy_absence(legacy_root)?;
     }
+    let swept = sweep_restore_scratch(&data)?;
+    if swept != RestoreSwept::default() {
+        tracing::info!(
+            staging = swept.staging,
+            temporaries = swept.temporaries,
+            pre_restore = swept.pre_restore,
+            "removed abandoned restore scratch"
+        );
+    }
     Ok(StartLocks { data })
 }
 
@@ -103,6 +117,7 @@ pub(crate) mod tests {
     use std::cell::Cell;
     use std::fs::File;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::sync::{Arc, Mutex};
 
     /// An invented project: a 1.0 state directory and a private data directory.
     struct Project {
@@ -203,6 +218,54 @@ pub(crate) mod tests {
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         entries
+    }
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for Captured {
+        fn register_callsite(
+            &self,
+            _: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::sometimes()
+        }
+
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            struct Fields(String);
+            impl tracing::field::Visit for Fields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    write!(self.0, "{}={value:?};", field.name()).expect("a string takes it");
+                }
+            }
+            let mut fields = Fields(String::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .expect("the fixture log is uncontended")
+                .push(fields.0);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
     }
 
     fn try_start(project: &Project, opens: &Cell<usize>) -> Result<(), StartRefusal> {
@@ -336,6 +399,169 @@ pub(crate) mod tests {
         assert!(is_free(&project.data.join("orch.lock")));
         drop(DataDir::acquire(&project.data, &holder(12)).expect("the native lock is free"));
         assert_eq!(Some(tree(&project.legacy)), appeared);
+    }
+
+    const STAGED: &str = "restore-staging-0123456789abcdef0123456789abcdef";
+    const TEMPORARY: &str = "restore-in-progress.tmp-0123456789abcdef0123456789abcdef";
+    const REPLACED: &str = "backups/pre-restore-20260101T000000.000000000Z";
+
+    fn private_dirs(path: &Path) {
+        std::fs::create_dir_all(path).unwrap();
+        let mut at = path;
+        while at.file_name().is_some_and(|name| name != "data") {
+            set_mode(at, 0o700);
+            at = at.parent().unwrap();
+        }
+    }
+
+    fn private_file(path: &Path, bytes: &str) {
+        std::fs::write(path, bytes).unwrap();
+        set_mode(path, 0o600);
+    }
+
+    /// One of each leftover of a restore that stopped before its marker.
+    fn leave_scratch(data: &Path) {
+        private_dirs(&data.join(STAGED).join("blobs"));
+        private_file(&data.join(STAGED).join("orch.db"), "staged");
+        private_file(&data.join(STAGED).join("blobs/object"), "staged object");
+        private_file(&data.join(TEMPORARY), "half a marker");
+        private_dirs(&data.join(REPLACED));
+    }
+
+    /// What looks close to scratch and is not, and what a sweep never owns.
+    fn neighbours(data: &Path) -> Vec<PathBuf> {
+        for dir in [
+            "archive-recovery/input",
+            "restore-staging-short",
+            "backups/20260101T000000Z-g1",
+            "backups/pre-restore-20250101T000000.000000000Z",
+        ] {
+            private_dirs(&data.join(dir));
+        }
+        for file in [
+            "archive-recovery/input/orch.db",
+            "archive-recovery/record.json",
+            "restore-staging-short/orch.db",
+            "restore-in-progress.tmp-short",
+            "backups/20260101T000000Z-g1/orch.db",
+            "backups/pre-restore-20250101T000000.000000000Z/orch.db",
+        ] {
+            private_file(&data.join(file), "kept");
+        }
+        [
+            "archive-recovery",
+            "restore-staging-short",
+            "restore-in-progress.tmp-short",
+            "backups/20260101T000000Z-g1",
+            "backups/pre-restore-20250101T000000.000000000Z",
+        ]
+        .map(|name| data.join(name))
+        .to_vec()
+    }
+
+    fn contents(paths: &[PathBuf]) -> Vec<Vec<Entry>> {
+        paths.iter().map(|path| tree(path)).collect()
+    }
+
+    fn assert_scratch(data: &Path, present: bool) {
+        for name in [STAGED, TEMPORARY, REPLACED] {
+            assert_eq!(data.join(name).exists(), present, "{name}");
+        }
+    }
+
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let captured = Captured::default();
+        let value = tracing::subscriber::with_default(captured.clone(), run);
+        let lines = captured.0.lock().unwrap().clone();
+        (value, lines)
+    }
+
+    #[test]
+    fn a_start_removes_abandoned_restore_scratch_and_logs_only_counts() {
+        for project in [Project::new(), Project::with_legacy_lock_file()] {
+            drop(DataDir::acquire(&project.data, &holder(1)).unwrap());
+            leave_scratch(&project.data);
+            // Without read permission: what staging holds is removed unread.
+            set_mode(&project.data.join(STAGED).join("orch.db"), 0o000);
+            let kept = neighbours(&project.data);
+            let before = contents(&kept);
+
+            let (locks, lines) = logged(|| project.take(nobody).expect("start"));
+
+            assert_scratch(&project.data, false);
+            assert_eq!(contents(&kept), before);
+            // The removals precede any open of the database.
+            assert!(!project.data.join("orch.db").exists());
+            assert!(!is_free(&project.data.join("orch.lock")));
+            assert_eq!(
+                lines,
+                [
+                    "message=removed abandoned restore scratch;staging=1;temporaries=1;pre_restore=1;"
+                ]
+            );
+            drop(locks);
+            let (again, lines) = logged(|| project.take(nobody).expect("start again"));
+            assert_eq!(lines, Vec::<String>::new());
+            drop(again);
+        }
+    }
+
+    #[test]
+    fn a_refused_start_leaves_restore_scratch() {
+        // An unfinished restore.
+        let project = Project::new();
+        drop(DataDir::acquire(&project.data, &holder(1)).unwrap());
+        leave_scratch(&project.data);
+        private_file(&project.data.join("restore-in-progress"), "unfinished");
+        let before = tree(&project.data);
+        let error = project.take(nobody).expect_err("the marker refuses");
+        assert!(matches!(
+            error,
+            StartRefusal::Lock(DataDirError::UnfinishedRestore)
+        ));
+        assert_eq!(tree(&project.data), before);
+
+        // Another holder of the data directory.
+        let project = Project::new();
+        let held = DataDir::acquire(&project.data, &holder(1)).unwrap();
+        leave_scratch(&project.data);
+        let error = project.take(nobody).expect_err("the data lock is held");
+        assert!(matches!(error, StartRefusal::Lock(DataDirError::Held(_))));
+        assert_scratch(&project.data, true);
+        drop(held);
+
+        // A 1.0 lock file that appears while the data lock is being taken.
+        let project = Project::new();
+        drop(DataDir::acquire(&project.data, &holder(1)).unwrap());
+        leave_scratch(&project.data);
+        let lock_file = project.lock_file();
+        let error = take_with(&project.legacy, &project.data, &holder(11), nobody, || {
+            std::fs::write(&lock_file, b"appeared\n").unwrap();
+        })
+        .expect_err("the second absence check refuses");
+        assert!(matches!(error, StartRefusal::LegacyLockAppeared));
+        assert_scratch(&project.data, true);
+    }
+
+    #[test]
+    fn a_start_is_refused_when_restore_scratch_cannot_be_removed() {
+        let project = Project::new();
+        drop(DataDir::acquire(&project.data, &holder(1)).unwrap());
+        let staged = project.data.join(STAGED);
+        private_dirs(&staged);
+        private_file(&staged.join("orch.db"), "staged");
+        // It cannot be opened, so it cannot be emptied.
+        set_mode(&staged, 0o000);
+
+        let outcome = project.take(nobody);
+        set_mode(&staged, 0o700);
+
+        let error = outcome.expect_err("the sweep fails");
+        assert!(matches!(error, StartRefusal::Sweep(_)));
+        assert_eq!(error.exit_code(), exit::GENERAL);
+        assert!(staged.join("orch.db").exists());
+        assert!(!project.data.join("orch.db").exists());
+        assert!(is_free(&project.data.join("orch.lock")));
     }
 
     #[test]
