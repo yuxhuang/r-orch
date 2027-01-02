@@ -1089,7 +1089,15 @@ const CLI_DAEMON_SITES: &[(&str, &[&str])] = &[
     ),
     (
         "commands/import.rs",
-        &["import_offline", "ImportRequest", "ImportOutcome"],
+        &[
+            "import_offline",
+            "ImportRequest",
+            "ImportOutcome",
+            "import_archive_stopped",
+            "ArchiveImportRequest",
+            "OfflinePlace",
+            "RestorePreview",
+        ],
     ),
     (
         "commands/db/restore.rs",
@@ -1688,7 +1696,7 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
     let tokens = production_tokens(&rust_tokens(&lib));
     for expected in [
         "mod import;",
-        "pub use import::{ImportOutcome, ImportRequest, import_offline};",
+        "pub use import::{ArchiveImportRequest, ImportOutcome, ImportRequest, import_archive_stopped, import_offline,};",
     ] {
         let expected = rust_tokens(expected);
         if !tokens
@@ -1707,8 +1715,9 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
             problems.push("offline import module must remain private".into());
         }
     }
-    let expected_export =
-        rust_tokens("pub use import::{ImportOutcome, ImportRequest, import_offline};");
+    let expected_export = rust_tokens(
+        "pub use import::{ArchiveImportRequest, ImportOutcome, ImportRequest, import_archive_stopped, import_offline,};",
+    );
     let mut import_exports = 0;
     for (i, token) in tokens.iter().enumerate() {
         if token.literal || token.text != "pub" || tokens.get(i + 1).is_none_or(|t| t.text != "use")
@@ -1731,6 +1740,8 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
     }
     let import = std::fs::read_to_string(repo_root.join("crates/orch-daemon/src/import.rs"))?;
     let import = production_tokens(&rust_tokens(&import));
+    let archive_export =
+        rust_tokens("pub use archive::{ArchiveImportRequest, import_archive_stopped};");
     let mut depth = 0usize;
     for (i, token) in import.iter().enumerate().filter(|(_, t)| !t.literal) {
         if depth == 0 && token.text == "pub" {
@@ -1742,7 +1753,10 @@ fn bootstrap_contracts(repo_root: &Path) -> Result<Vec<String>> {
                     && import.get(i + 2).is_some_and(|t| t.text == "fn")
                     && import
                         .get(i + 3)
-                        .is_some_and(|t| t.text == "import_offline");
+                        .is_some_and(|t| t.text == "import_offline")
+                || import
+                    .get(i..i + archive_export.len())
+                    .is_some_and(|w| same_tokens(w, &archive_export));
             if !allowed {
                 problems.push(format!(
                     "offline import contains an unreviewed public declaration at line {}",
