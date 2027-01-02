@@ -827,9 +827,13 @@ async fn one_watched(
             .unwrap();
         assert!(output.status.success());
     }
-    let mut command = String::from(
-        "#!/bin/sh\nprintf c > criteria-marker\n/usr/bin/git add criteria-marker\n/usr/bin/git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -m criterion >/dev/null\n",
-    );
+    let mut command = String::from("#!/bin/sh\nprintf c > criteria-marker\n");
+    // The injected stream error can interrupt a Git write in this fixture.
+    if case != "criterion_stream_error" {
+        command.push_str(
+            "/usr/bin/git add criteria-marker\n/usr/bin/git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -m criterion >/dev/null\n",
+        );
+    }
     if matches!(refusal, Some(CompletionRefusal::Criteria(_))) {
         command.push_str("printf l >> \"$HOME/e266-launches\"\n");
     }
