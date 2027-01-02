@@ -3,7 +3,7 @@
 //! still holds a lease is not signalled, and its intent stays pending.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -24,7 +24,7 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const CANCEL_BOUND: Duration = Duration::from_secs(16);
 
 type Attempt = tokio::sync::OnceCell<bool>;
-type StopKey = (u64, String);
+pub(crate) type StopKey = (u64, String);
 
 /// Live cancellations and their key replays share an in-flight attempt for
 /// the same committed intent. After an unresolved attempt, a later retry can
@@ -188,19 +188,7 @@ pub(crate) async fn replay_page(
     after: u64,
     limit: usize,
 ) -> Result<ReplayPage> {
-    check_bound(limit)?;
-    let view = storage.read(caller.clone()).await?;
-    let rows = view.read_pending_intents(after, limit).await?;
-    if rows.len() > limit
-        || rows
-            .iter()
-            .any(|row| row.id <= after || row.done_at.is_some())
-        || rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
-    {
-        return Err(StoreError::InvalidIntent(
-            "invalid pending intent page".into(),
-        ));
-    }
+    let rows = pending_page(storage, caller, after, limit).await?;
     let mut report = ReplayPage {
         next: rows
             .last()
@@ -208,8 +196,6 @@ pub(crate) async fn replay_page(
             .map(|row| row.id),
         ..ReplayPage::default()
     };
-    drop(view);
-
     for row in rows {
         if !matches!(row.payload, IntentPayload::ProcessStop { .. }) {
             continue;
@@ -223,6 +209,66 @@ pub(crate) async fn replay_page(
         }
     }
     Ok(report)
+}
+
+/// The stops on one settled page, with the cursor of the next page if any.
+/// The timer gives each attempt a separate turn. A sequential page could
+/// otherwise occupy the ordinary slot for 16 * CANCEL_BOUND (256 s), plus I/O.
+pub(crate) struct StopPage {
+    pub(crate) stops: VecDeque<StopKey>,
+    pub(crate) next: Option<u64>,
+}
+
+impl StopPage {
+    pub(crate) fn new(rows: Vec<Intent>, after: u64, through: u64, limit: usize) -> Result<Self> {
+        check_pending_page(&rows, after, through, limit)?;
+        let next = rows
+            .last()
+            .filter(|row| rows.len() == limit && row.id < through)
+            .map(|row| row.id);
+        let stops = rows
+            .into_iter()
+            .filter_map(|row| match row.payload {
+                IntentPayload::ProcessStop { run } => Some((row.id, run)),
+                _ => None,
+            })
+            .collect();
+        Ok(Self { stops, next })
+    }
+}
+
+/// Re-read the committed stop through the same attempt owner as live cancellation.
+pub(crate) async fn retry_stop(lifecycle: &super::assembly::Lifecycle, key: StopKey) {
+    if !lifecycle.stop_cancelled(&key).await {
+        tracing::warn!(intent_id = key.0, "process.stop intent retained");
+    }
+}
+
+async fn pending_page(
+    storage: &dyn Storage,
+    caller: &Caller,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<Intent>> {
+    check_bound(limit)?;
+    let view = storage.read(caller.clone()).await?;
+    let rows = view.read_pending_intents(after, limit).await?;
+    check_pending_page(&rows, after, u64::MAX, limit)?;
+    Ok(rows)
+}
+
+fn check_pending_page(rows: &[Intent], after: u64, through: u64, limit: usize) -> Result<()> {
+    if rows.len() > limit
+        || rows
+            .iter()
+            .any(|row| row.id <= after || row.id > through || row.done_at.is_some())
+        || rows.windows(2).any(|pair| pair[0].id >= pair[1].id)
+    {
+        return Err(StoreError::InvalidIntent(
+            "invalid pending intent page".into(),
+        ));
+    }
+    Ok(())
 }
 
 async fn perform(

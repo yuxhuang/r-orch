@@ -5,12 +5,13 @@
 //! builds one.
 
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use orch_core::clock::Clock;
 use orch_core::store::{self, Caller, Storage, intents, request_keys as keys};
+use tokio_util::sync::CancellationToken;
 
 use super::driver::{CheckpointTrigger, JobError, Jobs, Ran, WalSample};
 use super::jobs::wal::{Trigger, WalCheckpoint};
@@ -18,7 +19,10 @@ use super::optimize::{self, Optimizer};
 use super::prune::{self, EventPruner, Retention};
 use super::timer::{Job, next_due_at};
 use super::{attention_expiry, finished_intents, request_keys};
-use crate::attention::persist::Evaluator;
+use crate::{
+    attention::persist::Evaluator,
+    orchestrator::lifecycle_v2::process_stop::{StopKey, StopPage},
+};
 
 /// From a completed removal of finished intents to the next (spec,
 /// "Maintenance jobs").
@@ -93,6 +97,192 @@ impl Handlers {
             now
         };
         Ok(Ran::Completed { next_due_at })
+    }
+
+    async fn delete_finished_intents(&self) -> store::Result<usize> {
+        finished_intents::delete(
+            self.storage.as_ref(),
+            self.caller.clone(),
+            self.clock.now_ms(),
+        )
+        .await
+    }
+}
+
+#[async_trait]
+pub(crate) trait PendingStopPages: Send + Sync {
+    async fn highest_pending(&self) -> store::Result<Option<u64>>;
+    async fn read_page(&self, after: u64, through: u64) -> store::Result<StopPage>;
+    async fn retry_stop(&self, key: StopKey) -> store::Result<()>;
+}
+
+/// A due round walks a bounded sample, with at most one stop attempt per
+/// turn, then prunes finished rows. A failed read ends the walk at that page.
+/// Retention still runs, and the next round starts at zero after the delay.
+pub(crate) struct WithPendingStops<'a> {
+    jobs: &'a dyn Jobs,
+    handlers: &'a Handlers,
+    pages: &'a dyn PendingStopPages,
+    step: Mutex<StopStep>,
+    stop: CancellationToken,
+}
+
+enum StopStep {
+    Start,
+    Scan { after: u64, through: u64 },
+    Attempt { page: StopPage, through: u64 },
+    Prune { scan_failed: bool },
+    RetryScanAt(i64),
+}
+
+impl<'a> WithPendingStops<'a> {
+    pub(crate) fn new(
+        jobs: &'a dyn Jobs,
+        handlers: &'a Handlers,
+        pages: &'a dyn PendingStopPages,
+        stop: CancellationToken,
+    ) -> Self {
+        Self {
+            jobs,
+            handlers,
+            pages,
+            step: Mutex::new(StopStep::Start),
+            stop,
+        }
+    }
+
+    fn advance(&self, step: StopStep) -> Result<(), JobError> {
+        *self
+            .step
+            .lock()
+            .map_err(|_| "pending stop cursor is poisoned")? = step;
+        Ok(())
+    }
+
+    async fn prune(&self, scan_failed: bool) -> Result<Ran, JobError> {
+        self.advance(StopStep::Prune { scan_failed })?;
+        let deleted = self.handlers.delete_finished_intents().await?;
+        let ran = self
+            .handlers
+            .after_batch(deleted, intents::MAX_ROWS, INTENTS_PERIOD_MS)?;
+        if deleted < intents::MAX_ROWS {
+            // Keep the scan delay even if the driver's deadline save fails.
+            let next = match ran {
+                Ran::Completed { next_due_at } if scan_failed => StopStep::RetryScanAt(next_due_at),
+                _ => StopStep::Start,
+            };
+            self.advance(next)?;
+        }
+        Ok(ran)
+    }
+
+    fn report_failure(&self, error: store::StoreError, after: u64, through: Option<u64>) {
+        // Only the store's checked row locator belongs in the diagnostic.
+        let intent_id = match error {
+            store::StoreError::InvalidIntent(reason) => reason
+                .strip_prefix("unreadable_pending_intent ")
+                .and_then(|id| id.parse::<u64>().ok())
+                .filter(|&id| id > 0),
+            _ => None,
+        };
+        tracing::warn!(
+            project = %self.handlers.caller.project,
+            after,
+            through,
+            intent_id,
+            "pending stop walk incomplete; retrying on the next round"
+        );
+    }
+}
+
+#[async_trait]
+impl Jobs for WithPendingStops<'_> {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        if job != Job::PerformIntents {
+            return self.jobs.run(job).await;
+        }
+        // The driver admits one ordinary turn at a time. If a read fails,
+        // the cursor defaults to Prune so it cannot be polled every tick.
+        let step = std::mem::replace(
+            &mut *self
+                .step
+                .lock()
+                .map_err(|_| "pending stop cursor is poisoned")?,
+            StopStep::Prune { scan_failed: false },
+        );
+        let step = match step {
+            StopStep::RetryScanAt(next_due_at) if self.handlers.clock.now_ms() < next_due_at => {
+                self.advance(StopStep::RetryScanAt(next_due_at))?;
+                return Ok(Ran::Completed { next_due_at });
+            }
+            StopStep::Start | StopStep::RetryScanAt(_) => {
+                match self.pages.highest_pending().await {
+                    Ok(Some(through)) => StopStep::Scan { after: 0, through },
+                    Ok(None) => StopStep::Prune { scan_failed: false },
+                    Err(error) if self.stop.is_cancelled() => return Err(error.into()),
+                    Err(error) => {
+                        self.report_failure(error, 0, None);
+                        StopStep::Prune { scan_failed: true }
+                    }
+                }
+            }
+            step => step,
+        };
+        let step = match step {
+            StopStep::Scan { after, through } => match self.pages.read_page(after, through).await {
+                Ok(page) => StopStep::Attempt { page, through },
+                Err(error) if self.stop.is_cancelled() => return Err(error.into()),
+                Err(error) => {
+                    self.report_failure(error, after, Some(through));
+                    StopStep::Prune { scan_failed: true }
+                }
+            },
+            step => step,
+        };
+        let scan_failed = match step {
+            StopStep::Attempt { mut page, through } => {
+                let attempted = if let Some(key) = page.stops.pop_front() {
+                    let id = key.0;
+                    match self.pages.retry_stop(key).await {
+                        Ok(()) => true,
+                        Err(error) if self.stop.is_cancelled() => return Err(error.into()),
+                        Err(error) => {
+                            self.report_failure(error, id, Some(through));
+                            return self.prune(true).await;
+                        }
+                    }
+                } else {
+                    false
+                };
+                let next = if !page.stops.is_empty() {
+                    StopStep::Attempt { page, through }
+                } else if let Some(after) = page.next {
+                    StopStep::Scan { after, through }
+                } else {
+                    StopStep::Prune { scan_failed: false }
+                };
+                if attempted || !matches!(next, StopStep::Prune { .. }) {
+                    self.advance(next)?;
+                    return Ok(Ran::Continue);
+                }
+                false
+            }
+            StopStep::Prune { scan_failed } => scan_failed,
+            _ => return Err("invalid pending stop walk step".into()),
+        };
+        self.prune(scan_failed).await
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        self.jobs.look().await
+    }
+
+    async fn checkpoint(&self, trigger: CheckpointTrigger) -> Result<i64, JobError> {
+        self.jobs.checkpoint(trigger).await
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.jobs.save_due(job, due_at).await
     }
 }
 
@@ -181,14 +371,9 @@ impl Jobs for Handlers {
             Job::LeaseExpiry => Ok(Ran::Saved {
                 next_due_at: self.expiry.pass().await?,
             }),
-            // The retention step only: nothing replays a pending intent yet.
+            // A binding without a live stop owner can do retention only.
             Job::PerformIntents => {
-                let deleted = finished_intents::delete(
-                    self.storage.as_ref(),
-                    self.caller.clone(),
-                    self.clock.now_ms(),
-                )
-                .await?;
+                let deleted = self.delete_finished_intents().await?;
                 self.after_batch(deleted, intents::MAX_ROWS, INTENTS_PERIOD_MS)
             }
             Job::ExpireRequestKeys => {
