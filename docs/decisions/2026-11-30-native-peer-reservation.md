@@ -122,3 +122,20 @@ itself keeps its overwriting retry behaviour for the legacy submit path. A refus
 tombstone: nothing is stored, and a terminal refusal for a key remains a separate row. Wire frames and persistent
 formats are unchanged. The declared instance is still not authenticated (enrolment is 1.4); two workers declaring
 one instance id remain indistinguishable.
+
+## Addendum: first terminal observation
+
+Automatic and manual starts reserve one controller consumer with the original claim before Submit. The
+consumer attempts to bind on queued or running progress using live Reserve proof. It publishes Running
+after binding and only on matching worker running evidence. Stop joins the consumer.
+
+Finished can arrive before binding. It prompts a fresh terminal challenge for the exact PeerV2 identity
+the current controller session captured from the first Submitted on its original Submit link. The
+SQLite writer consumes the proof once before it reaches 5,000 ms on the suspend-aware clock. It rechecks
+the controller session, attempt, fenced lease, reservation without a binding and projected finish before
+settling the run and closing the reservation in one transaction. Direct closure adds no binding, Running
+state or lease renewal. The controller acknowledges only after it knows the close committed.
+
+If the original Submitted was lost or the controller restarted before binding, Uncertain stays held for
+owner cancellation. An unknown close commit retains custody pending authoritative resolution. Neither
+case authorizes a second Submit.

@@ -534,6 +534,7 @@ The copy is a database recovery point. It is **not** a restorable point of datab
 | Any other migration failure | The migration aborts on every failure that is not a refused document: a statement error, a type error, an allocation failure or a failed comparison. Same state as above | As above |
 | A sweep, backup or export refuses and names a task (T15, T23; specified) | One retry row of that project is damaged: a NULL or oversized document, text that is not JSON, a wrong chunk count, a chunk row that is missing, a missing registration, or a native column that is invalid. A complete set of names cannot be trusted | The hold is for that project only. It ends when the row is replaced by a new write for the task, or removed (starting a run for the task and cancelling it both delete its retry row: R35, R37). No repair command exists; T22's `orch db verify` reports every failing row, and the RUNBOOK will name any repair when it exists |
 | `orch db verify` (T22; specified) lists chunk rows with no header | Damage that this code never writes. The objects they name stay pinned | Report it. Do not delete rows by hand |
+| `orch db verify --blobs` (T22, specified) reports an incomplete check | A registration with an unreadable checksum makes the check incomplete. The report cannot name that registration | Report the incomplete check and preserve the database for diagnosis. |
 
 ### Do not do these
 
@@ -553,6 +554,9 @@ The copy is a database recovery point. It is **not** a restorable point of datab
   proven across schema versions:** which binary restores a copy of one version over a state of the next, and that the
   restore does not migrate the copy again, is not specified yet (T23). The restore loses every write since the
   migration. Restore the backup you took before the upgrade instead if you need the blobs.
+
+Restore relies on programs running as your user leaving the data directory alone, so close any that could
+change it before restoring.
 
 ## Unconfirmed packed backup publication
 
