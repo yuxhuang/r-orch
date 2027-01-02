@@ -1039,7 +1039,8 @@ macro_rules! ordinary_op_entry {
             $method,
             $name,
             $args,
-            Option<orch_proto::v3::revision::Versioned<orch_proto::ops::results::ContextEntry>>
+            Option<orch_proto::v3::revision::Versioned<orch_proto::ops::results::ContextEntry>>,
+            "Use a revision only for the same incarnation of a key. After removal and recreation, an old revision can match the new row and silently overwrite its value."
         );
     };
     (ContextDelete, $method:ident, $name:literal, $args:ty, $out:ty, Destructive) => {
@@ -1093,7 +1094,8 @@ macro_rules! ordinary_op_entry {
             $method,
             $name,
             $args,
-            orch_proto::v3::revision::ConfigValue3
+            orch_proto::v3::revision::ConfigValue3,
+            "Use a revision only for the same incarnation of a key. After removal and recreation, an old revision can match the new row and silently overwrite its value."
         );
     };
 
@@ -1178,7 +1180,7 @@ macro_rules! ordinary_keyed {
 }
 
 macro_rules! ordinary_keyed_versioned {
-    ($method:ident, $name:literal, $args:ty, $out3:ty) => {
+    ($method:ident, $name:literal, $args:ty, $out3:ty $(, $note:literal)?) => {
         impl OrdinaryOp for $args {
             type Output3 = $out3;
             const KIND: OrdinaryKind = OrdinaryKind::KeyedMutation {
@@ -1188,6 +1190,8 @@ macro_rules! ordinary_keyed_versioned {
 
         impl OrdinarySession {
             #[doc = concat!("Protocol 3 `", $name, "` (keyed change with optional `expected_revision`).")]
+            $(#[doc = ""]
+            #[doc = $note])?
             pub async fn $method(
                 &mut self,
                 args: $args,
