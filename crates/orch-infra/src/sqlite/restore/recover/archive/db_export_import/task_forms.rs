@@ -641,3 +641,115 @@ async fn the_task_form_comparison_reports_a_normalized_or_lost_stored_form() {
         "lost object bytes are reported"
     );
 }
+
+type Damage = fn(&Connection) -> rusqlite::Result<usize>;
+
+/// `(failed check, damaged Task, damage)` for an alternate form that no longer
+/// matches its own recorded hash or length.
+fn damaged_forms() -> [(&'static str, &'static str, Damage); 2] {
+    [
+        // Another spelling of the same value, with the same length.
+        ("hash", "tsk_other_inline", |conn| {
+            conn.execute(
+                "UPDATE task_details SET detail=replace(detail, char(9), ' ')
+                 WHERE task_id='tsk_other_inline'",
+                [],
+            )
+        }),
+        // A detail held by reference: the schema itself pins an inline length.
+        ("length", "tsk_other_over_limit", |conn| {
+            conn.execute(
+                "UPDATE task_details SET detail_bytes=detail_bytes+1
+                 WHERE task_id='tsk_other_over_limit'",
+                [],
+            )
+        }),
+    ]
+}
+
+/// R-2: an export whose alternate form no longer matches its own recorded hash
+/// or length, under a manifest that states the changed database.
+#[tokio::test]
+async fn an_import_refuses_a_damaged_alternate_task_form_naming_the_task_and_check() {
+    let source = Source::new().await;
+    // The control is the round trip above: this export, undamaged, installs.
+    let (_control, _) = source.exported_and_imported().await;
+    let archive = source.temp.path().join(ARCHIVE);
+
+    let mut wrong = Vec::new();
+    for (check, task, damage) in damaged_forms() {
+        let (destination, data) = Destination::new();
+        let path = destination.temp.path().join(ARCHIVE);
+        super::carried::repacked(&archive, &path, |conn| {
+            assert_eq!(damage(conn).expect("plant the damage"), 1, "{check}");
+        });
+        match destination.import(data, &path, |_, _| {}) {
+            Ok(_) => wrong.push(format!("{check}: installed")),
+            Err(error) => {
+                assert!(!destination.database().exists(), "{check}");
+                if !(error.contains(task) && error.contains(check)) {
+                    wrong.push(format!(
+                        "{check}: refused without the Task and check: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    assert_eq!(wrong, Vec::<String>::new(), "a damaged alternate Task form");
+}
+
+/// R-2 on the live side: the product does not publish an export of a damaged
+/// alternate form, and the refusal leaves the writer usable.
+#[tokio::test]
+async fn an_export_of_a_damaged_alternate_task_form_is_refused_and_the_writer_stays_usable() {
+    let mut wrong = Vec::new();
+    for (check, task, damage) in damaged_forms() {
+        let source = Source::new().await;
+        let conn = Connection::open(source.root.join("orch.db")).expect("open to damage");
+        assert_eq!(damage(&conn).expect("plant the damage"), 1, "{check}");
+        conn.close().expect("close the damaging connection");
+        let workspaces = source.temp.path().join("workspaces");
+        private_directory(&workspaces);
+        let archive = source.temp.path().join(ARCHIVE);
+        let storage = source.open();
+
+        let outcome = storage.export_to(
+            caller(),
+            &DeletionExclusion::default(),
+            &source.generation,
+            &ConfinedDir::open(&workspaces).expect("hold the workspaces directory"),
+            &archive,
+            |_| Ok(()),
+        );
+
+        match outcome {
+            Ok(_) => wrong.push(format!("{check}: exported")),
+            Err(error) => {
+                let error = error.why.to_string();
+                if archive.exists() {
+                    wrong.push(format!("{check}: refused, but the archive is published"));
+                }
+                if !(error.contains(task) && error.contains(check)) {
+                    wrong.push(format!(
+                        "{check}: refused without the Task and check: {error}"
+                    ));
+                }
+            }
+        }
+        let next = format!("tsk_after_{check}");
+        storage
+            .transaction(caller(), Lane::Entities, move |u| {
+                u.create(Entity::Task(Box::new(rich(&next))))
+            })
+            .await
+            .expect("the writer takes work after the refusal");
+        storage.close().await.expect("close the storage");
+    }
+
+    assert_eq!(
+        wrong,
+        Vec::<String>::new(),
+        "an export of a damaged alternate Task form"
+    );
+}

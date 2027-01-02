@@ -267,6 +267,53 @@ pub(super) fn tasks(
     proofs: &Proofs<'_>,
     findings: &mut Findings,
 ) -> Result<bool, Stop> {
+    let complete = task_records(tx, blobs, request, proofs, findings)?;
+    let orphans = |tables: &[&str]| {
+        tables
+            .iter()
+            .map(|table| {
+                format!(
+                    "SELECT task_id FROM main.{table} r WHERE r.project_id = ?1 AND NOT EXISTS
+                        (SELECT 1 FROM main.tasks n WHERE n.project_id = ?1 AND n.id = r.task_id)"
+                )
+            })
+            .collect::<Vec<_>>()
+            // UNION names a task once, however many rows it left.
+            .join(" UNION ")
+            + " GROUP BY task_id ORDER BY task_id"
+    };
+    for_each_row(tx, request, &orphans(&["task_details"]), |row| {
+        findings.push(Finding::OrphanTaskDetail {
+            task: Name::from_value(column(request, row, 0)?),
+        })
+    })?;
+    for_each_row(tx, request, &orphans(&["task_blob_refs"]), |row| {
+        findings.push(Finding::OrphanTaskBlobRef {
+            task: Name::from_value(column(request, row, 0)?),
+        })
+    })?;
+    let members = orphans(&[
+        "task_dependencies",
+        "task_labels",
+        "task_scopes",
+        "task_attachments",
+    ]);
+    for_each_row(tx, request, &members, |row| {
+        findings.push(Finding::OrphanMember {
+            row: Name::from_value(column(request, row, 0)?),
+        })
+    })?;
+    Ok(complete)
+}
+
+/// The task records alone, without the rows of no task.
+pub(super) fn task_records(
+    tx: &Transaction<'_>,
+    blobs: &DiskBlobStore,
+    request: &Request<'_>,
+    proofs: &Proofs<'_>,
+    findings: &mut Findings,
+) -> Result<bool, Stop> {
     let admission = TaskSql {
         tx,
         project: request.admitted_project,
@@ -302,41 +349,6 @@ pub(super) fn tasks(
                 task: Name::from_value(value),
             }),
         }
-    })?;
-    let orphans = |tables: &[&str]| {
-        tables
-            .iter()
-            .map(|table| {
-                format!(
-                    "SELECT task_id FROM main.{table} r WHERE r.project_id = ?1 AND NOT EXISTS
-                        (SELECT 1 FROM main.tasks n WHERE n.project_id = ?1 AND n.id = r.task_id)"
-                )
-            })
-            .collect::<Vec<_>>()
-            // UNION names a task once, however many rows it left.
-            .join(" UNION ")
-            + " GROUP BY task_id ORDER BY task_id"
-    };
-    for_each_row(tx, request, &orphans(&["task_details"]), |row| {
-        findings.push(Finding::OrphanTaskDetail {
-            task: Name::from_value(column(request, row, 0)?),
-        })
-    })?;
-    for_each_row(tx, request, &orphans(&["task_blob_refs"]), |row| {
-        findings.push(Finding::OrphanTaskBlobRef {
-            task: Name::from_value(column(request, row, 0)?),
-        })
-    })?;
-    let members = orphans(&[
-        "task_dependencies",
-        "task_labels",
-        "task_scopes",
-        "task_attachments",
-    ]);
-    for_each_row(tx, request, &members, |row| {
-        findings.push(Finding::OrphanMember {
-            row: Name::from_value(column(request, row, 0)?),
-        })
     })?;
     Ok(complete)
 }
