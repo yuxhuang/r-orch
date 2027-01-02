@@ -366,3 +366,39 @@ impl RetryText {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use super::{DiagnosticClass, INLINE_TEXT_MAX_BYTES as LIMIT};
+    use crate::storage::v2::retries::Retries;
+
+    #[test]
+    fn point_reader_borrows_decoded_text_at_the_inline_limit() {
+        for (size, expected) in [
+            (LIMIT - 1, None),
+            (LIMIT, None),
+            (LIMIT + 1, Some(DiagnosticClass::UnverifiedBudget)),
+        ] {
+            let rows = serde_json::json!({
+                "rows": {
+                    "boundary": {"attempt": 1, "due_at": 10, "error": "\0".repeat(size)}
+                }
+            });
+            let retries: Retries = serde_json::from_value(rows).expect("synthetic retry snapshot");
+            let mut stderr = std::io::stderr().lock();
+            // The file adapter already holds decoded text at this seam.
+            // Keep document loading outside the private allocator sample.
+            stderr
+                .write_all(b"piece10:begin\n")
+                .expect("begin point sample");
+            let point = retries.point("boundary");
+            stderr
+                .write_all(b"piece10:end\n")
+                .expect("end point sample");
+
+            assert_eq!(point.expect("synthetic point read"), Some((10, expected)));
+        }
+    }
+}
