@@ -2958,6 +2958,7 @@ async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, the
         GitFailure::Conflict => cancel::Outcome::MergeConflict(
             "Task is review; MERGE CONFLICT: synthetic Git conflict".into(),
         ),
+        GitFailure::MissingIdentity => unreachable!("identity refusal has a separate test"),
     };
     match then {
         FailedMerge::Answered | FailedMerge::StopAfterRefusal => {
@@ -3014,6 +3015,7 @@ async fn refuse_after_failed_git(store: Store, git: GitFailure, keyed: bool, the
                 Some("MERGE CONFLICT: synthetic Git conflict")
             );
         }
+        GitFailure::MissingIdentity => unreachable!("identity refusal has a separate test"),
     }
     built.close().await;
     drop((storage, stored));
