@@ -42,6 +42,8 @@ const FOLD_INDEX: &str = "SELECT EXISTS(
             FROM pragma_index_xinfo('tasks_id_ascii_case', 'main')
             WHERE \"key\" ORDER BY seqno)) IS 'project_id BINARY,id NOCASE'";
 
+pub(super) const TASK_PAGE_SIZE: u16 = 128;
+
 /// (detail family, table, identity column).
 const ENTITIES: [(&str, &str, &str); 8] = [
     ("agent", "agents", "id"),
@@ -322,35 +324,57 @@ pub(super) fn task_records(
         disk: blobs,
     };
     let mut complete = true;
-    let ids = format!(
-        "SELECT CASE WHEN octet_length(id) <= {INLINE_TEXT_MAX_BYTES} THEN id END, rowid
-            FROM main.tasks WHERE project_id = ?1 ORDER BY id"
-    );
-    for_each_row(tx, request, &ids, |row| {
-        let value = column(request, row, 0)?;
-        let read = match value {
-            ValueRef::Text(id) => std::str::from_utf8(id).ok(),
-            _ => None,
-        };
-        let rowid = row.get(1).map_err(|error| request.sql(error))?;
-        let outcome = match read {
-            // Already handed over: a second read would observe it again.
-            _ if proofs.holds("tasks", rowid) => Admitted::Invalid,
-            Some(id) => admitted(request, admission.get(id).map(|record| record.is_some()))?,
-            None => invalid_identity(request, unreadable_task()),
-        };
-        match outcome {
-            Admitted::Sound => Ok(()),
-            Admitted::Unread => {
-                complete = false;
-                Ok(())
+    let mut budget = Rows::new(request);
+    let mut after = None::<i64>;
+    loop {
+        request.bounds.check()?;
+        // Resolve the boundary in the verifier's pin. A damaged ID may be
+        // oversized or invalid UTF-8, but SQLite can still order its bytes.
+        let tail = "AND id > (SELECT id FROM main.tasks WHERE rowid = ?3)";
+        let filter = if after.is_some() { tail } else { "" };
+        let ids = format!(
+            "SELECT CASE WHEN octet_length(id) <= {INLINE_TEXT_MAX_BYTES} THEN id END, rowid
+                FROM main.tasks WHERE project_id = ?1 {filter} ORDER BY id LIMIT ?2"
+        );
+        let mut statement = tx
+            .prepare_cached(&ids)
+            .map_err(|error| request.sql(error))?;
+        let mut rows = match after {
+            Some(rowid) => {
+                statement.query(params![request.admitted_project, TASK_PAGE_SIZE, rowid])
             }
-            Admitted::Invalid => findings.push(Finding::InvalidTaskRecord {
-                task: Name::from_value(value),
-            }),
+            None => statement.query(params![request.admitted_project, TASK_PAGE_SIZE]),
         }
-    })?;
-    Ok(complete)
+        .map_err(|error| request.sql(error))?;
+        let mut count = 0;
+        while let Some(row) = rows.next().map_err(|error| request.sql(error))? {
+            budget.spend()?;
+            let value = column(request, row, 0)?;
+            let read = match value {
+                ValueRef::Text(id) => std::str::from_utf8(id).ok(),
+                _ => None,
+            };
+            let rowid = row.get(1).map_err(|error| request.sql(error))?;
+            let outcome = match read {
+                // Already handed over: a second read would observe it again.
+                _ if proofs.holds("tasks", rowid) => Admitted::Invalid,
+                Some(id) => admitted(request, admission.get(id).map(|record| record.is_some()))?,
+                None => invalid_identity(request, unreadable_task()),
+            };
+            match outcome {
+                Admitted::Sound => {}
+                Admitted::Unread => complete = false,
+                Admitted::Invalid => findings.push(Finding::InvalidTaskRecord {
+                    task: Name::from_value(value),
+                })?,
+            }
+            after = Some(rowid);
+            count += 1;
+        }
+        if count < TASK_PAGE_SIZE {
+            return Ok(complete);
+        }
+    }
 }
 
 /// Every entity and message through its family's reader, then the rows of no
