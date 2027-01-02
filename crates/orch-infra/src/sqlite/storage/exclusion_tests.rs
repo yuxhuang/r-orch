@@ -615,6 +615,7 @@ async fn f15_pinned_readers_and_outbound_hold() {
                 failure: &shared.state,
                 active: &shared.active_reads,
                 before_finish: None,
+                finding_limit: None,
             };
             verify::verify_then(&data, &request, |_| ()).0.stop()
         }

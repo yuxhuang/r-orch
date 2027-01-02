@@ -256,7 +256,7 @@ async fn a_commit_after_the_pin_is_in_no_part_of_the_reply() {
         })
     );
     assert_eq!(during.verification.findings(), []);
-    assert_eq!(during.verification.stop(), Some(VerifyStop::ChecksMissing));
+    assert_eq!(during.verification.stop(), None);
 
     // The next call sees the commit, and reports another read that is open.
     let held = storage
@@ -361,9 +361,9 @@ async fn a_refused_call_takes_no_ordinal_and_reaches_no_storage() {
 #[tokio::test]
 async fn the_findings_are_bounded_and_kept_beside_a_small_status() {
     for (planted, kept, stop) in [
-        (1, 1, VerifyStop::ChecksMissing),
-        (100, 100, VerifyStop::ChecksMissing),
-        (101, 100, VerifyStop::FindingLimit),
+        (1, 1, None),
+        (100, 100, None),
+        (101, 100, Some(VerifyStop::FindingLimit)),
     ] {
         let Fixture { storage, root } = fixture();
         add_task(&storage, PROJECT, "tsk_first").await;
@@ -389,7 +389,7 @@ async fn the_findings_are_bounded_and_kept_beside_a_small_status() {
                 .all(|finding| *finding == VerifyFinding::StrayBlobName {}),
             "{findings:?}"
         );
-        assert_eq!(reply.verification.stop(), Some(stop), "planted {planted}");
+        assert_eq!(reply.verification.stop(), stop, "planted {planted}");
         let frame = reply.status.expect("findings do not withhold the status");
         assert_eq!(body(&frame)["tasks"], 1);
         assert!(body(&frame).get("findings").is_none());

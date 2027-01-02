@@ -77,8 +77,7 @@ pub(super) type FactsHook = Box<dyn FnOnce(&CancellationToken) + Send>;
 pub struct VerifyOptions {
     /// `quick_check` in place of `integrity_check`.
     pub quick: bool,
-    /// Look for stray names in the blob store. Sizes and hashes are not checked
-    /// yet, so that check stays pending.
+    /// Check the names, sizes and hashes of the blob store.
     pub blobs: bool,
     /// Ends the walk and the status read alike.
     pub deadline: Instant,
@@ -135,8 +134,8 @@ impl SqliteStorage {
     /// The caller has to be the owner and `caller.project` the project that the
     /// daemon serves, `admitted_project`; anyone else gets `Unrepresentable`
     /// before the database is reached. An `Ok` is not a healthy database:
-    /// - [`VerifyReport::pending`] names every check that did not finish, so
-    ///   while a check is unbuilt no report is clean.
+    /// - [`VerifyReport::pending`] names every check that did not finish, and a
+    ///   report with one is not clean.
     /// - The status is [`VerifiedFacts::NotRead`] after damage, a fatal result or
     ///   a pin lost during the walk, and [`VerifiedFacts::Failed`] when it could
     ///   not be read or the pin did not outlast its last query. Neither discards
@@ -322,6 +321,8 @@ fn on_one_pin(
         active: &shared.active_reads,
         #[cfg(test)]
         before_finish: None,
+        #[cfg(test)]
+        finding_limit: None,
     };
     let fatal = shared.state.fatal_observations();
     let (verification, read) = verify::verify_then(&data, &request, |tx| {

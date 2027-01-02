@@ -189,6 +189,46 @@ pub enum Finding {
         ordinal: i64,
     },
     StrayBlobName {},
+    MissingBlobRegistration {
+        blob: Name,
+    },
+    DuplicateTaskFoldKey {
+        task: Name,
+    },
+    MissingTaskFoldIndex {},
+    InvalidTaskRecord {
+        task: Name,
+    },
+    OrphanTaskDetail {
+        task: Name,
+    },
+    OrphanTaskBlobRef {
+        task: Name,
+    },
+    InvalidEntityRecord {
+        row: Name,
+    },
+    OrphanEntityDetail {
+        row: Name,
+    },
+    OrphanEntityBlobRef {
+        row: Name,
+    },
+    OrphanMember {
+        row: Name,
+    },
+    MissingBlob {
+        hash: String,
+    },
+    UnreadableBlob {
+        hash: String,
+    },
+    BlobSizeMismatch {
+        hash: String,
+    },
+    BlobHashMismatch {
+        hash: String,
+    },
 }
 
 impl From<leases::Finding> for Finding {
@@ -268,6 +308,8 @@ impl From<RetryFinding> for Finding {
 #[derive(Debug)]
 pub(super) struct Findings {
     pub(super) items: Vec<Finding>,
+    /// At most this many findings, [`MAX_FINDINGS`] outside tests.
+    pub(super) limit: usize,
     bytes: usize,
     overflow: bool,
 }
@@ -276,6 +318,7 @@ impl Default for Findings {
     fn default() -> Self {
         Self {
             items: Vec::new(),
+            limit: MAX_FINDINGS,
             bytes: 2,
             overflow: false,
         }
@@ -288,7 +331,7 @@ impl Findings {
             .map_err(|_| Stop::ReadFailed)?
             .len();
         let total = self.bytes + usize::from(!self.items.is_empty()) + bytes;
-        if self.overflow || self.items.len() == MAX_FINDINGS || total > MAX_BYTES {
+        if self.overflow || self.items.len() >= self.limit || total > MAX_BYTES {
             self.overflow = true;
             return Err(Stop::FindingLimit);
         }
@@ -392,7 +435,7 @@ mod tests {
                 let mut findings = Findings {
                     items: held.iter().map(|_| finding()).collect(),
                     bytes: 65_536 - size - separator + over,
-                    overflow: false,
+                    ..Findings::default()
                 };
                 assert_eq!(findings.push(finding()).is_ok(), accepted);
                 assert_eq!(findings.items.len(), held.len() + usize::from(accepted));

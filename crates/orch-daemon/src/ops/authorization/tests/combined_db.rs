@@ -299,8 +299,8 @@ async fn the_owners_connection_reads_the_same_facts_through_all_four() {
         .expect("the owner is admitted");
     assert_eq!(verified["findings"], json!([]));
     let report = result_of(&verified);
-    // Unbuilt checks: neither reply may say that the database is healthy.
-    assert!(!report.is_clean_for(walk(false)));
+    // Every requested check finished; the status still names what it cannot report.
+    assert!(report.is_clean_for(walk(false)));
     assert_eq!(status["completeness"], "incomplete");
 
     assert_eq!(status["tasks"], 2);
@@ -612,21 +612,15 @@ async fn status_and_verify_report_the_same_bounded_faults_and_never_clean() {
 
     // Blobs walked or not, rows per walk; findings kept and why the walk ended.
     for (blobs, rows_per_walk, kept, stop, wire) in [
-        (
-            false,
-            ROWS_PER_WALK,
-            1,
-            VerifyStop::ChecksMissing,
-            "read_failed",
-        ),
+        (false, ROWS_PER_WALK, 1, None, Value::Null),
         (
             true,
             ROWS_PER_WALK,
             100,
-            VerifyStop::FindingLimit,
-            "finding_limit",
+            Some(VerifyStop::FindingLimit),
+            json!("finding_limit"),
         ),
-        (true, 0, 0, VerifyStop::RowLimit, "row_limit"),
+        (true, 0, 0, Some(VerifyStop::RowLimit), json!("row_limit")),
     ] {
         let case = format!("blobs {blobs}, {rows_per_walk} rows per walk");
         let status = owner
@@ -641,7 +635,7 @@ async fn status_and_verify_report_the_same_bounded_faults_and_never_clean() {
         let findings = serde_json::to_value(status.verification.findings()).expect("JSON");
         assert_eq!(verified["findings"], findings, "{case}");
         assert_eq!(status.verification.findings().len(), kept, "{case}");
-        assert_eq!(status.verification.stop(), Some(stop), "{case}");
+        assert_eq!(status.verification.stop(), stop, "{case}");
         assert_eq!(verified["stop"], wire, "{case}");
         assert!(findings.to_string().len() <= 64 * 1024, "{case}");
         if kept > 0 {
