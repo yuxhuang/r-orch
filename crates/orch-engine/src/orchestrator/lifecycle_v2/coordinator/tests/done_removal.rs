@@ -1714,6 +1714,7 @@ struct ParkedMerge {
 enum GitFailure {
     Error,
     Conflict,
+    MissingIdentity,
 }
 
 #[async_trait::async_trait]
@@ -1747,6 +1748,9 @@ impl TaskWorkspaceManager for ParkedMerge {
             Some(GitFailure::Conflict) => Ok(MergeResult::Conflict {
                 conflict_info: "synthetic Git conflict".into(),
             }),
+            Some(GitFailure::MissingIdentity) => Err(orch_core::Error::WorkspaceMergeIdentity {
+                branch: branch.to_owned(),
+            }),
             None => self.inner.merge_back_for_task(task, branch).await,
         }
     }
@@ -1754,6 +1758,87 @@ impl TaskWorkspaceManager for ParkedMerge {
     async fn cleanup_for_task(&self, task: &str, branch: Option<&str>) -> orch_core::Result<()> {
         self.inner.cleanup_for_task(task, branch).await
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_git_identity_refusal_settles_review_without_pausing_admission() {
+    let fixture = NativeFixture::new();
+    let stored: Arc<OnceLock<Arc<dyn Storage>>> = Default::default();
+    let installed = stored.clone();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (git_entered, git_release) = (entered.clone(), release.clone());
+    let probe = BoundProbe::installing(
+        move |deps, spool| {
+            assert!(installed.set(deps.storage.clone()).is_ok());
+            deps.workspace = Arc::new(ParkedMerge {
+                inner: deps.workspace.clone(),
+                entered: git_entered,
+                release: git_release,
+                fails: Some(GitFailure::MissingIdentity),
+            });
+            spool
+        },
+        |_| {},
+    );
+    let built = fixture
+        .build(Store::Sqlite, fixture.acquire(), probe, None)
+        .await;
+    let storage = stored.get().expect("storage handle");
+    seed(storage.as_ref()).await;
+    let job = built
+        .lifecycle()
+        .dispatch(child_request(ORIGINAL_TASK))
+        .await
+        .expect("dispatch the invented task");
+    tokio::time::timeout(HANG_GUARD, entered.notified())
+        .await
+        .expect("merge attempted");
+    release.notify_one();
+    assert!(
+        !tokio::time::timeout(HANG_GUARD, job.wait())
+            .await
+            .expect("completion settles")
+            .expect("worker returned")
+            .failed()
+    );
+    drop(
+        built
+            .lifecycle()
+            .admit_task_claim(BYSTANDER)
+            .await
+            .expect("claim check answered")
+            .expect("unrelated task admission stays open"),
+    );
+    let after = rows(storage.as_ref(), None).await;
+    let finished = task(&after, ORIGINAL_TASK);
+    assert_eq!(finished.status, TaskStatus::Review);
+    let proof = finished.proof.as_ref().expect("task proof retained");
+    let branch = proof.branch.as_ref().expect("task branch retained");
+    let summary = proof
+        .agent_summary
+        .as_deref()
+        .expect("visible recovery instructions");
+    assert!(summary.starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX));
+    assert!(summary.contains(&format!("git merge --no-ff refs/heads/{branch}")));
+    let run = only_run(&after);
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert!(
+        run.error
+            .as_deref()
+            .expect("identity diagnostic")
+            .starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX)
+    );
+    assert!(after.leases.is_empty());
+    assert_eq!(after.retries, [None, None]);
+    assert!(
+        after
+            .pending
+            .iter()
+            .all(|intent| !matches!(intent.payload, IntentPayload::WorkspaceRemove { .. }))
+    );
+    assert!(Path::new(finished.workspace.as_ref().expect("work folder retained")).is_dir());
+    built.close().await;
 }
 
 /// #1591 condition b: a cancel that waits out a merge is told what happened and

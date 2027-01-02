@@ -52,6 +52,9 @@ impl Repo {
                 ("GIT_CONFIG_COUNT".into(), "0".into()),
             ],
         };
+        self.manager_with_snapshot(snapshot)
+    }
+    fn manager_with_snapshot(&self, snapshot: EnvSnapshot) -> GitWorkspaceManager {
         GitWorkspaceManager::new_checked(
             self.root.clone(),
             self.root.join(".orchestry"),
@@ -1660,7 +1663,7 @@ async fn checked_merge_rejects_conflict_text_without_index_evidence() {
     let prepared = repo.prepare(&repo.manager(), WorkspaceMode::Worktree).await;
     let owned = branch(&prepared).expect("the worktree branch");
     let pm = Arc::new(TestProcessManager::with(|_, args| {
-        if args.first().is_some_and(|arg| arg == "merge") {
+        if args.windows(2).any(|pair| pair == ["merge", "--no-ff"]) {
             Behavior::Script {
                 stdout: "",
                 stderr: "CONFLICT",
@@ -1704,7 +1707,7 @@ async fn checked_merge_conflict_keeps_the_legacy_utf16_limit() {
                 stderr: "",
                 code: 0,
             }
-        } else if args.first().is_some_and(|arg| arg == "merge") {
+        } else if args.windows(2).any(|pair| pair == ["merge", "--no-ff"]) {
             Behavior::Script {
                 stdout: "",
                 stderr: message,
@@ -1735,6 +1738,180 @@ async fn checked_merge_conflict_keeps_the_legacy_utf16_limit() {
         .expect("confirmed synthetic conflict");
     assert_eq!(result.conflict_info().expect("conflict"), "😀".repeat(500));
     assert_eq!(repo.canary(), sentinel);
+}
+
+async fn write_merge_fixture(repo: &Repo, relative: &str, contents: &str) {
+    let path = repo.path();
+    let path_arg = path.to_str().expect("fixture path is UTF-8");
+    std::fs::write(path.join(relative), contents).expect("write task checkout file");
+    repo.git(&["-C", path_arg, "add", relative]).await;
+    repo.git(&["-C", path_arg, "commit", "-qm", "task edit"])
+        .await;
+}
+
+#[tokio::test]
+async fn checked_merge_uses_project_user_for_both_commit_identities() {
+    let repo = Repo::new().await;
+    for key in ["author.name", "committer.name"] {
+        repo.git(&["config", "--local", key, "Role override"]).await;
+    }
+    for key in ["author.email", "committer.email"] {
+        repo.git(&["config", "--local", key, "role@example.invalid"])
+            .await;
+    }
+    let manager = repo.manager_with_snapshot(EnvSnapshot {
+        base: vec![
+            ("GIT_AUTHOR_NAME".into(), "Ambient Author".into()),
+            ("GIT_AUTHOR_EMAIL".into(), "author@example.invalid".into()),
+        ],
+        forced: vec![
+            ("GIT_COMMITTER_NAME".into(), "Ambient Committer".into()),
+            (
+                "GIT_COMMITTER_EMAIL".into(),
+                "committer@example.invalid".into(),
+            ),
+        ],
+    });
+    let prepared = repo.prepare(&manager, WorkspaceMode::Worktree).await;
+    let owned = branch(&prepared).expect("task branch");
+    write_merge_fixture(&repo, "owned.txt", "owned change\n").await;
+    let result = manager
+        .merge_back_for_task("tsk_case", owned)
+        .await
+        .expect("configured merge");
+    assert_eq!(result, MergeResult::Success);
+    let commit = repo.git(&["cat-file", "-p", "HEAD"]).await;
+    assert_eq!(
+        commit
+            .lines()
+            .filter(|line| line.starts_with("parent "))
+            .count(),
+        2
+    );
+    for role in ["author", "committer"] {
+        let prefix = format!("{role} fixture <fixture@example.invalid> ");
+        assert!(commit.lines().any(|line| line.starts_with(&prefix)));
+    }
+}
+
+#[tokio::test]
+async fn checked_merge_refuses_incomplete_or_nonlocal_identity_before_mutation() {
+    for case in [
+        "none",
+        "name only",
+        "email only",
+        "blank name",
+        "global only",
+        "environment only",
+    ] {
+        let repo = Repo::new().await;
+        let mut snapshot = EnvSnapshot::default();
+        if case == "global only" {
+            let global = repo.temp.path().join("invented.gitconfig");
+            std::fs::write(
+                &global,
+                "[user]\nname = Global User\nemail = global@example.invalid\n",
+            )
+            .expect("write fixture global config");
+            snapshot
+                .base
+                .push(("GIT_CONFIG_GLOBAL".into(), global.into_os_string()));
+        } else if case == "environment only" {
+            snapshot.base = vec![
+                ("GIT_AUTHOR_NAME".into(), "Ambient Author".into()),
+                ("GIT_AUTHOR_EMAIL".into(), "author@example.invalid".into()),
+                ("GIT_COMMITTER_NAME".into(), "Ambient Committer".into()),
+                (
+                    "GIT_COMMITTER_EMAIL".into(),
+                    "committer@example.invalid".into(),
+                ),
+            ];
+        }
+        let manager = repo.manager_with_snapshot(snapshot);
+        let prepared = repo.prepare(&manager, WorkspaceMode::Worktree).await;
+        let owned = branch(&prepared).expect("task branch");
+        write_merge_fixture(&repo, "owned.txt", "owned change\n").await;
+        if case == "blank name" {
+            repo.git(&["config", "--local", "user.name", " "]).await;
+        } else if case != "name only" {
+            repo.git(&["config", "--local", "--unset", "user.name"])
+                .await;
+        }
+        if !matches!(case, "email only" | "blank name") {
+            repo.git(&["config", "--local", "--unset", "user.email"])
+                .await;
+        }
+        let checked_ref = format!("refs/heads/{owned}");
+        let head = repo.git(&["rev-parse", "HEAD"]).await;
+        let task_tip = repo.git(&["rev-parse", &checked_ref]).await;
+        let index_path = repo.root.join(".git/index");
+        let index = std::fs::read(&index_path).expect("read original index bytes");
+        let refusal = manager
+            .merge_back_for_task("tsk_case", owned)
+            .await
+            .expect_err("merge requires both project-local settings");
+        assert!(
+            matches!(
+                &refusal,
+                orch_core::Error::WorkspaceMergeIdentity { branch } if branch == owned
+            ),
+            "{case}: {refusal}"
+        );
+        let diagnostic = refusal.to_string();
+        assert!(diagnostic.contains("git config --local user.name"));
+        assert!(diagnostic.contains("git config --local user.email"));
+        assert!(diagnostic.contains(&format!(
+            "git merge --no-ff {checked_ref} -m \"Merge {owned}\""
+        )));
+        assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head, "{case}");
+        assert_eq!(
+            std::fs::read(index_path).expect("read settled index"),
+            index,
+            "{case}"
+        );
+        assert_eq!(
+            repo.git(&["rev-parse", &checked_ref]).await,
+            task_tip,
+            "{case}"
+        );
+        assert!(!repo.root.join(".git/MERGE_HEAD").exists(), "{case}");
+        assert!(!repo.root.join("owned.txt").exists(), "{case}");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("owned.txt")).expect("task work kept"),
+            "owned change\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn checked_merge_with_project_identity_reports_and_aborts_a_real_conflict() {
+    let repo = Repo::new().await;
+    let manager = repo.manager();
+    let prepared = repo.prepare(&manager, WorkspaceMode::Worktree).await;
+    let owned = branch(&prepared).expect("task branch");
+    write_merge_fixture(&repo, "base.txt", "task edit\n").await;
+    std::fs::write(repo.root.join("base.txt"), "main edit\n").expect("write divergent main");
+    repo.git(&["add", "base.txt"]).await;
+    repo.git(&["commit", "-qm", "main edit"]).await;
+    let head = repo.git(&["rev-parse", "HEAD"]).await;
+    let result = manager
+        .merge_back_for_task("tsk_case", owned)
+        .await
+        .expect("real conflict");
+    assert!(
+        result
+            .conflict_info()
+            .expect("conflict information")
+            .contains("CONFLICT")
+    );
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, head);
+    assert!(!repo.root.join(".git/MERGE_HEAD").exists());
+    assert!(repo.git(&["ls-files", "--unmerged"]).await.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join("base.txt")).expect("read main file"),
+        "main edit\n"
+    );
+    assert!(repo.path().is_dir());
 }
 
 /// A workspace tool that fills the output bound, then holds its pipes open.
