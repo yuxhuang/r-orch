@@ -9,6 +9,8 @@ use std::{
     path::Path,
 };
 
+mod interop;
+
 const SCRATCH: &str = "scratch";
 const CANARY: &str = "canary";
 

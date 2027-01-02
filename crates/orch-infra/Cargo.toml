@@ -61,5 +61,9 @@ tempfile.workspace = true
 # file wait and the lock's staleness window cost no wall-clock time.
 tokio = { workspace = true, features = ["test-util", "macros", "rt", "rt-multi-thread"] }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `getrusage`, for the peak memory of the packed archive resource proofs.
+nix = { workspace = true, features = ["resource"] }
+
 [lints]
 workspace = true
