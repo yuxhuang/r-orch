@@ -1872,6 +1872,68 @@ async fn an_unknown_commit_never_submits_and_a_rolled_back_one_leaves_nothing() 
 }
 
 #[tokio::test]
+async fn a_fenced_absent_claim_releases_only_its_key_and_pin_without_submitting() {
+    let f = fixture().await;
+    let first = f.seed("tsk_a", |_| {}).await;
+    let second = f.seed("tsk_b", |_| {}).await;
+    let mut first = f.input(&first, "run_a", "key-a");
+    first.selection.agent_id = "held-agent@worker".into();
+    first.projection.id = first.selection.agent_id.clone();
+    let mut submit = f.submit("run_a");
+    submit.agent_id = "held-agent".into();
+    f.faults
+        .arm(CommitFault::CommittedUnknown)
+        .expect("inject the unknown commit with a row");
+    let held = f
+        .runs
+        .claim(
+            submit,
+            f.runs.aliases.number(ALIAS),
+            INSTANCE.into(),
+            Box::new(move |unit, session| reserve_remote_start(unit, session, first)),
+        )
+        .expect("admit the first claim")
+        .wait()
+        .await
+        .expect("receive the first outcome");
+    assert!(matches!(held.as_ref(), Err(runtime::Error::Store(_))));
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_a"),
+        (false, false, true)
+    );
+    let held_rows = f.durable().await;
+    f.faults
+        .arm(CommitFault::RolledBackUnknown)
+        .expect("inject the unknown commit without a row");
+    let absent = f.claim(f.input(&second, "run_b", "key-b")).await;
+    assert!(matches!(absent.as_ref(), Err(runtime::Error::Store(_))));
+    assert_eq!(f.durable().await, held_rows);
+    assert_eq!(f.link.calls(), ["pin:run_a", "pin:run_b"]);
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_b"),
+        (false, false, false)
+    );
+    assert_eq!(
+        runtime::test_support::retained(&f.runs, ALIAS, "run_a"),
+        (false, false, true)
+    );
+    assert_eq!(
+        *f.link
+            .released
+            .lock()
+            .expect("inspect selected pin releases"),
+        [(ALIAS.into(), "run_b".into(), INSTANCE.into())]
+    );
+
+    let retried = f.claim(f.input(&second, "run_b", "key-b")).await;
+    created(&retried);
+    assert_eq!(
+        f.link.calls(),
+        ["pin:run_a", "pin:run_b", "pin:run_b", "submit:run_b"]
+    );
+}
+
+#[tokio::test]
 async fn a_replaced_link_or_failed_enqueue_after_commit_holds_the_claim_and_never_resends() {
     for replaced in [true, false] {
         let f = fixture().await;
@@ -3081,15 +3143,20 @@ async fn unknown_commit_and_successful_creation_preserve_the_pin() {
     let f = fixture().await;
     let task = f.seed("tsk_u", |_| {}).await;
 
-    // 1. RolledBackUnknown: transaction outcome is unknown to the runtime, so
-    // both `claiming` and the pin stay preserved; release_selected_pin is not called.
+    // 1. RolledBackUnknown with unreadable fence evidence: both `claiming`
+    // and the pin stay preserved until absence can be established.
     f.faults
         .arm(CommitFault::RolledBackUnknown)
         .expect("arm rolled-back unknown");
+    f.storage.fail_next_read();
     let phase = f.claim(f.input(&task, "run_rb_unknown", "key-rb")).await;
     assert!(
         matches!(phase.as_ref(), Err(runtime::Error::Store(_))),
         "expected store error: {phase:?}"
+    );
+    assert!(
+        !f.storage.read_fault_pending(),
+        "the fenced read was refused"
     );
     assert!(
         f.link
