@@ -2,6 +2,7 @@
 //! every call. The pids are invented and nothing is observed or signalled.
 use super::*;
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
 
 const REPLACED_PID: u32 = 4_000_001;
@@ -479,10 +480,191 @@ async fn an_invalid_backup_folder_after_consent_refuses_before_any_signal() {
 }
 
 #[tokio::test]
+async fn an_invalid_migration_ledger_refuses_before_any_signal() {
+    let mut fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    fixture.change_backup("DELETE FROM schema_migrations WHERE version=1");
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID]);
+    let mut answered = false;
+    let result = restore(
+        &fixture,
+        &table,
+        true,
+        &[],
+        Consent::Typed(&mut || {
+            answered = true;
+            Ok(true)
+        }),
+    );
+    assert!(answered);
+    assert_admission_refused(
+        &fixture,
+        &before,
+        &table,
+        result,
+        "schema_migrations disagrees with user_version",
+    );
+}
+
+#[tokio::test]
+async fn an_incomplete_registered_blob_set_refuses_before_any_signal() {
+    let mut fixture = Fixture::with(Some(Box::new(|u| {
+        let mut task = make_task();
+        task.id = "tsk_blob".into();
+        task.description = "z".repeat(70_000);
+        u.create(Entity::Task(Box::new(task)))?;
+        Ok(())
+    })))
+    .await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let index = fixture
+        .files
+        .iter()
+        .position(|(name, _, _)| name.starts_with("blobs/"))
+        .expect("a listed blob from storage");
+    let (name, _, _) = fixture.files.remove(index);
+    let blob = fixture.backup.join(name);
+    let shard = blob.parent().expect("the blob shard");
+    fs::remove_file(&blob).expect("remove the fixture blob");
+    fs::remove_dir(shard).expect("remove the empty second-level shard");
+    fs::remove_dir(shard.parent().expect("the first-level shard"))
+        .expect("remove the empty first-level shard");
+    fixture.write_manifest();
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID]);
+
+    let result = restore(&fixture, &table, true, &[], Consent::Flag);
+
+    assert_admission_refused(
+        &fixture,
+        &before,
+        &table,
+        result,
+        "the copied blobs are not the registered ones",
+    );
+}
+
+#[tokio::test]
+async fn a_cleanup_refusal_precedes_any_signal() {
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    // Exercise a real sweep refusal without a mount or any process outside the fixture.
+    let mut leftover = fixture
+        .data_dir
+        .join("restore-staging-0123456789abcdef0123456789abcdef");
+    for _ in 0..64 {
+        leftover.push("child");
+    }
+    fs::create_dir_all(&leftover).expect("a staging tree beyond the sweep's descriptor bound");
+    let before = fs::read(fixture.live()).expect("the live database");
+    let table = Table::with(&[REPLACED_PID]);
+
+    let result = restore(&fixture, &table, true, &[], Consent::Flag);
+
+    assert_admission_refused(
+        &fixture,
+        &before,
+        &table,
+        result,
+        "directory descriptor bound reached",
+    );
+    assert!(leftover.is_dir());
+}
+
+#[tokio::test]
+async fn a_backup_that_changes_during_stop_refuses_and_names_the_stopped_group() {
+    let fixture = Fixture::new().await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let backup = fixture.backup.join("orch.db");
+    let before = fs::read(fixture.live()).expect("the live database");
+    let mut table = Table::with(&[REPLACED_PID]);
+    Arc::get_mut(&mut table).expect("the only owner").after_stop = Some(Box::new(move || {
+        change(&backup, "DELETE FROM schema_migrations WHERE version=1");
+    }));
+
+    let result = restore(&fixture, &table, true, &[], Consent::Flag);
+
+    let message = result.expect_err("the source changed").to_string();
+    assert!(
+        message.contains("orch.db differs from the manifest"),
+        "{message}"
+    );
+    assert!(
+        message.contains("already stopped: process group 4000001"),
+        "{message}"
+    );
+    assert_eq!(table.signalled(), [REPLACED_PID]);
+    assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+    assert!(!fixture.data_dir.join(marker::NAME).exists());
+}
+
+#[tokio::test]
+async fn a_staged_blob_that_changes_during_stop_is_never_installed() {
+    let fixture = Fixture::with(Some(Box::new(|u| {
+        let mut task = make_task();
+        task.id = "tsk_blob".into();
+        task.description = "z".repeat(70_000);
+        u.create(Entity::Task(Box::new(task)))?;
+        Ok(())
+    })))
+    .await;
+    change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+    let (name, _, _) = fixture
+        .files
+        .iter()
+        .find(|(name, _, _)| name.starts_with("blobs/"))
+        .expect("a listed blob from storage");
+    let name = name.clone();
+    let root = fixture.data_dir.clone();
+    let before = fs::read(fixture.live()).expect("the live database");
+    let mut table = Table::with(&[REPLACED_PID]);
+    Arc::get_mut(&mut table).expect("the only owner").after_stop = Some(Box::new(move || {
+        write_file(&staging_directory(&root).join(&name), b"synthetic corrupt");
+    }));
+
+    let result = restore(&fixture, &table, true, &[], Consent::Flag);
+
+    let message = result.expect_err("the staged blob changed").to_string();
+    assert!(message.contains("differs from the manifest"), "{message}");
+    assert!(
+        message.contains("already stopped: process group 4000001"),
+        "{message}"
+    );
+    assert_eq!(table.signalled(), [REPLACED_PID]);
+    assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+    assert!(!fixture.data_dir.join(marker::NAME).exists());
+}
+
+#[track_caller]
+fn assert_admission_refused(
+    fixture: &Fixture,
+    before: &[u8],
+    table: &Table,
+    result: Result<Done>,
+    reason: &str,
+) {
+    let message = result.expect_err(reason).to_string();
+    assert!(message.contains(reason), "{reason}: {message}");
+    assert!(table.signalled().is_empty(), "{message}");
+    assert_eq!(table.alive(), [REPLACED_PID]);
+    assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+    assert!(!fixture.data_dir.join(marker::NAME).exists());
+}
+
+#[tokio::test]
 async fn consent_to_a_valid_backup_stops_the_local_group_and_installs() {
     let fixture = Fixture::new().await;
     change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
-    let table = Table::with(&[REPLACED_PID]);
+    let mut table = Table::with(&[REPLACED_PID]);
+    let data = fixture.data_dir.clone();
+    let admitted_inode = Arc::new(Mutex::new(None));
+    let seen = admitted_inode.clone();
+    Arc::get_mut(&mut table).expect("the only owner").after_stop = Some(Box::new(move || {
+        let staged = staging_directory(&data).join("orch.db");
+        *seen.lock().expect("the captured inode") =
+            Some(fs::metadata(staged).expect("the staged database").ino());
+    }));
     let done = restore(
         &fixture,
         &table,
@@ -497,6 +679,32 @@ async fn consent_to_a_valid_backup_stops_the_local_group_and_installs() {
     assert_eq!(table.signalled(), [REPLACED_PID]);
     assert!(table.alive().is_empty());
     assert_eq!(done.ended_leases, Some(1));
+    assert_eq!(
+        *admitted_inode.lock().expect("the captured inode"),
+        Some(
+            fs::metadata(fixture.live())
+                .expect("the installed database")
+                .ino()
+        ),
+        "the restore installs the database staged before the signal"
+    );
+}
+
+fn staging_directory(root: &Path) -> PathBuf {
+    let mut entries = fs::read_dir(root)
+        .expect("the data directory")
+        .map(|entry| entry.expect("a directory entry"))
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("restore-staging-")
+        });
+    let staging = entries
+        .next()
+        .expect("staging is complete before the first signal");
+    assert!(entries.next().is_none(), "exactly one staging directory");
+    staging.path()
 }
 
 #[tokio::test]

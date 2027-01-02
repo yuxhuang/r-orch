@@ -11,7 +11,7 @@
 //! member comes to its live name, with both directories synced after each move.
 //! An error stops at once and leaves everything, the marker included, for
 //! [`super::continue_restore`] and [`super::abandon_restore`]. A completed swap
-//! is taken by [`super::finish`], R138's step 5. No database is opened.
+//! is taken by [`super::finish`], R138's step 5. This step opens no SQLite connection.
 //!
 //! A database-only restore has no blobs and no repositories to put in place of
 //! the live ones, so R138 keeps those two members (R76, R124): its marker calls
@@ -86,6 +86,7 @@ pub(super) fn swap_at(
         marker,
         staging,
         replaced,
+        ..
     } = prepare(data, pre, record, staged)?;
     let root = data.root();
     publish(root, &marker, None, gate)?;
@@ -100,14 +101,40 @@ pub(super) fn swap_at(
 
 /// What step 3's checks allow: the marker, not yet published, and the two
 /// directories that its members move between.
-struct Prepared {
+pub(super) struct Prepared {
     marker: Marker,
-    staging: ConfinedDir,
+    pub(super) staging: ConfinedDir,
+    backups: ConfinedDir,
     replaced: ConfinedDir,
 }
 
+impl Prepared {
+    pub(super) fn check_directories(&self, root: &ConfinedDir) -> Result<()> {
+        root.check_child_dir(self.marker.staging_directory(), &self.staging)?;
+        root.check_child_dir("backups", &self.backups)?;
+        self.backups
+            .check_child_dir(self.marker.pre_restore_directory(), &self.replaced)?;
+        Ok(())
+    }
+
+    /// A pre-publication refusal can clean up the two directories this restore
+    /// owns. If custody has changed, leave the markerless sweep to handle it.
+    pub(super) fn discard(&self, root: &ConfinedDir) -> Result<()> {
+        if stands(root, marker::NAME)? {
+            return Err(refused("a marker of an unfinished restore stands"));
+        }
+        self.check_directories(root)?;
+        self.staging.remove_contents()?;
+        root.remove_empty_child(self.marker.staging_directory(), &self.staging)?;
+        self.backups
+            .remove_empty_child(self.marker.pre_restore_directory(), &self.replaced)?;
+        self.backups.sync()?;
+        Ok(root.sync()?)
+    }
+}
+
 /// Every check of step 3. It writes nothing.
-fn prepare(
+pub(super) fn prepare(
     data: &DataDir,
     pre: &Preconditions<'_>,
     record: &Record<'_>,
@@ -139,7 +166,7 @@ fn prepare(
     if stands(root, marker::NAME)? {
         return Err(refused("a marker of an unfinished restore stands"));
     }
-    let staging = root.open_dir(marker.staging_directory())?;
+    let staging = root.open_dir_no_mount(marker.staging_directory())?;
     let mut members: Vec<_> = MEMBERS
         .iter()
         .zip(marker.staged)
@@ -154,9 +181,8 @@ fn prepare(
     for (member, _) in MEMBERS.iter().zip(marker.staged).filter(|(_, s)| *s) {
         present(&staging, member)?;
     }
-    let replaced = root
-        .open_dir("backups")?
-        .open_dir(marker.pre_restore_directory())?;
+    let backups = root.open_dir_no_mount("backups")?;
+    let replaced = backups.open_dir_no_mount(marker.pre_restore_directory())?;
     if !replaced.list()?.is_empty() {
         return Err(refused("the directory for the replaced state is not empty"));
     }
@@ -164,10 +190,18 @@ fn prepare(
         let kept = !full && matches!(member.name, "blobs" | "repos");
         // A kept member is held to its type all the same.
         marker.replaced[index] = present(root, member)? && !kept;
+        if marker.replaced[index] {
+            if member.directory {
+                root.open_dir_no_mount(member.name)?;
+            } else {
+                root.open_file_no_mount(member.name, FileAccess::Modify)?;
+            }
+        }
     }
     Ok(Prepared {
         marker,
         staging,
+        backups,
         replaced,
     })
 }

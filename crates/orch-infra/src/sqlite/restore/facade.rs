@@ -31,6 +31,7 @@ use super::{
     held::{self, HeldFinishes},
     marker::{self, Marker},
     process_check::{Alive, PreparedStop, Processes, RecordedBy, RecordedRun, Scan},
+    read_generation_file,
     recover::Boundary,
     stage_disclosed, swap, sweep,
 };
@@ -39,7 +40,7 @@ use crate::{
         DataDir, DataDirError, Holder, LegacyGuard,
         backup::{
             restore::{
-                Kind,
+                self as backup_restore, Kind,
                 manifest::{
                     self, FullManifest, Limits,
                     admission::{MAX_ARCHIVE_FILES, MAX_ARCHIVE_MANIFEST_BYTES},
@@ -526,15 +527,30 @@ impl Session {
             preapproval: checked.restored_preapproval,
             held: &checked.held,
         };
-        if !before.stops.is_empty() {
-            check_disclosed(&current_backup.join("orch.db"), &disclosed)?;
-        }
+        // Finish the real cleanup and stage the candidate once. Both can
+        // refuse an unchanged tree, so neither may run after a signal.
         let now = now_ms()?;
-        let stopped = self.stop(&before.stops)?;
-
-        let install = || {
-            self.check_stopped(&before.stops)?;
-            let root = self.data.root();
+        sweep::sweep(&self.data)?;
+        let staged = stage_disclosed(
+            &self.data,
+            &pre,
+            &|database| {
+                check_disclosed(database, &disclosed)
+                    .map_err(|error| io::Error::other(error.to_string()).into())
+            },
+            now,
+        )?;
+        let record = swap::Record {
+            backup: name,
+            manifest_sha256: &checked.manifest_sha256,
+            destination_sha256: &destination(&checked.id, &checked.directory),
+            confirmation,
+        };
+        let prepared = swap::prepare(&self.data, &pre, &record, &staged)?;
+        let root = self.data.root();
+        let check_custody = || {
+            self.legacy.verify()?;
+            self.data.check_lock_names()?;
             if file_record(root)? != before.replaced_files
                 || held::inventory(root) != before.held_inventory
                 || held::fingerprint(root) != before.held_fingerprint
@@ -543,33 +559,73 @@ impl Session {
                     "the replaced database or held finishes changed after consent",
                 ));
             }
-            self.legacy.verify()?;
-            sweep::sweep(&self.data)?;
-            // Staging verifies the source at the point of use and binds the
-            // installed bytes to the disclosures.
-            let staged = stage_disclosed(
+            Ok(())
+        };
+        let check_source = || {
+            if std::fs::canonicalize(requested_backup)? != current_backup
+                || manifest_digest(pre.backup)? != checked.manifest_sha256
+            {
+                return Err(refused("the confirmed backup changed after consent"));
+            }
+            confirm::held_to(
                 &self.data,
                 &pre,
-                &|database| {
-                    check_disclosed(database, &disclosed)
-                        .map_err(|error| io::Error::other(error.to_string()).into())
-                },
-                now,
+                &current_backup,
+                &confirmed,
+                before.evidence,
             )?;
+            check_disclosed(&current_backup.join("orch.db"), &disclosed)
+        };
+        let check_staging = || {
+            prepared.check_directories(root)?;
+            let staging = &prepared.staging;
+            let database = staging.open_file_no_mount("orch.db", FileAccess::Untrusted)?;
+            if hash_database_file(database)? != staged.database_sha256 {
+                return Err(refused("the staged database changed after admission"));
+            }
+            let generation = staging.open_file_no_mount("generation", FileAccess::Untrusted)?;
+            if read_generation_file(generation)? != staged.generation {
+                return Err(refused("the staged generation changed after admission"));
+            }
+            if !staging.open_dir_no_mount("spool")?.list()?.is_empty() {
+                return Err(refused("the staged spool is not empty"));
+            }
+            backup_restore::verify_staged_payload(staging, pre.files)?;
+            Ok(())
+        };
+        let discard = |error| {
+            // If cleanup itself cannot finish, R138 leaves the scratch for
+            // the next markerless sweep. Keep the original refusal.
+            let _ = prepared.discard(root);
+            error
+        };
 
-            self.legacy.verify()?;
-            self.data.check_lock_names()?;
-            swap::swap(
-                &self.data,
-                &pre,
-                &swap::Record {
-                    backup: name,
-                    manifest_sha256: &checked.manifest_sha256,
-                    destination_sha256: &destination(&checked.id, &checked.directory),
-                    confirmation,
-                },
-                &staged,
-            )?;
+        let stopped = (|| {
+            if !before.stops.is_empty() {
+                check_source()?;
+                check_staging()?;
+            }
+            check_custody()?;
+            self.stop(&before.stops)
+        })()
+        .map_err(discard)?;
+
+        let revalidate = || {
+            self.check_stopped(&before.stops)?;
+            check_custody()?;
+            if !before.stops.is_empty() {
+                check_source()?;
+                check_staging()?;
+                check_custody()?;
+            }
+            Ok(())
+        };
+        revalidate()
+            .map_err(discard)
+            .map_err(|error| after_stops(error, &stopped))?;
+
+        let install = || {
+            swap::swap(&self.data, &pre, &record, &staged)?;
             finish::finish(&self.data)?;
             self.legacy.verify_after("the restore is in place")?;
             Ok(Done {
