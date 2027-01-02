@@ -265,3 +265,6 @@ pub(super) fn unreportable() -> ErrorBody {
         Execution::NotExecuted,
     )
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests;
