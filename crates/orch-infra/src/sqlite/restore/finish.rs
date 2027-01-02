@@ -10,6 +10,8 @@
 //! The staging directory must still stand, empty: a restore stopped after its
 //! removal is [`super::continue_restore`]'s. An archive import's marker is
 //! refused, since none of R115's discovery checks is made here.
+#[cfg(test)]
+use super::cut;
 use super::{
     GENERATION, Result, SqliteError, Staged, hash_database_file,
     layout::{Observed, RecoveryRead, classify},
@@ -91,13 +93,21 @@ fn finish_members(
     sync(replaced, gate)?;
     sync(root, gate)?;
     gate(Step::RemoveStaging)?;
+    #[cfg(test)]
+    let change = cut::change("unlink", || cut::entry(root, marker.staging_directory()));
     root.remove_empty_child(marker.staging_directory(), staging)?;
+    #[cfg(test)]
+    drop(change);
     sync(root, gate)?;
     gate(Step::RemoveMarker)?;
+    #[cfg(test)]
+    let change = cut::change("unlink", || cut::entry(root, marker::NAME));
     // Only the file that was read: another one by this name stays.
     if !root.remove_recorded_file(OsStr::new(marker::NAME), identity)? {
         return Err(refused("the marker changed after it was read"));
     }
+    #[cfg(test)]
+    drop(change);
     // Nothing is refused by now: the restore is in place.
     sync(root, gate).map_err(|error| {
         io::Error::other(format!(
@@ -188,6 +198,8 @@ fn directory(parent: &ConfinedDir, name: &str) -> Result<ConfinedDir> {
 
 fn sync(dir: &ConfinedDir, gate: Gate<'_>) -> Result<()> {
     gate(Step::Sync(dir.as_fd()))?;
+    #[cfg(test)]
+    let _change = cut::change("sync", || cut::held(dir));
     Ok(dir.sync()?)
 }
 

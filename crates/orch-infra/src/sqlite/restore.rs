@@ -62,6 +62,144 @@ mod stop_intents;
 pub(crate) mod swap;
 mod sweep;
 
+/// R138's crash witness: a restore says what it is about to change on the disk
+/// and that it has changed it, beside the gate of each step where there is one.
+/// Nothing hears it unless a test armed this thread.
+#[cfg(test)]
+pub(crate) mod cut {
+    use std::{cell::RefCell, ffi::OsStr, os::fd::AsFd, path::PathBuf};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Edge {
+        Before,
+        /// Half of one file has been written.
+        Mid,
+        After,
+    }
+
+    /// The edge, the change and what it changes: a rename names its destination
+    /// and then its source, every other change one path.
+    type Observer = Box<dyn FnMut(Edge, &'static str, &[PathBuf])>;
+
+    thread_local! {
+        static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+        /// The file that is cut in its middle, and the bytes that still go out
+        /// before the cut.
+        static HALF: RefCell<Option<(u64, PathBuf)>> = const { RefCell::new(None) };
+        /// The folder that the armed test works in: [`held`] looks there.
+        static WITHIN: RefCell<PathBuf> = const { RefCell::new(PathBuf::new()) };
+    }
+
+    /// Hear of every change to what lies below `within`.
+    pub(crate) fn arm(within: PathBuf, observer: Observer) {
+        WITHIN.set(within);
+        OBSERVER.set(Some(observer));
+    }
+
+    pub(crate) fn disarm() {
+        OBSERVER.set(None);
+    }
+
+    fn armed() -> bool {
+        OBSERVER.with_borrow(Option::is_some)
+    }
+
+    fn tell(edge: Edge, op: &'static str, targets: &[PathBuf]) {
+        OBSERVER.with_borrow_mut(|observer| {
+            if let Some(observer) = observer {
+                observer(edge, op, targets);
+            }
+        });
+    }
+
+    /// One change: told before it when made, and after it when dropped.
+    pub(crate) struct Change(Option<(&'static str, Vec<PathBuf>)>);
+
+    fn begin(op: &'static str, targets: impl FnOnce() -> Vec<PathBuf>) -> Change {
+        let change = Change(armed().then(|| (op, targets())));
+        if let Some((op, targets)) = &change.0 {
+            tell(Edge::Before, op, targets);
+        }
+        change
+    }
+
+    pub(crate) fn change(op: &'static str, target: impl FnOnce() -> PathBuf) -> Change {
+        begin(op, || vec![target()])
+    }
+
+    pub(crate) fn rename(
+        from: impl AsFd,
+        from_name: impl AsRef<OsStr>,
+        to: impl AsFd,
+        to_name: impl AsRef<OsStr>,
+    ) -> Change {
+        begin("rename", || {
+            vec![entry(to, to_name), entry(from, from_name)]
+        })
+    }
+
+    impl Drop for Change {
+        fn drop(&mut self) {
+            if let Some((op, targets)) = &self.0
+                && !std::thread::panicking()
+            {
+                tell(Edge::After, op, targets);
+            }
+        }
+    }
+
+    /// Where below the armed folder the file of a held descriptor lies now,
+    /// found by its device and inode. Nothing is opened but directories, so no
+    /// lock that the process holds is let go.
+    pub(crate) fn held(fd: impl AsFd) -> PathBuf {
+        use nix::sys::stat::{fstat, lstat};
+
+        let sought = fstat(fd.as_fd()).expect("a held descriptor");
+        let mut pending = vec![WITHIN.with_borrow(Clone::clone)];
+        let mut found = Vec::new();
+        while let Some(path) = pending.pop() {
+            let stat = lstat(&path).expect("an entry");
+            if (stat.st_dev, stat.st_ino) == (sought.st_dev, sought.st_ino) {
+                found.push(path.clone());
+            }
+            if std::fs::symlink_metadata(&path).expect("an entry").is_dir() {
+                for entry in std::fs::read_dir(&path).expect("a directory") {
+                    pending.push(entry.expect("an entry").path());
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "a held file has one path: {found:?}");
+        found.remove(0)
+    }
+
+    pub(crate) fn entry(dir: impl AsFd, name: impl AsRef<OsStr>) -> PathBuf {
+        held(dir).join(name.as_ref())
+    }
+
+    /// Cut the file of `size` bytes that is written next in its middle.
+    pub(crate) fn halve(size: u64, target: impl FnOnce() -> PathBuf) {
+        if armed() {
+            HALF.set(Some((size / 2, target())));
+        }
+    }
+
+    /// As much of `bytes` as goes out before the cut in the middle.
+    pub(crate) fn part(bytes: &[u8]) -> &[u8] {
+        match HALF.take() {
+            None => bytes,
+            Some((0, target)) => {
+                tell(Edge::Mid, "write", &[target]);
+                bytes
+            }
+            Some((left, target)) => {
+                let now = usize::try_from(left).map_or(bytes.len(), |left| left.min(bytes.len()));
+                HALF.set(Some((left - now as u64, target)));
+                &bytes[..now]
+            }
+        }
+    }
+}
+
 /// [`swap::Record`] holds one.
 pub(crate) use marker::Confirmation;
 
@@ -305,7 +443,11 @@ fn stage_checked(
         .map_err(|e| refused(e.to_string()))?;
 
     let root = data.root();
+    #[cfg(test)]
+    let change = cut::change("create", || cut::entry(root, &directory));
     let staging = root.claim_dir_private(&directory)?;
+    #[cfg(test)]
+    drop(change);
     let path = data.database_path().with_file_name(&directory);
     #[cfg(test)]
     probe(Point::Verified, &path)?;
@@ -363,10 +505,18 @@ fn stage_checked(
         return Err(refused("the staged database changed between its hashes"));
     }
 
+    #[cfg(test)]
+    let change = cut::change("create-write", || cut::entry(&staging, GENERATION));
     staging
         .create_file(GENERATION)?
         .write_all(generation.as_bytes())?;
+    #[cfg(test)]
+    drop(change);
+    #[cfg(test)]
+    let change = cut::change("create", || cut::entry(&staging, "spool"));
     staging.create_dir("spool")?;
+    #[cfg(test)]
+    drop(change);
     #[cfg(test)]
     probe(Point::Written, &path)?;
     if read_generation(&staging)? != generation {
@@ -374,6 +524,14 @@ fn stage_checked(
             "the generation file does not hold what was written",
         ));
     }
+    // Each of the syncs below is also a change that the crash witness hears of.
+    #[cfg(test)]
+    let mut heard = |fd: BorrowedFd<'_>| {
+        let _change = cut::change("sync", || cut::held(fd));
+        fsync(fd)
+    };
+    #[cfg(test)]
+    let fsync: Fsync<'_> = &mut heard;
     walk_staged_tree(
         &staging,
         0,
@@ -385,11 +543,17 @@ fn stage_checked(
 
     let backups = match root.open_dir_no_mount("backups") {
         Err(ConfinedError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(test)]
+            let _change = cut::change("create", || cut::entry(root, "backups"));
             root.claim_dir_private("backups")?
         }
         result => result?,
     };
+    #[cfg(test)]
+    let change = cut::change("create", || cut::entry(&backups, &pre_restore));
     let replaced = backups.claim_dir_private(&pre_restore)?;
+    #[cfg(test)]
+    drop(change);
     for dir in [&replaced, &backups, root] {
         fsync(dir.as_fd())?;
     }
@@ -416,9 +580,19 @@ fn stage_checked(
 /// recorded history checked and nothing else.
 fn upgrade(staging: &ConfinedDir, path: &Path, now_ms: i64) -> Result<()> {
     const WORK: &str = "upgrade";
+    #[cfg(test)]
+    let change = cut::change("create", || cut::entry(staging, WORK));
     let work = staging.create_dir(WORK)?;
+    #[cfg(test)]
+    drop(change);
+    #[cfg(test)]
+    let change = cut::rename(staging, "orch.db", &work, "orch.db");
     staging.rename("orch.db", &work, "orch.db")?;
+    #[cfg(test)]
+    drop(change);
     {
+        #[cfg(test)]
+        let change = cut::change("lock", || cut::entry(&work, "orch.lock"));
         let data = DataDir::acquire(
             &path.join(WORK),
             &Holder {
@@ -430,14 +604,45 @@ fn upgrade(staging: &ConfinedDir, path: &Path, now_ms: i64) -> Result<()> {
             },
         )
         .map_err(|e| refused(e.to_string()))?;
+        #[cfg(test)]
+        drop(change);
         // SQLite opens the database by name.
         staging.check_child_dir(WORK, data.root())?;
+        #[cfg(test)]
+        let change = cut::change("open", || path.join(WORK).join("orch.db"));
         let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Full)?;
+        #[cfg(test)]
+        drop(change);
+        #[cfg(test)]
+        let change = cut::change("migrate", || path.join(WORK).join("orch.db"));
         migrate(&data, &mut conn)?;
+        #[cfg(test)]
+        drop(change);
+        #[cfg(test)]
+        let change = cut::change("journal-mode", || path.join(WORK).join("orch.db"));
         single_file(&conn)?;
+        #[cfg(test)]
+        drop(change);
+        // The close that the end of this block makes, made where it is heard.
+        #[cfg(test)]
+        {
+            let change = cut::change("close", || path.join(WORK).join("orch.db"));
+            drop(conn);
+            drop(change);
+        }
     }
+    #[cfg(test)]
+    let change = cut::rename(&work, "orch.db", staging, "orch.db");
     work.rename("orch.db", staging, "orch.db")?;
+    #[cfg(test)]
+    drop(change);
+    #[cfg(test)]
+    let change = cut::change("empty", || cut::held(&work));
     work.remove_contents()?;
+    #[cfg(test)]
+    drop(change);
+    #[cfg(test)]
+    let _change = cut::change("unlink", || cut::entry(staging, WORK));
     Ok(staging.remove_empty_child(WORK, &work)?)
 }
 
@@ -469,8 +674,14 @@ fn stamp(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    #[cfg(test)]
+    let change = cut::change("journal-mode", || database.to_owned());
     single_file(&conn)?;
+    #[cfg(test)]
+    drop(change);
     conn.pragma_update(None, "synchronous", 2)?;
+    #[cfg(test)]
+    let change = cut::change("transaction", || database.to_owned());
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Before the lineage changes, so an error leaves the copy as it was.
     let ended = close::end_leases(&tx, now_ms)?;
@@ -518,9 +729,19 @@ fn stamp(
         ));
     }
     close::read_back_closure(&tx, &ended, &lineage)?;
+    #[cfg(test)]
+    drop(change);
+    #[cfg(test)]
+    let change = cut::change("commit", || database.to_owned());
     tx.commit()?;
+    #[cfg(test)]
+    drop(change);
     check(&conn, full)?;
+    #[cfg(test)]
+    let change = cut::change("close", || database.to_owned());
     conn.close().map_err(|(_, error)| error)?;
+    #[cfg(test)]
+    drop(change);
     Ok((lineage, generation, ended))
 }
 
