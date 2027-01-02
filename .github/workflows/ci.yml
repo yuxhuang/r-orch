@@ -532,12 +532,29 @@ jobs:
           }
 
           PATH_NEXT=$(command -v cargo-nextest)
-          run_part core-infra-engine-client-daemon 21m \
-            -p orch-core -p orch-infra -p orch-engine -p orch-client -p orch-daemon || :
-          run_part cli 21m -p orch-cli -E 'not binary(=remote_peers)' || :
-          # The inherited default filter excludes remote_peers.
-          run_part remote-peers 21m -p orch-cli --ignore-default-filter -E 'binary(=remote_peers)' || :
-          run_docs || :
+          # Draft only. Compare the same six names with a clean baseline.
+          # Never combine changes, even when they target different files.
+          selector=$(<.github/scripts/trial-names.txt)
+          for variant in baseline m1 m2 m3a m3b m4 m5; do
+            git diff --quiet HEAD -- crates
+            if [[ "$variant" != baseline ]]; then
+              python3 -I -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)[sys.argv[1]])' \
+                "$variant" < .github/scripts/trial-controls.json > "$scratch/control.patch"
+              git apply "$scratch/control.patch"
+              if ! isolated fixture /usr/bin/timeout --kill-after=10s 8m \
+                cargo build --locked --manifest-path "$GITHUB_WORKSPACE/Cargo.toml" \
+                -p orch-cli --bin orch >/dev/null 2>&1; then
+                echo "Fixture build failed for $variant. No assertion evidence."
+                git apply -R "$scratch/control.patch"
+                continue
+              fi
+            fi
+            run_part "$variant" 12m -p orch-engine -p orch-daemon --lib -E "$selector"
+            if [[ "$variant" != baseline ]]; then
+              git apply -R "$scratch/control.patch"
+            fi
+          done
+          git diff --quiet HEAD -- crates
           echo "::error::DRAFT ONLY diagnostic completed. This job provides no verification gate credit."
           exit 1
         env:

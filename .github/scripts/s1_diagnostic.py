@@ -311,6 +311,16 @@ def panic_summary(output, package, repo, vocabulary):
         left = left.lstrip(" ")
         right = right.lstrip(" ")
         if left.startswith("left:") and right.startswith("right:"):
+            # Fixed comparisons only. Never print captured run or frame data.
+            if location.endswith(("/served_1591.rs:644", "/done_removal.rs:1700", "/served_1591.rs:192")):
+                for a, b in [
+                    ("Failed", "Cancelled"),
+                    ("(1, Done)", "(0, Review)"),
+                    ("NativeShutdown { completed: 1, failed: 0, restart_remaining: 0, workspace_outstanding: [] }",
+                     "NativeShutdown { completed: 0, failed: 1, restart_remaining: 0, workspace_outstanding: [] }"),
+                ]:
+                    if (left, right) == ("left: " + a, "right: " + b):
+                        detail += f" | confirmed={a} vs {b}"
             detail += f" | left={sanitize(left[5:], vocabulary)}"
             detail += f" | right={sanitize(right[6:], vocabulary)}"
     if category == "panic" and location != "-" and package == "orch-cli" and declared_path == repo / path:
