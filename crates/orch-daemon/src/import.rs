@@ -1,4 +1,6 @@
 //! Offline bounded import. No daemon, protocol operation or storage handle escapes.
+mod archive;
+pub use archive::{ArchiveImportRequest, import_archive_stopped};
 mod confirmed;
 mod space;
 

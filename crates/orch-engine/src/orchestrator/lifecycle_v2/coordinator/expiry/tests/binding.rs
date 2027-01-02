@@ -524,3 +524,6 @@ async fn an_expiry_handoff_can_enqueue_after_close_and_settle_without_its_waiter
 #[cfg(target_os = "linux")]
 #[path = "driver_linux.rs"]
 mod driver_linux;
+
+#[path = "reopen.rs"]
+mod reopen;

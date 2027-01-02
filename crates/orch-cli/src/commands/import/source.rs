@@ -28,10 +28,16 @@ pub(super) async fn select(args: &ImportCmd, cwd: &Path) -> Result<ImportSource,
         .map_err(|error| format!("cannot inspect import source: {error}"))?
         .file_type();
     if kind.is_file() {
-        return if args.resume {
-            Err("archive import does not support --resume".into())
-        } else {
-            Ok(ImportSource::Archive { path })
+        // The archive route honours none of these; to run on as if it did
+        // would write what the owner did not ask for.
+        let unsupported = [
+            (args.resume, "--resume"),
+            (args.dry_run, "--dry-run"),
+            (!args.memory_limit_bytes.is_empty(), "--memory-limit-bytes"),
+        ];
+        return match unsupported.into_iter().find(|(given, _)| *given) {
+            Some((_, option)) => Err(format!("archive import does not support {option}")),
+            None => Ok(ImportSource::Archive { path }),
         };
     }
     // Directory aliases already work for legacy imports. Keep their spelling

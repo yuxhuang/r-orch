@@ -27,7 +27,7 @@ mod diagnostics;
     dead_code,
     reason = "T23 restore stays offline and unregistered until first use"
 )]
-mod restore;
+pub(super) mod restore;
 pub use restore::RestoreArgs;
 
 #[allow(
