@@ -2,11 +2,10 @@
 //! nothing registers the operation and no connection reaches this.
 //!
 //! The daemon sets the bounds. The closed wire result says what the walk
-//! established. A check
-//! that is not built did not finish, so no report here is clean. The wire has no
-//! reason for an unbuilt check, and the result gives `read_failed`, as it does
-//! for any incomplete coverage without a reason. That wording is due before
-//! first use.
+//! established. A record that could not be read leaves its check unfinished.
+//! The wire has no reason of its own for that, and the result gives
+//! `read_failed`, as it does for any incomplete coverage without a reason. That
+//! wording is due before first use.
 
 use std::time::{Duration, Instant};
 
@@ -326,7 +325,52 @@ fn wire_finding(finding: &VerifyFinding) -> Result<Finding, ErrorBody> {
             ordinal: *ordinal,
         },
         Stored::StrayBlobName {} => Finding::StrayBlobName {},
+        Stored::MissingBlobRegistration { blob } => Finding::MissingBlobRegistration {
+            blob: wire_name(blob),
+        },
+        Stored::DuplicateTaskFoldKey { task } => Finding::DuplicateTaskFoldKey {
+            task: wire_name(task),
+        },
+        Stored::MissingTaskFoldIndex {} => Finding::MissingTaskFoldIndex {},
+        Stored::InvalidTaskRecord { task } => Finding::InvalidTaskRecord {
+            task: wire_name(task),
+        },
+        Stored::OrphanTaskDetail { task } => Finding::OrphanTaskDetail {
+            task: wire_name(task),
+        },
+        Stored::OrphanTaskBlobRef { task } => Finding::OrphanTaskBlobRef {
+            task: wire_name(task),
+        },
+        Stored::InvalidEntityRecord { row } => Finding::InvalidEntityRecord {
+            row: wire_name(row),
+        },
+        Stored::OrphanEntityDetail { row } => Finding::OrphanEntityDetail {
+            row: wire_name(row),
+        },
+        Stored::OrphanEntityBlobRef { row } => Finding::OrphanEntityBlobRef {
+            row: wire_name(row),
+        },
+        Stored::OrphanMember { row } => Finding::OrphanMember {
+            row: wire_name(row),
+        },
+        Stored::MissingBlob { hash } => Finding::MissingBlob {
+            hash: wire_digest(hash)?,
+        },
+        Stored::UnreadableBlob { hash } => Finding::UnreadableBlob {
+            hash: wire_digest(hash)?,
+        },
+        Stored::BlobSizeMismatch { hash } => Finding::BlobSizeMismatch {
+            hash: wire_digest(hash)?,
+        },
+        Stored::BlobHashMismatch { hash } => Finding::BlobHashMismatch {
+            hash: wire_digest(hash)?,
+        },
     })
+}
+
+/// The walk names an object only by a digest that it has parsed.
+fn wire_digest(hash: &str) -> Result<Sha256Hex, ErrorBody> {
+    Sha256Hex::try_from(hash.to_owned()).map_err(|_| unreportable())
 }
 
 /// A report that the closed result cannot carry.

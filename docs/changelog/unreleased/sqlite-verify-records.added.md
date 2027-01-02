@@ -1,0 +1,1 @@
+The switched-off database verification now runs every check it lists: blob registrations and, with blobs, each object’s size and hash, task fold keys, and every task, entity and message record with rows that belong to none. A damaged task or entity is named and stops further writes; a damaged message is named and does not. No command is registered yet.

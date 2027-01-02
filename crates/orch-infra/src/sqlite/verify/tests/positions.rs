@@ -1,5 +1,5 @@
 use super::super::{
-    Finding,
+    Finding, Proofs,
     positions::{PositionTable, walk},
 };
 use super::{
@@ -43,10 +43,15 @@ fn counter(db: &Connection, project: &str, counter: &str, value: i64) {
 fn collect(db: &mut Connection, options: &super::Request<'_>) -> (Result<(), Stop>, Vec<Finding>) {
     let tx = db.transaction().unwrap();
     let mut findings = Vec::new();
-    let result = walk(&tx, options, |finding| {
-        findings.push(finding);
-        Ok(())
-    });
+    let result = walk(
+        &tx,
+        options,
+        &mut Proofs::new(&FailureState::new()),
+        |finding| {
+            findings.push(finding);
+            Ok(())
+        },
+    );
     (result, findings)
 }
 
@@ -148,13 +153,18 @@ fn named_damage_keeps_its_prefix_at_the_row_or_finding_limit() {
     let tx = reader.transaction().unwrap();
     let mut findings = Vec::new();
     assert_eq!(
-        walk(&tx, &options, |item| {
-            if findings.len() == 2 {
-                return Err(Stop::FindingLimit);
+        walk(
+            &tx,
+            &options,
+            &mut Proofs::new(&FailureState::new()),
+            |item| {
+                if findings.len() == 2 {
+                    return Err(Stop::FindingLimit);
+                }
+                findings.push(item);
+                Ok(())
             }
-            findings.push(item);
-            Ok(())
-        }),
+        ),
         Err(Stop::FindingLimit)
     );
     assert_eq!(findings, expected[..2]);
@@ -186,10 +196,15 @@ fn the_walk_sees_the_old_row_and_counter_in_one_read_only_pin() {
         .unwrap();
     let before = std::fs::read(data.database_path()).unwrap();
     let mut findings = Vec::new();
-    walk(&pin, &options, |f| {
-        findings.push(f);
-        Ok(())
-    })
+    walk(
+        &pin,
+        &options,
+        &mut Proofs::new(&FailureState::new()),
+        |f| {
+            findings.push(f);
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(
         findings,
@@ -235,11 +250,16 @@ fn cancellation_keeps_the_findings_already_given_to_the_sink() {
     let tx = reader.transaction().unwrap();
     let mut findings = Vec::new();
     assert_eq!(
-        walk(&tx, &options, |finding| {
-            findings.push(finding);
-            options.bounds.cancel.cancel();
-            Ok(())
-        }),
+        walk(
+            &tx,
+            &options,
+            &mut Proofs::new(&FailureState::new()),
+            |finding| {
+                findings.push(finding);
+                options.bounds.cancel.cancel();
+                Ok(())
+            }
+        ),
         Err(Stop::Cancelled)
     );
     assert_eq!(
@@ -298,7 +318,7 @@ fn key_forms_remain_distinct_and_an_oversized_key_is_unavailable() {
 }
 
 #[test]
-fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
+fn composed_positions_share_the_row_budget() {
     let (_temp, data) = database();
     let db = writer(&data.database_path());
     retry_row(&db, "retry", 0);
@@ -324,17 +344,8 @@ fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
 
     options.bounds.rows_per_walk = 2;
     let report = verify(&data, &options);
-    assert_eq!(report.stop(), Some(Stop::ChecksMissing));
-    assert_eq!(
-        report.pending(),
-        [
-            Check::BlobRegistrations,
-            Check::TaskFoldIndexAndKeys,
-            Check::TaskRecordsAndOrphans,
-            Check::EntityRecordsAndOrphans,
-            Check::BlobBytes,
-        ]
-    );
+    assert_eq!(report.stop(), None);
+    assert_eq!(report.pending(), []);
     assert_eq!(
         report.findings(),
         [
@@ -347,6 +358,13 @@ fn composed_positions_share_the_row_budget_and_leave_unbuilt_checks_pending() {
                 row: Name::Id("a".into()),
                 position: 2,
                 counter: 1,
+            },
+            // The fixture's rows hold no record, which the record checks name.
+            Finding::InvalidTaskRecord {
+                task: Name::Id("a".into())
+            },
+            Finding::InvalidEntityRecord {
+                row: Name::Id("a".into())
             },
         ]
     );
@@ -446,16 +464,22 @@ fn composed_positions_use_the_snapshot_pinned_before_the_walk() {
         })
     });
     for (report, position, counter) in [(report, 2, 1), (verify(&data, &options), 5, 4)] {
-        assert_eq!(report.stop(), Some(Stop::ChecksMissing));
+        assert_eq!(report.stop(), None);
         assert!(!report.pending().contains(&Check::Positions));
         assert_eq!(
             report.findings(),
-            [Finding::PositionBeyondCounter {
-                table: PositionTable::Tasks,
-                row: Name::Id("a".into()),
-                position,
-                counter,
-            }]
+            [
+                Finding::PositionBeyondCounter {
+                    table: PositionTable::Tasks,
+                    row: Name::Id("a".into()),
+                    position,
+                    counter,
+                },
+                // The fixture's row holds no record.
+                Finding::InvalidTaskRecord {
+                    task: Name::Id("a".into())
+                },
+            ]
         );
     }
 }
