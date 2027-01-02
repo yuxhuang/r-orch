@@ -2465,6 +2465,148 @@ pub(super) fn with_database(root: &std::path::Path) -> Refusing {
     host
 }
 
+#[tokio::test]
+async fn unrelated_settings_and_definitions_preserve_preapproval() {
+    use orch_core::store::EntityKind;
+    use orch_core::test_support::{make_agent, make_task};
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let project = root.path().to_str().expect("the fixture path is UTF-8");
+    let mut fixture = with_database(root.path());
+    fixture.global_config_file = Some(FileGlobalConfigStore::at(root.path().join("global.yml")));
+    let storage = fixture
+        .storage
+        .as_ref()
+        .expect("the fixture has a database");
+    let caller = owner_of(project);
+    let task_id = "tsk_policy_fixture";
+    let agent_id = "agt_policy_fixture";
+    storage
+        .transaction(caller.clone(), Lane::Entities, move |unit| {
+            let mut task = make_task();
+            task.id = task_id.into();
+            unit.create(Entity::Task(Box::new(task)))?;
+            let mut agent = make_agent();
+            agent.id = agent_id.into();
+            agent.config.command = Some("unused-fixture-command".into());
+            unit.create(Entity::Agent(Box::new(agent)))?;
+            Ok(())
+        })
+        .await
+        .expect("seed a task and an agent for definition edits");
+    let policy = |on: bool| {
+        Entity::Config(ConfigEntry {
+            key: "preapproval".into(),
+            value: on.to_string(),
+        })
+    };
+    let definition = |kind: &str, document: Value| {
+        json!({
+            "kind": kind,
+            "input": {"format": "json", "document": document.to_string()}
+        })
+    };
+
+    for on in [false, true] {
+        let before = storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                match unit.get(EntityKind::Config, "preapproval")? {
+                    Some(row) => unit.update(policy(on), row.revision),
+                    None => unit.create(policy(on)),
+                }
+            })
+            .await
+            .expect("seed the policy independently of the request router");
+
+        for (name, args, rejection) in [
+            (
+                "config.set",
+                json!({"key": "preapproval", "value": (!on).to_string()}),
+                Some("preapproval"),
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("patch", json!({"preapproval": !on}))}),
+                Some("preapproval"),
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("update", json!({"preapproval": !on}))}),
+                Some("preapproval"),
+            ),
+            (
+                "config.global.set",
+                json!({"key": "preapproval", "value": (!on).to_string()}),
+                Some("unknown global config key"),
+            ),
+            (
+                "config.set",
+                json!({"key": "project.name", "value": "preapproval"}),
+                None,
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("update", json!({
+                    "project": {"name": "preapproval named in a definition"},
+                    "scheduling": {"max_concurrent_agents": 6}
+                }))}),
+                None,
+            ),
+            (
+                "task.definition.apply",
+                json!({
+                    "id": task_id,
+                    "definition": definition("patch", json!({"title": format!("Task mentions preapproval {on}")}))
+                }),
+                None,
+            ),
+            (
+                "agent.definition.apply",
+                json!({
+                    "id": agent_id,
+                    "definition": definition("patch", json!({"name": format!("Agent mentions preapproval {on}")}))
+                }),
+                None,
+            ),
+            (
+                "context.set",
+                json!({"key": "preapproval", "value": (!on).to_string()}),
+                None,
+            ),
+        ] {
+            let Reply::Change(line) = run_frame(project, &fixture, frame(name, &args.to_string()))
+                .await
+                .expect("the local owner reaches the joined change route")
+            else {
+                panic!("{name}: expected a terminal change reply");
+            };
+            let reply: Value = serde_json::from_slice(&line).expect("decode the terminal reply");
+            if let Some(message) = rejection {
+                assert_eq!(reply["err"]["code"], "invalid_arguments", "{name}: {reply}");
+                assert_eq!(reply["err"]["execution"], "not_executed", "{name}: {reply}");
+                assert!(
+                    reply["err"]["message"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(message)),
+                    "{name}: {reply}"
+                );
+            } else {
+                assert!(reply.get("ok").is_some(), "{name}: {reply}");
+            }
+            let after = storage
+                .read(caller.clone())
+                .await
+                .expect("open a fresh snapshot")
+                .get(EntityKind::Config, "preapproval")
+                .await
+                .expect("read the policy row");
+            assert_eq!(after.as_ref(), Some(&before), "{name}: {args}");
+        }
+    }
+    storage.close().await.expect("close the invented store");
+}
+
 #[test]
 fn document_and_clipboard_staging_are_routed() {
     for (operation, args) in [
