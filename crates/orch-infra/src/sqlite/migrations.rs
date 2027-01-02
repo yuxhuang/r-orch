@@ -1,6 +1,7 @@
 //! Numbered forward-only migrations, applied one transaction at a time.
 use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};
 use crate::data_dir::DataDir;
+use crate::data_dir::backup::restore::manifest::admission::floor;
 use crate::data_dir::confined::{ConfinedDir, FileAccess};
 use crate::import::memory::{Budget, Mechanism, MemoryFailure, Reservation};
 use rusqlite::{
@@ -237,9 +238,7 @@ fn apply_migrations_inner(
         let pages = u64::from(conn.pragma_query_value(None, "page_count", |r| r.get::<_, u32>(0))?);
         let page_size =
             u64::from(conn.pragma_query_value(None, "page_size", |r| r.get::<_, u32>(0))?);
-        let required = (5 * 1024 * 1024 * 1024)
-            .max(space.total / 20)
-            .saturating_add(pages.saturating_mul(page_size));
+        let required = floor(space.total).saturating_add(pages.saturating_mul(page_size));
         if space.available < required {
             return Err(SqliteError::DiskFloor {
                 available: space.available,
@@ -840,6 +839,83 @@ mod tests {
             available: 100 * 1024 * 1024 * 1024,
             total: 200 * 1024 * 1024 * 1024,
         }
+    }
+
+    // Neither total is a multiple of 20 bytes: above 100 GiB the 5 percent is
+    // the floor and rounds up, below it the floor is 5 GiB.
+    const LARGE: (u64, u64) = ((200 << 30) + 1, (10 << 30) + 1);
+    const SMALL: (u64, u64) = ((50 << 30) + 1, 5 << 30);
+
+    /// Upgrade a database that holds a project with `short` bytes less than the
+    /// floor and the database's size free (R85).
+    fn upgrade_at_the_floor((total, floor): (u64, u64), short: u64) {
+        let (_tmp, data) = test_data();
+        let mut conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal).unwrap();
+        apply_migrations(&data, &mut conn, &[INITIAL_SCHEMA], plenty()).unwrap();
+        conn.execute(
+            "INSERT INTO projects VALUES('p','p','synthetic','active',0,1)",
+            [],
+        )
+        .unwrap();
+        let state = |conn: &ConnectionHandle<'_>| -> (i64, i64, String) {
+            conn.query_row(
+                "SELECT (SELECT user_version FROM pragma_user_version), (SELECT count(*) FROM schema_migrations), (SELECT group_concat(name) FROM (SELECT name FROM sqlite_schema ORDER BY name))",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+        };
+        let before = state(&conn);
+        let database: u64 = conn
+            .query_row(
+                "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let available = floor + database - short;
+        let result = apply_migrations(
+            &data,
+            &mut conn,
+            &[INITIAL_SCHEMA, "CREATE TABLE successor(value INTEGER)"],
+            DiskSpace { available, total },
+        );
+        let copies = data.root().open_dir("backups").unwrap().list().unwrap();
+        if short == 0 {
+            result.expect("the floor and the database are free");
+            assert_eq!((state(&conn).0, state(&conn).1), (2, 2));
+            assert_eq!(copies.len(), 1);
+        } else {
+            let error = result.expect_err("one byte short of the floor");
+            assert!(
+                matches!(error, SqliteError::DiskFloor { available: a, required } if a == available && required == floor + database),
+                "{error:?}"
+            );
+            assert_eq!(state(&conn), before);
+            assert!(copies.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_large_filesystem_one_byte_short_of_the_rounded_up_floor_refuses_and_changes_nothing() {
+        upgrade_at_the_floor(LARGE, 1);
+    }
+
+    #[test]
+    fn a_large_filesystem_at_the_rounded_up_floor_migrates() {
+        upgrade_at_the_floor(LARGE, 0);
+    }
+
+    #[test]
+    fn a_small_filesystem_one_byte_short_of_the_five_gib_floor_refuses_and_changes_nothing() {
+        upgrade_at_the_floor(SMALL, 1);
+    }
+
+    #[test]
+    fn a_small_filesystem_at_the_five_gib_floor_migrates() {
+        upgrade_at_the_floor(SMALL, 0);
     }
 
     #[test]
