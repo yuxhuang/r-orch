@@ -1593,7 +1593,10 @@ pub(crate) fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOut
         RunStatus::Succeeded => {
             let proof = task.proof.clone().unwrap_or_default();
             let summary = proof.agent_summary.unwrap_or_default();
-            if summary.starts_with("MERGE CONFLICT:") || summary.starts_with("MERGE ERROR:") {
+            if summary.starts_with("MERGE CONFLICT:")
+                || summary.starts_with("MERGE ERROR:")
+                || summary.starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX)
+            {
                 return Some(RemoteOutcome::IntegrationFailed {
                     info: summary.clone(),
                     summary,
@@ -2007,7 +2010,11 @@ mod tests {
                 review_results: reviewed.review_results.clone().unwrap(),
             })
         );
-        for merge in ["MERGE CONFLICT: x", "MERGE ERROR: y"] {
+        for merge in [
+            "MERGE CONFLICT: x",
+            "MERGE ERROR: y",
+            "MERGE IDENTITY REQUIRED: z",
+        ] {
             let mut merged = task(TaskStatus::Done, None);
             merged.proof = Some(TaskProof {
                 agent_summary: Some(merge.into()),

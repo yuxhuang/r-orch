@@ -2897,6 +2897,13 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
     let worker = Peer::new("worker-one");
     let controller = Peer::new("controller");
     worker.config("worktree", 30_000);
+    worker.git(&["config", "--local", "user.name", "Remote peers test"]);
+    worker.git(&[
+        "config",
+        "--local",
+        "user.email",
+        "peer-test@example.invalid",
+    ]);
     fs::write(worker.path("conflict.txt"), "base\n").unwrap();
     worker.git(&["add", "conflict.txt"]);
     worker.git(&["commit", "-m", "base conflict fixture"]);

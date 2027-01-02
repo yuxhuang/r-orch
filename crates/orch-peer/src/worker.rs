@@ -2562,7 +2562,7 @@ fn fault_kind(error: &Error) -> &'static str {
         Error::Adapter(_) => "adapter failed",
         // Everything else, including the YAML size and alias guards, which
         // report through `Error::other`.
-        Error::Domain(_) => "read failed",
+        Error::Domain(_) | Error::WorkspaceMergeIdentity { .. } => "read failed",
     }
 }
 

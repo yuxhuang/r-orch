@@ -46,6 +46,7 @@ If you are looking for *what r-orch is* and how to build it, start at the [READM
 | A task handed to a peer shows `dispatched`, `queued` or `RUN?` | [Remote task phases](#remote-task-phases) |
 | A peer is `offline` and you cannot tell why | [Reading a peer's link state](#reading-a-peers-link-state) |
 | A mirror on a worker sits `todo` for ever | [Mirrors left behind on a worker](#mirrors-left-behind-on-a-worker) |
+| A checked workspace merge sends a task to Review with `MERGE IDENTITY REQUIRED` | [A workspace merge needs a project Git identity](#a-workspace-merge-needs-a-project-git-identity) |
 | Changing the peer protocol | [Peer protocol compatibility](#peer-protocol-compatibility) |
 | `orch agent shop` prints `Cancelled.` or a table instead of a picker | [The agent shop picker](#the-agent-shop-picker) |
 | `orch --json doctor` or `--yaml doctor` output will not parse | [Structured output for `doctor`, `logs --follow` and `serve`](#structured-output-for-doctor-logs---follow-and-serve) |
@@ -634,6 +635,25 @@ The remedy lives here rather than in the code.
 or external editing.
 
 ---
+
+## A workspace merge needs a project Git identity
+
+The checked workspace merge uses the project's local Git `user.name` and
+`user.email` for both the author and committer. On a peer worker, set them in
+the worker's project repository. Run these commands from that repository.
+
+```sh
+git config --local user.name "Your Name"
+git config --local user.email "you@example.com"
+```
+
+If either setting is missing, the task goes to **Review** with its branch and
+work folder retained. Check out the intended target branch in the project
+root and run the exact manual merge command in the task's proof. It has this form.
+
+```sh
+git merge --no-ff refs/heads/<task-branch> -m "Merge <task-branch>"
+```
 
 ## `serve --once` hangs on a task in `review`
 
