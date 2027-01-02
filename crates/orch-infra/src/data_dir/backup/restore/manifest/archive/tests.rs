@@ -2,6 +2,9 @@ use super::*;
 use serde_json::json;
 use std::{collections::BTreeSet, fs};
 
+#[cfg(target_os = "linux")]
+pub(super) mod limits;
+
 pub(super) const NAME: &str = "export.tar";
 
 /// One member as a test states it: name, type flag and bytes.
