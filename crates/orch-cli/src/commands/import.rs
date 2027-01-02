@@ -1,4 +1,8 @@
 //! The CLI passes typed offline inputs, signals cancellation and renders output.
+#[cfg(target_os = "linux")]
+use crate::commands::db::restore::{Disclosure, PreviewWriter};
+#[cfg(target_os = "linux")]
+use crate::output::StructuredFormat;
 use clap::Args;
 use std::io::Write;
 use std::os::fd::AsFd;
@@ -68,10 +72,6 @@ fn single_selection(values: &[String]) -> Result<Option<String>, ()> {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "archive selection has no public caller until stopped archive import is admitted"
-)]
 async fn select_source(
     args: &ImportCmd,
     cwd: &Path,
@@ -152,7 +152,7 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
     };
     let exit_code = outcome.exit_code;
     let json = cli.json;
-    let write = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+    let write = move || -> std::io::Result<()> {
         // Use an owned descriptor so the pending write has no shared stdout
         // buffer or lock for process-exit cleanup to flush or acquire.
         let mut output = std::fs::File::from(std::io::stdout().as_fd().try_clone_to_owned()?);
@@ -161,17 +161,205 @@ pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCo
             writeln!(output, "{}", outcome.detail.escape_debug())?;
         }
         write_outcome(&mut output, &outcome)
-    });
+    };
+    finish(exit_code, write, &cancel, &mut interrupt, &mut terminate).await
+}
+
+/// Write the outcome, and end at once on a signal even if the output is blocked.
+async fn finish(
+    exit_code: u8,
+    write: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+    cancel: &AtomicBool,
+    interrupt: &mut Signal,
+    terminate: &mut Signal,
+) -> ExitCode {
+    let write = tokio::task::spawn_blocking(write);
     tokio::select! {
         biased;
         // The importer has joined and released its guards. Exiting directly
         // also skips Tokio shutdown, which would wait for the output worker.
-        _ = stop(&cancel, &mut interrupt, &mut terminate) => std::process::exit(exit_code.into()),
+        _ = stop(cancel, interrupt, terminate) => std::process::exit(exit_code.into()),
         result = write => match result {
             Ok(Ok(())) => ExitCode::from(exit_code),
             _ => ExitCode::from(1),
         },
     }
+}
+
+/// The private route: a regular file goes to the held archive session and a
+/// directory to [`run`], unchanged. No command reaches it: `orch import` calls
+/// [`run`] until stopped archive import is admitted.
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "archive selection has no public caller until stopped archive import is admitted"
+)]
+async fn route(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode {
+    let archive = match select_source(args, cwd).await {
+        Ok(source::ImportSource::Legacy { .. }) => return run(cli, args, cwd).await,
+        Ok(source::ImportSource::Archive { path }) => path,
+        Err(refusal) => return report_archive(cli.json, &refusal),
+    };
+    let environment = Environment {
+        home: std::env::var_os("HOME").map(PathBuf::from),
+        data_home: std::env::var_os("ORCH_DATA_HOME").map(PathBuf::from),
+        data_dir: std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from),
+        tmp_dir: std::env::temp_dir(),
+        socket: std::env::var_os("ORCH_SOCKET").map(PathBuf::from),
+    };
+    let request = match archive_request(cli, args, cwd, archive, environment) {
+        Ok(request) => request,
+        Err(refusal) => return report_archive(cli.json, &refusal),
+    };
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        eprintln!("cannot install import signal handlers");
+        return ExitCode::from(2);
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let format = StructuredFormat::from_flags(cli.json, cli.yaml);
+    let observed = cancel.clone();
+    let operation = tokio::task::spawn_blocking(move || {
+        let runtime = tokio::runtime::Handle::current();
+        disclose_and_import(
+            request,
+            format,
+            &mut std::io::stdout(),
+            &mut |cancel| runtime.block_on(consent::confirm_archive(cancel)),
+            &observed,
+        )
+    });
+    tokio::pin!(operation);
+    // A signal asks the session to stop. It is still awaited, so that it
+    // releases its locks or leaves its marker before the process ends.
+    let joined = tokio::select! {
+        joined = &mut operation => joined,
+        _ = stop(&cancel, &mut interrupt, &mut terminate) => operation.await,
+    };
+    let Ok(outcome) = joined else {
+        eprintln!("offline import worker failed; write outcome unknown");
+        return ExitCode::from(1);
+    };
+    let (exit_code, json) = (outcome.exit_code, cli.json);
+    let write = move || write_archive_report(json, &outcome);
+    finish(exit_code, write, &cancel, &mut interrupt, &mut terminate).await
+}
+
+/// A refusal before the signal handlers are installed.
+#[cfg(target_os = "linux")]
+fn report_archive(json: bool, outcome: &orch_daemon::ImportOutcome) -> ExitCode {
+    match write_archive_report(json, outcome) {
+        Ok(()) => ExitCode::from(outcome.exit_code),
+        Err(_) => ExitCode::from(1),
+    }
+}
+
+/// A structured stdout stays the one document of the preview, so the outcome
+/// goes to stderr beside it, as it does for a failure.
+#[cfg(target_os = "linux")]
+fn write_archive_report(json: bool, outcome: &orch_daemon::ImportOutcome) -> std::io::Result<()> {
+    if json {
+        write_outcome(&mut std::io::stderr(), outcome)
+    } else if outcome.exit_code == 0 {
+        write_archive_text(&mut std::io::stdout(), outcome)
+    } else {
+        write_archive_text(&mut std::io::stderr(), outcome)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn write_archive_text(
+    output: &mut impl Write,
+    outcome: &orch_daemon::ImportOutcome,
+) -> std::io::Result<()> {
+    writeln!(output, "{}", outcome.detail.escape_debug())?;
+    // R31: the owner is told when no lock kept 1.0 out.
+    if outcome.procedural_exclusion {
+        writeln!(
+            output,
+            "The project has no .daemon-owner.lock: 1.0 was kept out by procedure, not by a lock."
+        )?;
+    }
+    output.flush()
+}
+
+/// What the CLI reads from its environment before it enters the archive route.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct Environment {
+    home: Option<PathBuf>,
+    data_home: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    tmp_dir: PathBuf,
+    socket: Option<PathBuf>,
+}
+
+/// The owner's request. The destination is the project that the command runs in;
+/// the archive chooses none of it.
+#[cfg(target_os = "linux")]
+fn archive_request(
+    cli: &crate::tree::Cli,
+    args: &ImportCmd,
+    cwd: &Path,
+    archive: PathBuf,
+    environment: Environment,
+) -> Result<orch_daemon::ArchiveImportRequest, orch_daemon::ImportOutcome> {
+    if cli.agent.is_some() {
+        return Err(refusal("import is owner-only"));
+    }
+    let data_home = environment
+        .data_home
+        .or_else(|| environment.home.map(|p| p.join(".orchestry/daemons")))
+        .ok_or_else(|| refusal("import needs HOME or ORCH_DATA_HOME"))?;
+    Ok(orch_daemon::ArchiveImportRequest {
+        archive,
+        place: orch_daemon::OfflinePlace {
+            project: cwd.to_owned(),
+            data_home,
+            data_dir: environment.data_dir,
+            tmp_dir: environment.tmp_dir,
+            socket: environment.socket,
+        },
+        yes: args.yes,
+        assume_stopped: args.assume_stopped.clone(),
+    })
+}
+
+/// The session, with the restore's typed preview in front of its one question.
+/// `ask` answers that question once the whole preview is written; `None` says
+/// that there is no terminal to ask at.
+#[cfg(target_os = "linux")]
+fn disclose_and_import(
+    request: orch_daemon::ArchiveImportRequest,
+    format: Option<StructuredFormat>,
+    output: &mut dyn Write,
+    ask: &mut dyn FnMut(&AtomicBool) -> Option<bool>,
+    cancel: &AtomicBool,
+) -> orch_daemon::ImportOutcome {
+    let mut disclosure = Disclosure::new(PreviewWriter::new(output, format));
+    let mut unasked = false;
+    let mut outcome = orch_daemon::import_archive_stopped(
+        request,
+        &mut |preview| {
+            if !matches!(preview, orch_daemon::RestorePreview::Question) {
+                return disclosure.take(preview);
+            }
+            disclosure.shown()?;
+            ask(cancel).ok_or_else(|| {
+                unasked = true;
+                std::io::Error::other("no terminal to confirm at")
+            })
+        },
+        cancel,
+    );
+    // R78.
+    if unasked {
+        outcome.exit_code = 2;
+        outcome.detail = "no terminal to confirm at: --yes is needed".into();
+    }
+    outcome
 }
 
 fn refusal(detail: &str) -> orch_daemon::ImportOutcome {
@@ -660,5 +848,322 @@ mod tests {
             write_outcome(&mut sink, &outcome).unwrap_err().kind(),
             std::io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[tokio::test]
+    async fn an_archive_takes_no_option_of_the_directory_importer() {
+        let root = tempfile::tempdir().expect("create an isolated import fixture");
+        std::fs::write(root.path().join("export"), b"synthetic archive bytes")
+            .expect("write the regular file");
+        for (flags, option) in [
+            (&["--dry-run"][..], "--dry-run"),
+            (&["--dry-run", "--yes"], "--dry-run"),
+            (&["--memory-limit-bytes", "4096"], "--memory-limit-bytes"),
+            (&["--memory-limit-bytes"], "--memory-limit-bytes"),
+        ] {
+            let mut argv = vec!["--from", "export"];
+            argv.extend_from_slice(flags);
+            let args = parse(&argv).expect("parse an ambiguous archive import");
+            let refusal = select_source(&args, root.path())
+                .await
+                .expect_err("the archive route honours neither option");
+            assert_eq!(refusal.exit_code, 2);
+            assert_eq!(
+                refusal.detail,
+                format!("archive import does not support {option}")
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(root.path())
+                .expect("read the fixture root")
+                .count(),
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    mod archive {
+        use super::super::*;
+        use orch_core::store::{Caller, Principal};
+        use orch_infra::data_dir::confined::ConfinedDir;
+        use orch_infra::data_dir::{DataDir, Holder, LockKind};
+        use orch_infra::sqlite::{
+            ConnectionRole, DeletionExclusion, SqliteStorage, StorageOptions, Synchronous,
+            open_connection,
+        };
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::sync::Mutex;
+
+        const PROJECT: &str = "synthetic";
+        const GENERATION: &str = "Ab_-0Ab_-0Ab_-0Ab_-0z";
+
+        fn private_directory(path: &Path) {
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(path)
+                .expect("create a private synthetic directory");
+        }
+
+        fn holder() -> Holder {
+            Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "2027-01-02T00:00:00Z".into(),
+                binary_version: "test".into(),
+                executable: "synthetic".into(),
+            }
+        }
+
+        /// An invented destination, and the product's export of an invented project.
+        async fn fixture() -> tempfile::TempDir {
+            let root = tempfile::tempdir().expect("an invented project");
+            for name in ["home", "project", "project/.orchestry", "out"] {
+                private_directory(&root.path().join(name));
+            }
+            std::fs::write(
+                root.path().join("project/.orchestry/.daemon-owner.lock"),
+                b"",
+            )
+            .expect("the 1.0 lock file");
+            drop(
+                DataDir::acquire(&root.path().join("data"), &holder())
+                    .expect("a database-free destination"),
+            );
+
+            let source = tempfile::tempdir_in(root.path()).expect("a private source root");
+            let data = Arc::new(
+                DataDir::acquire(&source.path().join("data"), &holder())
+                    .expect("the source data directory"),
+            );
+            let storage = SqliteStorage::open(data.clone(), StorageOptions::default())
+                .expect("the source database opens");
+            let writer = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("a fixture writer");
+            writer
+                .execute(
+                    "INSERT INTO projects VALUES (?1,?1,'synthetic','active',0,1)",
+                    [PROJECT],
+                )
+                .expect("the project row");
+            writer
+                .execute(
+                    "INSERT INTO daemon_config (key, value, revision) VALUES ('generation', ?1, 1)",
+                    [GENERATION],
+                )
+                .expect("the generation row");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(source.path().join("data/generation"))
+                .and_then(|mut file| file.write_all(GENERATION.as_bytes()))
+                .expect("the generation file");
+            drop(writer);
+            let (exporter, workspaces) = (storage.clone(), root.path().to_owned());
+            let to = root.path().join("out/export.tar");
+            tokio::task::spawn_blocking(move || {
+                exporter.export_current_generation(
+                    Caller {
+                        principal: Principal::Owner {
+                            identity: "synthetic".into(),
+                        },
+                        project: PROJECT.into(),
+                    },
+                    &DeletionExclusion::default(),
+                    move || ConfinedDir::open(&workspaces).map_err(std::io::Error::other),
+                    &to,
+                    |_| Ok(()),
+                )
+            })
+            .await
+            .expect("the export returned")
+            .expect("the synthetic project exports");
+            storage.close().await.expect("the source closes");
+            root
+        }
+
+        fn request(root: &Path, archive: &str, yes: bool) -> orch_daemon::ArchiveImportRequest {
+            orch_daemon::ArchiveImportRequest {
+                archive: root.join(archive),
+                place: orch_daemon::OfflinePlace {
+                    project: root.join("project"),
+                    data_home: root.join("home"),
+                    data_dir: Some(root.join("data")),
+                    tmp_dir: root.join("out"),
+                    socket: None,
+                },
+                yes,
+                assume_stopped: Vec::new(),
+            }
+        }
+
+        #[derive(Clone, Default)]
+        struct Output(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Output {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("the output").extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Output {
+            fn text(&self) -> String {
+                String::from_utf8(self.0.lock().expect("the output").clone()).expect("UTF-8")
+            }
+        }
+
+        /// The outcome, the preview, and the preview as it stood at each question.
+        async fn run_route(
+            request: orch_daemon::ArchiveImportRequest,
+            answer: Option<bool>,
+        ) -> (orch_daemon::ImportOutcome, String, Vec<String>) {
+            tokio::task::spawn_blocking(move || {
+                let mut output = Output::default();
+                let seen = output.clone();
+                let mut asked = Vec::new();
+                let outcome = disclose_and_import(
+                    request,
+                    Some(StructuredFormat::Json),
+                    &mut output,
+                    &mut |_| {
+                        asked.push(seen.text());
+                        answer
+                    },
+                    &AtomicBool::new(false),
+                );
+                (outcome, output.text(), asked)
+            })
+            .await
+            .expect("the route returned")
+        }
+
+        #[tokio::test]
+        async fn the_question_follows_the_whole_typed_preview() {
+            let root = fixture().await;
+            let (outcome, preview, asked) =
+                run_route(request(root.path(), "out/export.tar", false), Some(true)).await;
+            assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+            assert_eq!(asked, std::slice::from_ref(&preview));
+            let rows: serde_json::Value =
+                serde_json::from_str(&preview).expect("one complete preview document");
+            let kinds: Vec<_> = rows
+                .as_array()
+                .expect("a sequence")
+                .iter()
+                .map(|row| row["type"].as_str().expect("a typed row"))
+                .collect();
+            assert_eq!(kinds.first(), Some(&"state"));
+            assert!(kinds.contains(&"workspaces") && kinds.contains(&"preapproval"));
+            assert!(root.path().join("data/orch.db").is_file());
+        }
+
+        #[tokio::test]
+        async fn a_refused_consent_publishes_nothing() {
+            let root = fixture().await;
+            for (answer, exit, detail) in [
+                (Some(false), 1, None),
+                (None, 2, Some("no terminal to confirm at: --yes is needed")),
+            ] {
+                let (outcome, _, asked) =
+                    run_route(request(root.path(), "out/export.tar", false), answer).await;
+                assert_eq!(outcome.exit_code, exit, "{}", outcome.detail);
+                assert_eq!(asked.len(), 1);
+                if let Some(detail) = detail {
+                    assert_eq!(outcome.detail, detail);
+                }
+                for name in ["data/orch.db", "project/.orch-project", "home/projects"] {
+                    assert!(!root.path().join(name).exists(), "{name}");
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn yes_is_not_asked_and_still_shows_the_preview() {
+            let root = fixture().await;
+            let (outcome, preview, asked) =
+                run_route(request(root.path(), "out/export.tar", true), None).await;
+            assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+            assert!(asked.is_empty());
+            serde_json::from_str::<serde_json::Value>(&preview).expect("one complete document");
+        }
+
+        #[tokio::test]
+        async fn a_file_that_is_no_export_is_refused_without_a_directory_import() {
+            let root = fixture().await;
+            std::fs::write(root.path().join("out/noise"), b"not an export")
+                .expect("write the regular file");
+            let (outcome, preview, asked) =
+                run_route(request(root.path(), "out/noise", true), Some(true)).await;
+            assert_ne!(outcome.exit_code, 0);
+            assert_eq!(
+                (outcome.imported, outcome.report_json.as_str()),
+                (0, "null")
+            );
+            assert!(preview.is_empty() && asked.is_empty(), "{preview}");
+            assert!(!root.path().join("data/orch.db").exists());
+            assert!(!root.path().join("project/.orch-project").exists());
+        }
+
+        #[test]
+        fn an_agent_context_and_a_missing_home_are_refused() {
+            use clap::Parser;
+            let cli = crate::tree::Cli::try_parse_from(["orch", "--agent", "a", "import"])
+                .expect("parse an agent context");
+            let args = parse_import(&["--from", "export"]);
+            let refusal = archive_request(
+                &cli,
+                &args,
+                Path::new("/synthetic/project"),
+                PathBuf::from("/synthetic/export"),
+                Environment::default(),
+            )
+            .err()
+            .expect("an agent cannot import");
+            assert_eq!(
+                (refusal.exit_code, refusal.detail.as_str()),
+                (2, "import is owner-only")
+            );
+
+            let cli = crate::tree::Cli::try_parse_from(["orch", "import"]).expect("parse");
+            let refusal = archive_request(
+                &cli,
+                &args,
+                Path::new("/synthetic/project"),
+                PathBuf::from("/synthetic/export"),
+                Environment::default(),
+            )
+            .err()
+            .expect("no data home");
+            assert_eq!(refusal.detail, "import needs HOME or ORCH_DATA_HOME");
+        }
+
+        #[test]
+        fn a_procedural_exclusion_is_said_in_text() {
+            for procedural in [false, true] {
+                let mut outcome = refusal("done \u{1b}");
+                outcome.procedural_exclusion = procedural;
+                let mut text = Vec::new();
+                write_archive_text(&mut text, &outcome).expect("write to memory");
+                let text = String::from_utf8(text).expect("UTF-8");
+                assert!(text.starts_with("done \\u{1b}\n"), "{text}");
+                assert_eq!(text.contains("not by a lock"), procedural, "{text}");
+            }
+        }
+
+        fn parse_import(args: &[&str]) -> ImportCmd {
+            use clap::Parser;
+            let argv = ["orch", "import"].into_iter().chain(args.iter().copied());
+            match crate::tree::Cli::try_parse_from(argv)
+                .expect("parse the import")
+                .command
+            {
+                Some(crate::tree::Command::Import(cmd)) => cmd,
+                _ => unreachable!("the import subcommand was named"),
+            }
+        }
     }
 }
