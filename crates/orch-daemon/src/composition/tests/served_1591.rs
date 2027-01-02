@@ -3,16 +3,25 @@
 //!
 //! [`a_lost_merge_refusal_replays_after_a_joined_restart`] gives work out, so
 //! it belongs to hosted CI alone. Its child is a script of this test and its
-//! Git is parked by a hook of the invented repository. The other test runs the
-//! same connect, loss, restart and resend with dispatch off and no agent.
+//! Git is parked by a hook of the invented repository. The pre-gate Stop case
+//! also gives out work and is hosted only. The dispatch-off control uses no agent.
 
 use super::*;
 
 use crate::ops::authorization::{Composed, fixture_facts, joined_front};
 use orch_core::process::{EnvInheritance, ProcessManager, SpawnOptions, StdioMode};
-use orch_core::store::{Entity, Filter, Lane, PageRequest, Record, StorageExt};
-use orch_domain::{Agent, ApprovalPolicy, Run, Task, TaskStatus, WorkspaceMode};
-use serde_json::{Value, json};
+use orch_core::store::{Entity, Filter, Lane, PageRequest, ReadSnapshot, Record, StorageExt};
+use orch_domain::{Agent, ApprovalPolicy, Run, RunStatus, Task, TaskStatus, WorkspaceMode};
+use orch_engine::container::JoinedRequestHandle;
+use orch_proto::{
+    error::{ErrorCode, Execution},
+    v3::{
+        page::Page,
+        response::{ErrFrame3, OkFrame3},
+        revision::Versioned,
+    },
+};
+use serde_json::json;
 
 const TASK: &str = "tsk_served1591";
 const AGENT: &str = "agt_served1591";
@@ -59,7 +68,7 @@ async fn build_served(project: PathBuf, data: Arc<DataDir>) -> Result<NativeRunt
 
 /// One start of the whole daemon over the fixture, serving the joined front on
 /// its socket. With `dispatch` true the automatic loop is the daemon's own.
-async fn serve(fixture: &Fixture, dispatch: Option<bool>) -> Startup {
+async fn serve(fixture: &Fixture, dispatch: Option<bool>) -> (Startup, JoinedRequestHandle) {
     let control = Arc::new(StopControl {
         automatic: true,
         ..StopControl::new()
@@ -68,7 +77,9 @@ async fn serve(fixture: &Fixture, dispatch: Option<bool>) -> Startup {
     let root = fixture.project.clone();
     let mut front = fixture.front();
     front.dispatch = dispatch;
+    let (observe, observer) = oneshot::channel();
     front.serve = Box::new(move |runtime: &NativeRuntime, stop: &Arc<StopControl>| {
+        assert!(observe.send(runtime.joined_request_handle()).is_ok());
         Some(Server::joined(
             config,
             joined_front(
@@ -102,19 +113,36 @@ async fn serve(fixture: &Fixture, dispatch: Option<bool>) -> Startup {
         .await
         .expect("the daemon starts in time")
         .expect("READY was published");
-    startup
+    (
+        startup,
+        observer
+            .await
+            .expect("the served runtime published its read handle"),
+    )
 }
 
 /// Stop the daemon and wait until the next one may take its locks. Answers what
 /// the stop reported, which a failed worker makes unclean.
-async fn stop(fixture: &Fixture, mut startup: Startup) -> String {
+async fn stop(fixture: &Fixture, mut startup: Startup, completed: usize, failed: usize) {
     startup.request_stop(Instant::now());
     let outcome = timeout(HANG, startup.wait_stopped())
         .await
         .expect("the daemon stops in time");
-    let reported = format!("{outcome:?}");
     released(fixture).await;
-    reported
+    let report = outcome
+        .as_ref()
+        .expect("the daemon joined its workers and closed storage")
+        .as_ref()
+        .expect("the started runtime returned its report");
+    assert_eq!(
+        *report,
+        NativeShutdown {
+            completed,
+            failed,
+            restart_remaining: 0,
+            workspace_outstanding: Vec::new(),
+        }
+    );
 }
 
 async fn owner_session(fixture: &Fixture) -> Client {
@@ -133,50 +161,13 @@ async fn send(client: &mut Client, frame: &str) {
         .expect("the daemon is reading");
 }
 
-enum FirstCancelOutcome {
-    Cancelled,
-    MergeRefused,
-}
-
-/// Verify the expected first outcome before discarding the reply, so the retry
-/// has to recover the outcome from the restarted daemon.
-async fn lose_reply(mut client: Client, expected: FirstCancelOutcome) {
-    use orch_proto::error::{ErrorCode, Execution};
-    use orch_proto::v3::response::{ErrFrame3, OkFrame3};
-    use orch_proto::v3::revision::Versioned;
-
+/// Read the reply as a verifier and drop the client before acting on it.
+async fn lose_reply(mut client: Client) -> String {
     assert!(client.buffer().is_empty(), "part of the reply was read");
     let line = answer(&mut client).await;
     assert!(line.ends_with('\n'), "the terminal frame must end with LF");
-    match expected {
-        FirstCancelOutcome::Cancelled => {
-            let frame: OkFrame3 =
-                serde_json::from_str(&line).expect("expected a terminal cancel success");
-            assert_eq!(frame.id.0.get(), 7, "the reply belongs to the cancel");
-            assert!(!frame.replayed, "this is the first cancel");
-            let cancelled: Versioned<Task> =
-                serde_json::from_str(frame.ok.get()).expect("the cancel returns a versioned task");
-            assert_eq!(cancelled.entity.id, TASK);
-            assert_eq!(cancelled.entity.status, TaskStatus::Cancelled);
-        }
-        FirstCancelOutcome::MergeRefused => {
-            let frame: ErrFrame3 =
-                serde_json::from_str(&line).expect("expected a terminal merge refusal");
-            assert_eq!(frame.id.0.get(), 7, "the reply belongs to the cancel");
-            assert_eq!(frame.err.code, ErrorCode::Conflict);
-            assert_eq!(frame.err.execution, Execution::NotExecuted);
-            assert!(
-                frame
-                    .err
-                    .message
-                    .strip_prefix("Task is review; ")
-                    .is_some_and(|warning| warning.starts_with(Run::MERGE_STARTED_PREFIX)),
-                "the cancel was refused behind the merge: {:?}",
-                frame.err
-            );
-        }
-    }
     drop(client);
+    line
 }
 
 async fn answer(client: &mut Client) -> String {
@@ -190,16 +181,16 @@ async fn answer(client: &mut Client) -> String {
 }
 
 /// Send the lost request again, twice, to the daemon now running.
-async fn resend(fixture: &Fixture) -> Value {
+async fn resend(fixture: &Fixture) -> String {
     let mut client = owner_session(fixture).await;
     send(&mut client, CANCEL).await;
     let first = answer(&mut client).await;
     send(&mut client, CANCEL).await;
     assert_eq!(answer(&mut client).await, first, "one key, one answer");
-    serde_json::from_str(&first).expect("a reply is JSON")
+    first
 }
 
-/// Every row a cancel could write, read while no daemon holds the directory.
+/// Task, agent, run and ownership rows observed together in one snapshot.
 #[derive(Debug, PartialEq)]
 struct Rows {
     tasks: Vec<Record>,
@@ -233,6 +224,10 @@ impl Rows {
             other => panic!("one run was expected: {other:?}"),
         }
     }
+
+    fn run_revision(&self) -> u64 {
+        self.runs[0].revision.get()
+    }
 }
 
 fn open(fixture: &Fixture) -> SqliteStorage {
@@ -251,6 +246,21 @@ async fn released(fixture: &Fixture) {
 async fn rows(fixture: &Fixture) -> Rows {
     let storage = open(fixture);
     let view = storage.read(caller()).await.expect("read the fixture");
+    let stored = snapshot_rows(view.as_ref()).await;
+    drop(view);
+    drop(storage);
+    released(fixture).await;
+    stored
+}
+
+async fn live_rows(handle: &JoinedRequestHandle) -> Rows {
+    handle
+        .read(caller(), |view| Box::pin(snapshot_rows(view)))
+        .await
+        .expect("take a private snapshot of the joined SQLite database")
+}
+
+async fn snapshot_rows(view: &dyn ReadSnapshot) -> Rows {
     let mut pages = Vec::new();
     for filter in [
         Filter::Tasks {
@@ -278,9 +288,6 @@ async fn rows(fixture: &Fixture) -> Rows {
         .await
         .expect("read the intents")
         .len();
-    drop(view);
-    drop(storage);
-    released(fixture).await;
     Rows {
         tasks,
         agents,
@@ -288,6 +295,31 @@ async fn rows(fixture: &Fixture) -> Rows {
         leases,
         intents,
     }
+}
+
+async fn assert_served_run(client: &mut Client, stored: &Rows, error: Option<&str>) {
+    let mut expected = stored.run().clone();
+    expected.error = error.map(str::to_owned);
+    let get = json!({"id": 8, "req": {"op": "run.get", "args": {"id": expected.id}}});
+    send(client, &format!("{get}\n")).await;
+    let get: OkFrame3 = serde_json::from_str(&answer(client).await).expect("run.get succeeds");
+    assert_eq!(get.id.0.get(), 8);
+    let got: Versioned<Run> =
+        serde_json::from_str(get.ok.get()).expect("run.get returns a versioned run");
+    assert_eq!(got.entity, expected, "run.get projection");
+    assert_eq!(got.revision.get(), stored.run_revision());
+
+    send(
+        client,
+        "{\"id\":9,\"req\":{\"op\":\"run.list\",\"args\":{}}}\n",
+    )
+    .await;
+    let list: OkFrame3 = serde_json::from_str(&answer(client).await).expect("run.list succeeds");
+    assert_eq!(list.id.0.get(), 9);
+    let page: Page<Versioned<Run>> =
+        serde_json::from_str(list.ok.get()).expect("run.list returns a versioned run page");
+    assert_eq!(page.items, [got], "run.list projects the same row");
+    assert!(page.next_cursor.is_none());
 }
 
 fn invented_task() -> Task {
@@ -302,7 +334,7 @@ fn invented_task() -> Task {
 }
 
 /// An agent whose child commits one file on its own branch.
-fn invented_agent() -> Agent {
+fn invented_agent(hold_child: bool) -> Agent {
     let mut agent: Agent = serde_json::from_value(json!({
         "id": AGENT, "name": AGENT, "adapter": "shell", "status": "idle", "autonomous": true,
         "config": {},
@@ -311,15 +343,29 @@ fn invented_agent() -> Agent {
     }))
     .expect("a valid invented agent");
     agent.config.approval_policy = Some(ApprovalPolicy::Auto);
-    agent.config.command = Some(
-        r#"
+    let body = r#"
 printf body > child-output
 /usr/bin/git add child-output
 /usr/bin/git -c user.name=Synthetic -c user.email=synthetic@example.invalid commit -m child >/dev/null || exit 71
+"#;
+    let tail = if hold_child {
+        r#"
+trap 'exit 143' TERM
 printf '%s\n' "$$" >> "$HOME/child.starts"
-printf 'joined output\n'"#
-            .into(),
-    );
+waited=0
+while [ "$waited" -lt 2400 ]; do
+    /bin/sleep 0.05
+    waited=$((waited + 1))
+done
+exit 72
+"#
+    } else {
+        r#"
+printf '%s\n' "$$" >> "$HOME/child.starts"
+printf 'joined output\n'
+"#
+    };
+    agent.config.command = Some(format!("{body}{tail}"));
     agent
 }
 
@@ -450,8 +496,8 @@ async fn a_lost_cancel_reply_replays_over_the_socket_after_a_restart_with_dispat
         fixture.project.join("held-image"),
     )
     .expect("name the inert image");
-    let created = serve(&fixture, Some(false)).await;
-    stop(&fixture, created).await;
+    let (created, _) = serve(&fixture, Some(false)).await;
+    stop(&fixture, created, 0, 0).await;
     open(&fixture)
         .transaction(caller(), Lane::Entities, |unit| {
             unit.create(Entity::Task(Box::new(invented_task())))?;
@@ -461,20 +507,97 @@ async fn a_lost_cancel_reply_replays_over_the_socket_after_a_restart_with_dispat
         .expect("seed one waiting task");
     released(&fixture).await;
 
-    let first = serve(&fixture, Some(false)).await;
+    let (first, _) = serve(&fixture, Some(false)).await;
     let mut lost = owner_session(&fixture).await;
     send(&mut lost, CANCEL).await;
-    lose_reply(lost, FirstCancelOutcome::Cancelled).await;
-    stop(&fixture, first).await;
+    let initial: OkFrame3 =
+        serde_json::from_str(&lose_reply(lost).await).expect("the initial cancel succeeds");
+    assert_eq!(initial.id.0.get(), 7);
+    assert!(!initial.replayed);
+    let cancelled: Versioned<Task> = serde_json::from_str(initial.ok.get())
+        .expect("the initial cancel returns a versioned task");
+    stop(&fixture, first, 0, 0).await;
     let committed = rows(&fixture).await;
     assert_eq!(committed.task().status, TaskStatus::Cancelled);
+    assert_eq!(cancelled.entity, *committed.task());
 
-    let second = serve(&fixture, None).await;
-    let replayed = resend(&fixture).await;
-    stop(&fixture, second).await;
-    assert_eq!(replayed["id"], 7, "{replayed}");
-    assert!(replayed.get("err").is_none(), "{replayed}");
+    let (second, _) = serve(&fixture, None).await;
+    let replayed: OkFrame3 = serde_json::from_str(&resend(&fixture).await)
+        .expect("the restart replays a successful cancel");
+    stop(&fixture, second, 0, 0).await;
+    assert_eq!(replayed.id, initial.id);
+    assert!(replayed.replayed);
+    let echoed: Versioned<Task> =
+        serde_json::from_str(replayed.ok.get()).expect("the replay returns the versioned task");
+    assert_eq!(echoed, cancelled);
     assert_eq!(rows(&fixture).await, committed, "the resend wrote a row");
+}
+
+async fn seed_worker(fixture: &Fixture, hold_child: bool) {
+    repository(&fixture.project).await;
+    let (created, _) = serve(fixture, Some(false)).await;
+    stop(fixture, created, 0, 0).await;
+    let mut task = invented_task();
+    if hold_child {
+        task.max_attempts = 1;
+    }
+    open(fixture)
+        .transaction(caller(), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(task)))?;
+            unit.create(Entity::Agent(Box::new(invented_agent(hold_child))))?;
+            unit.create(Entity::Config(orch_core::store::ConfigEntry {
+                key: "preapproval".into(),
+                value: "true".into(),
+            }))?;
+            Ok(())
+        })
+        .await
+        .expect("seed one task and its agent");
+    released(fixture).await;
+}
+
+async fn wait_for_file(path: &Path) {
+    timeout(HANG, async {
+        while !path.exists() {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("fixture did not reach {}", path.display()));
+}
+
+/// Hosted only. The child has committed and is still live, with its lease and
+/// no warning, when Stop is admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_before_the_completion_gate_settles_the_run_without_git() {
+    let fixture = Fixture::new();
+    seed_worker(&fixture, true).await;
+    let (startup, observer) = serve(&fixture, Some(true)).await;
+    wait_for_file(&fixture.project.join("child.starts")).await;
+    let live = live_rows(&observer).await;
+    assert_eq!(live.task().status, TaskStatus::InProgress);
+    assert_eq!(live.run().status, RunStatus::Running);
+    assert!(live.run().pid.is_some(), "the child is still published");
+    assert!(live.run().error.is_none());
+    assert_eq!((live.leases, live.intents), (1, 0));
+
+    stop(&fixture, startup, 1, 0).await;
+    let stopped = rows(&fixture).await;
+    assert_eq!(stopped.task().status, TaskStatus::Failed);
+    assert_eq!(stopped.task().attempts, 1);
+    assert_eq!(stopped.run().id, live.run().id);
+    assert_eq!(stopped.run().status, RunStatus::Cancelled);
+    assert_eq!(
+        stopped.run().error.as_deref(),
+        Some("Agent interrupted by daemon shutdown")
+    );
+    assert!(stopped.run().finished_at.is_some());
+    assert_eq!((stopped.leases, stopped.intents), (0, 0));
+    assert!(
+        !fixture.project.join("merge.calls").exists(),
+        "zero Git merges"
+    );
+    assert_eq!(lines(&fixture.project.join("child.starts")), 1);
 }
 
 /// The refusal of a cancel that waited out a failing merge is committed, its
@@ -486,31 +609,17 @@ async fn a_lost_merge_refusal_replays_after_a_joined_restart() {
     assert!(CANCEL.contains(KEY) && CANCEL.contains(TASK));
     let fixture = Fixture::new();
     let project = fixture.project.clone();
-    repository(&project).await;
-    let created = serve(&fixture, Some(false)).await;
-    stop(&fixture, created).await;
-    open(&fixture)
-        .transaction(caller(), Lane::Entities, |unit| {
-            unit.create(Entity::Task(Box::new(invented_task())))?;
-            unit.create(Entity::Agent(Box::new(invented_agent())))?;
-            unit.create(Entity::Config(orch_core::store::ConfigEntry {
-                key: "preapproval".into(),
-                value: "true".into(),
-            }))?;
-            Ok(())
-        })
-        .await
-        .expect("seed one task and its agent");
-    released(&fixture).await;
-
-    let first = serve(&fixture, Some(true)).await;
-    timeout(HANG, async {
-        while !project.join("merge.entered").exists() {
-            sleep(POLL).await;
-        }
-    })
-    .await
-    .expect("the run reaches its merge");
+    seed_worker(&fixture, false).await;
+    let (first, observer) = serve(&fixture, Some(true)).await;
+    wait_for_file(&project.join("merge.entered")).await;
+    let live = live_rows(&observer).await;
+    assert_eq!(live.task().status, TaskStatus::InProgress);
+    assert_eq!(live.run().status, RunStatus::Running);
+    assert!(live.run().pending_workspace_merge().is_some());
+    assert_eq!(live.leases, 1);
+    let mut reader = owner_session(&fixture).await;
+    assert_served_run(&mut reader, &live, None).await;
+    drop(reader);
     let mut lost = owner_session(&fixture).await;
     send(&mut lost, CANCEL).await;
     assert!(
@@ -518,31 +627,59 @@ async fn a_lost_merge_refusal_replays_after_a_joined_restart() {
         "the cancel waits behind the parked merge"
     );
     std::fs::write(project.join("merge.release"), b"release").expect("let the merge fail");
-    lose_reply(lost, FirstCancelOutcome::MergeRefused).await;
-    let stopped = stop(&fixture, first).await;
+    let initial: ErrFrame3 = serde_json::from_str(&lose_reply(lost).await)
+        .expect("the waiting cancel receives a terminal refusal");
+    assert_eq!(initial.id.0.get(), 7);
+    assert_eq!(initial.err.code, ErrorCode::Conflict);
+    assert_eq!(initial.err.execution, Execution::NotExecuted);
+    stop(&fixture, first, 0, 1).await;
 
     let committed = rows(&fixture).await;
     let error = committed.run().error.clone().expect("the warning stays");
     let warning = error.lines().next().expect("a warning line");
-    assert!(
-        warning.starts_with(Run::MERGE_STARTED_PREFIX),
-        "{error} after {stopped}"
-    );
-    assert_eq!(committed.task().status, TaskStatus::Review, "{stopped}");
-    assert_eq!((committed.leases, committed.intents), (0, 0), "{stopped}");
-
-    let second = serve(&fixture, None).await;
-    let replayed = resend(&fixture).await;
-    stop(&fixture, second).await;
-
-    assert_eq!(replayed["id"], 7, "{replayed}");
-    assert_eq!(replayed["err"]["code"], "conflict", "{replayed}");
-    assert_eq!(replayed["err"]["execution"], "not_executed", "{replayed}");
+    assert_eq!(Some(warning), live.run().pending_workspace_merge());
+    assert_eq!(committed.task().status, TaskStatus::Review);
+    assert_eq!(committed.task().id, TASK);
+    assert_eq!(committed.task().attempts, 1);
+    assert_eq!(committed.task().workspace, live.task().workspace);
+    let live_proof = live.task().proof.as_ref().expect("live worktree proof");
+    let proof = committed
+        .task()
+        .proof
+        .as_ref()
+        .expect("settled worktree proof");
+    assert_eq!(proof.branch, live_proof.branch);
+    assert_eq!(proof.files_changed, live_proof.files_changed);
+    assert_eq!(committed.run().id, live.run().id);
+    assert_eq!(committed.run().status, RunStatus::Succeeded);
+    assert!(committed.run().finished_at.is_some());
+    assert_eq!((committed.leases, committed.intents), (0, 0));
     assert_eq!(
-        replayed["err"]["message"],
-        format!("Task is review; {warning}"),
-        "{replayed}"
+        initial.err.message.as_str(),
+        format!("Task is review; {warning}")
     );
+
+    let (second, _) = serve(&fixture, None).await;
+    let mut reader = owner_session(&fixture).await;
+    assert_served_run(&mut reader, &committed, Some(&error)).await;
+    drop(reader);
+    let replayed: ErrFrame3 = serde_json::from_str(&resend(&fixture).await)
+        .expect("the restart replays a terminal refusal");
+    let mut mismatch = owner_session(&fixture).await;
+    let different = CANCEL.replace(TASK, "tsk_served1591_other");
+    send(&mut mismatch, &different).await;
+    let rejected: ErrFrame3 = serde_json::from_str(&answer(&mut mismatch).await)
+        .expect("the restarted daemon rejects a new body under the stored key");
+    assert_eq!(rejected.id, initial.id);
+    assert_eq!(rejected.err.code, ErrorCode::Conflict);
+    assert_eq!(rejected.err.execution, Execution::NotExecuted);
+    assert_eq!(
+        rejected.err.message.as_str(),
+        "this request key was used with a different request"
+    );
+    drop(mismatch);
+    stop(&fixture, second, 0, 0).await;
+    assert_eq!(replayed, initial);
     assert_eq!(rows(&fixture).await, committed, "the resend wrote a row");
     assert_eq!(lines(&project.join("merge.calls")), 1);
     assert_eq!(lines(&project.join("child.starts")), 1);
