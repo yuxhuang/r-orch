@@ -657,6 +657,7 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
                 ("orch-engine" | "orch-daemon", "dev", "orch-infra") => &["test-support"],
                 ("orch-daemon", "dev", "orch-peer") => &["test-support"],
                 ("orch-peer", "dev", "orch-engine") => &["r39-test-barrier"],
+                ("orch-daemon", "dev", "orch-engine") => &["joined-cut-barrier"],
                 (_, "dev", "orch-core") => &["test-support"],
                 (_, "dev", "orch-daemon") => &["testing"],
                 _ => &[],
@@ -730,6 +731,7 @@ fn graph_problems(actual: &Edges) -> Vec<String> {
 /// Test APIs are permitted through dev edges only.
 const TEST_API_FEATURES: &[(&str, &str)] = &[
     ("orch-engine", "r39-test-barrier"),
+    ("orch-engine", "joined-cut-barrier"),
     ("orch-daemon", "testing"),
     ("orch-core", "test-support"),
     ("orch-infra", "test-support"),
@@ -2668,6 +2670,72 @@ mod tests {
             metadata["packages"][0]["dependencies"][0]["uses_default_features"] =
                 serde_json::json!(false);
             assert!(promoted_test_features(&metadata).is_empty());
+        }
+    }
+
+    #[test]
+    fn joined_cut_barrier_cannot_leave_the_daemon_dev_edge() {
+        let feature = "joined-cut-barrier";
+        let fixture = |kind: &str, features: Value| {
+            serde_json::json!({"workspace_members":["daemon", "engine"], "packages":[
+                {"id":"daemon", "name":"orch-daemon", "features":{}, "dependencies":[
+                    {"name":"orch-engine", "kind":kind, "uses_default_features":true, "features":features}]},
+                {"id":"engine", "name":"orch-engine", "dependencies":[],
+                 "features":{"default":[], "bridge":[feature], "joined-cut-barrier":[]}}
+            ]})
+        };
+        assert!(promoted_test_features(&fixture("dev", serde_json::json!([feature]))).is_empty());
+        for kind in ["normal", "build"] {
+            for selected in [feature, "bridge"] {
+                let metadata = fixture(kind, serde_json::json!([selected]));
+                let problems = promoted_test_features(&metadata).join("\n");
+                assert!(
+                    problems.contains("orch-engine/joined-cut-barrier"),
+                    "{kind}/{selected}: {problems}"
+                );
+            }
+            let mut metadata = fixture(kind, serde_json::json!([]));
+            metadata["packages"][1]["features"]["default"] = serde_json::json!(["bridge"]);
+            let problems = promoted_test_features(&metadata).join("\n");
+            assert!(
+                problems.contains("orch-engine/joined-cut-barrier"),
+                "{kind} default: {problems}"
+            );
+        }
+        let mut forwarded = fixture("normal", serde_json::json!([]));
+        forwarded["packages"][0]["features"] =
+            serde_json::json!({"cuts":["orch-engine/joined-cut-barrier"]});
+        let problems = promoted_test_features(&forwarded).join("\n");
+        assert!(
+            problems.contains("promotes a dependency test API"),
+            "{problems}"
+        );
+
+        let edge = |kind: &str, features: &[&str]| {
+            let mut actual = edge_fixture();
+            actual.get_mut("orch-daemon").unwrap().push(Edge {
+                name: "orch-engine".into(),
+                kind: kind.into(),
+                rename: None,
+                target: None,
+                optional: false,
+                uses_default_features: true,
+                features: features.iter().map(|f| (*f).to_owned()).collect(),
+            });
+            graph_problems(&actual).join("\n")
+        };
+        let exact = edge("dev", &[feature]);
+        assert!(!exact.contains("unreviewed dev features"), "{exact}");
+        for features in [&[][..], &[feature, "unreviewed"][..]] {
+            let problems = edge("dev", features);
+            assert!(problems.contains("unreviewed dev features"), "{problems}");
+        }
+        for kind in ["normal", "build"] {
+            let problems = edge(kind, &[feature]);
+            assert!(
+                problems.contains("promotes a test API"),
+                "{kind}: {problems}"
+            );
         }
     }
 

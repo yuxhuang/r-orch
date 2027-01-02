@@ -1270,6 +1270,17 @@ impl Lifecycle {
     pub(crate) fn ask_switch(&self, switch: Arc<dyn SavedDispatch>) {
         self.inner.ask_switch(switch);
     }
+    /// Arm the holds of #1591 on this lifecycle's coordinator (E925).
+    #[cfg(feature = "joined-cut-barrier")]
+    pub(crate) fn arm_joined_cuts(
+        &self,
+        before_merge_warning: Option<coordinator::JoinedCut>,
+        before_merge_git: Option<coordinator::JoinedCut>,
+        before_cancel_gate: Option<coordinator::JoinedCut>,
+    ) {
+        self.inner
+            .arm_joined_cuts(before_merge_warning, before_merge_git, before_cancel_gate);
+    }
     /// Record the warning of every worktree merge through `markers`.
     pub(crate) fn mark_merges(&self, markers: Arc<dyn MergeMarkers>) {
         self.inner.mark_merges(markers);

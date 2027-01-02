@@ -1718,7 +1718,32 @@ fn same_peer_event(
     &*orch_infra::sqlite::MaskedEvent::mask(incoming) == stored
 }
 
+/// One hold of [`NativeRuntime::arm_joined_cuts`]: arrival and release.
+#[cfg(feature = "joined-cut-barrier")]
+type JoinedCut = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 impl NativeRuntime {
+    /// Test support for #1591 (E925), absent from a normal build. Each pair
+    /// handed in holds this runtime once at its point: the sender reports the
+    /// arrival and the receiver is the release. Arm before dispatch starts.
+    #[cfg(feature = "joined-cut-barrier")]
+    #[doc(hidden)]
+    pub fn arm_joined_cuts(
+        &self,
+        before_merge_warning: Option<JoinedCut>,
+        before_merge_git: Option<JoinedCut>,
+        before_cancel_gate: Option<JoinedCut>,
+    ) {
+        self.inner.lifecycle.arm_joined_cuts(
+            before_merge_warning,
+            before_merge_git,
+            before_cancel_gate,
+        );
+    }
+
     /// Start this recovered runtime's single maintenance owner. The composer
     /// supplies the disk probe and calls this before publishing READY.
     pub async fn start_maintenance(&self, disk: Arc<dyn DiskProbe>) -> Result<()> {

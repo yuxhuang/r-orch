@@ -130,6 +130,79 @@ async fn park_r39_claim(
 "#,
 ];
 
+// The three holds of #1591 for the joined daemon's tests (E925, E926): before
+// the merge warning, before merge Git and before the cancel gate. Every
+// attribute that builds them is pinned. The crate-graph guard permits the
+// feature on the daemon dev edge only.
+const JOINED_CUTS_FACADE: &[&str] = &[
+    r#"
+#[cfg(feature = "joined-cut-barrier")]
+type JoinedCut = (
+"#,
+    r#"
+    #[cfg(feature = "joined-cut-barrier")]
+    #[doc(hidden)]
+    pub fn arm_joined_cuts(
+"#,
+];
+const JOINED_CUTS_LIFECYCLE: &[&str] = &[r#"
+    #[cfg(feature = "joined-cut-barrier")]
+    pub(crate) fn arm_joined_cuts(
+"#];
+const JOINED_CUTS_COMPLETION: &[&str] = &[
+    r#"
+        #[cfg(feature = "joined-cut-barrier")]
+        control.hold_before_merge_warning().await;
+"#,
+    r#"
+        #[cfg(feature = "joined-cut-barrier")]
+        control.hold_before_merge_git().await;
+"#,
+];
+const JOINED_CUTS_COORDINATOR: &[&str] = &[
+    r#"
+#[cfg(feature = "joined-cut-barrier")]
+pub(super) type JoinedCut = (oneshot::Sender<()>, oneshot::Receiver<()>);
+"#,
+    r#"
+#[cfg(feature = "joined-cut-barrier")]
+#[derive(Default)]
+struct JoinedCuts {
+"#,
+    r#"
+#[cfg(feature = "joined-cut-barrier")]
+async fn hold_at(cut: &std::sync::Mutex<Option<JoinedCut>>) {
+"#,
+    r#"
+    #[cfg(feature = "joined-cut-barrier")]
+    joined_cuts: std::sync::OnceLock<Arc<JoinedCuts>>,
+"#,
+    r#"
+#[cfg(feature = "joined-cut-barrier")]
+impl Control {
+"#,
+    r#"
+            #[cfg(feature = "joined-cut-barrier")]
+            joined_cuts: Default::default(),
+"#,
+    r#"
+    #[cfg(feature = "joined-cut-barrier")]
+    joined_cuts: Arc<JoinedCuts>,
+"#,
+    r#"
+        #[cfg(feature = "joined-cut-barrier")]
+        if cancel.is_some() {
+"#,
+    r#"
+    #[cfg(feature = "joined-cut-barrier")]
+    pub(super) fn arm_joined_cuts(
+"#,
+    r#"
+                #[cfg(feature = "joined-cut-barrier")]
+                let _ = control.joined_cuts.set(continuations.joined_cuts.clone());
+"#,
+];
+
 fn compact(text: &str) -> String {
     text.split_whitespace().collect()
 }
@@ -210,7 +283,7 @@ fn feature_gates(source: &str, reviewed: &[&str]) -> Result<(), String> {
 }
 
 fn only_barrier_feature(features: &serde_json::Value) -> bool {
-    *features == serde_json::json!({ "r39-test-barrier": [] })
+    *features == serde_json::json!({ "r39-test-barrier": [], "joined-cut-barrier": [] })
 }
 
 fn unused_allow_count(source: &str) -> usize {
@@ -343,6 +416,19 @@ fn normal_library_has_no_feature_escape_or_unused_allowance() {
     let mut reviewed_by_path = BTreeMap::from([
         (Path::new("peer_facade.rs"), PEER_BARRIER_EXPORT),
         (Path::new("peer_facade_runtime.rs"), PEER_BARRIER_RUNTIME),
+        (Path::new("container/assembly.rs"), JOINED_CUTS_FACADE),
+        (
+            Path::new("orchestrator/lifecycle_v2/assembly.rs"),
+            JOINED_CUTS_LIFECYCLE,
+        ),
+        (
+            Path::new("orchestrator/lifecycle_v2/completion.rs"),
+            JOINED_CUTS_COMPLETION,
+        ),
+        (
+            Path::new("orchestrator/lifecycle_v2/coordinator.rs"),
+            JOINED_CUTS_COORDINATOR,
+        ),
     ]);
     for path in files {
         let relative = path.strip_prefix(&src).unwrap();
@@ -394,13 +480,41 @@ fn policy_checks_have_positive_controls() {
         )
         .is_err()
     );
+    for reviewed in [
+        JOINED_CUTS_FACADE,
+        JOINED_CUTS_LIFECYCLE,
+        JOINED_CUTS_COMPLETION,
+        JOINED_CUTS_COORDINATOR,
+    ] {
+        let sites = reviewed.concat();
+        assert!(feature_gates(&sites, reviewed).is_ok());
+        // One gate more, and one reviewed gate fewer.
+        let extra = format!("{sites}#[cfg(feature = \"joined-cut-barrier\")] fn legacy() {{}}");
+        assert!(feature_gates(&extra, reviewed).is_err());
+        assert!(feature_gates(&reviewed[1..].concat(), reviewed).is_err());
+    }
+    assert!(
+        feature_gates(
+            r#"#[cfg(feature = "joined-cut-barrier")] fn legacy() {}"#,
+            &[]
+        )
+        .is_err()
+    );
     assert!(only_barrier_feature(
-        &serde_json::json!({ "r39-test-barrier": [] })
+        &serde_json::json!({ "r39-test-barrier": [], "joined-cut-barrier": [] })
     ));
     for unreviewed in [
         serde_json::json!({ "r39-test-barrier": [], "legacy": [] }),
         serde_json::json!({ "r39-test-barrier": [], "default": ["r39-test-barrier"] }),
         serde_json::json!({ "r39-test-barrier": ["orch-core/test-support"] }),
+        serde_json::json!({ "r39-test-barrier": [], "joined-cut-barrier": [], "legacy": [] }),
+        serde_json::json!({
+            "r39-test-barrier": [], "joined-cut-barrier": [], "default": ["joined-cut-barrier"]
+        }),
+        serde_json::json!({
+            "r39-test-barrier": [], "joined-cut-barrier": ["orch-core/test-support"]
+        }),
+        serde_json::json!({ "r39-test-barrier": ["joined-cut-barrier"], "joined-cut-barrier": [] }),
     ] {
         assert!(!only_barrier_feature(&unreviewed));
     }

@@ -234,7 +234,11 @@ pub(super) async fn workspace(
             )
             .into());
         };
+        #[cfg(feature = "joined-cut-barrier")]
+        control.hold_before_merge_warning().await;
         mark_merge(deps, markers, run, lease, &branch).await?;
+        #[cfg(feature = "joined-cut-barrier")]
+        control.hold_before_merge_git().await;
         match deps
             .workspace
             .merge_back_for_task(&lease.task, &branch)
