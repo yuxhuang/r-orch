@@ -548,6 +548,87 @@ fn an_owned_task_disposition_discloses_the_cancelled_run_and_the_ended_lease() {
     assert!(report.contains(&lines), "{report}");
 }
 
+/// R133: what a restore prints carries the trust statement when the restored
+/// policy is on, and nowhere when it is off, whatever the policy is now.
+#[test]
+fn a_successful_restore_prints_the_trust_statement_only_when_preapproval_is_restored_on() {
+    // Spelled out, so that a changed or emptied constant fails here.
+    let statement = "Preapproval is implicit trust of the agents: an agent whose approval \
+                     policy is auto may complete a task without your review.";
+    let nothing_held = held(Vec::new(), 0, 0);
+    for (restored, replaced) in [(true, false), (true, true), (false, true), (false, false)] {
+        for format in [
+            None,
+            Some(StructuredFormat::Json),
+            Some(StructuredFormat::Yaml),
+        ] {
+            let case = format!(
+                "restored {restored}, replaced {replaced}, structured {}",
+                format.is_some()
+            );
+            let mut output = Vec::new();
+            let mut disclosure = Disclosure {
+                writer: Some(PreviewWriter::new(&mut output, format)),
+                shown: None,
+                unasked: None,
+            };
+            // The backend's order with `--yes`: shown, and no question follows.
+            for preview in [
+                RestorePreview::ReplacedRead,
+                RestorePreview::Workspaces(&[]),
+                RestorePreview::Preapproval { restored, replaced },
+                RestorePreview::HeldFinishes(&nothing_held),
+                RestorePreview::Shown,
+            ] {
+                assert!(disclosure.take(preview).expect("a written disclosure"));
+            }
+            assert!(disclosure.shown.is_some(), "{case}");
+
+            if let Some(format) = format {
+                let rows: serde_json::Value = match format {
+                    StructuredFormat::Json => serde_json::from_slice(&output).unwrap(),
+                    StructuredFormat::Yaml => serde_yaml_ng::from_slice(&output).unwrap(),
+                };
+                let row = rows
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["type"] == "preapproval")
+                    .expect("a preapproval row");
+                assert_eq!(row["restored"], restored, "{case}");
+                assert_eq!(
+                    row["statement"].as_str(),
+                    restored.then_some(statement),
+                    "{case}"
+                );
+            } else {
+                // Text mode prints the report after the disclosure, on stdout.
+                let outcome = RestoreOutcome {
+                    exit_code: 0,
+                    detail: "the restore is in place".into(),
+                    lineage: None,
+                    generation: None,
+                    pre_restore: Some("pre-restore-synthetic".into()),
+                    ended_leases: None,
+                    held_finishes: Some(nothing_held.clone()),
+                };
+                report(&outcome, false, &mut output).expect("a written report");
+                let printed = String::from_utf8(output).expect("text output");
+                let state = if restored { "on" } else { "off" };
+                assert!(
+                    printed.contains(&format!("\nPreapproval: {state} after the restore, ")),
+                    "{case}: {printed}"
+                );
+                assert_eq!(
+                    printed.matches(statement).count(),
+                    usize::from(restored),
+                    "{case}: {printed}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn a_structured_disclosure_keeps_every_held_finish_and_count() {
     let (prompt, _) = prompt_and_report(&several(), Some(StructuredFormat::Json));
