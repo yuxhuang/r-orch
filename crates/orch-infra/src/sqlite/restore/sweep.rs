@@ -10,6 +10,8 @@
 //!
 //! All of this holds for a tree that nothing else changes meanwhile: the data
 //! directory's lock keeps another orch out, not another writer of the files.
+#[cfg(test)]
+use super::cut;
 use super::{PRE_RESTORE, Result, STAGING, marker};
 use crate::data_dir::{
     DataDir,
@@ -74,18 +76,30 @@ pub(super) fn sweep_at(data: &DataDir, gate: Gate<'_>) -> Result<Swept> {
                 continue;
             };
             gate(Step::Empty(name))?;
+            #[cfg(test)]
+            let change = cut::change("empty", || cut::entry(root, name));
             staging.remove_contents()?;
+            #[cfg(test)]
+            drop(change);
             gate(Step::Remove(name))?;
+            #[cfg(test)]
+            let change = cut::change("unlink", || cut::entry(root, name));
             root.remove_empty_child(name, &staging)?;
+            #[cfg(test)]
+            drop(change);
             swept.staging += 1;
         } else if is_temporary(name_text)
             && let Some(held) = own_file(root, name)?
         {
             gate(Step::Remove(name))?;
+            #[cfg(test)]
+            let change = cut::change("unlink", || cut::entry(root, name));
             // Only the file that is held: another one by this name stays.
             if root.remove_recorded_file(name, EntryIdentity::of(&held)?)? {
                 swept.temporaries += 1;
             }
+            #[cfg(test)]
+            drop(change);
         }
     }
     sync(root, gate)?;
@@ -105,7 +119,11 @@ pub(super) fn sweep_at(data: &DataDir, gate: Gate<'_>) -> Result<Swept> {
             continue;
         }
         gate(Step::Remove(&name))?;
+        #[cfg(test)]
+        let change = cut::change("unlink", || cut::entry(&backups, &name));
         backups.remove_empty_child(&name, &replaced)?;
+        #[cfg(test)]
+        drop(change);
         swept.pre_restore += 1;
     }
     sync(&backups, gate)?;
@@ -176,5 +194,7 @@ pub(super) fn own_file(parent: &ConfinedDir, name: &OsStr) -> Result<Option<File
 
 fn sync(dir: &ConfinedDir, gate: Gate<'_>) -> Result<()> {
     gate(Step::Sync(dir.as_fd()))?;
+    #[cfg(test)]
+    let _change = cut::change("sync", || cut::held(dir));
     Ok(dir.sync()?)
 }

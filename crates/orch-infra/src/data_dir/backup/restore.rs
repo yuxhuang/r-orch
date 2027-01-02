@@ -20,6 +20,8 @@ use super::{
     },
     fixed_entries, invalid, validate_backup_inventory,
 };
+#[cfg(test)]
+use crate::sqlite::restore::cut;
 use crate::{blob::BlobHash, sqlite::migrations::SCHEMA_VERSION};
 use sha2::{Digest, Sha256};
 use std::{
@@ -132,28 +134,69 @@ pub(crate) fn copy_into(
     into: &ConfinedDir,
 ) -> Result<(), DataDirError> {
     if kind == Kind::Full {
-        into.create_dir("blobs")?.create_dir("sha256")?;
+        {
+            #[cfg(test)]
+            let change = cut::change("create", || cut::entry(into, "blobs"));
+            let blobs = into.create_dir("blobs")?;
+            #[cfg(test)]
+            drop(change);
+            #[cfg(test)]
+            let change = cut::change("create", || cut::entry(&blobs, "sha256"));
+            blobs.create_dir("sha256")?;
+            #[cfg(test)]
+            drop(change);
+        }
+        #[cfg(test)]
+        let change = cut::change("create", || cut::entry(into, "repos"));
         into.create_dir("repos")?;
+        #[cfg(test)]
+        drop(change);
     }
     for file in files {
         let (input, mut output) = if file.name == DATABASE {
             let input = root.open_file(DATABASE, FileAccess::Untrusted)?;
+            #[cfg(test)]
+            let _change = cut::change("create", || cut::entry(into, DATABASE));
             (input, into.create_file(DATABASE)?)
         } else {
             // `open_blob` holds the stated hash to the name, so it is 64 hex digits.
             let input = open_blob(root, file)?;
             let hex = file.sha256;
-            let shard = into
-                .open_dir("blobs")?
-                .open_dir("sha256")?
-                .ensure_dir(&hex[..2])?
-                .ensure_dir(&hex[2..4])?;
+            let shard = {
+                let blobs = into.open_dir("blobs")?;
+                let sha256 = blobs.open_dir("sha256")?;
+                #[cfg(test)]
+                let change = cut::change("create", || cut::entry(&sha256, &hex[..2]));
+                let outer = sha256.ensure_dir(&hex[..2])?;
+                #[cfg(test)]
+                drop(change);
+                #[cfg(test)]
+                let change = cut::change("create", || cut::entry(&outer, &hex[2..4]));
+                let inner = outer.ensure_dir(&hex[2..4])?;
+                #[cfg(test)]
+                drop(change);
+                inner
+            };
+            #[cfg(test)]
+            let _change = cut::change("create", || cut::entry(&shard, hex));
             (input, shard.create_file(hex)?)
         };
+        #[cfg(test)]
+        let change = cut::change("write", || cut::held(&output));
+        #[cfg(test)]
+        if file.name == DATABASE {
+            cut::halve(file.size, || cut::held(&output));
+        }
         read_and_compare(input, file, &mut output)?;
+        #[cfg(test)]
+        drop(change);
+        #[cfg(test)]
+        let change = cut::change("sync", || cut::held(&output));
         output
             .sync_all()
             .map_err(crate::data_dir::confined::ConfinedError::from)?;
+        #[cfg(test)]
+        drop(change);
     }
     Ok(())
 }
@@ -200,6 +243,8 @@ struct Hashing<'a, W> {
 
 impl<W: Write> Write for Hashing<'_, W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        let bytes = cut::part(bytes);
         let written = self.output.write(bytes)?;
         self.digest.update(&bytes[..written]);
         Ok(written)
