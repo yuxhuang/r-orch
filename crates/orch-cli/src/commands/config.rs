@@ -20,7 +20,8 @@
 //! itself is written key-only, so unknown extension keys and unset defaults
 //! stay exactly as they were.
 
-use super::rpc::Rpc;
+use super::rpc::{Rpc, arguments, client_error};
+use orch_client::lane::{Connection, Protocol};
 use orch_core::error::{Error, Result};
 use orch_domain::{ACTIVITY_FILTER_PRESETS, TUI_PALETTE_NAMES, TuiPaletteName};
 use orch_proto::ops::{Op, OpClass, Request, args};
@@ -56,6 +57,8 @@ fn present_value<'de, D: serde::Deserializer<'de>>(
 
 // Reuse the closed request DTO and wire operation; only the presentation
 // result reader differs so an authored null does not become a missing key.
+// Protocol 2 only: protocol 3 decodes its own reply, keeps the null, and
+// answers with the catalogue's result type and no other.
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
 struct ConfigRead(args::ConfigGetArgs);
@@ -69,10 +72,19 @@ impl Op for ConfigRead {
 }
 
 pub(crate) async fn get_value(engine: &Rpc, key: &str) -> Result<Option<Value>> {
-    Ok(engine
-        .call::<ConfigRead>(serde_json::json!({"key":key}))
-        .await?
-        .value)
+    read_value(&mut *engine.lane().await, key).await
+}
+
+async fn read_value(lane: &mut Connection, key: &str) -> Result<Option<Value>> {
+    let args: args::ConfigGetArgs = arguments(serde_json::json!({"key":key}))?;
+    let value = match lane.protocol() {
+        Protocol::V2 => lane
+            .request(ConfigRead(args))
+            .await
+            .map(|reply| reply.value),
+        Protocol::V3 => lane.request(args).await.map(|reply| reply.value),
+    };
+    value.map_err(client_error)
 }
 
 /// `JSON.stringify(value)` for the human line: a string keeps its quotes, and
@@ -279,6 +291,7 @@ pub async fn global_show(engine: &Rpc, ctx: &CliContext, styles: &Styles) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::rpc::tests::scripted_lane;
     use serde_json::json;
 
     #[test]
@@ -308,6 +321,90 @@ mod tests {
         assert_eq!(render_value(Some(&value)), "10000");
         // A string value keeps its quotes, as `JSON.stringify` gives.
         assert_eq!(render_value(Some(&json!("amber"))), "\"amber\"");
+    }
+
+    /// What `config get` reads and prints for each shape of `config.get`
+    /// reply, on both protocols. Only protocol 3 replies carry a `revision`.
+    #[tokio::test]
+    async fn config_get_reads_every_reply_shape_on_both_protocols() {
+        let cases = [
+            (
+                "a stored value",
+                "scheduling.poll_interval_ms",
+                Some(json!(5000)),
+                Some(1),
+                r#"{"key":"scheduling.poll_interval_ms","value":5000}"#,
+                "5000",
+            ),
+            (
+                "a stored null",
+                "extension.value",
+                Some(Value::Null),
+                Some(3),
+                r#"{"key":"extension.value","value":null}"#,
+                "null",
+            ),
+            (
+                "a default without a stored row",
+                "defaults.agent.adapter",
+                Some(json!("shell")),
+                None,
+                r#"{"key":"defaults.agent.adapter","value":"shell"}"#,
+                "\"shell\"",
+            ),
+            (
+                "a parent object",
+                "extension",
+                Some(json!({"value": null})),
+                None,
+                r#"{"key":"extension","value":{"value":null}}"#,
+                r#"{"value":null}"#,
+            ),
+            (
+                "a missing key",
+                "nope.nope",
+                None,
+                None,
+                r#"{"key":"nope.nope"}"#,
+                "undefined",
+            ),
+        ];
+        for protocol in [Protocol::V2, Protocol::V3] {
+            for (case, key, value, revision, printed_json, printed) in &cases {
+                let mut reply = json!({"key": key});
+                if let Some(value) = value {
+                    reply["value"] = value.clone();
+                }
+                if let (Protocol::V3, Some(revision)) = (protocol, revision) {
+                    reply["revision"] = json!(revision);
+                }
+                let (_root, mut lane, script) =
+                    scripted_lane::<args::ConfigGetArgs>(protocol, move |id| {
+                        Some(json!({"id": id, "ok": reply, "commit_seq": 7}))
+                    })
+                    .await;
+                let read = read_value(&mut lane, key).await;
+                drop(lane);
+                script.await.expect("the peer saw one request");
+                let read = read.unwrap_or_else(|error| panic!("{protocol:?}, {case}: {error}"));
+
+                assert_eq!(&read, value, "{protocol:?}, {case}");
+                let shown = KeyValue {
+                    key,
+                    value: read.as_ref(),
+                };
+                assert_eq!(
+                    serde_json::to_string(&shown).expect("serialize"),
+                    *printed_json,
+                    "{protocol:?}, {case}"
+                );
+                assert_eq!(
+                    render_value(read.as_ref()),
+                    *printed,
+                    "{protocol:?}, {case}"
+                );
+            }
+        }
     }
 
     #[test]
