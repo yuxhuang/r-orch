@@ -70,6 +70,29 @@ impl DatabaseOwner {
     where
         N: Fn() -> Instant + Send + Sync + 'static,
     {
+        let read = self.status_with_host(caller, origin, timeout, now, |_| async {});
+        async move { read.await.map(|(_, suppliers, ())| suppliers) }
+    }
+
+    /// Admit the inactive report. The host future joins the file workers in
+    /// the owned read after retirement, even if the client drops its reply.
+    #[cfg(target_os = "linux")]
+    pub(super) fn status_with_host<N, H, F, T>(
+        &self,
+        caller: Caller,
+        origin: Origin,
+        timeout: Duration,
+        now: N,
+        host: H,
+    ) -> impl Future<Output = Result<(WalBacklog, StatusSuppliers, T), NativeReadError>>
+    + Send
+    + use<N, H, F, T>
+    where
+        N: Fn() -> Instant + Send + Sync + 'static,
+        H: FnOnce(Instant) -> F + Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         let admitted =
             if origin != Origin::Local || !matches!(caller.principal, Principal::Owner { .. }) {
                 Err(NativeReadError::NotPermitted)
@@ -80,6 +103,14 @@ impl DatabaseOwner {
                     let completions = owner.timers.completions.clone();
                     let legacy = owner.legacy_status.clone();
                     owner.start_read(async move {
+                        if gate.is_closed() {
+                            return Err(NativeReadError::Stopping);
+                        }
+                        let wal = storage.wal_backlog(caller.clone());
+                        if gate.is_closed() {
+                            return Err(NativeReadError::Stopping);
+                        }
+                        let wal = wal?;
                         let records = storage.database_records(caller).await;
                         if gate.is_closed() {
                             return Err(NativeReadError::Stopping);
@@ -103,20 +134,26 @@ impl DatabaseOwner {
                                 }
                             }
                         });
-                        let (sizes, legacy) = tokio::join!(sizes, legacy);
+                        let (sizes, legacy, host) = tokio::join!(sizes, legacy, async {
+                            if gate.is_closed() {
+                                return Err(NativeReadError::Stopping);
+                            }
+                            Ok(host(deadline).await)
+                        });
                         if gate.is_closed() {
                             return Err(NativeReadError::Stopping);
                         }
                         let (database_path, sizes) = sizes.map_err(|_| worker_lost())??;
                         let sizes = sizes.map_err(|_| NativeReadError::Stopping)?;
                         let legacy = legacy.map_err(|_| worker_lost())?;
-                        Ok(StatusSuppliers {
+                        let suppliers = StatusSuppliers {
                             records,
                             database_path,
                             sizes,
                             completed_jobs: completions.sample(),
                             legacy,
-                        })
+                        };
+                        Ok((wal, suppliers, host?))
                     })
                 })
             };

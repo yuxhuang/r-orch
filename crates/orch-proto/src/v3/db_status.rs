@@ -9,9 +9,11 @@
 //! argument and no request key. A reply travels in the `ok` or `err` frame of
 //! protocol 3 ([`super::response`]).
 //!
-//! The result is not yet the report of R72: it carries the six facts there are
-//! and names the eight there are not. It carries no verification and no
-//! comparison with the 1.0 files (R121).
+//! The Linux status report is [`report::Report`]. The earlier partial reply
+//! type remains for the synthetic snapshot fixtures and the inactive
+//! non-Linux router.
+
+pub mod report;
 
 use super::request::RequestError;
 use crate::bounded::BoundedString;

@@ -16,6 +16,9 @@ use orch_proto::v3::response::OkFrame3;
 use super::DbStatusBinding;
 use crate::ops::OpContext;
 
+#[cfg(target_os = "linux")]
+pub(crate) mod report;
+
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) mod tests;
 

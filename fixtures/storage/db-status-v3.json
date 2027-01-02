@@ -1,0 +1,42 @@
+{
+  "tasks": 3,
+  "schema_version": 16,
+  "journal_mode": "wal",
+  "writer_sync": "full",
+  "wal_backlog_bytes": 0,
+  "oldest_read_ms": null,
+  "database_path": {"value": {"utf8": "/synthetic/orch.db"}},
+  "sizes": {
+    "database_bytes": {"value": 8192},
+    "blob_bytes": {"value": 33},
+    "wal_file_bytes": {"unavailable": "absent"}
+  },
+  "generation": {"unavailable": "not_recorded"},
+  "space": {
+    "data": {"value": {"free_bytes": 40000000000, "floor_bytes": 5368709120}},
+    "workspaces": {"unavailable": "timed_out"}
+  },
+  "row_counts": {"project": [{"table": "runs", "rows": 2}], "daemon": []},
+  "job_runs": {"since_daemon_started": [
+    {"job": "leases.expire", "completed_at_ms": {"value": 100}},
+    {"job": "intents.perform", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "attention.evaluate", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "request_keys.expire", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "context.expire", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "messages.expire", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "wal.checkpoint", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "events.prune", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "blobs.sweep", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "attention.expire", "completed_at_ms": {"unavailable": "none_since_start"}},
+    {"job": "db.optimize", "completed_at_ms": {"unavailable": "none_since_start"}}
+  ]},
+  "import_record": {"imported": {
+    "completed_at_ms": 50,
+    "files": ["agents/_index.json", "state.json", "tasks/_index.json"]
+  }},
+  "legacy_changes": {"value": [
+    {"name": "agents/_index.json", "state": "unchanged", "bytes": 81},
+    {"name": "state.json", "state": "changed", "bytes": 120},
+    {"name": "tasks/_index.json", "state": "absent"}
+  ]}
+}

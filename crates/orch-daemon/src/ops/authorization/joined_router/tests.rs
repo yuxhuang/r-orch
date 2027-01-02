@@ -449,6 +449,7 @@ impl Runtime for Refusing {
 
     // The three database reads answer from the invented database when there is
     // one, and are otherwise refused as the trait's defaults refuse them.
+    #[cfg(not(target_os = "linux"))]
     fn database_records(
         &self,
         caller: Caller,
@@ -465,6 +466,48 @@ impl Runtime for Refusing {
                 .await
                 .map_err(NativeReadError::Store)?;
             Ok((wal, records))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn database_status(
+        &self,
+        caller: Caller,
+        host: crate::ops::authorization::db_status::reply::report::HostSpace,
+    ) -> impl Future<
+        Output = Result<
+            crate::ops::authorization::db_status::reply::report::StatusRead,
+            NativeReadError,
+        >,
+    > + Send
+    + 'static {
+        use orch_engine::container::StatusSuppliers;
+        use orch_infra::import::preflight::LegacyStatusError;
+        use orch_infra::sqlite::{StatusFileUnavailable, StatusSizes};
+
+        let storage = self.storage.clone();
+        async move {
+            let storage = storage.ok_or(NativeReadError::Stopping)?;
+            let wal = storage.wal_backlog(caller.clone())?;
+            let records = storage.database_records(caller).await?;
+            let legacy = if records.import.is_none() {
+                LegacyStatusError::NoImport
+            } else {
+                LegacyStatusError::ReadFailed
+            };
+            let suppliers = StatusSuppliers {
+                records,
+                database_path: "/synthetic/orch.db".into(),
+                sizes: StatusSizes {
+                    database_bytes: Err(StatusFileUnavailable::ReadFailed),
+                    blob_bytes: Err(StatusFileUnavailable::ReadFailed),
+                    wal_file_bytes: Err(StatusFileUnavailable::ReadFailed),
+                },
+                completed_jobs: Default::default(),
+                legacy: Err(legacy),
+            };
+            let space = host(Instant::now() + Duration::from_secs(5)).await;
+            Ok((wal, suppliers, space))
         }
     }
 

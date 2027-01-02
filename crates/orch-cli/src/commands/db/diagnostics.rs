@@ -3,7 +3,13 @@ use crate::output::StructuredFormat;
 use orch_proto::error::ErrorBody;
 use orch_proto::frame::{MAX_DEPTH, MAX_FRAME_BYTES};
 use orch_proto::ndjson::check_depth;
-use orch_proto::v3::db_status::{self, DbStatusResult, MISSING, Missing, SyncMode};
+use orch_proto::v3::db_status::{
+    self, SyncMode,
+    report::{
+        Fact, GenerationReason, ImportRecord, JobReason, LegacyEntry, LegacyReason, PathReason,
+        Report, SizeReason, SpaceReason, WalSizeReason,
+    },
+};
 use orch_proto::v3::db_verify::{self, DbVerifyArgs, DbVerifyResult, Stop};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -23,11 +29,12 @@ pub(super) fn status(
     raw: &RawValue,
     format: Option<StructuredFormat>,
 ) -> Result<String, ErrorBody> {
-    let result: DbStatusResult = decode(raw, db_status::OP)?;
+    let report: Report = decode(raw, db_status::OP)?;
     if let Some(format) = format {
-        return structured(format, &result);
+        return structured(format, &report);
     }
 
+    let result = report.fields();
     let sync = match result.writer_sync {
         SyncMode::Normal => "normal",
         SyncMode::Full => "full",
@@ -35,18 +42,8 @@ pub(super) fn status(
     let measurement = |value: Option<u64>, unit| {
         value.map_or_else(|| "unavailable".to_owned(), |n| format!("{n} {unit}"))
     };
-    let missing = MISSING.map(|field| match field {
-        Missing::DatabasePath => "database path",
-        Missing::Sizes => "database, blob and log sizes",
-        Missing::Generation => "generation",
-        Missing::FreeSpaceAndFloor => "free space and floor",
-        Missing::OtherRowCounts => "other row counts",
-        Missing::MaintenanceJobRuns => "maintenance job runs",
-        Missing::ImportRecord => "import record",
-        Missing::LegacyChanges => "legacy changes",
-    });
-    Ok(format!(
-        "  Database status is incomplete.\n  Tasks: {}\n  Schema version: {}\n  Journal mode: {}\n  Writer sync: {sync}\n  WAL backlog: {}\n  Oldest read: {}\n  Unreported: {}\n",
+    let mut output = format!(
+        "  Tasks: {}\n  Schema version: {}\n  Journal mode: {}\n  Writer sync: {sync}\n  WAL backlog: {}\n  Oldest read: {}\n",
         result.tasks,
         result.schema_version,
         escaped(result.journal_mode.as_str()),
@@ -54,8 +51,101 @@ pub(super) fn status(
         result
             .oldest_read_ms
             .map_or_else(|| "none".to_owned(), |n| format!("{n} ms")),
-        missing.join(", "),
-    ))
+    );
+    let path = fact(
+        &result.database_path,
+        |path| escaped(&path.as_path().to_string_lossy()),
+        PathReason::as_str,
+    );
+    let bytes = |value: &u64| format!("{value} bytes");
+    let database = fact(&result.sizes.database_bytes, bytes, SizeReason::as_str);
+    let blobs = fact(&result.sizes.blob_bytes, bytes, SizeReason::as_str);
+    let wal = fact(&result.sizes.wal_file_bytes, bytes, WalSizeReason::as_str);
+    let generation = fact(
+        &result.generation,
+        |id| escaped(id.as_str()),
+        GenerationReason::as_str,
+    );
+    output.push_str(&format!(
+        "  Database path: {path}\n  Database size: {database}\n  Blob size: {blobs}\n  WAL file size: {wal}\n  Generation: {generation}\n"
+    ));
+    for (label, space) in [
+        ("Data", &result.space.data),
+        ("Workspaces", &result.space.workspaces),
+    ] {
+        let space = fact(
+            space,
+            |value| {
+                format!(
+                    "{} bytes free, {} bytes floor",
+                    value.free_bytes, value.floor_bytes
+                )
+            },
+            SpaceReason::as_str,
+        );
+        output.push_str(&format!("  {label} space: {space}\n"));
+    }
+    for (label, entries) in [
+        ("Project", &result.row_counts.project),
+        ("Daemon", &result.row_counts.daemon),
+    ] {
+        output.push_str(&format!("  {label} row counts\n"));
+        for row in entries.iter() {
+            output.push_str(&format!(
+                "    {}: {}\n",
+                escaped(row.table.as_str()),
+                row.rows
+            ));
+        }
+    }
+    output.push_str("  Job runs since the daemon started\n");
+    for run in &result.job_runs.since_daemon_started {
+        let time = fact(
+            &run.completed_at_ms,
+            |time| format!("{time} ms"),
+            JobReason::as_str,
+        );
+        output.push_str(&format!("    {}: {time}\n", run.job.as_str()));
+    }
+    match &result.import_record {
+        ImportRecord::None => output.push_str("  Import record: none\n"),
+        ImportRecord::Imported(record) => output.push_str(&format!(
+            "  Import record: {} ms, {} recorded files\n",
+            record.completed_at_ms,
+            record.files.len(),
+        )),
+    }
+    output.push_str("  Recorded 1.0 state files\n");
+    match &result.legacy_changes {
+        Fact::Unavailable(LegacyReason::NoImport) => output.push_str("    no import recorded\n"),
+        Fact::Unavailable(reason) => {
+            output.push_str(&format!("    not compared ({})\n", reason.as_str()));
+        }
+        Fact::Value(entries) if entries.is_empty() => output.push_str("    none recorded\n"),
+        Fact::Value(entries) => {
+            for entry in entries.iter() {
+                let name = entry.name().as_str();
+                let state = match entry {
+                    LegacyEntry::Unchanged { bytes, .. } => format!("unchanged, {bytes} bytes"),
+                    LegacyEntry::Changed { bytes, .. } => format!("changed, {bytes} bytes"),
+                    LegacyEntry::Absent { .. } => "absent".to_owned(),
+                };
+                output.push_str(&format!("    {name}: {state}\n"));
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn fact<T, R: Copy>(
+    fact: &Fact<T, R>,
+    display: impl FnOnce(&T) -> String,
+    reason: impl FnOnce(R) -> &'static str,
+) -> String {
+    match fact {
+        Fact::Value(value) => display(value),
+        Fact::Unavailable(value) => format!("unavailable ({})", reason(*value)),
+    }
 }
 
 pub(super) fn verify(
