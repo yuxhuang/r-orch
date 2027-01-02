@@ -3,7 +3,10 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use orch_core::store::Entity;
-use rusqlite::params;
+use rusqlite::{
+    params,
+    trace::{TraceEvent, TraceEventCodes},
+};
 use serde_json::{Value, json};
 
 use super::super::super::{
@@ -197,6 +200,78 @@ fn every_corrupt_task_is_named_beside_a_healthy_alternate_form() {
     assert_complete(&report);
     let latched = failure.failure().expect("a corrupt live task latches");
     assert_eq!(latched.source, FailureSource::Tool);
+}
+
+#[test]
+fn every_corrupt_task_is_named_across_pages_after_the_live_writer_latches() {
+    let (_temp, data) = database();
+    let page = usize::from(super::super::records::TASK_PAGE_SIZE);
+    let ids: Vec<_> = (0..2 * page + 2).map(|n| format!("task-{n:04}")).collect();
+    // Insert in reverse ID order so a rowid cursor cannot stand in for ID order.
+    create_tasks(&data, ids.iter().rev().map(|id| task(id)).collect());
+    let conn = writer(&data.database_path());
+    let alternate = &ids[page];
+    let canonical = detail_of(&conn, "task_details", "task_id", alternate);
+    let spelled = respelled(&canonical);
+    assert_ne!(canonical, spelled);
+    put_detail(
+        &conn,
+        "task_details",
+        "task_id",
+        alternate,
+        &spelled,
+        &digest_of(&spelled),
+    );
+    let corrupt = [0, page - 1, page + 1, 2 * page - 1, 2 * page, 2 * page + 1];
+    for index in corrupt {
+        stale(&conn, "task_details", "task_id", &ids[index]);
+    }
+    drop(conn);
+
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    let page_opens = Arc::new(Mutex::new(Vec::new()));
+    let seen = page_opens.clone();
+    let observed_failure = failure.clone();
+    let (report, read) = run(
+        &data,
+        &request(&owner(), &failure, &active, IntegrityMode::Full),
+        || {
+            let mut reader = open_reader(&data)?;
+            reader.trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |event: TraceEvent<'_>| {
+                    if let TraceEvent::Stmt(_, sql) = event
+                        && sql.starts_with("SELECT CASE WHEN octet_length(id) <= ")
+                    {
+                        seen.lock()
+                            .expect("page observations")
+                            .push(observed_failure.fatal_observations());
+                    }
+                }),
+            )?;
+            Ok(reader)
+        },
+        |_| panic!("a live fatal observation suppresses the follow-on read"),
+    );
+    assert!(read.is_none());
+    assert_complete(&report);
+    assert_eq!(
+        report.findings.items,
+        corrupt.map(|index| Finding::InvalidTaskRecord {
+            task: id(&ids[index]),
+        })
+    );
+    assert_eq!(failure.fatal_observations(), corrupt.len() as u64);
+    // Each page after the first starts with the preceding faults already latched.
+    assert_eq!(*page_opens.lock().expect("page observations"), [0, 2, 4]);
+    assert_eq!(
+        failure
+            .failure()
+            .expect("the first corrupt Task latches")
+            .source,
+        FailureSource::Tool
+    );
 }
 
 /// Reverses every object's member order at every depth. Array order is typed data.
