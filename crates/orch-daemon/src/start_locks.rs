@@ -333,13 +333,15 @@ pub(crate) mod tests {
                 .expect("run only the acquisition proof in a private process");
             let mut stdout = child.stdout.expect("capture the acquisition test output");
             let mut stderr = child.stderr.expect("capture the acquisition test evidence");
-            let mut output = String::new();
-            let mut evidence = String::new();
+            // read_to_end leaves bytes in the caller's buffers when the deadline
+            // cancels the reads. Decode them only after the reads have stopped.
+            let mut output = Vec::new();
+            let mut evidence = Vec::new();
             let (exit, output_read, evidence_read) = match timeout(WAIT, async {
                 tokio::join!(
                     child.exit.wait(),
-                    stdout.read_to_string(&mut output),
-                    stderr.read_to_string(&mut evidence),
+                    stdout.read_to_end(&mut output),
+                    stderr.read_to_end(&mut evidence),
                 )
             })
             .await
@@ -347,14 +349,28 @@ pub(crate) mod tests {
                 Ok(result) => result,
                 Err(_) => {
                     child.exit.signal_group(Signal::Kill);
-                    timeout(WAIT, child.exit.wait())
-                        .await
-                        .expect("reap the timed-out acquisition proof");
-                    panic!("acquisition proof timed out under mask {mask}");
+                    let reaped = timeout(WAIT, child.exit.wait()).await;
+                    let output = String::from_utf8_lossy(&output);
+                    let evidence = String::from_utf8_lossy(&evidence);
+                    let cut_prefix = format!("mask {mask}, cut ");
+                    let last_cut = evidence
+                        .split_inclusive('\n')
+                        .filter_map(|line| line.strip_suffix('\n')?.strip_prefix(&cut_prefix))
+                        .next_back()
+                        .unwrap_or("none");
+                    assert!(
+                        reaped.is_ok(),
+                        "failed to reap the acquisition proof under mask {mask}; last completed cut: {last_cut}\nstdout:\n{output}\nstderr:\n{evidence}"
+                    );
+                    panic!(
+                        "acquisition proof timed out under mask {mask}; last completed cut: {last_cut}\nstdout:\n{output}\nstderr:\n{evidence}"
+                    );
                 }
             };
             output_read.expect("read the acquisition result");
             evidence_read.expect("read the acquisition cuts");
+            let output = String::from_utf8(output).expect("the acquisition result is UTF-8");
+            let evidence = String::from_utf8(evidence).expect("the acquisition cuts are UTF-8");
             eprint!("{output}{evidence}");
             if exit.code != Some(MATRIX_PASSED) {
                 failed_masks.push(mask);
