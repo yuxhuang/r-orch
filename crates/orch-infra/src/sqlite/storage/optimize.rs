@@ -219,7 +219,15 @@ mod tests {
                 CommitFault::RolledBackUnknown => assert_eq!(stats_tables(&conn), 0),
                 CommitFault::CommittedUnknown => assert_sample_free_stats(&conn),
             }
-            assert!(!storage.failure_state().claims_suppressed());
+            // The writer replies before it drops its copy of the episode, so the
+            // hold of an unknown outcome can outlive the error for a moment.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while storage.failure_state().claims_suppressed() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("claim hold was never released after {fault:?}"));
             // Prove the actual lane can commit through the same writer.
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -238,6 +246,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(count, 1);
+            assert!(!storage.failure_state().claims_suppressed());
             storage.optimize_database(owner()).await.unwrap();
             assert_eq!(stats_tables(&conn), 2);
             storage.close().await.unwrap();
