@@ -1899,6 +1899,7 @@ mod tests {
     }
 
     mod custody;
+    mod killed;
     mod run_controls;
 
     fn abandon(place: &Place<'_>) -> Result<bool> {

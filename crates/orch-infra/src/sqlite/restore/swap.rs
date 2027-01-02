@@ -17,6 +17,8 @@
 //! the live ones, so R138 keeps those two members (R76, R124): its marker calls
 //! both neither replaced nor staged, and they stay at their live names or stay
 //! absent.
+#[cfg(test)]
+use super::cut;
 use super::{
     Confirmation, PRE_RESTORE, Preconditions, Result, STAGING, Staged, hash_database_file,
     marker::{self, Direction, MEMBERS, Marker, Member},
@@ -345,12 +347,24 @@ fn publish_whole(
 ) -> Result<()> {
     let temporary = format!("{}.tmp-{}", marker::NAME, random_hex());
     gate(Step::WriteMarker)?;
+    #[cfg(test)]
+    let change = cut::change("create", || cut::entry(root, &temporary));
     let mut file = root.create_file(&temporary)?;
+    #[cfg(test)]
+    drop(change);
+    #[cfg(test)]
+    let change = cut::change("write", || cut::held(&file));
     file.write_all(bytes)?;
+    #[cfg(test)]
+    drop(change);
     sync(file.as_fd(), gate)?;
     gate(Step::PublishMarker)?;
     admit()?;
+    #[cfg(test)]
+    let change = cut::rename(root, &temporary, root, marker::NAME);
     root.rename(&temporary, root, marker::NAME)?;
+    #[cfg(test)]
+    drop(change);
     sync(root.as_fd(), gate)
 }
 
@@ -362,6 +376,8 @@ pub(super) fn move_member(
     gate: Gate<'_>,
 ) -> Result<()> {
     gate(Step::Move(phase, member.name))?;
+    #[cfg(test)]
+    let change = cut::rename(from, member.name, to, member.name);
     if member.directory {
         from.rename_dir(member.name, to, member.name)?;
     } else {
@@ -374,12 +390,16 @@ pub(super) fn move_member(
         }
         from.rename(member.name, to, member.name)?;
     }
+    #[cfg(test)]
+    drop(change);
     sync(from.as_fd(), gate)?;
     sync(to.as_fd(), gate)
 }
 
 pub(super) fn sync(fd: BorrowedFd<'_>, gate: Gate<'_>) -> Result<()> {
     gate(Step::Sync(fd))?;
+    #[cfg(test)]
+    let _change = cut::change("sync", || cut::held(fd));
     Ok(nix::unistd::fsync(fd).map_err(io::Error::from)?)
 }
 

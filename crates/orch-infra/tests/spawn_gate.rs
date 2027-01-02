@@ -13,6 +13,12 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
          the test binary, each in a cleared environment under a private temporary root",
     ),
     (
+        "orch-infra/src/sqlite/restore/facade/tests/killed.rs",
+        1,
+        "cfg(test) R138 crash child: the test binary re-executes one exact test that \
+         restores an invented project under a private temporary folder and kills itself",
+    ),
+    (
         "orch-cli/src/held_bootstrap.rs",
         1,
         "held child validates RELEASE before same-process CommandExt::exec",
