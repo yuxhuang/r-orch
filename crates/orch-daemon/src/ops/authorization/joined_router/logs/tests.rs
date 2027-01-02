@@ -518,6 +518,7 @@ fn daemon_for(
         project: project.into(),
         caller,
         runtime: Arc::clone(harness),
+        last_tick: None,
         host: Arc::clone(harness),
         hub: Arc::default(),
         observations: Arc::default(),

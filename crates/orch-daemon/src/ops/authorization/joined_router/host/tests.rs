@@ -152,6 +152,7 @@ pub(in crate::ops::authorization::joined_router) fn front(
     let front = Front {
         project: root.to_str().expect("the fixture path is UTF-8").into(),
         runtime: Arc::new(runtime),
+        last_tick: None,
         host: Arc::new(JoinedHost::new(
             facts(root, stalled_probes(Arc::clone(&stall))),
             Arc::clone(&clock),
