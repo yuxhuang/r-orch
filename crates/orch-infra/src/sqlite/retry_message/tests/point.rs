@@ -1,4 +1,6 @@
 //! The point read that classifies a diagnostic before its row is deleted.
+use std::io::Write;
+
 use orch_core::store::attention::DiagnosticClass;
 
 use super::super::retries::{FIRST_DEADLINES, NEXT_DEADLINES, RetryDeadlinePage, read_deadlines};
@@ -45,6 +47,54 @@ fn a_value_past_the_proof_bound_is_not_fetched() {
     insert(&rig, "over", Some(&padded(393_281)));
     assert_eq!(class(&rig, "at"), None);
     assert_eq!(class(&rig, "over"), Some(DiagnosticClass::UnverifiedBudget));
+}
+
+#[test]
+fn point_reader_at_the_decoded_inline_limit() {
+    use crate::blob::INLINE_TEXT_MAX_BYTES as LIMIT;
+
+    let rig = rig();
+    for (task, size, expected) in [
+        ("below", LIMIT - 1, None),
+        ("equal", LIMIT, None),
+        ("above", LIMIT + 1, Some(DiagnosticClass::Damaged)),
+    ] {
+        // Escaped NULs exercise the decoder's scratch buffer. Even with one
+        // byte over the decoded limit, SQLite still passes the document on.
+        let document = serde_json::json!({"v": 1, "inline": "\0".repeat(size)}).to_string();
+        insert(&rig, task, Some(&document));
+        let reader = rig.reader("p");
+        let mut stderr = std::io::stderr().lock();
+        // The private allocator sampler measures just these calls. Query and
+        // decode are measured together first, then the typed decoder alone.
+        stderr
+            .write_all(b"piece10:begin\n")
+            .expect("begin point sample");
+        let point = reader.retry_point(task);
+        stderr
+            .write_all(b"piece10:end\n")
+            .expect("end point sample");
+        stderr
+            .write_all(b"piece10:begin\n")
+            .expect("begin decode sample");
+        let decoded = super::super::text::parse(&document);
+        stderr
+            .write_all(b"piece10:end\n")
+            .expect("end decode sample");
+
+        assert_eq!(point.expect("synthetic point read"), Some((10, expected)));
+        match decoded {
+            Ok(super::super::text::Stored::Inline(text)) => {
+                assert!(expected.is_none(), "{size}");
+                assert_eq!(text.len(), size);
+                assert!(text.bytes().all(|byte| byte == 0));
+            }
+            Err(super::super::text::TextError::Corrupt("inline size")) => {
+                assert_eq!(size, LIMIT + 1);
+            }
+            _ => panic!("unexpected decoding result at {size} bytes"),
+        }
+    }
 }
 
 #[test]

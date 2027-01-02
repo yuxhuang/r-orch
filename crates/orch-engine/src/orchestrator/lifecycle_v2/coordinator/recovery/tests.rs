@@ -1984,6 +1984,35 @@ pub(in crate::orchestrator::lifecycle_v2::coordinator) mod expiry_storage {
         boot_id
     }
 
+    /// Update the synthetic binding after an expiry test changes its lease.
+    /// The test keeps the pass out of the writer until the binding matches.
+    pub(in crate::orchestrator::lifecycle_v2::coordinator) fn match_offline_binding(
+        data: &FixtureData,
+        lease: &Lease,
+    ) {
+        let db = open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open fixture binding connection");
+        let epoch = i64::try_from(lease.epoch).expect("the fixture epoch fits in SQLite");
+        assert_eq!(
+            db.execute(
+                "UPDATE restart_bindings SET epoch = ?1, expires_at = ?2
+                 WHERE project_id = ?3 AND task_id = ?4 AND run_id = ?5
+                   AND agent_id = ?6 AND lineage = ?7",
+                (
+                    epoch,
+                    lease.expires_at,
+                    caller().project,
+                    &lease.task,
+                    &lease.run,
+                    &lease.agent,
+                    &lease.lineage,
+                ),
+            )
+            .expect("update only the fixture lease's binding"),
+            1
+        );
+    }
+
     /// A pending intent no reader can decode, so the removal inventory cannot
     /// finish. `remove` takes it away again.
     pub(in crate::orchestrator::lifecycle_v2::coordinator) fn unreadable_intent(

@@ -2,6 +2,7 @@ use super::*;
 use crate::data_dir::DataDir;
 use crate::sqlite::{FatalCause, StorageOptions};
 use orch_core::store::expiry::ExpiryEffect;
+use orch_core::store::leases::{Lease, NewLease};
 use orch_core::store::{ConfigEntry, Entity, EntityKind, Principal};
 use orch_core::test_support::FixedClock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -339,10 +340,129 @@ async fn an_unresolved_outcome_stops_the_owner_and_a_restart_consumes_the_due() 
     storage.close().await.unwrap();
     drop((owner, storage));
 
+    // One millisecond before the due, the completion that lost its reply counts
+    // once. Taking it up writes nothing, however often the owner restarts, and
+    // leaves the due that the pass waits on.
+    let due = NOW + 10_000;
+    fixture.clock.set_ms(due - 1);
+    for _ in 0..2 {
+        let storage = fixture.plain();
+        assert_eq!(owner_of(&storage).await.due_at(), Some(due));
+        let first = job(&storage).await.unwrap();
+        assert_eq!(
+            (first.submission, first.pass_due, first.due_at, first.at),
+            (1, None, Some(due), NOW)
+        );
+        storage.close().await.unwrap();
+    }
+
+    // At the due, one separate pass of that consumed due.
+    fixture.clock.set_ms(due);
     let storage = fixture.plain();
-    let owner = owner_of(&storage).await;
-    assert_eq!(owner.due_at(), Some(NOW + 10_000));
-    assert_eq!(job(&storage).await.unwrap().submission, 1);
+    let mut owner = owner_of(&storage).await;
+    owner.complete().await.unwrap();
+    storage.close().await.unwrap();
+    drop((owner, storage));
+
+    let storage = fixture.plain();
+    assert_eq!(owner_of(&storage).await.due_at(), Some(due + 10_000));
+    let second = job(&storage).await.unwrap();
+    assert_eq!(
+        (second.submission, second.pass_due, second.due_at, second.at),
+        (2, Some(due), Some(due + 10_000), due)
+    );
+    storage.close().await.unwrap();
+}
+
+/// The terminal row of a nominated lease: released while it is still held,
+/// declined once it is gone.
+fn release_row(
+    lease: Lease,
+    calls: Arc<AtomicUsize>,
+) -> impl FnOnce(&mut dyn UnitOfWork, i64) -> store::Result<Option<ExpiryStepKind>> + Send + 'static
+{
+    move |unit, _| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        if unit.get_lease(&lease.task)?.as_ref() != Some(&lease) {
+            return Ok(None);
+        }
+        unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
+        Ok(Some(ExpiryStepKind::Row {
+            task: lease.task,
+            run: lease.run,
+            agent: lease.agent,
+            epoch: lease.epoch,
+            effect: ExpiryEffect::ReleaseTerminal,
+            finding: None,
+        }))
+    }
+}
+
+async fn held(storage: &SqliteStorage) -> Vec<Lease> {
+    storage
+        .read(caller())
+        .await
+        .unwrap()
+        .read_leases()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_rolled_back_release_earns_nothing_once_its_lease_is_released_elsewhere() {
+    let fixture = Fixture::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let storage = fixture.open(fixture.options(), Some((armed.clone(), Lost::Commit)));
+    let mut owner = owner_of(&storage).await;
+    owner.complete().await.unwrap();
+    let predecessor = job(&storage).await;
+    storage
+        .write(
+            caller(),
+            store::Lane::Claims,
+            Box::new(|unit| {
+                let new = NewLease {
+                    task: "task".into(),
+                    agent: "agent".into(),
+                    run: "run".into(),
+                };
+                unit.claim_lease(&new, NOW).map(|_| ())
+            }),
+        )
+        .await
+        .unwrap();
+    let lease = held(&storage).await.remove(0);
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    armed.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        owner.row(release_row(lease.clone(), calls.clone())).await,
+        Err(ExpirySubmitError::NotCommitted(_))
+    ));
+    assert_eq!(held(&storage).await, std::slice::from_ref(&lease));
+    assert_eq!(job(&storage).await, predecessor);
+
+    // Another unit releases the exact fence, so the member is gone.
+    let gone = lease.clone();
+    storage
+        .write(
+            caller(),
+            store::Lane::Claims,
+            Box::new(move |unit| {
+                unit.release_lease(&gone.task, &gone.lineage, gone.epoch)
+                    .map(|_| ())
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!owner.row(release_row(lease, calls.clone())).await.unwrap());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(job(&storage).await, predecessor);
+
+    // The next step that commits takes the number the rolled-back release held.
+    owner.complete().await.unwrap();
+    let next = job(&storage).await.unwrap();
+    assert_eq!((next.submission, next.step), (2, ExpiryStepKind::Complete));
     storage.close().await.unwrap();
 }
 

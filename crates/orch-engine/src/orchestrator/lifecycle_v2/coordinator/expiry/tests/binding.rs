@@ -13,6 +13,9 @@ use crate::maintenance::{
 use orch_core::store::{self, wal::WalStore};
 use tokio::sync::{Notify, mpsc};
 
+#[path = "roster_boundaries.rs"]
+mod roster_boundaries;
+
 const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 /// From a completion's writer time to the due it commits.
 const PERIOD_MS: i64 = 10_000;
