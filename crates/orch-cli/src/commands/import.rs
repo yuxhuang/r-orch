@@ -197,21 +197,20 @@ async fn finish(
     reason = "archive selection has no public caller until stopped archive import is admitted"
 )]
 async fn route(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode {
-    let archive = match select_source(args, cwd).await {
-        Ok(source::ImportSource::Legacy { .. }) => return run(cli, args, cwd).await,
-        Ok(source::ImportSource::Archive { path }) => path,
-        Err(refusal) => return report_archive(cli.json, &refusal),
-    };
     let environment = Environment {
         home: std::env::var_os("HOME").map(PathBuf::from),
         data_home: std::env::var_os("ORCH_DATA_HOME").map(PathBuf::from),
         data_dir: std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from),
         tmp_dir: std::env::temp_dir(),
         socket: std::env::var_os("ORCH_SOCKET").map(PathBuf::from),
+        agent_context: std::env::var_os("ORCH_TASK_ID").is_some()
+            || std::env::var_os("ORCH_AGENT_ID").is_some(),
     };
-    let request = match archive_request(cli, args, cwd, archive, environment) {
-        Ok(request) => request,
-        Err(refusal) => return report_archive(cli.json, &refusal),
+    let format = StructuredFormat::from_flags(cli.json, cli.yaml);
+    let request = match select_route(cli, args, cwd, environment).await {
+        Routed::Offline => return run(cli, args, cwd).await,
+        Routed::Archive(request) => request,
+        Routed::Refused(refusal) => return report_archive(format, &refusal),
     };
     let (Ok(mut interrupt), Ok(mut terminate)) = (
         signal(SignalKind::interrupt()),
@@ -221,7 +220,6 @@ async fn route(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode
         return ExitCode::from(2);
     };
     let cancel = Arc::new(AtomicBool::new(false));
-    let format = StructuredFormat::from_flags(cli.json, cli.yaml);
     let observed = cancel.clone();
     let operation = tokio::task::spawn_blocking(move || {
         let runtime = tokio::runtime::Handle::current();
@@ -244,30 +242,43 @@ async fn route(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode
         eprintln!("offline import worker failed; write outcome unknown");
         return ExitCode::from(1);
     };
-    let (exit_code, json) = (outcome.exit_code, cli.json);
-    let write = move || write_archive_report(json, &outcome);
+    let exit_code = outcome.exit_code;
+    let write = move || {
+        let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+        write_archive_report(format, &outcome, &mut stdout, &mut stderr)
+    };
     finish(exit_code, write, &cancel, &mut interrupt, &mut terminate).await
 }
 
 /// A refusal before the signal handlers are installed.
 #[cfg(target_os = "linux")]
-fn report_archive(json: bool, outcome: &orch_daemon::ImportOutcome) -> ExitCode {
-    match write_archive_report(json, outcome) {
+fn report_archive(
+    format: Option<StructuredFormat>,
+    outcome: &orch_daemon::ImportOutcome,
+) -> ExitCode {
+    let (mut stdout, mut stderr) = (std::io::stdout(), std::io::stderr());
+    match write_archive_report(format, outcome, &mut stdout, &mut stderr) {
         Ok(()) => ExitCode::from(outcome.exit_code),
         Err(_) => ExitCode::from(1),
     }
 }
 
 /// A structured stdout stays the one document of the preview, so the outcome
-/// goes to stderr beside it, as it does for a failure.
+/// goes to stderr beside it, as it does for a failure. It is the envelope for
+/// `--json` and text otherwise.
 #[cfg(target_os = "linux")]
-fn write_archive_report(json: bool, outcome: &orch_daemon::ImportOutcome) -> std::io::Result<()> {
-    if json {
-        write_outcome(&mut std::io::stderr(), outcome)
-    } else if outcome.exit_code == 0 {
-        write_archive_text(&mut std::io::stdout(), outcome)
+fn write_archive_report(
+    format: Option<StructuredFormat>,
+    outcome: &orch_daemon::ImportOutcome,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> std::io::Result<()> {
+    if format == Some(StructuredFormat::Json) {
+        write_outcome(stderr, outcome)
+    } else if format.is_none() && outcome.exit_code == 0 {
+        write_archive_text(stdout, outcome)
     } else {
-        write_archive_text(&mut std::io::stderr(), outcome)
+        write_archive_text(stderr, outcome)
     }
 }
 
@@ -296,6 +307,44 @@ struct Environment {
     data_dir: Option<PathBuf>,
     tmp_dir: PathBuf,
     socket: Option<PathBuf>,
+    /// `ORCH_TASK_ID` or `ORCH_AGENT_ID` is set.
+    agent_context: bool,
+}
+
+#[cfg(target_os = "linux")]
+enum Routed {
+    /// [`run`] answers it.
+    Offline,
+    Archive(orch_daemon::ArchiveImportRequest),
+    Refused(orch_daemon::ImportOutcome),
+}
+
+/// Which of the two importers the command line names.
+#[cfg(target_os = "linux")]
+async fn select_route(
+    cli: &crate::tree::Cli,
+    args: &ImportCmd,
+    cwd: &Path,
+    environment: Environment,
+) -> Routed {
+    // What [`run`] refuses before it looks at a source stays its refusal, so
+    // that the order and the streams are the same ones.
+    if single_selection(&args.memory_limit_bytes).is_err()
+        || (environment.home.is_none() && environment.data_home.is_none())
+        || cli.agent.is_some()
+        || environment.agent_context
+    {
+        return Routed::Offline;
+    }
+    let archive = match select_source(args, cwd).await {
+        Ok(source::ImportSource::Legacy { .. }) => return Routed::Offline,
+        Ok(source::ImportSource::Archive { path }) => path,
+        Err(refusal) => return Routed::Refused(refusal),
+    };
+    match archive_request(cli, args, cwd, archive, environment) {
+        Ok(request) => Routed::Archive(request),
+        Err(refusal) => Routed::Refused(refusal),
+    }
 }
 
 /// The owner's request. The destination is the project that the command runs in;
@@ -329,6 +378,9 @@ fn archive_request(
     })
 }
 
+#[cfg(target_os = "linux")]
+const NO_TERMINAL: &str = "no terminal to confirm at";
+
 /// The session, with the restore's typed preview in front of its one question.
 /// `ask` answers that question once the whole preview is written; `None` says
 /// that there is no terminal to ask at.
@@ -351,15 +403,17 @@ fn disclose_and_import(
             disclosure.shown()?;
             ask(cancel).ok_or_else(|| {
                 unasked = true;
-                std::io::Error::other("no terminal to confirm at")
+                std::io::Error::other(NO_TERMINAL)
             })
         },
         cancel,
     );
-    // R78.
-    if unasked {
+    // R78. The session reports anything that went wrong after the question,
+    // such as a scratch cleanup, behind this cause: that report and its status
+    // stand.
+    if unasked && outcome.detail.ends_with(NO_TERMINAL) {
         outcome.exit_code = 2;
-        outcome.detail = "no terminal to confirm at: --yes is needed".into();
+        outcome.detail = format!("{NO_TERMINAL}: --yes is needed");
     }
     outcome
 }
@@ -1141,6 +1195,126 @@ mod tests {
             .err()
             .expect("no data home");
             assert_eq!(refusal.detail, "import needs HOME or ORCH_DATA_HOME");
+        }
+
+        #[tokio::test]
+        async fn a_structured_preview_is_the_only_document_on_stdout() {
+            for format in [StructuredFormat::Json, StructuredFormat::Yaml] {
+                let root = fixture().await;
+                let request = request(root.path(), "out/export.tar", true);
+                let (stdout, stderr) = tokio::task::spawn_blocking(move || {
+                    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                    let outcome = disclose_and_import(
+                        request,
+                        Some(format),
+                        &mut stdout,
+                        &mut |_| None,
+                        &AtomicBool::new(false),
+                    );
+                    assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+                    write_archive_report(Some(format), &outcome, &mut stdout, &mut stderr)
+                        .expect("write to memory");
+                    (stdout, stderr)
+                })
+                .await
+                .expect("the route returned");
+                let stdout = String::from_utf8(stdout).expect("UTF-8");
+                let stderr = String::from_utf8(stderr).expect("UTF-8");
+                let rows: serde_json::Value = match format {
+                    StructuredFormat::Json => {
+                        serde_json::from_str(&stdout).expect("one JSON document")
+                    }
+                    StructuredFormat::Yaml => {
+                        serde_yaml_ng::from_str(&stdout).expect("one YAML document")
+                    }
+                };
+                let rows = rows.as_array().expect("the preview is a sequence");
+                assert!(rows.iter().all(|row| row["type"].is_string()), "{stdout}");
+                assert!(stderr.contains("the archive is imported"), "{stderr}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_failed_scratch_cleanup_survives_the_missing_terminal() {
+            let root = fixture().await;
+            let scratch = root.path().join("data/archive-recovery");
+            let request = request(root.path(), "out/export.tar", false);
+            let outcome = tokio::task::spawn_blocking(move || {
+                disclose_and_import(
+                    request,
+                    Some(StructuredFormat::Json),
+                    &mut Vec::new(),
+                    // An entry that retirement does not know stops the cleanup.
+                    &mut |_| {
+                        std::fs::write(scratch.join("stray"), b"synthetic")
+                            .expect("write into the scratch directory");
+                        None
+                    },
+                    &AtomicBool::new(false),
+                )
+            })
+            .await
+            .expect("the route returned");
+            assert_eq!(outcome.exit_code, 1, "{}", outcome.detail);
+            for part in [
+                "no terminal to confirm at",
+                "archive import cleanup failed",
+                "stray",
+            ] {
+                assert!(outcome.detail.contains(part), "{}", outcome.detail);
+            }
+        }
+
+        #[tokio::test]
+        async fn run_keeps_its_own_refusals_before_any_look_at_the_source() {
+            use clap::Parser;
+            let environment = |home: bool, agent_context: bool| Environment {
+                home: home.then(|| PathBuf::from("/synthetic/home")),
+                agent_context,
+                ..Environment::default()
+            };
+            let repeated = ["--memory-limit-bytes", "1", "--memory-limit-bytes", "2"];
+            for (globals, options, home, agent_context) in [
+                (&[][..], &repeated[..], true, false),
+                (&[], &[], false, false),
+                (&["--agent", "a"], &[], true, false),
+                (&[], &[], true, true),
+            ] {
+                let argv = ["orch"]
+                    .iter()
+                    .chain(globals)
+                    .chain(&["import", "--from", "absent"])
+                    .chain(options);
+                let cli = crate::tree::Cli::try_parse_from(argv).expect("parse");
+                let Some(crate::tree::Command::Import(args)) = &cli.command else {
+                    unreachable!("the import subcommand was named")
+                };
+                let routed = select_route(
+                    &cli,
+                    args,
+                    Path::new("/synthetic/project"),
+                    environment(home, agent_context),
+                )
+                .await;
+                assert!(
+                    matches!(routed, Routed::Offline),
+                    "{globals:?} {options:?} home={home} agent_context={agent_context}"
+                );
+            }
+            // With none of them, the source is looked at.
+            let cli = crate::tree::Cli::try_parse_from(["orch", "import"]).expect("parse");
+            let args = parse_import(&["--from", "absent"]);
+            let routed = select_route(
+                &cli,
+                &args,
+                Path::new("/synthetic/project"),
+                environment(true, false),
+            )
+            .await;
+            assert!(matches!(
+                routed,
+                Routed::Refused(refusal) if refusal.detail.starts_with("cannot inspect import source")
+            ));
         }
 
         #[test]

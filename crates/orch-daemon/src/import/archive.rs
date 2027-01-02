@@ -114,19 +114,33 @@ fn destination(place: &OfflinePlace) -> Result<(PathBuf, PathBuf), String> {
     Ok((project, data_dir))
 }
 
-/// The directory that the record of the project's pointer names (R107).
+/// The directory that the record of the project's pointer names (R107). A
+/// refusal leaves the access times of both as they were.
 fn recorded_data_dir(project: &Path, data_home: &Path) -> Option<PathBuf> {
     let mut bytes = Vec::new();
-    ConfinedDir::open(project)
+    let pointer = ConfinedDir::open(project)
         .ok()?
         .open_file(".orch-project", FileAccess::Untrusted)
-        .ok()?
-        .take(65)
-        .read_to_end(&mut bytes)
         .ok()?;
+    // On the checked descriptor and before the first read. No ordinary read
+    // stands in where this fails.
+    preserve_access_time(&pointer).ok()?;
+    pointer.take(65).read_to_end(&mut bytes).ok()?;
     let id = std::str::from_utf8(&bytes).ok()?.strip_suffix('\n')?;
     paths::validate_project_id(id).ok()?;
-    paths::resolve(None, data_home, id).ok()
+    paths::read_project_record_for_import(data_home, id).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn preserve_access_time(file: &std::fs::File) -> nix::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+    let flags = OFlag::from_bits_truncate(fcntl(file, FcntlArg::F_GETFL)?);
+    fcntl(file, FcntlArg::F_SETFL(flags | OFlag::O_NOATIME)).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn preserve_access_time(_: &std::fs::File) -> nix::Result<()> {
+    Err(nix::errno::Errno::ENOTSUP)
 }
 
 /// The refusal's own text and status. A standing marker is left to R138
