@@ -121,6 +121,20 @@ pub(in crate::sqlite) struct Finding {
     pub problem: Problem,
 }
 
+impl Finding {
+    /// The check of the Run's own record that this finding proves failed, if it
+    /// does. A damaged lease or epoch counter proves no record corrupt.
+    pub(in crate::sqlite) fn corrupt_run(&self) -> Option<&'static str> {
+        match (self.source, &self.problem) {
+            (Source::Run, Problem::UnreadableIdentity) => Some("identity"),
+            (Source::Run, Problem::UnreadableEpoch) => Some("claim tuple"),
+            // Read through the lease, but it is the named Run's own column.
+            (Source::Lease, Problem::UnreadableStatus) => Some("projection"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sqlite) enum Stop {
     Snapshot,

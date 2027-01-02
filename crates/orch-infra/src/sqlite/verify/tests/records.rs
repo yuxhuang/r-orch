@@ -754,6 +754,17 @@ fn the_fold_index_is_judged_by_its_uniqueness_keys_and_collation() {
              ON tasks(project_id COLLATE NOCASE, id COLLATE NOCASE)",
             false,
         ),
+        // SQLite gives an expression key no column name.
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case
+             ON tasks(project_id, id COLLATE NOCASE, lower(status))",
+            false,
+        ),
+        (
+            "CREATE UNIQUE INDEX tasks_id_ascii_case
+             ON tasks(revision + 0, project_id, id COLLATE NOCASE)",
+            false,
+        ),
     ] {
         let (_temp, data) = database();
         seed(&data, &["a"]);

@@ -708,7 +708,7 @@ async fn a_live_task_or_entity_proved_corrupt_refuses_the_next_write_after_one_o
         ("agent", renamed("agents", "id", "agent")),
         ("team", renamed("teams", "id", "team")),
         // A run's identity never reaches its record: the lease walk reads it
-        // first and ends there.
+        // first and ends there. The test below holds that case.
         (
             "run record",
             "UPDATE entity_details SET detail_sha256=printf('%064d',0) WHERE family='run'"
@@ -735,6 +735,105 @@ async fn a_live_task_or_entity_proved_corrupt_refuses_the_next_write_after_one_o
         assert_eq!(failure.source, FailureSource::Tool, "{case}");
         assert_eq!(state.fatal_observations(), before + 1, "{case}");
         assert!(!a_write_is_admitted(&storage, &data).await, "{case}");
+        storage.close().await.unwrap();
+    }
+}
+
+/// A run whose row gets a claim tuple, so that the lease walk reads past it.
+const CLAIMED: &str = "UPDATE runs SET run_no=1,counted=0,epoch=1;
+    INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES ('p','a',2);";
+
+/// The lease `a` holds on that run.
+const LEASED: &str = "INSERT INTO leases(project_id,task_id,run_id,agent_id,worker_id,epoch,
+        lineage,state,granted_at,renewed_at,expires_at)
+    VALUES ('p','a','run','agent','worker',1,'lineage','active',0,0,1);";
+
+/// R140: the lease walk ends before any record is read, so what it proves about
+/// a live run fails the writer there, once however many rows show it.
+#[tokio::test]
+async fn a_live_run_the_lease_walk_proves_corrupt_refuses_the_next_write_after_one_observation() {
+    let unreadable_id = "UPDATE runs SET id=CAST(X'ff' AS TEXT);
+         UPDATE entity_details SET entity_key=CAST(X'ff' AS TEXT) WHERE family='run';";
+    let cases = [
+        ("identity not UTF-8", unreadable_id.to_owned()),
+        (
+            "task identity not UTF-8",
+            "UPDATE runs SET task_id=CAST(X'ff' AS TEXT);".to_owned(),
+        ),
+        // Two findings of one run, from its identity and from its claim.
+        (
+            "task length that no task has",
+            format!(
+                "{CLAIMED} UPDATE runs SET task_id_form=1,task_id=printf('%064d',0),
+                    task_id_sha256=printf('%064d',0),task_id_bytes=67108865;"
+            ),
+        ),
+        (
+            "unrecognized status of a leased run",
+            format!("{CLAIMED} {LEASED} UPDATE runs SET status='unrecognized';"),
+        ),
+        (
+            "leased status and identity of two rows",
+            format!(
+                "{CLAIMED} {LEASED} UPDATE runs SET status='unrecognized';
+                 INSERT INTO runs(project_id,id,task_id,agent_id,status,revision)
+                    VALUES ('p',CAST(X'ff' AS TEXT),'a','agent','failed',1);"
+            ),
+        ),
+    ];
+    for (case, sql) in cases {
+        let (_temp, data, storage) = database();
+        every_family(&storage).await;
+        damage(&data, &sql);
+        let state = &storage.owner.shared.state;
+        let before = state.fatal_observations();
+
+        let verified = verified(&storage, "p").await;
+
+        assert_eq!(
+            verified.verification.stop(),
+            Some(VerifyStop::ReadFailed),
+            "{case}"
+        );
+        let failure = state
+            .failure()
+            .unwrap_or_else(|| panic!("{case}: no latch"));
+        assert_eq!(failure.source, FailureSource::Tool, "{case}");
+        assert_eq!(state.fatal_observations(), before + 1, "{case}");
+        assert!(!a_write_is_admitted(&storage, &data).await, "{case}");
+        storage.close().await.unwrap();
+    }
+}
+
+/// A damaged lease or epoch counter is not a corrupt record: the walk is just as
+/// incomplete and the writer goes on.
+#[tokio::test]
+async fn an_unreadable_lease_or_counter_row_is_named_and_the_next_write_is_admitted() {
+    for (case, sql) in [
+        (
+            "lease",
+            format!("{CLAIMED} {LEASED} UPDATE leases SET run_id=CAST(X'ff' AS TEXT);"),
+        ),
+        (
+            "counter",
+            "INSERT INTO task_epochs(project_id,task_id,next_epoch)
+                VALUES ('p',CAST(X'ff' AS TEXT),1);"
+                .to_owned(),
+        ),
+    ] {
+        let (_temp, data, storage) = database();
+        every_family(&storage).await;
+        damage(&data, &sql);
+
+        let verified = verified(&storage, "p").await;
+
+        assert_eq!(
+            verified.verification.stop(),
+            Some(VerifyStop::ReadFailed),
+            "{case}"
+        );
+        assert!(storage.owner.shared.state.failure().is_none(), "{case}");
+        assert!(a_write_is_admitted(&storage, &data).await, "{case}");
         storage.close().await.unwrap();
     }
 }
