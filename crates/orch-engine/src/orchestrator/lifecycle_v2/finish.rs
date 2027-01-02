@@ -515,7 +515,10 @@ fn evaluate_with_peer(
                     project_remote_proof(&mut task, alias, outcome);
                 } else {
                     let old = task.proof.take().unwrap_or_default();
-                    let summary = r.result.clone().or(old.agent_summary.clone());
+                    let summary = merge_summary
+                        .map(str::to_owned)
+                        .or_else(|| r.result.clone())
+                        .or_else(|| old.agent_summary.clone());
                     task.proof = Some(TaskProof {
                         agent_summary: identity_refusal
                             .map(|refusal| {
@@ -524,7 +527,6 @@ fn evaluate_with_peer(
                                     .take(MAX_AGENT_SUMMARY_LEN)
                                     .collect()
                             })
-                            .or_else(|| merge_summary.map(str::to_owned))
                             .or(summary),
                         ..old
                     });

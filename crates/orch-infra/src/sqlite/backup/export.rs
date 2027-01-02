@@ -13,8 +13,10 @@ use crate::{
         destination::{Destination, DestinationFault},
     },
     sqlite::{
-        ConnectionHandle, DeletionExclusion, FailureState, SqliteError, migrations::DiskSpace,
+        ConnectionHandle, DeletionExclusion, FailureState, SqliteError,
+        migrations::DiskSpace,
         restore::is_generation,
+        verify::{CopyRefused, CopyWalks, check_copy},
     },
 };
 use jiff::Timestamp;
@@ -71,6 +73,11 @@ pub enum ExportRefusal {
     Project,
     #[error("export refused: retry completeness failed ({check}) for {}", .task.as_deref().unwrap_or("task unidentifiable"))]
     Naming {
+        task: Option<String>,
+        check: &'static str,
+    },
+    #[error("export refused: the stored record of {} failed {check}", .task.as_deref().unwrap_or("an unnamed task"))]
+    Record {
         task: Option<String>,
         check: &'static str,
     },
@@ -332,6 +339,9 @@ fn attempt(
             let count = files.len();
             drop(files);
             (job.proceed)("writing the archive").map_err(|error| abandon(attempt, error.into()))?;
+            // Part of that step: nothing is packed that fails its records.
+            check_records(job, &backups, &directory, &attempt.root)
+                .map_err(|error| abandon(attempt, error))?;
             let packed = pack(
                 &attempt.root,
                 count,
@@ -375,6 +385,31 @@ fn attempt(
             })
         },
     )
+}
+
+/// Every Task of the copy that is about to be packed, in every stored form.
+fn check_records(
+    job: &Export<'_>,
+    backups: &ConfinedDir,
+    directory: &str,
+    copy: &ConfinedDir,
+) -> super::Result<()> {
+    // SQLite opens the database by name.
+    backups.check_child_dir(directory, copy)?;
+    let database = job
+        .data
+        .database_path()
+        .with_file_name("backups")
+        .join(directory)
+        .join("orch.db");
+    check_copy(&database, copy, CopyWalks::Tasks).map_err(|refused| {
+        let (task, check) = match refused {
+            CopyRefused::Record { task, check, .. } => (Some(task), check),
+            CopyRefused::Finding(_) => (None, "a record check"),
+            CopyRefused::Incomplete => (None, "a complete record check"),
+        };
+        io::Error::other(ExportRefusal::Record { task, check }).into()
+    })
 }
 
 /// What the archive writer's steps mean to the stop.

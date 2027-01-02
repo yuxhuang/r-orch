@@ -1122,7 +1122,7 @@ impl GitWorkspaceManager {
                 );
             }
         };
-        // A terminating signal must not impersonate Git's normal conflict exit.
+        // A terminating signal must not impersonate a normal conflict or missing key.
         if (merge || identity_lookup) && outcome.code.is_none() {
             return at(
                 "merge",

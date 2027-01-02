@@ -532,7 +532,8 @@ impl ExportFailureCode {
             ExportRefusal::Space { .. } => Self::Space,
             ExportRefusal::Unmeasured { .. } => Self::Unmeasured,
             ExportRefusal::TooLarge(_) => Self::TooLarge,
-            ExportRefusal::Failed => Self::Failed,
+            // The health code set has no record check of its own.
+            ExportRefusal::Record { .. } | ExportRefusal::Failed => Self::Failed,
         })
     }
 }

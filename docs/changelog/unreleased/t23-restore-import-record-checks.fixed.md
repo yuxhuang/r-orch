@@ -1,0 +1,1 @@
+Restore, archive import and export (none of them registered yet) refuse a backup whose Task records do not match their recorded hash or length, or, for restore and import, whose retry or Task text chunk rows do not make their text.

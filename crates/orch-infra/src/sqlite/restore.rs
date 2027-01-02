@@ -18,7 +18,10 @@
 //! The staged copy is the one database written and the scratch directory holds
 //! the one blob tree written. No live blob is read or written (R124).
 use super::{
-    ConnectionRole, Result, SqliteError, Synchronous, migrations::migrate, open_connection,
+    ConnectionRole, Result, SqliteError, Synchronous,
+    migrations::migrate,
+    open_connection,
+    verify::{CopyWalks, check_copy},
 };
 use crate::{
     blob::BlobHash,
@@ -349,6 +352,13 @@ fn stage_checked(
     read_back(&database, &lineage, &generation, pre.project_directory)?;
     #[cfg(test)]
     probe(Point::ReadBack, &path)?;
+    // Before the second hash, so what is checked is what is installed. A
+    // database-only copy holds no objects, and no live one is read (R124).
+    if full {
+        root.check_child_dir_no_mount(&directory, &staging)?;
+        check_copy(&database, &staging, CopyWalks::TasksAndRetries)
+            .map_err(|e| refused(e.to_string()))?;
+    }
     if seal()? != database_sha256 {
         return Err(refused("the staged database changed between its hashes"));
     }

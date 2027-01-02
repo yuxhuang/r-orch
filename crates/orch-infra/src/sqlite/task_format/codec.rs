@@ -196,16 +196,27 @@ pub(in crate::sqlite) fn preflight(store: &DiskBlobStore, detail: &Detail) -> Re
             text.as_bytes().to_vec()
         }
         Some(_) => return Err(invalid("inline detail size", "")),
-        None => reconstruct(
-            store,
-            &Reference {
-                sha256: detail.sha256.clone(),
-                bytes: detail.bytes,
-                chunks: detail.bytes.div_ceil(MAX_BLOB_BYTES),
-            },
-            detail.refs.get("").map(Vec::as_slice).unwrap_or_default(),
-            "",
-        )?,
+        None => {
+            let rows = detail.refs.get("").map(Vec::as_slice).unwrap_or_default();
+            // The recorded length against its own chunk rows, so that this is
+            // named as the inline form names it.
+            let held = rows
+                .iter()
+                .fold(0_u64, |sum, row| sum.saturating_add(row.size));
+            if held != detail.bytes {
+                return Err(invalid("detail length or hash", ""));
+            }
+            reconstruct(
+                store,
+                &Reference {
+                    sha256: detail.sha256.clone(),
+                    bytes: detail.bytes,
+                    chunks: detail.bytes.div_ceil(MAX_BLOB_BYTES),
+                },
+                rows,
+                "",
+            )?
+        }
     };
     if bytes.len() as u64 != detail.bytes || BlobHash::of(&bytes).to_string() != detail.sha256 {
         return Err(invalid("detail length or hash", ""));
