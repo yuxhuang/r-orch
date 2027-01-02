@@ -1552,7 +1552,7 @@ async fn item(
 /// The outcome a controller is told for a terminal mirror, or none while the
 /// result is not settled. This mirrors the existing worker's derivation so a
 /// controller reads both kinds of worker the same way.
-fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOutcome> {
+pub(crate) fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOutcome> {
     if task.status == TaskStatus::Cancelled {
         return Some(RemoteOutcome::Cancelled {
             // A Running run's merge warning is not its reason yet (#1591).

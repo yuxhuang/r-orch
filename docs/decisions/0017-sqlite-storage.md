@@ -732,6 +732,14 @@ across a crash, lists that do not load everything, and a retried request that ru
     the isolation design of the owner's option C. The spec's "Claiming, filling and removing a task's directory" is the
     contract and holds the vectors.
 
+### Checked worktree merge conflicts
+
+A conflict with a confirmed abort is settled as Review without closing admission. Git must have
+reported unmerged index entries for the intended merge and the checked abort must have exited
+successfully. The finish replaces the run warning with the conflict, publishes the integration
+failure through the existing task summary, and refuses cancellation requests already waiting on
+that run. Any uncertain Git failure keeps the warning and closes admission.
+
 ### Packed backup for export (owner, 2026-12-24)
 
 The owner replaced the separate export format with a packed backup. O1 gives 1.1 one project

@@ -1031,8 +1031,8 @@ impl GitWorkspaceManager {
     ) -> Result<crate::workspace::Captured> {
         // Merge keeps the process-wide admission domain of the owned-ref
         // slice, including when preparation uses a wholly synthetic manager.
-        let domain = if tool == WorkspaceTool::Git && args.first().is_some_and(|arg| arg == "merge")
-        {
+        let merge = tool == WorkspaceTool::Git && args.first().is_some_and(|arg| arg == "merge");
+        let domain = if merge {
             crate::process::gate::SpawnDomain::default()
         } else {
             self.spawn_domain.clone()
@@ -1117,6 +1117,13 @@ impl GitWorkspaceManager {
                 );
             }
         };
+        // A terminating signal must not impersonate Git's normal conflict exit.
+        if merge && outcome.code.is_none() {
+            return at(
+                "merge",
+                format!("git terminated without an exit code ({:?})", outcome.signal),
+            );
+        }
         let stdout = checked("tool output", String::from_utf8(out))?;
         Ok(crate::workspace::Captured {
             combined: combined
@@ -1764,17 +1771,53 @@ impl TaskWorkspaceManager for GitWorkspaceManager {
         if result.code == 0 {
             return Ok(MergeResult::Success);
         }
-        if result.combined.contains("CONFLICT") || result.combined.contains("Merge conflict") {
-            self.git(
+        let info = crate::workspace::merge::truncate_utf16(result.combined.trim(), 1000);
+        if result.code != 1 {
+            return at(
+                "merge",
+                format!("git exited with code {}: {info}", result.code),
+            );
+        }
+        let head = self
+            .git(
+                project,
+                Some(&prefix),
+                Some((id, &dir)),
+                &["rev-parse", "--verify", "MERGE_HEAD"],
+            )
+            .await?;
+        let unmerged = self
+            .git(
+                project,
+                Some(&prefix),
+                Some((id, &dir)),
+                &["-c", "core.quotepath=true", "ls-files", "--unmerged"],
+            )
+            .await?;
+        if head.code != 0
+            || head.stdout.trim() != oid
+            || unmerged.code != 0
+            || unmerged.stdout.is_empty()
+        {
+            return at("merge", format!("git did not confirm a conflict: {info}"));
+        }
+        let abort = self
+            .git(
                 project,
                 Some(&prefix),
                 Some((id, &dir)),
                 &["merge", "--abort"],
             )
             .await?;
+        if abort.code != 0 {
+            let diagnostic = crate::workspace::merge::truncate_utf16(abort.combined.trim(), 1000);
+            return at(
+                "merge abort",
+                format!("git exited with code {}: {diagnostic}", abort.code),
+            );
         }
         Ok(MergeResult::Conflict {
-            conflict_info: crate::workspace::merge::truncate_utf16(&result.combined, 1000),
+            conflict_info: info,
         })
     }
     async fn cleanup_for_task(&self, id: &str, branch: Option<&str>) -> Result<()> {

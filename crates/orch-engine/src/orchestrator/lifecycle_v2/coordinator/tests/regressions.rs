@@ -6463,16 +6463,26 @@ mod rq {
             clock_ms: Option<i64>,
             retry_delay_ms: Option<u64>,
         ) -> Rig {
+            Self::build_with_attempts(lineage, clock_ms, retry_delay_ms, 0, 3).await
+        }
+
+        pub(super) async fn build_with_attempts(
+            lineage: Option<&str>,
+            clock_ms: Option<i64>,
+            retry_delay_ms: Option<u64>,
+            previous_attempts: u32,
+            max_attempts: u32,
+        ) -> Rig {
             let f = Fixture::new("memory").await;
             let (root, data, sql, control) = synthetic_sqlite();
             let sql = Arc::new(sql);
-            sql.transaction(caller(), Lane::Entities, |u| {
+            sql.transaction(caller(), Lane::Entities, move |u| {
                 let mut task = orch_core::test_support::make_task();
                 task.id = TASK.into();
                 task.status = TaskStatus::Todo;
                 task.assignee = None;
-                task.attempts = 0;
-                task.max_attempts = 3;
+                task.attempts = previous_attempts;
+                task.max_attempts = max_attempts;
                 u.create(Entity::Task(Box::new(task)))?;
                 let mut agent = orch_core::test_support::make_agent();
                 agent.id = "agent".into();
@@ -6835,7 +6845,7 @@ mod rq {
                 "effects must fail at the real workspace authorization: {:?}",
                 effects.err()
             );
-            effects
+            effects.map(|_| unreachable!("the workspace authorization was refused"))
         }
 
         /// A completed record that removes the workspace: Done by explicit
@@ -9831,7 +9841,7 @@ mod rq7 {
         if !succeeded {
             let config = orch_domain::default_config();
             let delay = orch_domain::calculate_retry_delay(
-                1,
+                0,
                 config.scheduling.retry_base_delay_ms,
                 config.scheduling.retry_max_delay_ms,
             );
@@ -10434,6 +10444,61 @@ mod rq7 {
         assert_eq!(rig.wire.submissions.load(Ordering::SeqCst), 1);
         let after = rig.snap().await;
         assert!(is_run(&after, RunStatus::Failed) && after.lease.is_none());
+    }
+
+    #[tokio::test]
+    async fn local_finish_retry_uses_zero_based_delay_and_replays_without_rescheduling() {
+        for (attempt, expected_retry) in [
+            (1, Some((2, 10_000))),
+            (2, Some((3, 20_000))),
+            (6, Some((7, 300_000))),
+            (7, None),
+        ] {
+            let rig = Rig::build_with_attempts(None, None, None, attempt - 1, 7).await;
+            let record = rig.record(false, false);
+            assert_eq!(record.policy.attempt, attempt);
+            assert_eq!(
+                record
+                    .policy
+                    .retry
+                    .as_ref()
+                    .map(|retry| (retry.next_attempt, retry.due_at_ms - record.policy.now_ms)),
+                expected_retry,
+                "attempt {attempt}: sampled retry"
+            );
+
+            // Leave the committed finish in the spool for recovery.
+            rig.sw.ack_fail.store(1, Ordering::SeqCst);
+            let outcome = rig.complete_with(record.clone(), effects(false)).await;
+            assert!(matches!(
+                outcome,
+                Err(Error::Finish {
+                    failure: FinishFailure::Spool(SpoolError::Unavailable),
+                    ..
+                })
+            ));
+            let settled = rig.snap().await;
+            assert!(is_run(&settled, RunStatus::Failed) && settled.lease.is_none());
+            assert_eq!(
+                settled
+                    .retry
+                    .as_ref()
+                    .map(|retry| (retry.attempt, retry.due_at - record.policy.now_ms)),
+                expected_retry,
+                "attempt {attempt}: stored retry"
+            );
+            assert!(
+                rig.spool
+                    .select_exact(record.clone())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(rig.runtime.finish.recover().await.unwrap().claims_allowed());
+            assert!(rig.spool.select_exact(record).await.unwrap().is_none());
+            assert_eq!(rig.snap().await, settled, "attempt {attempt}: replay");
+            rig.close().await;
+        }
     }
 
     /// The completion-side record constructor at the same boundaries.

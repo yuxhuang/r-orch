@@ -1585,18 +1585,142 @@ async fn unrepresentable_display_path_refuses_before_exclusive_claim() {
     assert_eq!(repo.canary(), sentinel);
 }
 
+async fn divergent_worktree(repo: &Repo) -> String {
+    let prepared = repo.prepare(&repo.manager(), WorkspaceMode::Worktree).await;
+    let owned = branch(&prepared).expect("the worktree branch").to_owned();
+    let path = repo.path();
+    let checkout = path.to_str().expect("the temporary path is UTF-8");
+    std::fs::write(path.join("base.txt"), "worktree change\n").expect("edit the worktree");
+    repo.git(&["-C", checkout, "commit", "-qam", "worktree"])
+        .await;
+    std::fs::write(repo.root.join("base.txt"), "main change\n").expect("edit main");
+    repo.git(&["commit", "-qam", "main"]).await;
+    owned
+}
+
+#[tokio::test]
+async fn checked_merge_returns_conflict_after_real_abort() {
+    let repo = Repo::new().await;
+    let owned = divergent_worktree(&repo).await;
+    let before = repo.git(&["rev-parse", "HEAD"]).await;
+    let manager = repo.manager();
+    let result = manager
+        .merge_back_for_task("tsk_case", &owned)
+        .await
+        .expect("Git confirmed the conflict and abort");
+    assert!(
+        result
+            .conflict_info()
+            .expect("conflict")
+            .contains("base.txt")
+    );
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]).await, before);
+    assert_eq!(repo.git(&["ls-files", "--unmerged"]).await, "");
+    assert!(!repo.root.join(".git/MERGE_HEAD").exists());
+    assert_eq!(
+        std::fs::read(repo.root.join("base.txt")).expect("main file restored"),
+        b"main change\n"
+    );
+    assert_eq!(
+        std::fs::read(repo.path().join("base.txt")).expect("worktree retained"),
+        b"worktree change\n"
+    );
+}
+
+#[tokio::test]
+async fn checked_merge_rejects_nonzero_abort_for_a_real_conflict() {
+    let repo = Repo::new().await;
+    let owned = divergent_worktree(&repo).await;
+    let index_lock = repo.root.join(".git/index.lock");
+    let pm = Arc::new(TestProcessManager::with(move |_, args| {
+        if args == ["merge", "--abort"] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&index_lock)
+                .expect("prevent Git from resetting its index");
+        }
+        Behavior::Real
+    }));
+    let manager =
+        GitWorkspaceManager::new_checked(repo.root.clone(), repo.root.join(".orchestry"), pm);
+    let error = manager
+        .merge_back_for_task("tsk_case", &owned)
+        .await
+        .expect_err("an unconfirmed abort is a workspace error");
+    assert!(error.to_string().contains("index.lock"), "{error}");
+    assert!(repo.root.join(".git/MERGE_HEAD").exists());
+    assert!(!repo.git(&["ls-files", "--unmerged"]).await.is_empty());
+    assert!(repo.path().is_dir());
+}
+
+#[tokio::test]
+async fn checked_merge_rejects_conflict_text_without_index_evidence() {
+    let repo = Repo::new().await;
+    let prepared = repo.prepare(&repo.manager(), WorkspaceMode::Worktree).await;
+    let owned = branch(&prepared).expect("the worktree branch");
+    let pm = Arc::new(TestProcessManager::with(|_, args| {
+        if args.first().is_some_and(|arg| arg == "merge") {
+            Behavior::Script {
+                stdout: "",
+                stderr: "CONFLICT",
+                code: 1,
+            }
+        } else {
+            Behavior::Real
+        }
+    }));
+    let manager = GitWorkspaceManager::new_checked(
+        repo.root.clone(),
+        repo.root.join(".orchestry"),
+        pm.clone(),
+    );
+    let error = manager
+        .merge_back_for_task("tsk_case", owned)
+        .await
+        .expect_err("output text alone does not prove a conflict");
+    assert!(
+        error.to_string().contains("did not confirm a conflict"),
+        "{error}"
+    );
+    assert!(
+        !pm.calls()
+            .iter()
+            .any(|call| call.args == ["merge", "--abort"])
+    );
+}
+
 #[tokio::test]
 async fn checked_merge_conflict_keeps_the_legacy_utf16_limit() {
     let repo = Repo::new().await;
     let prepared = repo.prepare(&repo.manager(), WorkspaceMode::Worktree).await;
-    let owned = branch(&prepared).unwrap().to_owned();
+    let owned = branch(&prepared).expect("the worktree branch");
+    let oid: &'static str = Box::leak(repo.git(&["rev-parse", owned]).await.into_boxed_str());
     let message: &'static str = Box::leak("😀".repeat(600).into_boxed_str());
     let pm = Arc::new(TestProcessManager::with(move |_, args| {
-        if args[0] == "merge" {
+        if args == ["merge", "--abort"] {
+            Behavior::Script {
+                stdout: "",
+                stderr: "",
+                code: 0,
+            }
+        } else if args.first().is_some_and(|arg| arg == "merge") {
             Behavior::Script {
                 stdout: "",
                 stderr: message,
                 code: 1,
+            }
+        } else if args == ["rev-parse", "--verify", "MERGE_HEAD"] {
+            Behavior::Script {
+                stdout: oid,
+                stderr: "",
+                code: 0,
+            }
+        } else if args == ["-c", "core.quotepath=true", "ls-files", "--unmerged"] {
+            Behavior::Script {
+                stdout: "synthetic unmerged entry",
+                stderr: "",
+                code: 0,
             }
         } else {
             Behavior::Real
@@ -1606,10 +1730,10 @@ async fn checked_merge_conflict_keeps_the_legacy_utf16_limit() {
         GitWorkspaceManager::new_checked(repo.root.clone(), repo.root.join(".orchestry"), pm);
     let sentinel = repo.canary();
     let result = manager
-        .merge_back_for_task("tsk_case", &owned)
+        .merge_back_for_task("tsk_case", owned)
         .await
-        .unwrap();
-    assert_eq!(result.conflict_info().unwrap(), "😀".repeat(500));
+        .expect("confirmed synthetic conflict");
+    assert_eq!(result.conflict_info().expect("conflict"), "😀".repeat(500));
     assert_eq!(repo.canary(), sentinel);
 }
 

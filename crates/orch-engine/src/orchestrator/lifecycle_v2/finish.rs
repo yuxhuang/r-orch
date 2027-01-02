@@ -8,6 +8,7 @@ use super::super::MAX_AGENT_SUMMARY_LEN;
 use super::permanent_failure;
 use crate::container::finish_spool::port::{DecisionContext, FinishRecord};
 use crate::orchestrator::retry_deletion;
+use crate::peer_facade::inbound::controller_of;
 use evidence::{Evidence, Staged};
 use orch_core::remote::RemoteOutcome;
 use orch_core::store::{
@@ -406,6 +407,15 @@ fn evaluate_with_peer(
     {
         return Ok(finish);
     }
+    let merge_warning = run.pending_workspace_merge();
+    let merge_summary = r.outcome.error.as_deref().filter(|error| {
+        merge_warning.is_some()
+            && r.outcome.status == RunStatus::Succeeded
+            && (error.starts_with(super::completion::MERGE_CONFLICT)
+                || error.starts_with(super::completion::MERGE_ERROR))
+    });
+    let merge_aborted =
+        merge_summary.is_some_and(|summary| summary.starts_with(super::completion::MERGE_CONFLICT));
     if let Some(row) = unit.get(EntityKind::Task, &r.task)? {
         let Entity::Task(mut task) = row.entity else {
             return Err(invalid());
@@ -467,9 +477,11 @@ fn evaluate_with_peer(
                 } else if !same {
                     task.status = TaskStatus::Review;
                 } else if matches!(decision, DecisionContext::Auto { .. }) {
-                    // Not read after a reassignment, so a bad setting cannot
-                    // keep that finish from settling.
+                    // A spooled auto decision can predate the live mirror check.
+                    // Read preapproval only when the task is eligible.
                     let enabled = !reassigned
+                        && (controller_of(&task).is_none()
+                            || observation.fully_passed(configuration))
                         && match unit.get(EntityKind::Config, "preapproval")? {
                             Some(orch_core::store::Record {
                                 entity: Entity::Config(entry),
@@ -499,7 +511,10 @@ fn evaluate_with_peer(
                 } else {
                     let old = task.proof.take().unwrap_or_default();
                     task.proof = Some(TaskProof {
-                        agent_summary: r.result.clone().or(old.agent_summary.clone()),
+                        agent_summary: merge_summary
+                            .map(str::to_owned)
+                            .or_else(|| r.result.clone())
+                            .or(old.agent_summary.clone()),
                         ..old
                     });
                     task.feedback = None;
@@ -593,7 +608,8 @@ fn evaluate_with_peer(
         tokens_cache_read: count(r.usage.tokens_cache_read)?,
         tokens_cache_write: count(r.usage.tokens_cache_write)?,
     };
-    if let Some(warning) = run.pending_workspace_merge()
+    if let Some(warning) = merge_warning
+        && !merge_aborted
         && !finish
             .task
             .as_ref()
@@ -912,9 +928,9 @@ fn proven_transfer(unit: &dyn UnitOfWork, task: &orch_domain::Task, agent: &str)
 
 /// R41's judgement of one run, in one unit. A restore makes the same one on
 /// stored metadata, in `orch-infra`'s `sqlite/restore/close.rs` (`close_run`,
-/// `owned_agent` and `proven_transfer`), so a change to either file is owed to
-/// both. R100 differs in one case: a leased agent with no row, as a peer's has
-/// none, keeps the restore's cancellation.
+/// `owned_agent` and `proven_transfer`). The worker collector diagnostic
+/// belongs to runtime recovery. R100 also differs when a leased agent has no
+/// row, as a peer's has none: restore keeps the cancellation.
 fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
     let row = u.get(EntityKind::Run, r.run)?;
     let task_id = match row.as_ref().map(|r| &r.entity) {
@@ -958,6 +974,7 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
         };
     }
     let warning = run.pending_workspace_merge();
+    let mut reason = warning.unwrap_or("supervised process ended; finish requires recovery");
     // Related writes need the stored local ownership pair, not a guessed task
     // from a missing/mismatched Run or the supervisor's historical snapshot.
     if (mine || lease.is_none()) && run.task_id == r.task && run.agent_id == r.agent {
@@ -991,6 +1008,18 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
                 } else {
                     TaskStatus::Cancelled
                 };
+                if r.route == RetryDeletionRoute::RecoveredFinish
+                    && mine
+                    && run.status == RunStatus::Running
+                    && !transferred
+                    && warning.is_none()
+                    && controller_of(&task).is_some()
+                {
+                    // A surviving worker process keeps its lease until recovery
+                    // can close it. Losing its collector leaves the result unknown.
+                    reason = "Worker execution collector lost; outcome unknown";
+                    task.feedback = Some(reason.into());
+                }
                 // A task row takes only the millisecond form of the end time.
                 task.updated_at = orch_core::clock::epoch_ms_from_iso(r.finished_at)
                     .map(orch_core::clock::iso_from_epoch_ms)
@@ -1021,11 +1050,7 @@ fn close_unit(u: &mut dyn UnitOfWork, r: CloseRun<'_>) -> Result<Staged> {
         let l = lease.expect("mine has lease");
         u.release_lease(&l.task, &l.lineage, l.epoch)?;
     }
-    run.error = Some(
-        warning
-            .unwrap_or("supervised process ended; finish requires recovery")
-            .into(),
-    );
+    run.error = Some(reason.into());
     run.status = RunStatus::Cancelled;
     run.finished_at = Some(r.finished_at.to_owned());
     run.error_kind = None;

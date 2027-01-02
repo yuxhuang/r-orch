@@ -1,5 +1,6 @@
 mod claims;
 mod custody;
+mod mirror;
 mod pagination;
 
 use super::*;
@@ -996,7 +997,12 @@ async fn sqlite_startup_retries_dead_start_once_after_observation_error() {
 
 #[tokio::test]
 async fn startup_kept_run_exits_then_expires_without_restart() {
-    kept_run_expiry(ExpiryCase::Owned).await;
+    kept_run_expiry(ExpiryCase::Owned { mirror: false }).await;
+}
+
+#[tokio::test]
+async fn startup_kept_worker_mirror_reports_collector_loss_after_exit() {
+    kept_run_expiry(ExpiryCase::Owned { mirror: true }).await;
 }
 
 #[tokio::test]
@@ -1005,7 +1011,7 @@ async fn expiry_attention_mismatch_rolls_back_the_r41_run_and_lease() {
 }
 
 enum ExpiryCase {
-    Owned,
+    Owned { mirror: bool },
     AttentionMismatch,
     Cut(std::path::PathBuf),
 }
@@ -1185,7 +1191,8 @@ async fn kept_run_expiry(case: ExpiryCase) {
     disposal_record_for(store.as_ref(), "proj", "r1", "t1", "a1").await;
 
     let attention_mismatch = matches!(case, ExpiryCase::AttentionMismatch);
-    let unowned = !matches!(case, ExpiryCase::Owned);
+    let unowned = !matches!(case, ExpiryCase::Owned { .. });
+    let mirror = matches!(case, ExpiryCase::Owned { mirror: true });
     let mut child = expiry_child(
         fixture.root.path(),
         None,
@@ -1223,12 +1230,16 @@ async fn kept_run_expiry(case: ExpiryCase) {
                 due_at: 900_000,
                 error: "fixture".into(),
             })?;
-            if unowned {
+            if unowned || mirror {
                 let row = unit.get(EntityKind::Task, "t1")?.unwrap();
                 let Entity::Task(mut task) = row.entity else {
                     unreachable!()
                 };
-                task.status = TaskStatus::Todo;
+                if unowned {
+                    task.status = TaskStatus::Todo;
+                } else {
+                    task.labels.push("remote-ctl:controller-1".into());
+                }
                 unit.update(Entity::Task(task), row.revision)?;
             }
             if attention_mismatch {
@@ -1272,6 +1283,19 @@ async fn kept_run_expiry(case: ExpiryCase) {
     let view = store.read(caller()).await.unwrap();
     let before = view.get(EntityKind::Run, "r1").await.unwrap().unwrap();
     assert_eq!(view.read_lease("t1").await.unwrap(), Some(lease.clone()));
+    if mirror {
+        let Entity::Task(task) = view
+            .get(EntityKind::Task, "t1")
+            .await
+            .expect("read live mirror")
+            .expect("live mirror exists")
+            .entity
+        else {
+            panic!("expected the live mirror task");
+        };
+        assert_eq!(task.status, TaskStatus::InProgress);
+        assert_eq!(task.feedback, None);
+    }
     assert!(view.read_retry("t1").await.unwrap().is_some());
     assert!(
         view.read_pending_intents(0, MAX_ROWS)
@@ -1379,6 +1403,17 @@ async fn kept_run_expiry(case: ExpiryCase) {
     assert_eq!(run.status, RunStatus::Cancelled);
     assert_eq!(run.finished_at, Some(iso_from_epoch_ms(at)));
     assert_eq!(task.status, TaskStatus::Cancelled);
+    if mirror {
+        let expected = Some("Worker execution collector lost; outcome unknown");
+        assert_eq!(task.feedback.as_deref(), expected);
+        assert_eq!(run.error.as_deref(), expected);
+    } else {
+        assert_eq!(task.feedback, None);
+        assert_eq!(
+            run.error.as_deref(),
+            Some("supervised process ended; finish requires recovery")
+        );
+    }
     assert_eq!(agent.status, AgentStatus::Idle);
     assert_eq!(agent.current_task, None);
     assert_eq!(view.read_lease("t1").await.unwrap(), None);

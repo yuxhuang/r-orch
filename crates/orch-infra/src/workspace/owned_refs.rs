@@ -527,8 +527,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_git_failures_keep_legacy_results_after_owned_ref_validation() {
-        for conflict in [false, true] {
+    async fn ordinary_git_failures_keep_empty_diff_and_refuse_merge() {
+        for reports_conflict in [false, true] {
             let r = Repo::new();
             let pm = Arc::new(TestProcessManager::with(move |_, args| {
                 if matches!(args[0].as_str(), "for-each-ref" | "config") {
@@ -542,7 +542,7 @@ mod tests {
                 } else {
                     Behavior::Script {
                         stdout: "",
-                        stderr: if conflict {
+                        stderr: if reports_conflict {
                             "CONFLICT (content): fixture"
                         } else {
                             "fixture git failure"
@@ -558,17 +558,18 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+            let merge = m
+                .merge_back_for_task("tsk_case", r.branch)
+                .await
+                .expect_err("Git failure without conflict evidence is a workspace error");
+            assert!(matches!(
+                merge,
+                orch_core::Error::Domain(orch_domain::DomainError::Workspace { .. })
+            ));
             assert!(
-                !m.merge_back_for_task("tsk_case", r.branch)
-                    .await
-                    .unwrap()
-                    .success()
-            );
-            assert_eq!(
-                pm.calls()
+                !pm.calls()
                     .iter()
-                    .any(|call| call.args.get(1).is_some_and(|a| a == "--abort")),
-                conflict
+                    .any(|call| call.args == ["merge", "--abort"])
             );
         }
     }

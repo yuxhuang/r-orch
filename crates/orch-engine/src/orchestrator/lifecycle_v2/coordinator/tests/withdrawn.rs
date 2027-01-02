@@ -1276,10 +1276,11 @@ async fn queued_behind_a_failed_start(kind: &str) {
         .expect("a pending retry");
     assert_eq!(retry.task, TASK, "{kind}");
     assert_eq!(retry.attempt, 2, "{kind}: the next attempt is the second");
+    assert_eq!(retry.due_at - finished, 10_000, "{kind}");
     assert_eq!(
         retry.due_at - finished,
         i64::try_from(orch_domain::calculate_retry_delay(
-            1,
+            0,
             orch_domain::default_config().scheduling.retry_base_delay_ms,
             orch_domain::default_config().scheduling.retry_max_delay_ms,
         ))

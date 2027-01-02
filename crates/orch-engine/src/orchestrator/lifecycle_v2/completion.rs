@@ -4,12 +4,13 @@ use super::{
     coordinator::{Dependencies, Error},
     read_open::{self, Window},
 };
+use crate::peer_facade::inbound::controller_of;
 use orch_core::{
     store::{
         Caller, CommitEvidence, Entity, EntityKind, Lane, ReadSnapshot, Record, Revision,
         StoreError, WriteWork, leases::Lease,
     },
-    workspace::LocalWorkspace,
+    workspace::{LocalWorkspace, MergeResult},
 };
 use orch_domain::TaskStatus;
 use std::sync::{Arc, Mutex};
@@ -36,10 +37,18 @@ pub(super) struct MergeCustody<'a> {
     /// The completion gate is held, so no cancel can end this run meanwhile.
     pub gated: bool,
 }
+pub(super) const MERGE_CONFLICT: &str = "MERGE CONFLICT: ";
+pub(super) const MERGE_ERROR: &str = "MERGE ERROR: ";
+
 pub(super) struct Effects {
     pub branch: Option<String>,
     pub approved: bool,
     pub remove: bool,
+}
+pub(super) enum WorkspaceOutcome {
+    Completed(Effects),
+    AbortedConflict(String),
+    MergeError(orch_core::Error),
 }
 struct ProofEvidence {
     caller: Caller,
@@ -128,30 +137,34 @@ pub(super) async fn workspace(
     approve: bool,
     criteria: &super::criteria::Report,
     custody: MergeCustody<'_>,
-) -> Result<Effects> {
+) -> Result<WorkspaceOutcome> {
     let control = custody.control;
     let cancellation = control.cancellation();
     let before = authorized(deps, run, lease, "workspace", cancellation).await?;
     if control.cancelled() {
-        return Ok(Effects {
+        return Ok(WorkspaceOutcome::Completed(Effects {
             branch: None,
             approved: false,
             remove: false,
-        });
+        }));
     }
     if !matches!(&before.entity,Entity::Task(task) if super::criteria::matches(task,criteria)) {
         super::criteria::invalidate(deps, run, lease, before).await?;
-        return Ok(Effects {
+        return Ok(WorkspaceOutcome::Completed(Effects {
             branch: None,
             approved: false,
             remove: false,
-        });
+        }));
     }
-    let criteria_passed = criteria.passed;
-    let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     let Entity::Task(task) = &before.entity else {
         unreachable!()
     };
+    let criteria_passed = criteria.passed;
+    // A delegated task must keep a failed criterion for the controller to review.
+    let can_force_approve =
+        |task: &orch_domain::Task| !criteria.configured || controller_of(task).is_none();
+    let approve = criteria_passed
+        || (approve && can_force_approve(task) && preapproval(deps, cancellation).await?);
     let branch = match capability {
         LocalWorkspace::SharedRoot { .. } => None,
         LocalWorkspace::TaskDirectory {
@@ -165,11 +178,11 @@ pub(super) async fn workspace(
         }
     };
     let Some(branch) = branch else {
-        return Ok(Effects {
+        return Ok(WorkspaceOutcome::Completed(Effects {
             branch: None,
             approved: approve,
             remove: false,
-        });
+        }));
     };
     let files = deps
         .workspace
@@ -192,23 +205,28 @@ pub(super) async fn workspace(
     let approve = criteria_passed || (approve && preapproval(deps, cancellation).await?);
     if approve {
         let current = authorized(deps, run, lease, "merge", cancellation).await?;
-        if !matches!(&current.entity,Entity::Task(task) if super::criteria::matches(task,criteria))
-        {
+        let Entity::Task(task) = &current.entity else {
+            unreachable!()
+        };
+        if !super::criteria::matches(task, criteria) {
             super::criteria::invalidate(deps, run, lease, current).await?;
-            return Ok(Effects {
+            return Ok(WorkspaceOutcome::Completed(Effects {
                 branch: Some(branch),
                 approved: false,
                 remove: false,
-            });
+            }));
         }
         // This is the final admission boundary for the irreversible merge.
         // Once admitted, retain its future through settlement even if cancelled.
-        if !custody.gated || !control.admit_completion() {
-            return Ok(Effects {
+        if (!criteria_passed && !can_force_approve(task))
+            || !custody.gated
+            || !control.admit_completion()
+        {
+            return Ok(WorkspaceOutcome::Completed(Effects {
                 branch: Some(branch),
                 approved: false,
                 remove: false,
-            });
+            }));
         }
         let Some(markers) = custody.markers else {
             return Err(orch_core::Error::other(
@@ -217,22 +235,23 @@ pub(super) async fn workspace(
             .into());
         };
         mark_merge(deps, markers, run, lease, &branch).await?;
-        let merged = deps
+        match deps
             .workspace
             .merge_back_for_task(&lease.task, &branch)
-            .await?;
-        if !merged.success() {
-            return Err(orch_core::Error::other(
-                merged.conflict_info().unwrap_or("workspace merge failed"),
-            )
-            .into());
+            .await
+        {
+            Ok(MergeResult::Success) => {}
+            Ok(MergeResult::Conflict { conflict_info }) => {
+                return Ok(WorkspaceOutcome::AbortedConflict(conflict_info));
+            }
+            Err(error) => return Ok(WorkspaceOutcome::MergeError(error)),
         }
     }
-    Ok(Effects {
+    Ok(WorkspaceOutcome::Completed(Effects {
         branch: Some(branch),
         approved: approve,
         remove: approve,
-    })
+    }))
 }
 /// The sentence a run carries from before its worktree merge.
 pub(super) fn merge_warning(branch: &str) -> String {

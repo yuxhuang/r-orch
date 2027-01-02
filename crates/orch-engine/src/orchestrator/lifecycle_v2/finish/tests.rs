@@ -114,6 +114,116 @@ pub(in crate::orchestrator::lifecycle_v2) async fn seed_for(
         .unwrap()
 }
 #[tokio::test]
+async fn replayed_failed_criteria_under_auto_keep_only_the_mirror_in_review() {
+    use crate::container::finish_spool::port::{
+        CriteriaObservation, CriteriaState, CriterionOutcome,
+    };
+    use orch_domain::{ApprovalPolicy, ReviewCriterion};
+
+    for mirrored in [false, true] {
+        let fixture = Fixture::new("sqlite").await;
+        let mut record = seed(fixture.storage.as_ref()).await;
+        let configuration = vec![ReviewCriterion::Lint];
+        fixture
+            .storage
+            .transaction(caller(), Lane::Entities, {
+                let configuration = configuration.clone();
+                move |unit| {
+                    let row = unit.get(EntityKind::Task, "task")?.expect("claimed task");
+                    let Entity::Task(mut task) = row.entity else {
+                        panic!("expected task");
+                    };
+                    if mirrored {
+                        task.labels.push("remote-ctl:synthetic-controller".into());
+                    }
+                    task.review_criteria = Some(configuration);
+                    unit.update(Entity::Task(task), row.revision)?;
+                    unit.create(Entity::Config(ConfigEntry {
+                        key: "preapproval".into(),
+                        value: "true".into(),
+                    }))?;
+                    Ok(())
+                }
+            })
+            .await
+            .expect("configure invented project");
+
+        record.outcome.status = RunStatus::Succeeded;
+        record.outcome.error = None;
+        record.outcome.error_kind = None;
+        record.policy.retry = None;
+        record.policy.approval_policy = Some(ApprovalPolicy::Auto);
+        record.policy.remove_workspace = true;
+        record.policy.decision = Some(DecisionContext::Auto {
+            configuration,
+            observation: CriteriaObservation {
+                state: CriteriaState::Observed,
+                results: vec![CriterionOutcome {
+                    criterion: ReviewCriterion::Lint,
+                    passed: false,
+                }],
+            },
+        });
+        let spool = super::owner_tests::spool(&fixture).await;
+        spool
+            .persist(record.clone())
+            .await
+            .expect("publish old auto finish");
+        let owner = super::owner::Owner::new_runtime(
+            fixture.storage.clone(),
+            spool.clone(),
+            caller(),
+            record.lineage.clone(),
+        );
+        owner.recover().await.expect("settle spooled auto finish");
+        let view = fixture
+            .storage
+            .read(caller())
+            .await
+            .expect("read settlement");
+        let row = view
+            .get(EntityKind::Task, "task")
+            .await
+            .expect("read task")
+            .expect("settled task");
+        let Entity::Task(task) = row.entity else {
+            panic!("expected task");
+        };
+        assert_eq!(
+            task.status,
+            if mirrored {
+                TaskStatus::Review
+            } else {
+                TaskStatus::Done
+            }
+        );
+        assert_eq!(
+            task.proof.and_then(|proof| proof.agent_summary),
+            record.result
+        );
+        assert_eq!(owner.workspace_intent("run").await.is_none(), mirrored);
+        assert!(view.read_lease("task").await.expect("read lease").is_none());
+        assert!(
+            spool
+                .select_exact(record)
+                .await
+                .expect("read acknowledged finish")
+                .is_none()
+        );
+        drop(view);
+        owner.shutdown().await.expect("shut down owner");
+        drop(owner);
+        drop(spool);
+        fixture
+            .sqlite
+            .expect("SQLite fixture")
+            .close()
+            .await
+            .expect("close SQLite");
+    }
+}
+
+#[tokio::test]
 async fn real_finish_preserves_whole_error_nullable_usage_and_first_retry_on_three_adapters() {
     for kind in ["memory", "file", "sqlite"] {
         let f = Fixture::new(kind).await;
