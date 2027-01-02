@@ -416,6 +416,11 @@ fn evaluate_with_peer(
     });
     let merge_aborted =
         merge_summary.is_some_and(|summary| summary.starts_with(super::completion::MERGE_CONFLICT));
+    let identity_refusal = r.outcome.error.as_deref().filter(|error| {
+        merge_warning.is_some()
+            && r.outcome.status == RunStatus::Succeeded
+            && error.starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX)
+    });
     if let Some(row) = unit.get(EntityKind::Task, &r.task)? {
         let Entity::Task(mut task) = row.entity else {
             return Err(invalid());
@@ -510,11 +515,19 @@ fn evaluate_with_peer(
                     project_remote_proof(&mut task, alias, outcome);
                 } else {
                     let old = task.proof.take().unwrap_or_default();
+                    let summary = merge_summary
+                        .map(str::to_owned)
+                        .or_else(|| r.result.clone())
+                        .or_else(|| old.agent_summary.clone());
                     task.proof = Some(TaskProof {
-                        agent_summary: merge_summary
-                            .map(str::to_owned)
-                            .or_else(|| r.result.clone())
-                            .or(old.agent_summary.clone()),
+                        agent_summary: identity_refusal
+                            .map(|refusal| {
+                                format!("{refusal}\n\n{}", summary.as_deref().unwrap_or_default())
+                                    .chars()
+                                    .take(MAX_AGENT_SUMMARY_LEN)
+                                    .collect()
+                            })
+                            .or(summary),
                         ..old
                     });
                     task.feedback = None;
@@ -610,6 +623,7 @@ fn evaluate_with_peer(
     };
     if let Some(warning) = merge_warning
         && !merge_aborted
+        && identity_refusal.is_none()
         && !finish
             .task
             .as_ref()
@@ -651,6 +665,11 @@ fn project_remote_proof(task: &mut orch_domain::Task, alias: &str, outcome: &Rem
         } => {
             task.review_results = Some(review_results.clone());
             format!("REMOTE REVIEW FAILED on {alias}\n\n{summary}")
+        }
+        RemoteOutcome::IntegrationFailed { summary, .. }
+            if summary.starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX) =>
+        {
+            format!("REMOTE WORKSPACE MERGE on {alias}\n\n{summary}")
         }
         RemoteOutcome::IntegrationFailed { summary, info } => {
             format!("REMOTE MERGE CONFLICT on {alias}: {info}\n\n{summary}")
@@ -796,6 +815,14 @@ mod remote_proof_tests {
                     info: "CONFLICT in src/lib.rs".into(),
                 },
                 "REMOTE MERGE CONFLICT on worker: CONFLICT in src/lib.rs\n\nworker output",
+                None,
+            ),
+            (
+                RemoteOutcome::IntegrationFailed {
+                    summary: "MERGE IDENTITY REQUIRED: configure the worker project".into(),
+                    info: "MERGE IDENTITY REQUIRED: configure the worker project".into(),
+                },
+                "REMOTE WORKSPACE MERGE on worker\n\nMERGE IDENTITY REQUIRED: configure the worker project",
                 None,
             ),
         ] {
