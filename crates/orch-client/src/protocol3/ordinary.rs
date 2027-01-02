@@ -70,7 +70,7 @@ pub use decode::{
 };
 
 use super::call::{CallRequest, Session};
-use crate::lane::{LaneOp, excluded};
+use crate::lane::{InvocationRequestKey, LaneOp, excluded};
 use crate::protocol3::paging::decode_page;
 use crate::{BUSY_WAIT, ClientConfig, ClientError, NoDaemon, Project, Transport};
 use orch_proto::error::NoDaemonDetail;
@@ -664,6 +664,7 @@ macro_rules! excluded_op {
             async fn on_v3(
                 self,
                 _: &mut OrdinarySession,
+                _: Option<&InvocationRequestKey>,
             ) -> Result<Box<dyn std::any::Any + Send>, ClientError> {
                 excluded($name)
             }

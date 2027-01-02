@@ -26,10 +26,10 @@
 //!   [`Connection::into_v2`]. On a SQLite project both refuse before any byte
 //!   is written. Do not branch on [`Connection::protocol`] to get around that.
 //!
-//! On protocol 3 each change carries a fresh request key, nothing is resent,
-//! and no `expected_revision` is sent, so a change is applied as protocol 2
-//! applies it. An operation that protocol 3 does not carry yet is refused
-//! before any byte is written.
+//! On protocol 3 each eligible change carries a fresh request key by default.
+//! A frontend can supply one key for its invocation. The lane never resends
+//! and never sets `expected_revision`. An operation that protocol 3 does not
+//! carry yet is refused before any byte is written.
 //!
 //! A protocol-3 read that fails is `NotExecuted`, never of unknown outcome.
 //! When no reply could be had the error carries exit 7 and the session is
@@ -58,10 +58,12 @@ use orch_proto::v3::bootstrap::LaunchContext3;
 use orch_proto::v3::config_definition::DefinitionDocument3;
 use orch_proto::v3::daemon_status::{DaemonStatus3, Dispatch3};
 use orch_proto::v3::doctor_run::DoctorReport3;
+use orch_proto::v3::key::RequestKey;
 use orch_proto::v3::revision::{ConfigValue3, Versioned};
 use serde_json::Value;
 use std::any::Any;
 use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::time::{Instant, timeout};
 
 /// Which protocol a project is served on.
@@ -87,6 +89,31 @@ impl Protocol {
 /// One session on the protocol its project is served on.
 pub struct Connection(Lane);
 
+/// One validated caller key shared by the connections of a single invocation.
+/// Clones share the allowance. The lane spends it before submission so that
+/// losing a reply cannot make the key available again within the invocation.
+#[derive(Clone)]
+pub struct InvocationRequestKey(Arc<Mutex<Option<RequestKey>>>);
+
+impl InvocationRequestKey {
+    /// Give one eligible change in this invocation the caller's key.
+    pub fn new(key: RequestKey) -> Self {
+        Self(Arc::new(Mutex::new(Some(key))))
+    }
+
+    fn take(&self) -> Result<RequestKey, ClientError> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| {
+                ClientError::InvalidArguments(
+                    "a supplied request key can only be used for one change per invocation".into(),
+                )
+            })
+    }
+}
+
 enum Lane {
     V2(Box<Client>),
     V3(Box<SqliteLane>),
@@ -96,6 +123,7 @@ struct SqliteLane {
     ordinary: OrdinarySession,
     config: Option<ClientConfig>,
     dispatch: Option<dispatch::DispatchSession>,
+    request_key: Option<InvocationRequestKey>,
 }
 
 impl SqliteLane {
@@ -165,6 +193,15 @@ impl Connection {
     /// Discover the project and open its session. Both protocols retry only a
     /// busy daemon, within [`crate::BUSY_WAIT`].
     pub async fn connect(config: &ClientConfig) -> Result<Self, ClientError> {
+        Self::connect_with_request_key(config, None).await
+    }
+
+    /// Open a session with an optional validated key for one eligible
+    /// protocol-3 change. Share the handle if the invocation opens more lanes.
+    pub async fn connect_with_request_key(
+        config: &ClientConfig,
+        request_key: Option<InvocationRequestKey>,
+    ) -> Result<Self, ClientError> {
         let project = config.project()?;
         let protocol = Protocol::of(&project);
         let selected = Self(match protocol {
@@ -173,6 +210,7 @@ impl Connection {
                 ordinary: OrdinarySession::connect(config).await?,
                 config: Some(config.clone()),
                 dispatch: None,
+                request_key,
             })),
         });
         check_project_binding(&project, selected.project(), selected.welcome())?;
@@ -188,6 +226,16 @@ impl Connection {
         caller: Caller,
         mode: SessionMode,
     ) -> Result<Self, ClientError> {
+        Self::open_stream(project, stream, caller, mode, None).await
+    }
+
+    async fn open_stream(
+        project: Project,
+        stream: impl Transport + 'static,
+        caller: Caller,
+        mode: SessionMode,
+        request_key: Option<InvocationRequestKey>,
+    ) -> Result<Self, ClientError> {
         Ok(Self(match Protocol::of(&project) {
             Protocol::V2 => Lane::V2(Box::new(
                 Client::from_stream(project, stream, caller, mode).await?,
@@ -196,6 +244,7 @@ impl Connection {
                 ordinary: OrdinarySession::from_stream(project, stream, caller, mode).await?,
                 config: None,
                 dispatch: None,
+                request_key,
             })),
         }))
     }
@@ -221,6 +270,7 @@ impl Connection {
             Lane::V2(client) => client.request(args).await,
             Lane::V3(lane) => {
                 let session = &mut lane.ordinary;
+                let request_key = lane.request_key.as_ref();
                 let (output, bad_projection): (Output, _) = match args.into_request() {
                     Request::AgentGet(args) if args.id.contains('@') => (
                         Box::new(qualified_agent_on_v3(session, args).await?),
@@ -235,10 +285,12 @@ impl Connection {
                         )
                     }
                     request if request.class() == OpClass::Read => (
-                        on_v3(session, request).await.map_err(failed_read)?,
+                        on_v3(session, request, request_key)
+                            .await
+                            .map_err(failed_read)?,
                         Some("the daemon's result has an unexpected type"),
                     ),
-                    request => (on_v3(session, request).await?, None),
+                    request => (on_v3(session, request, request_key).await?, None),
                 };
                 match output.downcast::<A::Output>() {
                     Ok(output) => Ok(*output),
@@ -426,6 +478,7 @@ impl Connection {
             ordinary: session,
             config: None,
             dispatch: None,
+            request_key: None,
         })))
     }
 
@@ -515,6 +568,7 @@ pub(crate) trait LaneOp: Op {
     fn on_v3(
         self,
         session: &mut OrdinarySession,
+        request_key: Option<&InvocationRequestKey>,
     ) -> impl Future<Output = Result<Output, ClientError>> + Send;
 }
 
@@ -523,14 +577,32 @@ where
     A: OrdinaryOp,
     A::Output3: IntoV2<A::Output>,
 {
-    async fn on_v3(self, session: &mut OrdinarySession) -> Result<Output, ClientError> {
+    async fn on_v3(
+        self,
+        session: &mut OrdinarySession,
+        request_key: Option<&InvocationRequestKey>,
+    ) -> Result<Output, ClientError> {
         let keyed = matches!(A::KIND, OrdinaryKind::KeyedMutation { .. });
+        let supplied = keyed && request_key.is_some();
         let options = OrdinaryOptions {
-            key: keyed.then(protocol3::new_key).transpose()?,
+            key: keyed
+                .then(|| match request_key {
+                    Some(key) => key.take(),
+                    None => protocol3::new_key(),
+                })
+                .transpose()?,
             expected_revision: None,
         };
         let reply = match session.request(self, options).await? {
             OrdinaryReply::Plain(reply) | OrdinaryReply::Keyed(KeyedReply::Applied(reply)) => reply,
+            OrdinaryReply::Keyed(KeyedReply::Replayed(reply)) if supplied => reply,
+            OrdinaryReply::Keyed(KeyedReply::ReplayedTruncated) if supplied => {
+                return Err(ClientError::Remote(ErrorBody::new(
+                    ErrorCode::General,
+                    "the change was applied, but its result was not kept",
+                    Execution::Completed,
+                )));
+            }
             // The key was made for this one send, so nothing can be replayed.
             OrdinaryReply::Keyed(_) => return Err(unknown(session)),
         };
@@ -548,9 +620,10 @@ macro_rules! define_on_v3 {
         async fn on_v3(
             session: &mut OrdinarySession,
             request: Request,
+            request_key: Option<&InvocationRequestKey>,
         ) -> Result<Output, ClientError> {
             match request {
-                $( Request::$variant(args) => LaneOp::on_v3(args, session).await, )*
+                $( Request::$variant(args) => LaneOp::on_v3(args, session, request_key).await, )*
             }
         }
     };

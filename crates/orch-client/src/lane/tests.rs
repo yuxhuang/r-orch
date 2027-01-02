@@ -122,9 +122,18 @@ async fn open_with_reply_delay(
     replies: Vec<String>,
     delay: Duration,
 ) -> (Connection, Received) {
+    open_with_options(project, replies, delay, None).await
+}
+
+async fn open_with_options(
+    project: Project,
+    replies: Vec<String>,
+    delay: Duration,
+    key: Option<InvocationRequestKey>,
+) -> (Connection, Received) {
     let (client, server) = tokio::io::duplex(1024 * 1024);
     let peer = tokio::spawn(serve(server, None, replies, delay));
-    let connection = Connection::from_stream(project, client, caller(), SessionMode::Normal)
+    let connection = Connection::open_stream(project, client, caller(), SessionMode::Normal, key)
         .await
         .expect("open the session");
     (connection, peer)
@@ -255,6 +264,179 @@ async fn a_pointed_project_is_protocol_3_and_answers_in_protocol_2_types() {
         .collect();
     assert_ne!(keys[0], keys[1], "each change has its own key");
     assert!(frames.iter().all(|frame| frame.expected_revision.is_none()));
+}
+
+fn supplied_key() -> RequestKey {
+    RequestKey::new("fixture-supplied-key").expect("an invented request key")
+}
+
+#[tokio::test]
+async fn supplied_key_covers_only_one_eligible_change_across_connections() {
+    let (_dir, config) = invented(true);
+    let project = || Project::pointed_by(&config);
+    let fixture = supplied_key();
+    let invocation = InvocationRequestKey::new(fixture.clone());
+    let (mut connection, peer) = open_with_options(
+        project(),
+        vec![
+            ok(&versioned_task_json()),
+            ok(&Value::Null),
+            ok(&versioned_task_json()),
+        ],
+        Duration::ZERO,
+        Some(invocation.clone()),
+    )
+    .await;
+    let cancel = || args::TaskCancelArgs { id: id("tsk_lane") };
+
+    connection
+        .request(args::TaskGetArgs { id: id("tsk_lane") })
+        .await
+        .expect("the read");
+    connection
+        .request(args::StateCompleteOnboardingArgs {})
+        .await
+        .expect("the unkeyed write");
+    let apply = serde_json::from_value::<args::TaskDefinitionApplyArgs>(json!({
+        "id": "tsk_lane",
+        "definition": {"kind": "patch", "input": {"format": "json", "input_transfer": "fixture-transfer"}}
+    })).expect("a transfer-backed apply");
+    let error = connection
+        .request(apply)
+        .await
+        .expect_err("the ordinary lane excludes transfer-backed applies");
+    assert!(matches!(error, ClientError::InvalidArguments(_)));
+    connection
+        .request(cancel())
+        .await
+        .expect("the first eligible write");
+
+    let (mut other, other_peer) =
+        open_with_options(project(), Vec::new(), Duration::ZERO, Some(invocation)).await;
+    for lane in [&mut connection, &mut other] {
+        let error = lane
+            .request(cancel())
+            .await
+            .expect_err("the key has been used");
+        assert!(matches!(error, ClientError::InvalidArguments(message)
+            if message == "a supplied request key can only be used for one change per invocation"));
+    }
+    let lines = received(connection, peer).await;
+    let [_, read, unkeyed, keyed] = lines.as_slice() else {
+        panic!("expected one hello and three requests");
+    };
+    let frame = |line: &[u8]| RequestFrame3::decode(line).expect("decode a request");
+    assert!(frame(read).key.is_none());
+    assert!(frame(unkeyed).key.is_none());
+    assert_eq!(frame(keyed).key, Some(fixture));
+    assert_eq!(received(other, other_peer).await.len(), 1, "only the hello");
+}
+
+#[tokio::test]
+async fn supplied_key_returns_a_stored_reply_and_preserves_changed_body_refusal() {
+    let (_dir, config) = invented(true);
+    let project = || Project::pointed_by(&config);
+    let invocation = || Some(InvocationRequestKey::new(supplied_key()));
+    let original_reply = ok(&versioned_task_json());
+    let conflict = ErrorBody::new(
+        ErrorCode::Conflict,
+        "this request key was used with a different request",
+        Execution::NotExecuted,
+    );
+    let frames = [
+        ("tsk_lane", original_reply.clone()),
+        ("tsk_lane", format!("{original_reply},\"replayed\":true")),
+        (
+            "tsk_other",
+            format!(
+                "\"err\":{}",
+                serde_json::to_string(&conflict).expect("encode refusal")
+            ),
+        ),
+    ];
+    let mut sent = Vec::new();
+    let mut answers = Vec::new();
+    for (task, reply) in frames {
+        let (mut connection, peer) =
+            open_with_options(project(), vec![reply], Duration::ZERO, invocation()).await;
+        let result = connection
+            .call_json(args::TaskCancelArgs { id: id(task) })
+            .await;
+        if task == "tsk_other" {
+            let refusal = result.expect_err("changing the body is refused");
+            assert!(matches!(refusal, ClientError::Remote(body) if
+                body.code == ErrorCode::Conflict && body.execution == Execution::NotExecuted
+                && body.message == conflict.message));
+        } else {
+            answers.push(result.expect("an applied or stored result"));
+        }
+        let lines = received(connection, peer).await;
+        let [_, request] = lines.as_slice() else {
+            panic!("expected one hello and one request");
+        };
+        let frame = RequestFrame3::decode(request).expect("a valid wire request");
+        assert_eq!(frame.key, Some(supplied_key()));
+        assert!(frame.expected_revision.is_none());
+        sent.push(serde_json::to_value(frame.req).expect("the wire request body"));
+    }
+    let task: orch_domain::Task = serde_json::from_value(task_json()).expect("the fixture task");
+    let projected = serde_json::to_value(task).expect("the projected task");
+    assert_eq!(answers, [projected.clone(), projected]);
+    assert_eq!(sent[0], sent[1]);
+    assert_ne!(sent[0], sent[2]);
+}
+
+#[tokio::test]
+async fn supplied_key_reports_truncated_replay_as_completed() {
+    let (_dir, config) = invented(true);
+    let (mut connection, peer) = open_with_options(
+        Project::pointed_by(&config),
+        vec![format!(
+            "{},\"replayed\":true,\"result_truncated\":true",
+            ok(&Value::Null)
+        )],
+        Duration::ZERO,
+        Some(InvocationRequestKey::new(supplied_key())),
+    )
+    .await;
+    let error = connection
+        .request(args::TaskCancelArgs { id: id("tsk_lane") })
+        .await
+        .expect_err("the result was not kept");
+    assert!(matches!(error, ClientError::Remote(body) if
+        body.execution == Execution::Completed
+        && body.message.as_str() == "the change was applied, but its result was not kept"));
+    assert!(!connection.is_poisoned());
+    assert_eq!(received(connection, peer).await.len(), 2, "one send");
+}
+
+#[tokio::test]
+async fn lost_supplied_key_reply_does_not_allow_another_send_in_the_invocation() {
+    let (_dir, config) = invented(true);
+    let project = || Project::pointed_by(&config);
+    let invocation = InvocationRequestKey::new(supplied_key());
+    let cancel = || args::TaskCancelArgs { id: id("tsk_lane") };
+    let (mut connection, peer) = open_with_options(
+        project(),
+        Vec::new(),
+        Duration::ZERO,
+        Some(invocation.clone()),
+    )
+    .await;
+    let error = connection
+        .request(cancel())
+        .await
+        .expect_err("the peer drops the reply");
+    assert_eq!(error.exit_code(), 7);
+    assert_eq!(received(connection, peer).await.len(), 2, "one send");
+    let (mut other, peer) =
+        open_with_options(project(), Vec::new(), Duration::ZERO, Some(invocation)).await;
+    let error = other
+        .request(cancel())
+        .await
+        .expect_err("the key remains used");
+    assert!(matches!(error, ClientError::InvalidArguments(_)));
+    assert_eq!(received(other, peer).await.len(), 1, "only the hello");
 }
 
 #[tokio::test]
