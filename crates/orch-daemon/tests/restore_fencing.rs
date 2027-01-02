@@ -1375,6 +1375,19 @@ fn scratch(data: &Path) -> Vec<String> {
     found
 }
 
+/// Whether R138's marker stands.
+fn marker_stands(data: &Path) -> bool {
+    names(data).contains("restore-in-progress")
+}
+
+/// The entries of a tree that are, or are below, one of these members.
+fn only(tree: &Tree, members: &[&str]) -> Tree {
+    tree.iter()
+        .filter(|(name, _)| members.iter().any(|member| name.starts_with(member)))
+        .map(|(name, bytes)| (name.clone(), bytes.clone()))
+        .collect()
+}
+
 /// A copy of a backup under its own name, which the test then damages.
 fn copy_backup(backup: &Path, into: &Path) -> PathBuf {
     private_dir(into);
@@ -1646,6 +1659,7 @@ async fn a_restore_refused_before_staging_keeps_the_parked_finish_and_its_fence(
         if case == "declined" || case == "unread answer" {
             assert_eq!(listed, [RUN], "{case}: the held finishes");
         }
+        assert!(!marker_stands(&parked.data()), "{case}: a marker stands");
         assert_same_tree(&members_below(&parked.data()), &parked.live, case);
         assert_eq!(scratch(&parked.data()), Vec::<String>::new(), "{case}");
         parked.assert_fenced_after_restart(case).await;
@@ -1788,14 +1802,16 @@ async fn a_restore_stopped_while_staging_keeps_the_parked_finish_and_its_fence()
         let mut parked = Parked::new().await;
         let left = stop_while_staging(&mut parked, cut).await;
         assert_eq!(scratch(&parked.data()).len(), left, "{cut}");
+        assert!(!marker_stands(&parked.data()), "{cut}: a marker stands");
         assert_same_tree(&members_below(&parked.data()), &parked.live, cut);
         parked.assert_fenced_after_restart(cut).await;
     }
 }
 
-/// R138: the next command removes the scratch of a stopped staging, and only
-/// that. The live members that it then replaces are byte for byte in the
-/// directory for the replaced state, and every backup stays as it was.
+/// R138: the next restore removes the scratch of a stopped staging. Of what is
+/// compared here it removes only that: the live members that it then replaces
+/// are byte for byte in the directory for the replaced state, and every backup
+/// stays as it was. Other entries of the data directory are not compared.
 #[tokio::test]
 async fn the_next_restore_removes_only_the_scratch_of_a_stopped_staging() {
     for cut in STAGING_CUTS {
@@ -1829,15 +1845,34 @@ async fn the_next_restore_removes_only_the_scratch_of_a_stopped_staging() {
     }
 }
 
+/// Each stop of the abandoned restore: the member that cannot be renamed, the
+/// members that R138's order has then moved aside, and those still live. The
+/// fixture closes its database cleanly and no restore has written to it, so the
+/// optional `orch.db-wal`, `orch.db-shm` and `generation` are in neither list.
+const ABANDON_CUTS: [(&str, &[&str], &[&str]); 3] = [
+    ("blobs", &["orch.db"], &["blobs", "repos", "spool"]),
+    ("repos", &["orch.db", "blobs"], &["repos", "spool"]),
+    ("spool", &["orch.db", "blobs", "repos"], &["spool"]),
+];
+
 /// TV-5: a directory member without its owner's write bit cannot be renamed to
 /// another parent, so the swap stops there with its marker standing. Abandoning
 /// it puts the exact earlier state and fence back.
 #[tokio::test]
 async fn an_abandoned_restore_puts_back_the_parked_finish_and_its_fence() {
-    for member in ["blobs", "repos", "spool"] {
+    for (member, aside, waiting) in ABANDON_CUTS {
         let parked = Parked::new().await;
         let directory = parked.data().join(member);
         let backups = names(&parked.data().join("backups"));
+        let at_rest: Vec<_> = MEMBERS
+            .into_iter()
+            .filter(|name| parked.live.contains_key(Path::new(name)))
+            .collect();
+        assert_eq!(
+            at_rest,
+            [aside, waiting].concat(),
+            "{member}: the members at rest"
+        );
 
         set_mode(&directory, 0o500);
         let (stopped, _) = parked.project.restore(&parked.backup, true).await;
@@ -1850,9 +1885,24 @@ async fn an_abandoned_restore_puts_back_the_parked_finish_and_its_fence() {
             stopped.detail
         );
         assert!(
-            !parked.data().join("orch.db").exists() && directory.exists(),
-            "{member}: the swap did not stop between its renames: {}",
+            marker_stands(&parked.data()),
+            "{member}: no marker stands: {}",
             stopped.detail
+        );
+        let made: Vec<_> = names(&parked.data().join("backups"))
+            .difference(&backups)
+            .cloned()
+            .collect();
+        assert_eq!(made.len(), 1, "{member}: the replaced state: {made:?}");
+        assert_same_tree(
+            &members_below(&parked.data().join("backups").join(&made[0])),
+            &only(&parked.live, aside),
+            &format!("{member}: moved aside"),
+        );
+        assert_same_tree(
+            &members_below(&parked.data()),
+            &only(&parked.live, waiting),
+            &format!("{member}: still live"),
         );
 
         let place = OfflinePlace {
@@ -1869,7 +1919,7 @@ async fn an_abandoned_restore_puts_back_the_parked_finish_and_its_fence() {
         assert_same_tree(&members_below(&parked.data()), &parked.live, member);
         assert_eq!(scratch(&parked.data()), Vec::<String>::new(), "{member}");
         assert_eq!(names(&parked.data().join("backups")), backups, "{member}");
-        assert!(!parked.data().join("restore-in-progress").exists());
+        assert!(!marker_stands(&parked.data()), "{member}: a marker stands");
         parked.assert_fenced_after_restart(member).await;
     }
 }
