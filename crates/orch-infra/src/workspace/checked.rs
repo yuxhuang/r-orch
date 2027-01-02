@@ -1031,7 +1031,12 @@ impl GitWorkspaceManager {
     ) -> Result<crate::workspace::Captured> {
         // Merge keeps the process-wide admission domain of the owned-ref
         // slice, including when preparation uses a wholly synthetic manager.
-        let merge = tool == WorkspaceTool::Git && args.first().is_some_and(|arg| arg == "merge");
+        let merge = tool == WorkspaceTool::Git
+            && (args.first().is_some_and(|arg| arg == "merge")
+                || matches!(args, [option, value, ..] if option == "-c" && value == "user.useConfigOnly=true"));
+        let identity_lookup = tool == WorkspaceTool::Git
+            && matches!(args, [cmd, scope, includes, ..]
+                if cmd == "config" && scope == "--local" && includes == "--no-includes");
         let domain = if merge {
             crate::process::gate::SpawnDomain::default()
         } else {
@@ -1117,8 +1122,8 @@ impl GitWorkspaceManager {
                 );
             }
         };
-        // A terminating signal must not impersonate Git's normal conflict exit.
-        if merge && outcome.code.is_none() {
+        // A terminating signal must not impersonate a normal conflict or missing key.
+        if (merge || identity_lookup) && outcome.code.is_none() {
             return at(
                 "merge",
                 format!("git terminated without an exit code ({:?})", outcome.signal),
@@ -1197,6 +1202,41 @@ impl GitWorkspaceManager {
             scan_locks(&refs, 0)?;
         }
         Ok(())
+    }
+
+    async fn merge_identity(
+        &self,
+        project: &Project,
+        prefix: &Prefix,
+        task: (&str, &ConfinedDir),
+        branch: &str,
+        key: &str,
+    ) -> Result<String> {
+        let result = self
+            .git(
+                project,
+                Some(prefix),
+                Some(task),
+                &["config", "--local", "--no-includes", "--null", "--get", key],
+            )
+            .await?;
+        match result.code {
+            1 => Err(orch_core::Error::WorkspaceMergeIdentity {
+                branch: branch.into(),
+            }),
+            0 => result
+                .stdout
+                .strip_suffix('\0')
+                .filter(|value| !value.trim().is_empty() && !value.contains(['\0', '\r', '\n']))
+                .map(str::to_owned)
+                .ok_or_else(|| orch_core::Error::WorkspaceMergeIdentity {
+                    branch: branch.into(),
+                }),
+            code => at(
+                "merge identity",
+                format!("git config exited with code {code}"),
+            ),
+        }
     }
     async fn listing(
         &self,
@@ -1753,6 +1793,12 @@ impl TaskWorkspaceManager for GitWorkspaceManager {
             .oid
             .as_deref()
             .ok_or_else(|| refusal("workspace preflight: missing checkout ref"))?;
+        let name = self
+            .merge_identity(project, &prefix, (id, &dir), branch, "user.name")
+            .await?;
+        let email = self
+            .merge_identity(project, &prefix, (id, &dir), branch, "user.email")
+            .await?;
         if self
             .ref_oid(project, Some(&prefix), Some((id, &dir)), id, branch)
             .await?
@@ -1765,7 +1811,25 @@ impl TaskWorkspaceManager for GitWorkspaceManager {
                 project,
                 Some(&prefix),
                 Some((id, &dir)),
-                &["merge", "--no-ff", oid, "-m", &format!("Merge {branch}")],
+                &[
+                    "-c",
+                    "user.useConfigOnly=true",
+                    // Pin both roles to the validated local values, even if
+                    // trusted Git config also declares role-specific identities.
+                    "-c",
+                    &format!("author.name={name}"),
+                    "-c",
+                    &format!("author.email={email}"),
+                    "-c",
+                    &format!("committer.name={name}"),
+                    "-c",
+                    &format!("committer.email={email}"),
+                    "merge",
+                    "--no-ff",
+                    oid,
+                    "-m",
+                    &format!("Merge {branch}"),
+                ],
             )
             .await?;
         if result.code == 0 {

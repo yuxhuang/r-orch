@@ -3992,6 +3992,7 @@ async fn execute(
         let mut configuration = None;
         let mut criteria = None;
         let mut merge_diagnostic = None;
+        let mut merge_identity_refusal = None;
         let terminal_status = |withdrawn: bool| {
             let interrupted_by_shutdown = !completed_by_provider
                 && !token.is_cancelled()
@@ -4259,6 +4260,13 @@ async fn execute(
                         merge_diagnostic =
                             Some(format!("{}{info}", super::completion::MERGE_CONFLICT));
                     }
+                    super::completion::WorkspaceOutcome::MergeError(
+                        refusal @ orch_core::Error::WorkspaceMergeIdentity { .. },
+                    ) => {
+                        // Git refused before merging. Keep the full recovery
+                        // instructions and settle without closing admission.
+                        merge_identity_refusal = Some(refusal.to_string());
+                    }
                     super::completion::WorkspaceOutcome::MergeError(source) => {
                         merge_diagnostic = Some(format!(
                             "{}{}",
@@ -4287,6 +4295,8 @@ async fn execute(
         if interrupted_by_shutdown {
             error = Some("Agent interrupted by daemon shutdown".into());
             error_kind = None;
+        } else if merge_identity_refusal.is_some() {
+            error = merge_identity_refusal;
         }
         let mut task = task;
         task.attempts = running.attempt;

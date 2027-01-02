@@ -52,6 +52,7 @@ pub enum Error {
     Io     { context: String, path: Option<PathBuf>, source: std::io::Error },
     Serde  { context: String, path: Option<PathBuf>, source: Box<dyn Error + Send + Sync> },
     Command{ command: String, status: String, output: String },
+    WorkspaceMergeIdentity { branch: String },
     Adapter(AdapterError),
 }
 

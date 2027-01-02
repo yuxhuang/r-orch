@@ -835,6 +835,13 @@ impl Orchestrator {
                         .await?;
                     }
                     RemoteOutcome::IntegrationFailed { summary, info } => {
+                        let prefix = if summary
+                            .starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX)
+                        {
+                            format!("REMOTE WORKSPACE MERGE on {}", remote.alias)
+                        } else {
+                            format!("REMOTE MERGE CONFLICT on {}: {info}", remote.alias)
+                        };
                         task.proof = Some(TaskProof {
                             remote: Some(remote.alias.clone()),
                             agent_summary: Some(summary),
@@ -844,13 +851,8 @@ impl Orchestrator {
                             .run_service
                             .finish(run_id, RunStatus::Succeeded, None, None)
                             .await?;
-                        self.force_task_to_review(
-                            state,
-                            task,
-                            &entry.agent_id,
-                            &format!("REMOTE MERGE CONFLICT on {}: {info}", remote.alias),
-                        )
-                        .await?;
+                        self.force_task_to_review(state, task, &entry.agent_id, &prefix)
+                            .await?;
                     }
                 }
                 self.drop_cancel(task_id).await;
