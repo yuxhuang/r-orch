@@ -2111,10 +2111,51 @@ enum Ender {
 #[derive(Debug)]
 enum Ended {
     Cancel(crate::orchestrator::lifecycle_v2::cancel::Outcome),
-    Shutdown,
+    Shutdown(StopCounts),
     AgentStop(bool),
     Pause(crate::orchestrator::lifecycle_v2::pause::Outcome),
     Expiry(std::result::Result<(), String>),
+}
+
+/// What the lifecycle's shutdown report says.
+#[derive(Debug, PartialEq)]
+struct StopCounts {
+    completed: usize,
+    failed: usize,
+    restart_remaining: usize,
+    /// Runs, finishes and disposals not known to have ended clean.
+    unsettled: [bool; 3],
+}
+
+/// What a shutdown reports at each cut and what it leaves of the task: its
+/// status, attempts and run status. This is the lifecycle's own shutdown, with
+/// no Stop armed, so a run it ends is cancelled. Once the merge is admitted the
+/// task ends Done, and the removal of its workspace is still owed: the report
+/// counts no completed run and a disposal not settled. No lease or retry stays.
+fn after_shutdown(at: HeldAt) -> (StopCounts, TaskStatus, u32, RunStatus) {
+    let counts = |completed, disposal_owed| StopCounts {
+        completed,
+        failed: 0,
+        restart_remaining: 0,
+        unsettled: [false, false, disposal_owed],
+    };
+    match at {
+        HeldAt::Child => (
+            counts(1, false),
+            TaskStatus::Cancelled,
+            1,
+            RunStatus::Cancelled,
+        ),
+        HeldAt::Admission => (
+            counts(1, false),
+            TaskStatus::Cancelled,
+            1,
+            RunStatus::Succeeded,
+        ),
+        HeldAt::Warning | HeldAt::Git => {
+            (counts(0, true), TaskStatus::Done, 1, RunStatus::Succeeded)
+        }
+    }
 }
 
 const ORDER_GOAL: &str = "gol_synthetic_order";
@@ -2285,8 +2326,17 @@ async fn end_while_completing(store: Store, at: HeldAt, ender: Ender) {
                     .unwrap(),
             ),
             Ender::Shutdown => {
-                built.lifecycle().shutdown().await;
-                Ended::Shutdown
+                let report = built.lifecycle().shutdown().await;
+                Ended::Shutdown(StopCounts {
+                    completed: report.completed(),
+                    failed: report.failed(),
+                    restart_remaining: report.restart_remaining(),
+                    unsettled: [
+                        report.runs_unsettled(),
+                        report.finishes_unsettled(),
+                        report.disposals_unsettled(),
+                    ],
+                })
             }
             Ender::AgentStop => {
                 let attempt = built
@@ -2419,8 +2469,16 @@ async fn end_while_completing(store: Store, at: HeldAt, ender: Ender) {
             assert_eq!(pass.is_err(), at == HeldAt::Child, "{label}");
             assert_eq!(status, merged_into, "{label}");
         }
-        Ended::Shutdown => {
-            assert_eq!(status == TaskStatus::Done, !stopped, "{label}");
+        Ended::Shutdown(counts) => {
+            let (expected, left, attempts, ended) = after_shutdown(at);
+            assert_eq!(counts, &expected, "{label}");
+            assert_eq!(
+                (status, task(&after, ORIGINAL_TASK).attempts, run.status),
+                (left, attempts, ended),
+                "{label}"
+            );
+            assert!(after.leases.is_empty(), "{label}");
+            assert_eq!(after.retries, [None, None], "{label}");
         }
     }
     built.close().await;
