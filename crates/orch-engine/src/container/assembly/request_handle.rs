@@ -551,6 +551,29 @@ impl JoinedRequestHandle {
         )
     }
 
+    /// Join host facts after retiring the admitted status snapshot.
+    #[cfg(target_os = "linux")]
+    pub fn status_with_host<H, F, T>(
+        &self,
+        caller: Caller,
+        origin: crate::db_status::Origin,
+        timeout: std::time::Duration,
+        now: impl Fn() -> Instant + Send + Sync + 'static,
+        host: H,
+    ) -> impl Future<Output = Result<(WalBacklog, super::StatusSuppliers, T), NativeReadError>>
+    + Send
+    + 'static
+    where
+        H: FnOnce(Instant) -> F + Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        detached(
+            self.owner
+                .lend(|runtime| runtime.status_with_host(caller, origin, timeout, now, host)),
+        )
+    }
+
     pub fn verify_database(
         &self,
         caller: Caller,
@@ -647,10 +670,24 @@ mod tests {
         assert!(matches!(
             handle
                 .status_suppliers(
-                    caller,
+                    caller.clone(),
                     crate::db_status::Origin::Local,
                     std::time::Duration::from_secs(5),
                     || panic!("refused read sampled its clock")
+                )
+                .await,
+            Err(NativeReadError::Stopping)
+        ));
+        assert!(matches!(
+            handle
+                .status_with_host(
+                    caller,
+                    crate::db_status::Origin::Local,
+                    std::time::Duration::from_secs(5),
+                    || panic!("refused report sampled its clock"),
+                    |_| -> std::future::Ready<()> {
+                        panic!("refused report reached its host supplier")
+                    },
                 )
                 .await,
             Err(NativeReadError::Stopping)

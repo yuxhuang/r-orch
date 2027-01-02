@@ -13,6 +13,7 @@ use std::time::Instant;
 use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
 use orch_core::store::leases::Lease;
+#[cfg(not(target_os = "linux"))]
 use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
 use orch_domain::OrchestratorEvent;
@@ -28,8 +29,10 @@ use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
 use orch_infra::models::DiscoveryRuntime;
 use orch_infra::process::gate::SpawnWork;
+#[cfg(not(target_os = "linux"))]
+use orch_infra::sqlite::DatabaseRecords;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
+    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, EventPrunePass,
     PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, WriteAttempt,
 };
 use orch_infra::storage::global_config::FileGlobalConfigStore;
@@ -378,11 +381,23 @@ pub(super) trait Runtime: Sync {
         None
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn database_records(
         &self,
         _caller: Caller,
     ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
     {
+        std::future::ready(Err(NativeReadError::Stopping))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn database_status(
+        &self,
+        _caller: Caller,
+        _host: super::db_status::reply::report::HostSpace,
+    ) -> impl Future<Output = Result<super::db_status::reply::report::StatusRead, NativeReadError>>
+    + Send
+    + 'static {
         std::future::ready(Err(NativeReadError::Stopping))
     }
 

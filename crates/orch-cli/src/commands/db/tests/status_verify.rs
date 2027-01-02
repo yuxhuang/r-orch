@@ -4,7 +4,7 @@ use orch_proto::v3::db_status::DbStatusFrame;
 use orch_proto::v3::db_verify::{DbVerifyFrame, MAX_FINDING_BYTES, MAX_FINDINGS};
 use serde_json::{Value, json};
 
-const STATUS: &str = r#"{"completeness":"incomplete","tasks":3,"schema_version":16,"journal_mode":"wal","writer_sync":"full","wal_backlog_bytes":0,"oldest_read_ms":null,"missing":["database_path","sizes","generation","free_space_and_floor","other_row_counts","maintenance_job_runs","import_record","legacy_changes"]}"#;
+const STATUS: &str = include_str!("../../../../../../fixtures/storage/db-status-v3.json");
 
 fn verification() -> Value {
     json!({
@@ -77,14 +77,25 @@ fn status_and_verify_accept_only_their_arguments_and_stay_unregistered() {
 }
 
 #[test]
-fn status_shows_the_facts_and_names_the_unreported_fields() {
+fn status_shows_the_facts_and_the_unavailable_reasons() {
     let args = &["status"];
     let output = reply(args, STATUS, None).unwrap();
     assert_eq!(output.exit_code, 0);
-    assert_eq!(
-        output.stdout,
-        "  Database status is incomplete.\n  Tasks: 3\n  Schema version: 16\n  Journal mode: wal\n  Writer sync: full\n  WAL backlog: 0 bytes\n  Oldest read: none\n  Unreported: database path, database, blob and log sizes, generation, free space and floor, other row counts, maintenance job runs, import record, legacy changes\n"
-    );
+    for line in [
+        "Tasks: 3",
+        "Database size: 8192 bytes",
+        "WAL backlog: 0 bytes",
+        "WAL file size: unavailable (absent)",
+        "Workspaces space: unavailable (timed_out)",
+        "Job runs since the daemon started",
+        "leases.expire: 100 ms",
+        "Recorded 1.0 state files",
+        "agents/_index.json: unchanged, 81 bytes",
+        "state.json: changed, 120 bytes",
+        "tasks/_index.json: absent",
+    ] {
+        assert!(output.stdout.contains(line), "{line}");
+    }
     let mut status: Value = serde_json::from_str(STATUS).unwrap();
     status["wal_backlog_bytes"] = Value::Null;
     status["oldest_read_ms"] = json!(0);
@@ -96,6 +107,30 @@ fn status_shows_the_facts_and_names_the_unreported_fields() {
     assert!(text.contains("WAL backlog: unavailable"));
     assert!(text.contains("Oldest read: 0 ms"));
     assert_structured(args, &status, 0);
+
+    status["legacy_changes"] = json!({"unavailable": "root_changed"});
+    assert!(
+        reply(args, &status.to_string(), None)
+            .expect("valid unavailable comparison")
+            .stdout
+            .contains("not compared (root_changed)")
+    );
+    status["import_record"]["imported"]["files"] = json!([]);
+    status["legacy_changes"] = json!({"value": []});
+    assert!(
+        reply(args, &status.to_string(), None)
+            .expect("valid empty import inventory")
+            .stdout
+            .contains("none recorded")
+    );
+    status["import_record"] = json!("none");
+    status["legacy_changes"] = json!({"unavailable": "no_import"});
+    assert!(
+        reply(args, &status.to_string(), None)
+            .expect("valid no-import report")
+            .stdout
+            .contains("no import recorded")
+    );
 }
 
 #[test]
@@ -204,13 +239,13 @@ fn unreadable_reply(args: &[&str], result: &str) {
 fn status_refuses_wrong_shapes_missing_fields_and_excessive_bytes() {
     for data in [
         "[]".to_owned(),
-        STATUS.replace(r#","oldest_read_ms":null"#, ""),
+        STATUS.replace("  \"oldest_read_ms\": null,\n", ""),
         STATUS.replace(r#""wal""#, r#""seventeen_bytes__""#),
-        STATUS.replace(r#""database_path","sizes""#, r#""sizes","database_path""#),
+        STATUS.replace("tasks/_index.json", "elsewhere"),
         format!(
             "{{{}{}}}",
             " ".repeat(MAX_FRAME_BYTES),
-            &STATUS[1..STATUS.len() - 1]
+            &STATUS.trim()[1..STATUS.trim().len() - 1]
         ),
     ] {
         unreadable_reply(&["status"], &data);

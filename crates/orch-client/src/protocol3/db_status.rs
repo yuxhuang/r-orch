@@ -5,8 +5,8 @@
 //! and no resend, and the result is one frame, so a part of a stream is
 //! refused. A status is returned only when the whole reply holds: it answers
 //! this request, it has no replay member, its result is the closed
-//! [`DbStatusResult`] and its journal mode is one SQLite names. A `null` stays
-//! apart from zero, and the unreported fields stay listed. A refusal that
+//! [`Report`] and its journal mode is one SQLite names. A `null` stays
+//! apart from zero, and each unavailable fact retains its reason. A refusal that
 //! answers this request is the daemon's error. Anything else is an unknown
 //! outcome, as for every other read of protocol 3.
 
@@ -17,7 +17,7 @@ use orch_proto::frame::{MAX_FRAME_BYTES, RequestId};
 use orch_proto::handshake::{Caller, Intent, STOP_COMPLETION_TIMEOUT, SessionMode};
 use orch_proto::ndjson;
 use orch_proto::v3::PROTOCOL;
-use orch_proto::v3::db_status::{DbStatusArgs, DbStatusFrame, DbStatusRequest, DbStatusResult};
+use orch_proto::v3::db_status::{DbStatusArgs, DbStatusFrame, DbStatusRequest, report::Report};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
@@ -52,7 +52,7 @@ struct Refusal {
 }
 
 /// Read the database status of the configured project's daemon.
-pub async fn invoke(config: &ClientConfig) -> Result<DbStatusResult, ClientError> {
+pub async fn invoke(config: &ClientConfig) -> Result<Report, ClientError> {
     let project = config.project()?;
     let dialer = Dialer {
         config,
@@ -68,7 +68,7 @@ pub async fn invoke_with_transport<T: Transport + 'static>(
     caller: &Caller,
     mode: SessionMode,
     connect: impl AsyncFnMut() -> Result<T, ClientError>,
-) -> Result<DbStatusResult, ClientError> {
+) -> Result<Report, ClientError> {
     read(project, caller, mode, Supplied(connect)).await
 }
 
@@ -77,7 +77,7 @@ async fn read(
     caller: &Caller,
     mode: SessionMode,
     mut connect: impl Connect,
-) -> Result<DbStatusResult, ClientError> {
+) -> Result<Report, ClientError> {
     let frame = DbStatusFrame {
         id: ID,
         req: DbStatusRequest::Status(DbStatusArgs {}),
@@ -112,10 +112,10 @@ async fn read(
 
 /// The status or the refusal that one reply line holds for this request, or
 /// `None` when nothing in it may be used.
-fn classify(line: &[u8]) -> Option<Result<DbStatusResult, ErrorBody>> {
+fn classify(line: &[u8]) -> Option<Result<Report, ErrorBody>> {
     if let Some(answer) = object::<Answer>(line) {
-        let status: DbStatusResult = object(answer.ok.get().as_bytes())?;
-        let named = JOURNAL_MODES.contains(&status.journal_mode.as_str());
+        let status: Report = object(answer.ok.get().as_bytes())?;
+        let named = JOURNAL_MODES.contains(&status.fields().journal_mode.as_str());
         return (answer.id == ID && named).then_some(Ok(status));
     }
     let refusal: Refusal = object(line)?;

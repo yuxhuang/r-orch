@@ -12,7 +12,7 @@ use orch_proto::handshake::{
 };
 use orch_proto::ndjson::{self, FrameReader};
 use orch_proto::v3::PROTOCOL;
-use orch_proto::v3::db_status::{DbStatusResult, MISSING, SyncMode};
+use orch_proto::v3::db_status::{SyncMode, report::Report};
 use serde_json::{Value, json};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::time::Duration;
@@ -127,7 +127,7 @@ impl Harness {
     }
 
     /// A second dial panics: a read is never sent twice.
-    async fn status(&self, wire: DuplexStream) -> Result<DbStatusResult, ClientError> {
+    async fn status(&self, wire: DuplexStream) -> Result<Report, ClientError> {
         let mut wire = Some(wire);
         invoke_with_transport(
             &self.project,
@@ -140,7 +140,7 @@ impl Harness {
 }
 
 /// The client's answer to a peer that replies with these bytes.
-async fn answered(bytes: Vec<u8>) -> Result<DbStatusResult, ClientError> {
+async fn answered(bytes: Vec<u8>) -> Result<Report, ClientError> {
     let (wire, task) = peer(Skew::None, Then::Send(bytes));
     let result = Harness::new().status(wire).await;
     assert_eq!(task.await.unwrap().as_deref(), Some(REQUEST));
@@ -149,19 +149,13 @@ async fn answered(bytes: Vec<u8>) -> Result<DbStatusResult, ClientError> {
 
 /// A status with nothing to say about the two facts that may be unknown.
 fn status() -> Value {
-    json!({
-        "completeness": "incomplete",
-        "tasks": 3,
-        "schema_version": 11,
-        "journal_mode": "wal",
-        "writer_sync": "normal",
-        "wal_backlog_bytes": null,
-        "oldest_read_ms": null,
-        "missing": [
-            "database_path", "sizes", "generation", "free_space_and_floor",
-            "other_row_counts", "maintenance_job_runs", "import_record", "legacy_changes",
-        ],
-    })
+    let mut value: Value =
+        serde_json::from_str(include_str!("../../../fixtures/storage/db-status-v3.json"))
+            .expect("literal v3 status fixture");
+    value["schema_version"] = json!(11);
+    value["writer_sync"] = json!("normal");
+    value["wal_backlog_bytes"] = Value::Null;
+    value
 }
 
 fn with(member: &str, value: Value) -> Value {
@@ -192,7 +186,7 @@ fn refusal() -> ErrorBody {
     )
 }
 
-fn assert_unknown(result: Result<DbStatusResult, ClientError>, what: &str) {
+fn assert_unknown(result: Result<Report, ClientError>, what: &str) {
     assert!(
         matches!(
             result,
@@ -206,38 +200,34 @@ fn assert_unknown(result: Result<DbStatusResult, ClientError>, what: &str) {
 }
 
 #[tokio::test]
-async fn a_status_keeps_its_six_facts_and_eight_gaps() {
+async fn a_status_keeps_each_reported_fact() {
     let result = answered(reply(&status())).await.unwrap();
-    assert_eq!(result.tasks, 3);
-    assert_eq!(result.schema_version, 11);
-    assert_eq!(result.journal_mode.as_str(), "wal");
-    assert_eq!(result.writer_sync, SyncMode::Normal);
-    assert_eq!(
-        serde_json::to_value(result.missing).unwrap(),
-        serde_json::to_value(MISSING).unwrap()
-    );
+    assert_eq!(result.fields().tasks, 3);
+    assert_eq!(result.fields().schema_version, 11);
+    assert_eq!(result.fields().journal_mode.as_str(), "wal");
+    assert_eq!(result.fields().writer_sync, SyncMode::Normal);
     // Nothing is added, dropped or filled in.
     assert_eq!(serde_json::to_value(&result).unwrap(), status());
 
     let full = answered(reply(&with("writer_sync", json!("full"))))
         .await
         .unwrap();
-    assert_eq!(full.writer_sync, SyncMode::Full);
+    assert_eq!(full.fields().writer_sync, SyncMode::Full);
 }
 
 #[tokio::test]
 async fn an_unknown_fact_stays_apart_from_zero() {
     let unknown = answered(reply(&status())).await.unwrap();
-    assert_eq!(unknown.wal_backlog_bytes, None);
-    assert_eq!(unknown.oldest_read_ms, None);
+    assert_eq!(unknown.fields().wal_backlog_bytes, None);
+    assert_eq!(unknown.fields().oldest_read_ms, None);
 
     let mut zeros = with("wal_backlog_bytes", json!(0));
     zeros["oldest_read_ms"] = json!(0);
     zeros["tasks"] = json!(0);
     let zero = answered(reply(&zeros)).await.unwrap();
-    assert_eq!(zero.wal_backlog_bytes, Some(0));
-    assert_eq!(zero.oldest_read_ms, Some(0));
-    assert_eq!(zero.tasks, 0);
+    assert_eq!(zero.fields().wal_backlog_bytes, Some(0));
+    assert_eq!(zero.fields().oldest_read_ms, Some(0));
+    assert_eq!(zero.fields().tasks, 0);
 }
 
 #[tokio::test]
@@ -246,7 +236,7 @@ async fn only_a_journal_mode_that_sqlite_names_is_returned() {
         let result = answered(reply(&with("journal_mode", json!(mode))))
             .await
             .unwrap();
-        assert_eq!(result.journal_mode.as_str(), mode);
+        assert_eq!(result.fields().journal_mode.as_str(), mode);
     }
     // Most of these fit the wire type's length bound, which alone lets a
     // control sequence through to a terminal.
@@ -280,11 +270,10 @@ async fn a_status_outside_the_closed_result_is_not_returned() {
         changed.as_object_mut().unwrap().remove(member);
         cases.push((format!("no {member}"), changed));
     }
-    let mut missing: Vec<Value> = status()["missing"].as_array().unwrap().clone();
-    missing.pop();
-    cases.push(("seven gaps".into(), with("missing", json!(missing))));
-    missing.insert(0, json!("legacy_changes"));
-    cases.push(("gaps reordered".into(), with("missing", json!(missing))));
+    cases.push(("old missing field".into(), with("missing", json!([]))));
+    let mut mismatched = status();
+    mismatched["legacy_changes"]["value"][0]["name"] = json!("goals/_index.json");
+    cases.push(("legacy comparison mismatches the import".into(), mismatched));
     for (member, value) in [
         ("completeness", json!("complete")),
         ("tasks", json!(null)),
@@ -302,19 +291,11 @@ async fn a_status_outside_the_closed_result_is_not_returned() {
         cases.push((format!("{member} {value}"), with(member, value)));
     }
     let fields = status();
-    let positional: Vec<&Value> = [
-        "completeness",
-        "tasks",
-        "schema_version",
-        "journal_mode",
-        "writer_sync",
-        "wal_backlog_bytes",
-        "oldest_read_ms",
-        "missing",
-    ]
-    .iter()
-    .map(|member| &fields[*member])
-    .collect();
+    let positional: Vec<_> = fields
+        .as_object()
+        .expect("fixture object")
+        .values()
+        .collect();
     cases.push(("an array in field order".into(), json!(positional)));
     cases.push(("null".into(), Value::Null));
     cases.push((
