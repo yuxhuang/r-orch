@@ -2659,6 +2659,12 @@ async fn unrelated_settings_and_definitions_preserve_preapproval() {
                 vec![(Row(Config, "onboarding_completed"), json!(true))],
             ),
             (
+                "remote.listen",
+                json!({"enabled": true}),
+                None,
+                vec![(Row(Config, "peer.listen"), json!("127.0.0.1:7690"))],
+            ),
+            (
                 "task.definition.apply",
                 json!({"id": TASK, "definition": definition("patch", json!({
                     "title": "Task mentions preapproval"
