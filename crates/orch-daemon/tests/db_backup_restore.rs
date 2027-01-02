@@ -10,6 +10,9 @@
 //! or bounded by the clock.
 #![cfg(target_os = "linux")]
 
+#[path = "db_backup_restore/carried.rs"]
+mod carried;
+
 use orch_core::clock::iso_from_epoch_ms;
 use orch_core::store::finish::{RunFinish, RunOutcome, TaskFinish, TotalsDelta};
 use orch_core::store::intents::IntentPayload;
@@ -338,11 +341,8 @@ impl Project {
         assert_eq!(closed, 1);
     }
 
-    /// Two leased attempts, one local with its restart binding and one of a peer
-    /// with its open reservation, beside a finished peer attempt with its closed
-    /// reservation, a large unleased task, two pending intents and dispatch
-    /// saved on.
-    async fn new() -> Self {
+    /// A migrated data directory that holds the project row and no work.
+    fn empty() -> Self {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let base = temp.path().canonicalize().expect("its canonical path");
         set_mode(&base, 0o700);
@@ -369,7 +369,15 @@ impl Project {
         .expect("the recorded directory");
         drop(conn);
         drop(data);
+        project
+    }
 
+    /// Two leased attempts, one local with its restart binding and one of a peer
+    /// with its open reservation, beside a finished peer attempt with its closed
+    /// reservation, a large unleased task, two pending intents and dispatch
+    /// saved on.
+    async fn new() -> Self {
+        let project = Self::empty();
         let (storage, data) = project.open();
         let (local, session) = storage
             .transaction(caller(), Lane::Claims, |unit| {
