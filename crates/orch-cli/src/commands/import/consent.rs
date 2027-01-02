@@ -4,6 +4,7 @@ use serde_json::value::RawValue;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, IsTerminal, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 use tokio::time::{Instant, timeout_at};
@@ -46,6 +47,49 @@ pub(super) async fn ask(report: &str) -> bool {
         timeout_at(deadline, display_and_read(report, deadline)).await,
         Ok(Ok(true))
     ) && Instant::now() < deadline
+}
+
+/// The typed answer to an archive import's one question, whose preview is on
+/// stdout already. `None`: there is no terminal to ask at. A cancellation,
+/// like any failure to ask or to read, is a no.
+pub(super) async fn confirm_archive(cancel: &AtomicBool) -> Option<bool> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() || !io::stderr().is_terminal() {
+        return None;
+    }
+    let input = terminal("/proc/self/fd/0", false).ok()?;
+    let output = terminal("/proc/self/fd/2", true).ok()?;
+    let deadline = Instant::now() + PROMPT_LIMIT;
+    Some(ask_archive(&input, &output, cancel, deadline).await)
+}
+
+async fn ask_archive(
+    input: &AsyncFd<File>,
+    output: &AsyncFd<File>,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> bool {
+    let answer = async {
+        write_all(
+            output,
+            b"Type exactly 'confirm import' and press Enter to continue:\n",
+            deadline,
+        )
+        .await?;
+        read_answer(input).await
+    };
+    // The flag has no waker: a signal handler elsewhere sets it.
+    let cancelled = async {
+        while !cancel.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = cancelled => false,
+        answer = timeout_at(deadline, answer) => {
+            matches!(answer, Ok(Ok(true))) && Instant::now() < deadline
+        }
+    }
 }
 
 fn findings(report: &str) -> Option<&str> {
@@ -256,5 +300,57 @@ mod tests {
         let deadline = Instant::now() + PROMPT_LIMIT;
         assert!(timeout_at(deadline, read_answer(&terminal)).await.is_err());
         assert!(Instant::now() >= deadline);
+    }
+
+    fn pipe() -> (AsyncFd<File>, UnixStream) {
+        let (end, peer) = UnixStream::pair().expect("a synthetic terminal");
+        end.set_nonblocking(true).expect("nonblocking");
+        (
+            register_file(File::from(OwnedFd::from(end))).expect("register"),
+            peer,
+        )
+    }
+
+    #[tokio::test]
+    async fn an_archive_question_takes_the_exact_phrase_and_shows_what_to_type() {
+        for (line, accepted) in [(ANSWER, true), (b"confirm restore\n".as_slice(), false)] {
+            let (input, mut typing) = pipe();
+            let (output, mut screen) = pipe();
+            typing.write_all(line).expect("type the answer");
+            let cancel = AtomicBool::new(false);
+            let deadline = Instant::now() + PROMPT_LIMIT;
+            assert_eq!(
+                ask_archive(&input, &output, &cancel, deadline).await,
+                accepted
+            );
+            drop(output);
+            let mut shown = String::new();
+            screen.read_to_string(&mut shown).expect("the question");
+            assert!(shown.contains("confirm import"), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_archive_question_stops_waiting_for_its_answer() {
+        let (input, mut typing) = pipe();
+        let (output, _screen) = pipe();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let later = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            later.store(true, Ordering::Relaxed);
+        });
+        let deadline = Instant::now() + PROMPT_LIMIT;
+        let accepted = tokio::time::timeout(
+            Duration::from_secs(5),
+            ask_archive(&input, &output, &cancel, deadline),
+        )
+        .await
+        .expect("cancellation ends the wait");
+        assert!(!accepted);
+
+        // A phrase that arrives with the cancellation does not count.
+        typing.write_all(ANSWER).expect("type the answer");
+        assert!(!ask_archive(&input, &output, &cancel, deadline).await);
     }
 }
