@@ -7680,6 +7680,8 @@ mod tests {
         mod db_prune;
         mod db_query;
         mod db_reads;
+        #[path = "../served_metrics.rs"]
+        mod served_metrics;
 
         async fn start(
             fixture: &Fixture,
