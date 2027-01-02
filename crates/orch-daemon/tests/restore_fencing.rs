@@ -5,13 +5,16 @@
 //! daemon runs and nothing is dispatched. Linux, as the listener observation is.
 #![cfg(target_os = "linux")]
 
+use orch_core::RunUsage;
 use orch_core::clock::{Clock, iso_from_epoch_ms};
 use orch_core::process::HeldProcessManager;
+use orch_core::store::events::{AppendResult, SequencedEvent};
+use orch_core::store::finish::{FinishOutcome, FinishRefusal, RunFinish, RunOutcome, TotalsDelta};
 use orch_core::store::leases::{ClaimOutcome, ClaimedRunOutcome, Lease, NewLease};
 use orch_core::store::retries::Retry;
 use orch_core::store::{Caller, Entity, EntityKind, Lane, Principal, StorageExt, StoreError};
 use orch_daemon::{OfflinePlace, RestoreOutcome, RestorePreview, RestoreRequest, restore_offline};
-use orch_domain::Run;
+use orch_domain::{Run, RunEvent, RunEventType, RunStatus};
 use orch_infra::data_dir::{DataDir, Holder, LockKind};
 use orch_infra::process::gate::SpawnWork;
 use orch_infra::process::held::LinuxHeldProcessManager;
@@ -22,6 +25,7 @@ use orch_infra::sqlite::{
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -190,6 +194,55 @@ impl Open {
         self.storage
             .transaction(caller(), Lane::Claims, move |unit| {
                 unit.release_lease(TASK, &lineage, epoch)
+            })
+            .await
+    }
+
+    /// One event of the fenced run, under the given token.
+    async fn append(&self, lineage: &str, epoch: u64) -> Result<AppendResult, StoreError> {
+        let lineage = lineage.to_owned();
+        let event = SequencedEvent {
+            seq: 1,
+            event: RunEvent {
+                timestamp: STAMP.into(),
+                event_type: RunEventType::AgentOutput,
+                data: json!("invented output"),
+            },
+        };
+        self.storage
+            .transaction(caller(), Lane::Events, move |unit| {
+                unit.append_events(RUN, &lineage, epoch, &[event])
+            })
+            .await
+    }
+
+    /// The fenced run's finish, as its supervisor would send it.
+    async fn finish(&self, lineage: &str, epoch: u64) -> Result<FinishOutcome, StoreError> {
+        let finish = RunFinish {
+            run: RUN.into(),
+            lineage: lineage.to_owned(),
+            epoch,
+            outcome: RunOutcome {
+                status: RunStatus::Succeeded,
+                finished_at: STAMP.into(),
+                error: None,
+                error_kind: None,
+                tokens: None,
+            },
+            usage: RunUsage::default(),
+            result: None,
+            task: None,
+            agent: None,
+            retry: None,
+            totals: TotalsDelta {
+                runs: 1,
+                ..TotalsDelta::default()
+            },
+            remove_workspace: false,
+        };
+        self.storage
+            .transaction(caller(), Lane::Entities, move |unit| {
+                unit.finish_run(&finish, NOW + 1)
             })
             .await
     }
@@ -387,6 +440,37 @@ impl Project {
         stop_runs: bool,
         assume_stopped: &[&str],
     ) -> (RestoreOutcome, usize) {
+        let mut questions = 0;
+        let outcome = self
+            .restore_showing_with(backup, false, stop_runs, assume_stopped, &mut |preview| {
+                if matches!(preview, RestorePreview::Question) {
+                    questions += 1;
+                }
+                Ok(answer)
+            })
+            .await;
+        (outcome, questions)
+    }
+
+    /// One restore whose disclosure and question go to `show`.
+    async fn restore_showing(
+        &self,
+        backup: &Path,
+        yes: bool,
+        show: &mut dyn FnMut(RestorePreview<'_>) -> io::Result<bool>,
+    ) -> RestoreOutcome {
+        self.restore_showing_with(backup, yes, false, &[], show)
+            .await
+    }
+
+    async fn restore_showing_with(
+        &self,
+        backup: &Path,
+        yes: bool,
+        stop_runs: bool,
+        assume_stopped: &[&str],
+        show: &mut dyn FnMut(RestorePreview<'_>) -> io::Result<bool>,
+    ) -> RestoreOutcome {
         let place = OfflinePlace {
             project: self.base.join("project"),
             data_home: self.base.join("home"),
@@ -396,19 +480,11 @@ impl Project {
         };
         let request = RestoreRequest::Restore {
             backup: backup.to_owned(),
-            yes: false,
+            yes,
             stop_runs,
             assume_stopped: assume_stopped.iter().map(|run| (*run).to_owned()).collect(),
         };
-        let mut questions = 0;
-        let outcome = restore_offline(place, request, &mut |preview| {
-            if matches!(preview, RestorePreview::Question) {
-                questions += 1;
-            }
-            Ok(answer)
-        })
-        .await;
-        (outcome, questions)
+        restore_offline(place, request, show).await
     }
 
     /// The run records the process `sleeper`, or none.
@@ -434,6 +510,74 @@ impl Project {
         let (outcome, _) = self.restore(backup, true).await;
         assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
         outcome
+    }
+
+    /// A backup that holds enabled and not enabled identities and tokens. The
+    /// live database then revokes one token and disables one identity, so a
+    /// restore of the backup would re-enable both.
+    async fn reenabling_backup(&self) -> PathBuf {
+        self.add_identities_and_tokens();
+        let open = self.open();
+        open.storage
+            .ensure_generation(caller())
+            .await
+            .expect("the copy ID");
+        let backup = self.backup(&open).await;
+        open.close().await;
+        self.revoke_and_disable();
+        backup
+    }
+
+    /// Rows written below storage, as no operation of this release makes them.
+    fn add_identities_and_tokens(&self) {
+        let data = DataDir::acquire(&self.data(), &holder()).expect("the data directory");
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a connection");
+        conn.execute_batch(
+            "INSERT INTO identities(id,kind,name,enabled,created_at,disabled_at,revision) VALUES
+               ('svc','service','Synthetic service',1,0,NULL,1),
+               ('off','service','Disabled service',0,0,1,1);
+             INSERT INTO identity_tokens(id,identity_id,token_sha256,created_at,revoked_at) VALUES
+               ('tkn_kept','svc','hash-kept',0,NULL),
+               ('tkn_later','local_worker','hash-later',0,NULL),
+               ('tkn_live','svc','hash-live',0,NULL),
+               ('tkn_revoked','svc','hash-revoked',0,7),
+               ('tkn_of_off','off','hash-off',0,NULL);",
+        )
+        .expect("the synthetic rows");
+    }
+
+    /// Turns one listed token and one listed identity off, also below storage.
+    fn revoke_and_disable(&self) {
+        let data = DataDir::acquire(&self.data(), &holder()).expect("the data directory");
+        let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("a connection");
+        conn.execute_batch(
+            "UPDATE identity_tokens SET revoked_at=9 WHERE id='tkn_kept';
+             UPDATE identities SET enabled=0, disabled_at=9 WHERE id='local_worker';",
+        )
+        .expect("the synthetic rows");
+    }
+
+    /// Everything a restore may change: every row, the generation file, and the
+    /// names in the data directory and in its backups.
+    fn restorable(&self) -> (Rows, Vec<u8>, Vec<String>, Vec<String>) {
+        let names = |dir: PathBuf| -> Vec<String> {
+            let mut names: Vec<_> = fs::read_dir(dir)
+                .expect("a directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .map(|name| name.into_string().expect("a text name"))
+                .collect();
+            names.sort();
+            names
+        };
+        let rows = self.rows();
+        (
+            rows,
+            fs::read(self.data().join("generation")).expect("the generation file"),
+            names(self.data()),
+            names(self.data().join("backups")),
+        )
     }
 
     /// A claim, a backup that holds it, and a second claim of the same task that
@@ -792,6 +936,19 @@ async fn an_earlier_lineage_is_refused_after_a_restart() {
                 "{refused:?}"
             );
         }
+        let appended = open.append(&stale.lineage, epoch).await;
+        assert!(
+            matches!(appended, Err(StoreError::StaleEpoch)),
+            "{appended:?}"
+        );
+        let finished = open.finish(&stale.lineage, epoch).await;
+        assert!(
+            matches!(
+                finished,
+                Ok(FinishOutcome::Refused(FinishRefusal::EarlierLineage))
+            ),
+            "{finished:?}"
+        );
     }
     open.close().await;
     assert_eq!(project.rows(), before, "a refusal changes no row");
@@ -801,8 +958,26 @@ async fn an_earlier_lineage_is_refused_after_a_restart() {
         .renew(&current.lineage, current.epoch)
         .await
         .expect("the current holder still renews");
-    open.close().await;
     assert_eq!(renewed.epoch, current.epoch);
+    // The same append and finish are taken under the current lineage, and the
+    // row comparison above sees what they write.
+    let appended = open
+        .append(&current.lineage, current.epoch)
+        .await
+        .expect("the current holder still appends");
+    assert_eq!(appended.stored, 1);
+    let finished = open.finish(&current.lineage, current.epoch).await;
+    assert!(
+        matches!(finished, Ok(FinishOutcome::ReleasedOnly { .. })),
+        "{finished:?}"
+    );
+    open.close().await;
+    let after = project.rows();
+    assert_eq!(
+        (before["run_events"].len(), after["run_events"].len()),
+        (0, 1)
+    );
+    assert_eq!((before["leases"].len(), after["leases"].len()), (1, 0));
 }
 
 #[tokio::test]
@@ -922,6 +1097,102 @@ async fn a_database_made_in_an_empty_directory_starts_a_new_lineage() {
         matches!(refused, Err(StoreError::StaleEpoch)),
         "{refused:?}"
     );
+}
+
+/// What one preview shows, as a line a test can compare.
+fn line(preview: RestorePreview<'_>) -> String {
+    match preview {
+        RestorePreview::ReplacedRead => "replaced state read".into(),
+        RestorePreview::Identity { id, marked_off, .. } => {
+            format!("identity {id}, off in the replaced state: {marked_off:?}")
+        }
+        RestorePreview::Token {
+            id,
+            identity_id,
+            marked_off,
+            ..
+        } => format!("token {id} of {identity_id}, off in the replaced state: {marked_off:?}"),
+        RestorePreview::Workspaces(_) => "workspaces".into(),
+        RestorePreview::Preapproval { .. } => "preapproval".into(),
+        RestorePreview::HeldFinishes(_) => "held finishes".into(),
+        RestorePreview::Shown => "shown".into(),
+        RestorePreview::Question => "question".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// R78 over the public entry: what is listed, and that the list comes before the
+/// one question, which `--yes` answers without asking.
+#[tokio::test]
+async fn restore_lists_reenabled_identities_and_tokens() {
+    const LISTED: [&str; 11] = [
+        "replaced state read",
+        "identity local_owner, off in the replaced state: Some(false)",
+        "identity local_worker, off in the replaced state: Some(true)",
+        "identity svc, off in the replaced state: Some(false)",
+        "token tkn_kept of svc, off in the replaced state: Some(true)",
+        "token tkn_later of local_worker, off in the replaced state: Some(true)",
+        "token tkn_live of svc, off in the replaced state: Some(false)",
+        "workspaces",
+        "preapproval",
+        "held finishes",
+        "shown",
+    ];
+    for yes in [false, true] {
+        let project = Project::new().await;
+        let backup = project.reenabling_backup().await;
+        let mut shown = Vec::new();
+        let outcome = project
+            .restore_showing(&backup, yes, &mut |preview| {
+                shown.push(line(preview));
+                Ok(true)
+            })
+            .await;
+        assert_eq!(outcome.exit_code, 0, "--yes {yes}: {}", outcome.detail);
+        let mut expected = LISTED.to_vec();
+        if !yes {
+            expected.push("question");
+        }
+        assert_eq!(shown, expected, "--yes {yes}");
+    }
+}
+
+/// R78 over the public entry: a refused answer, an answer that cannot be read and
+/// a list that cannot be shown each leave the project as it was.
+#[tokio::test]
+async fn restore_without_confirmation_changes_nothing() {
+    let project = Project::new().await;
+    let backup = project.reenabling_backup().await;
+    let before = project.restorable();
+
+    for (case, yes, fails_at) in [
+        ("declined", false, None),
+        ("unread answer", false, Some("question")),
+        ("unshown list with --yes", true, Some("replaced state read")),
+    ] {
+        let mut reached = false;
+        let outcome = project
+            .restore_showing(&backup, yes, &mut |preview| {
+                let line = line(preview);
+                reached |= line == fails_at.unwrap_or("question");
+                if fails_at == Some(line.as_str()) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(false)
+            })
+            .await;
+        assert!(reached, "{case}: {}", outcome.detail);
+        assert_eq!(outcome.exit_code, 1, "{case}: {}", outcome.detail);
+        assert_eq!(outcome.lineage, None, "{case}");
+        assert_eq!(project.restorable(), before, "{case}");
+    }
+
+    // The same restore, confirmed, changes what was compared.
+    project.restored(&backup).await;
+    let after = project.restorable();
+    assert_ne!(after.0, before.0, "the rows");
+    assert_ne!(after.1, before.1, "the generation file");
+    assert_ne!(after.3, before.3, "the backups");
 }
 
 #[tokio::test]

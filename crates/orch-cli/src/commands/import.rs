@@ -12,6 +12,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 
 #[cfg(target_os = "linux")]
 mod consent;
+mod source;
 
 #[derive(Debug, Args)]
 pub struct ImportCmd {
@@ -65,6 +66,19 @@ fn single_selection(values: &[String]) -> Result<Option<String>, ()> {
         [one] => Ok(Some(one.clone())),
         _ => Err(()),
     }
+}
+
+#[allow(
+    dead_code,
+    reason = "archive selection has no public caller until stopped archive import is admitted"
+)]
+async fn select_source(
+    args: &ImportCmd,
+    cwd: &Path,
+) -> Result<source::ImportSource, orch_daemon::ImportOutcome> {
+    source::select(args, cwd)
+        .await
+        .map_err(|detail| refusal(&detail))
 }
 
 pub async fn run(cli: &crate::tree::Cli, args: &ImportCmd, cwd: &Path) -> ExitCode {
@@ -293,6 +307,7 @@ impl<'de> serde::Deserialize<'de> for ReportSyntax {
 
 #[cfg(test)]
 mod tests {
+    use super::source::ImportSource;
     use super::*;
 
     fn outcome(report: &str) -> orch_daemon::ImportOutcome {
@@ -352,6 +367,107 @@ mod tests {
 
     fn selected(args: &[&str]) -> Result<Option<String>, ()> {
         single_selection(&parse(args).unwrap().memory_limit_bytes)
+    }
+
+    #[tokio::test]
+    async fn selects_a_regular_export_and_preserves_legacy_resume() {
+        let root = tempfile::tempdir().expect("create an isolated import fixture");
+        let legacy = root.path().join("legacy");
+        let archive = root.path().join("export");
+        std::fs::create_dir(&legacy).expect("create the legacy source directory");
+        std::fs::write(&archive, b"synthetic archive bytes").expect("write the regular file");
+        let legacy_alias = root.path().join("legacy-alias");
+        std::os::unix::fs::symlink("legacy", &legacy_alias)
+            .expect("create a legacy directory alias");
+        let relative_archive = parse(&["--from", "export"]).expect("parse an archive import");
+        assert_eq!(
+            select_source(&relative_archive, root.path())
+                .await
+                .map_err(|refusal| refusal.detail)
+                .expect("select the archive"),
+            ImportSource::Archive { path: archive }
+        );
+        let explicit_legacy =
+            parse(&["--from", "legacy", "--resume"]).expect("parse legacy resume");
+        let aliased_legacy =
+            parse(&["--from", "legacy-alias", "--resume"]).expect("parse an aliased legacy resume");
+        let implicit_legacy = parse(&["--resume"]).expect("parse implicit legacy resume");
+        for (args, cwd, expected) in [
+            (&explicit_legacy, root.path(), &legacy),
+            (&aliased_legacy, root.path(), &legacy_alias),
+            (&implicit_legacy, legacy.as_path(), &legacy),
+        ] {
+            assert_eq!(
+                select_source(args, cwd)
+                    .await
+                    .map_err(|refusal| refusal.detail)
+                    .expect("select the legacy directory"),
+                ImportSource::Legacy {
+                    path: expected.clone(),
+                    resume: true
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resume_is_refused_for_an_export_file_before_writes() {
+        let root = tempfile::tempdir().expect("create an isolated import fixture");
+        let archive = root.path().join("export");
+        let destination = root.path().join("destination");
+        std::fs::write(&archive, b"synthetic archive bytes").expect("write the regular file");
+        std::fs::create_dir(&destination).expect("create the synthetic destination");
+        for flags in [&[][..], &["--yes"], &["--dry-run"]] {
+            let mut argv = vec!["--from", "export", "--resume"];
+            argv.extend_from_slice(flags);
+            let args = parse(&argv).expect("parse archive resume");
+            let refusal = select_source(&args, root.path())
+                .await
+                .expect_err("archive resume must not select an offline worker");
+            assert_eq!(refusal.exit_code, 2);
+            assert_eq!(refusal.detail, "archive import does not support --resume");
+            assert_eq!(refusal.imported, 0);
+            assert!(!refusal.unfinished);
+        }
+        assert_eq!(
+            std::fs::read(&archive).expect("read back the archive"),
+            b"synthetic archive bytes"
+        );
+        assert_eq!(
+            std::fs::read_dir(&destination)
+                .expect("read the destination")
+                .count(),
+            0
+        );
+        assert_eq!(
+            std::fs::read_dir(root.path())
+                .expect("read the fixture root")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_an_archive_symlink_without_selecting_a_route() {
+        let root = tempfile::tempdir().expect("create an isolated import fixture");
+        let archive = root.path().join("export");
+        std::fs::write(&archive, b"synthetic archive bytes").expect("write the regular file");
+        std::os::unix::fs::symlink("export", root.path().join("alias")).expect("create the link");
+        for path in ["alias", "alias/"] {
+            let args = parse(&["--from", path]).expect("parse a linked source");
+            let refusal = select_source(&args, root.path())
+                .await
+                .expect_err("a link to an archive must not reach either importer");
+            assert_eq!(refusal.exit_code, 2);
+        }
+        assert_eq!(
+            std::fs::read(&archive).expect("read back the archive"),
+            b"synthetic archive bytes"
+        );
+        assert_eq!(
+            std::fs::read_link(root.path().join("alias")).expect("read back the link"),
+            Path::new("export")
+        );
     }
 
     #[test]
