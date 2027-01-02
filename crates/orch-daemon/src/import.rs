@@ -1077,7 +1077,10 @@ async fn execute(
         };
         match completed {
             Ok(Err(CompletionError::Memory(failure))) => return memory_outcome(failure),
-            Ok(Err(error @ CompletionError::MissingProjectDirectory)) => {
+            Ok(Err(
+                error @ (CompletionError::MissingProjectDirectory
+                | CompletionError::OtherCompletedImport),
+            )) => {
                 return outcome(2, &error.to_string());
             }
             Ok(Ok(BudgetedCompletion {

@@ -8,6 +8,10 @@
 use super::{escaped, escaped_in_strings};
 use crate::output::StructuredFormat;
 use clap::Args;
+use orch_daemon::HeldEffect;
+#[cfg(test)]
+use orch_daemon::HeldFinish;
+use orch_daemon::HeldFinishes;
 use orch_daemon::OfflinePlace;
 use orch_daemon::RestoreOutcome;
 use orch_daemon::RestorePreview;
@@ -122,6 +126,9 @@ pub(super) enum Preview<'a> {
     UncheckedRuns {
         runs: u64,
     },
+    HeldFinishes {
+        held_finishes: &'a HeldFinishes,
+    },
 }
 
 enum Phase {
@@ -178,9 +185,12 @@ impl<'a> PreviewWriter<'a> {
                 Phase::Rows(ReplacedState::Read | ReplacedState::Absent) | Phase::LastWarning,
                 Preview::Workspaces { .. },
             )
-            | (Phase::More, Preview::Preapproval { .. } | Preview::UncheckedRuns { .. }) => {
-                Phase::More
-            }
+            | (
+                Phase::More,
+                Preview::Preapproval { .. }
+                | Preview::UncheckedRuns { .. }
+                | Preview::HeldFinishes { .. },
+            ) => Phase::More,
             _ => return Err(malformed()),
         };
 
@@ -313,7 +323,83 @@ fn show_text(output: &mut dyn Write, event: Preview<'_>) -> io::Result<()> {
             "Run records with a process id and no start identity: {runs}. \
              Whether those processes still run cannot be checked."
         ),
+        Preview::HeldFinishes { held_finishes } => show_held(output, held_finishes),
     }
+}
+
+/// D-1: one text for the disclosure before consent and for the report.
+fn show_held(output: &mut dyn Write, held: &HeldFinishes) -> io::Result<()> {
+    let (finishes, failed_check, unreadable) = match held {
+        HeldFinishes::NotListed { reason } => {
+            return writeln!(
+                output,
+                "Held finishes could not be listed: {:?}",
+                escaped(reason)
+            );
+        }
+        HeldFinishes::Listed {
+            finishes,
+            failed_check,
+            unreadable,
+        } => (finishes, *failed_check, *unreadable),
+    };
+    let count = finishes.len() as u64 + failed_check + unreadable;
+    if count == 0 {
+        return writeln!(output, "0 held finishes");
+    }
+    let noun = if count == 1 { "finish" } else { "finishes" };
+    writeln!(
+        output,
+        "{count} held {noun}; the restore applies none of them"
+    )?;
+    for finish in finishes {
+        write!(
+            output,
+            "  run {:?} of project {:?}: ",
+            escaped(&finish.run),
+            escaped(&finish.project),
+        )?;
+        match &finish.effect {
+            HeldEffect::Absent => writeln!(output, "absent in the backup"),
+            HeldEffect::Finished { lease_ends: false } => {
+                writeln!(output, "finished in the backup; unchanged")
+            }
+            HeldEffect::Finished { lease_ends: true } => {
+                writeln!(output, "finished in the backup; its lease ends")
+            }
+            HeldEffect::Unleased => writeln!(
+                output,
+                "unfinished in the backup with no lease; unchanged by the restore"
+            ),
+            HeldEffect::RunCancelled => writeln!(
+                output,
+                "unfinished in the backup; the run is cancelled and its lease ends, \
+                 no task changes"
+            ),
+            HeldEffect::TaskCancelled { task } => writeln!(
+                output,
+                "unfinished in the backup; the run is cancelled and its lease ends; \
+                 task {:?} will be cancelled, no cascade",
+                escaped(task)
+            ),
+            HeldEffect::TaskReturned { task } => writeln!(
+                output,
+                "unfinished in the backup; the run is cancelled and its lease ends; \
+                 task {:?} returns to todo for its new assignee",
+                escaped(task)
+            ),
+            HeldEffect::NotJudged => {
+                writeln!(output, "what the restore would do could not be judged")
+            }
+        }?;
+    }
+    if failed_check > 0 {
+        writeln!(output, "  failed a check: {failed_check}")?;
+    }
+    if unreadable > 0 {
+        writeln!(output, "  could not be read: {unreadable}")?;
+    }
+    Ok(())
 }
 
 pub(super) struct ShownPreview(());
@@ -453,9 +539,9 @@ pub(super) async fn run(cli: &crate::tree::Cli, args: &RestoreArgs, cwd: &Path) 
     }
     // A structured stdout stays the one document of the disclosure.
     let written = if format.is_some() || outcome.exit_code != 0 {
-        report(&outcome, &mut io::stderr())
+        report(&outcome, args.continue_restore, &mut io::stderr())
     } else {
-        report(&outcome, &mut io::stdout())
+        report(&outcome, args.continue_restore, &mut io::stdout())
     };
     match written {
         Ok(()) => ExitCode::from(outcome.exit_code),
@@ -562,11 +648,13 @@ fn row(preview: RestorePreview<'_>) -> io::Result<Preview<'_>> {
             statement: restored.then_some(PREAPPROVAL),
         },
         RestorePreview::UncheckedRuns(runs) => Preview::UncheckedRuns { runs },
+        RestorePreview::HeldFinishes(held_finishes) => Preview::HeldFinishes { held_finishes },
         RestorePreview::Shown | RestorePreview::Question => return Err(malformed()),
     })
 }
 
-fn report(outcome: &RestoreOutcome, output: &mut dyn Write) -> io::Result<()> {
+/// `continued` says that the form was `--continue`.
+fn report(outcome: &RestoreOutcome, continued: bool, output: &mut dyn Write) -> io::Result<()> {
     writeln!(output, "{}", escaped(&outcome.detail))?;
     for (name, value) in [
         ("lineage", &outcome.lineage),
@@ -579,6 +667,17 @@ fn report(outcome: &RestoreOutcome, output: &mut dyn Write) -> io::Result<()> {
     }
     if let Some(ended) = outcome.ended_leases {
         writeln!(output, "  runs ended: {ended}")?;
+    }
+    if let Some(held) = &outcome.held_finishes {
+        // D-1.3.
+        if continued {
+            writeln!(
+                output,
+                "Held finishes, recomputed from the replaced spool; not the record of what \
+                 was shown before"
+            )?;
+        }
+        show_held(output, held)?;
     }
     output.flush()
 }

@@ -55,6 +55,264 @@ async fn cascade_dependencies(f: &Fixture, root: &std::path::Path) -> Dependenci
     }
 }
 
+#[tokio::test]
+async fn explicit_exhaustion_settles_once_without_reaching_launch() {
+    use orch_core::store::{
+        attention::{
+            Attention, AttentionFacts, AttentionFilter, DeadlineGate, DiagnosticClass,
+            RetryDeletionRoute, RetryOperation,
+        },
+        intents::Intent,
+        retries::Retry,
+    };
+    use orch_core::test_support::process::FakeHeldProcessManager;
+    use orch_domain::OrchestratorEvent;
+
+    const TASK: &str = "tsk_ex00001";
+    const AGENT: &str = "agt_ex00001";
+    const RUN: &str = "run_0000001";
+    const KEY: &str = "synthetic-exhaustion-v1";
+
+    #[derive(Debug, PartialEq)]
+    struct State {
+        task: Record,
+        agent: Record,
+        retry: Option<Retry>,
+        reports: Vec<Attention>,
+        runs: Vec<Record>,
+        leases: Vec<Lease>,
+        intents: Vec<Intent>,
+        events: Vec<SequencedEvent>,
+    }
+
+    async fn state(storage: &dyn Storage) -> State {
+        let view = storage.read(caller()).await.expect("fresh snapshot");
+        State {
+            task: view
+                .get(EntityKind::Task, TASK)
+                .await
+                .expect("read task")
+                .expect("task"),
+            agent: view
+                .get(EntityKind::Agent, AGENT)
+                .await
+                .expect("read agent")
+                .expect("agent"),
+            retry: view.read_retry(TASK).await.expect("read retry"),
+            reports: view
+                .read_attention_page(AttentionFilter::All, None, 16)
+                .await
+                .expect("read exhaustion reports")
+                .items,
+            runs: rows(
+                view.as_ref(),
+                Filter::Runs {
+                    task: None,
+                    agent: None,
+                    finished_since: None,
+                },
+            )
+            .await
+            .expect("read runs"),
+            leases: view.read_leases().await.expect("read leases"),
+            intents: view
+                .read_pending_intents(0, 16)
+                .await
+                .expect("read intents"),
+            events: view.read_events(RUN, 0, 16).await.expect("read run events"),
+        }
+    }
+
+    for (kind, diagnostic) in [
+        ("memory", DiagnosticClass::UnverifiedBudget),
+        ("file", DiagnosticClass::UnverifiedExternal),
+        ("sqlite", DiagnosticClass::UnverifiedExternal),
+    ] {
+        let fixture = Fixture::new(kind).await;
+        fixture
+            .storage
+            .transaction(caller(), Lane::Entities, |unit| {
+                let mut task = orch_core::test_support::make_task();
+                task.id = TASK.into();
+                task.status = TaskStatus::Retrying;
+                task.assignee = None;
+                task.attempts = 3;
+                task.max_attempts = 3;
+                unit.create(Entity::Task(Box::new(task)))?;
+                let mut agent = orch_core::test_support::make_agent();
+                agent.id = AGENT.into();
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                unit.put_retry(&Retry {
+                    task: TASK.into(),
+                    attempt: 99,
+                    due_at: 10_000,
+                    error: "x".repeat(65_537),
+                })
+            })
+            .await
+            .expect("seed the exhausted task and future retry");
+        let mut deps = cascade_dependencies(&fixture, fixture.root.path()).await;
+        let process = Arc::new(FakeHeldProcessManager::new());
+        deps.process = process.clone();
+        deps.clock = Arc::new(FixedClock::at(1_000));
+        let mut announced = deps.events.subscribe();
+        let spool = crate::orchestrator::lifecycle_v2::finish::disposal_test_spool(&fixture).await;
+        let runtime = Runtime::new(deps, spool, "synthetic-lineage".into()).expect("test runtime");
+        let before = state(fixture.storage.as_ref()).await;
+        assert!(
+            matches!(&before.retry, Some(retry) if retry.attempt == 99 && retry.due_at == 10_000)
+        );
+        let request = Dispatch {
+            task: TASK.into(),
+            agent: AGENT.into(),
+            key: KEY.into(),
+            explicit: true,
+        };
+        let body = request_hash(&request).expect("hash the start body");
+        let mut committed = None;
+
+        for (cancelled, explicit) in [(true, true), (false, true), (false, false)] {
+            let control = Arc::new(Control::new());
+            if cancelled {
+                control.cancellation().cancel();
+            }
+            // The coordinator consumes this override immediately before it
+            // invokes Factory::start, even if the sealed factory refuses.
+            *control.seams.ordinary_factory.lock().expect("factory seam") =
+                Some(runtime.deps.factory.clone());
+            let hold_calls = Arc::new(AtomicUsize::new(0));
+            let observed_holds = hold_calls.clone();
+            *control.seams.start_before_hold.lock().expect("hold seam") =
+                Some(Box::new(move || {
+                    observed_holds.fetch_add(1, Ordering::SeqCst);
+                }));
+            let outcome = tokio::time::timeout(
+                HANG_GUARD,
+                execute(
+                    runtime.deps.clone(),
+                    runtime.finish.clone(),
+                    runtime.serial.clone(),
+                    Dispatch {
+                        explicit,
+                        ..request.clone()
+                    },
+                    if explicit {
+                        Origin::Owner
+                    } else {
+                        Origin::Automatic
+                    },
+                    control.clone(),
+                    None,
+                    runtime.continuations.clone(),
+                    &mut None,
+                ),
+            )
+            .await
+            .expect("coordinator answered before the deadline");
+            assert_eq!(
+                usize::from(
+                    control
+                        .seams
+                        .ordinary_factory
+                        .lock()
+                        .expect("factory seam")
+                        .is_none()
+                ),
+                0,
+                "{kind}: Factory::start calls"
+            );
+            assert_eq!(hold_calls.load(Ordering::SeqCst), 0, "{kind}: hold calls");
+            assert_eq!(
+                process.counts(),
+                (0, 0, 0, 0),
+                "{kind}: fake process activity"
+            );
+            let after = state(fixture.storage.as_ref()).await;
+            let events = announced.try_drain();
+            assert_eq!(
+                start::replay_start(
+                    fixture.storage.as_ref(),
+                    caller(),
+                    KEY.into(),
+                    body.clone(),
+                    1_000,
+                )
+                .await
+                .expect("read the explicit request receipt"),
+                None,
+                "{kind}"
+            );
+            if cancelled {
+                assert!(
+                    matches!(outcome, Ok(Outcome::Cancelled)),
+                    "{kind}: {outcome:?}"
+                );
+                assert_eq!(after, before, "{kind}: cancelled request made no writes");
+                assert!(
+                    events.is_empty(),
+                    "{kind}: cancelled request published nothing"
+                );
+                continue;
+            }
+            assert_eq!(
+                after.task.revision.get(),
+                before.task.revision.get() + 1,
+                "{kind}"
+            );
+            assert!(
+                matches!(&after.task.entity, Entity::Task(task)
+                if task.status == TaskStatus::Failed && task.attempts == 3),
+                "{kind}"
+            );
+            assert_eq!(after.agent, before.agent, "{kind}");
+            assert_eq!(after.retry, None, "{kind}");
+            assert_eq!(after.runs, before.runs, "{kind}");
+            assert_eq!(after.leases, before.leases, "{kind}");
+            assert_eq!(after.intents, before.intents, "{kind}");
+            assert_eq!(after.events, before.events, "{kind}");
+            assert!(
+                matches!(after.reports.as_slice(), [report]
+                    if report.opened_at == 1_000 && matches!(&report.facts, AttentionFacts::RetryDiagnosticDeleted {
+                        task, route: RetryDeletionRoute::ExhaustionRoot, due_at: 10_000,
+                        gate: DeadlineGate::NotApplicable, class,
+                        operation: RetryOperation::Exhaustion {
+                            root, root_revision, position: 1, count: 1,
+                        }, ..
+                    } if task == TASK && root == TASK && *class == diagnostic
+                        && *root_revision == before.task.revision.get())),
+                "{kind}: exactly one durable exhaustion report"
+            );
+            if explicit {
+                assert!(
+                    matches!(outcome, Ok(Outcome::Exhausted(1))),
+                    "{kind}: {outcome:?}"
+                );
+                assert!(
+                    matches!(events.as_slice(), [event] if matches!(event.as_ref(),
+                    OrchestratorEvent::TaskStatusChanged {
+                        task_id, from: TaskStatus::Retrying, to: TaskStatus::Failed,
+                    } if task_id == TASK)),
+                    "{kind}: one terminal notification"
+                );
+                committed = Some(after);
+            } else {
+                // Automatic scheduling cannot restart a Failed task. A fresh
+                // explicit rerun can and is covered by V1.3 at the start seam.
+                assert!(
+                    matches!(outcome, Ok(Outcome::Blocked(Blocked::Unavailable))),
+                    "{kind}: {outcome:?}"
+                );
+                assert!(events.is_empty(), "{kind}: repeat published nothing");
+                assert_eq!(Some(after), committed, "{kind}: repeat made no writes");
+            }
+        }
+        runtime.shutdown().await;
+        if let Some(sql) = fixture.sqlite {
+            sql.close().await.expect("close the synthetic SQLite store");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct ImportedR39 {
     source: std::path::PathBuf,

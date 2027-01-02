@@ -159,6 +159,16 @@ fn order_key(store: Store, name: &OsStr) -> &[u8] {
     }
 }
 
+/// Whether the listing of `tasks/`, sorted by [`order_key`], has the file of `id`.
+fn listed_task(listed: &[&OsString], id: &str) -> bool {
+    let id = id.as_bytes();
+    let first = listed.partition_point(|name| order_key(Store::Tasks, name) < id);
+    listed[first..]
+        .iter()
+        .take_while(|name| order_key(Store::Tasks, name) == id)
+        .any(|name| matches!(classify(Store::Tasks, name), Name::Document(_)))
+}
+
 struct Level {
     dir: ConfinedDir,
     names: Vec<OsString>,
@@ -557,6 +567,31 @@ impl Check<'_> {
             mechanism: None,
             phase: None,
         });
+    }
+
+    /// R65 and R97: one note for each text field of `value` that goes into a blob.
+    /// `prefix` is the field path of `value` inside its file.
+    pub(super) fn long_text_notes<T: serde::Serialize + ?Sized>(
+        &mut self,
+        path: &str,
+        prefix: &str,
+        value: &T,
+    ) -> Result<(), PreflightError> {
+        let found = super::long_text::long_texts(value)
+            .map_err(|_| PreflightError::Source("a decoded value cannot be measured".into()))?;
+        for text in found {
+            let field = escape(OsStr::new(&format!("{prefix}{}", text.field)));
+            self.report.notes.push(Finding {
+                path: path.to_owned(),
+                rule: "field_over_64_kib",
+                limit: Some(super::long_text::INLINE_BYTES),
+                observed: Some(text.bytes.to_string()),
+                detail: format!("field {field} is stored as a blob"),
+                mechanism: None,
+                phase: None,
+            });
+        }
+        Ok(())
     }
 
     pub(super) fn io(&mut self, path: &str, error: &io::Error) {
@@ -1002,7 +1037,7 @@ impl Check<'_> {
             // plan is matched in this order.
             ByteRadix::sort(&mut names, |name| order_key(store, name));
         }
-        for (file_position, name) in names.into_iter().enumerate() {
+        for (file_position, &name) in names.iter().enumerate() {
             self.cancelled()?;
             let path = relative(&[OsStr::new(store.dir()), name]);
             match classify(store, name) {
@@ -1083,7 +1118,7 @@ impl Check<'_> {
                         }
                         self.register_task(stem, &path);
                     }
-                    let value = self.document(store, &level.dir, name, stem, &path)?;
+                    let value = self.document(store, &level.dir, name, stem, &path, &names)?;
                     if let Some(index) = &mut index {
                         match value {
                             Some(value) => {
@@ -1172,6 +1207,7 @@ impl Check<'_> {
         name: &OsStr,
         stem: &[u8],
         path: &str,
+        listed: &[&OsString],
     ) -> Result<Option<CheckedDocument>, PreflightError> {
         let Some(file) = self.acquire(dir, name, path) else {
             return Ok(None);
@@ -1260,6 +1296,15 @@ impl Check<'_> {
                     }
                     if let Ok(d) = &task
                         && d.id.as_bytes() == stem
+                    {
+                        self.long_text_notes(path, "", d)?;
+                        for missing in d.depends_on.iter().filter(|id| !listed_task(listed, id)) {
+                            let missing = bounded(missing);
+                            self.note(path, "dangling_reference", Some(missing), "depends_on names a task that has no file; the task is imported");
+                        }
+                    }
+                    if let Ok(d) = &task
+                        && d.id.as_bytes() == stem
                         && let Some(branch) =
                             d.proof.as_ref().and_then(|proof| proof.branch.as_ref())
                     {
@@ -1284,6 +1329,9 @@ impl Check<'_> {
                         self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
                             .map_err(PreflightError::Memory)?;
                     }
+                    if let Ok(d) = &agent {
+                        self.long_text_notes(path, "", d)?;
+                    }
                     agent.map(|d| {
                     agent_policy = Some(d.config.approval_policy);
                     if d.id.as_bytes() == stem {
@@ -1306,6 +1354,9 @@ impl Check<'_> {
                         self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
                             .map_err(PreflightError::Memory)?;
                     }
+                    if let Ok(d) = &decoded {
+                        self.long_text_notes(path, "", d)?;
+                    }
                     decoded.map(|d| d.id)
                 }
                 Store::Teams => {
@@ -1313,6 +1364,9 @@ impl Check<'_> {
                     if let Ok(d) = &decoded {
                         self.storage_admission.observe(d, (d.members.len() + d.task_pool.len()) as u64,
                             d.id.len() as u64, false, &self.options.budget).map_err(PreflightError::Memory)?;
+                    }
+                    if let Ok(d) = &decoded {
+                        self.long_text_notes(path, "", d)?;
                     }
                     decoded.map(|d| d.id)
                 }
@@ -1343,6 +1397,9 @@ impl Check<'_> {
                         self.storage_admission.observe(d, 0, d.id.len() as u64, false, &self.options.budget)
                             .map_err(PreflightError::Memory)?;
                     }
+                    if let Ok(d) = &decoded {
+                        self.long_text_notes(path, "", d)?;
+                    }
                     decoded.map(|d| d.id)
                 }
                 Store::Context => {
@@ -1350,6 +1407,9 @@ impl Check<'_> {
                     if let Ok(d) = &decoded {
                         self.storage_admission.observe(d, 0, d.key.len() as u64, false, &self.options.budget)
                             .map_err(PreflightError::Memory)?;
+                    }
+                    if let Ok(d) = &decoded {
+                        self.long_text_notes(path, "", d)?;
                     }
                     decoded.map(|d| d.key)
                 }
@@ -1363,6 +1423,7 @@ impl Check<'_> {
                                 "ignored legacy-unknown process_start; source identity grants no process authority");
                         }
                         if run.id.as_bytes() == stem {
+                            self.long_text_notes(path, "", &run)?;
                             self.run_plan.run(&run)?;
                             let _identity = self.identity(path, Identified::Run, run.id.len())?;
                             self.identities.runs.insert(run.id.clone(), (crate::import::state::identity(&run.task_id), crate::import::state::identity(&run.agent_id), run.status));
@@ -1504,6 +1565,7 @@ impl Check<'_> {
         }
         self.config_unknown_notes(path, &unknown, "");
         let merged = orch_domain::deep_merge(&defaults, &value);
+        self.long_text_notes(path, "", &merged)?;
         let config =
             match <orch_domain::OrchestratorConfig as serde::Deserialize>::deserialize(&merged) {
                 Ok(config) => config,

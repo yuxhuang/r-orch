@@ -1100,6 +1100,8 @@ const CLI_DAEMON_SITES: &[(&str, &[&str])] = &[
             "RestoreRequest",
             "RestorePreview",
             "RestoreOutcome",
+            "HeldEffect",
+            "HeldFinishes",
         ],
     ),
     (

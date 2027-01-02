@@ -30,11 +30,12 @@ mod memory;
     reason = "T23 restore staging stays switched off pending first-use admission"
 )]
 pub(crate) mod restore;
-/// The offline forms of `orch db restore`. No command is registered.
 pub use restore::facade::{
     Done as RestoreDone, Place as RestorePlace, Recovery as RestoreRecovery,
     Refusal as RestoreRefusal, RestorePreview, Session as RestoreSession,
 };
+/// The offline forms of `orch db restore`. No command is registered.
+pub use restore::held::{HeldEffect, HeldFinish, HeldFinishes};
 pub(crate) mod statement_cache;
 mod vacuum;
 pub use memory::SqliteMemory;

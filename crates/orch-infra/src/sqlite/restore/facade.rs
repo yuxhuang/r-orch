@@ -15,13 +15,16 @@
 //! run sweeps. A recovery runs only for the project and the directory that the
 //! marker names, and holds the marker to the bytes that it admitted.
 //!
-//! What the restore cannot yet judge it refuses: a database it cannot read, a
-//! held finish (D-1) and an open peer reservation of the replaced database (D8).
+//! What the restore cannot yet judge it refuses: a database it cannot read and
+//! an open peer reservation of the replaced database (D8). A held finish (D-1)
+//! refuses nothing: it is disclosed and, on consent, set aside with the replaced
+//! state.
 use super::{
     Preconditions, SqliteError, abandon_restore, close,
     confirm::{self, Consent},
     continue_restore::{self, ContinueError},
-    finish,
+    finish, hash_database_file,
+    held::{self, HeldFinishes},
     marker::{self, Marker},
     process_check::{Alive, RecordedBy, RecordedRun, Scan},
     recover::Boundary,
@@ -70,8 +73,11 @@ const RECORD_BYTES: i64 = 65_536;
 
 #[cfg(test)]
 thread_local! {
-    /// Runs in each pass of the checks, between the backup's verification and the read by name.
+    /// Runs between the backup's verification and the read by name, in each pass
+    /// of the checks and in each recomputation.
     static VERIFIED: RefCell<Option<Box<dyn FnMut()>>> = const { RefCell::new(None) };
+    /// Times a recomputed listing went to the backup to be judged.
+    static REJUDGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Where one command runs. The caller has refused an agent context before this.
@@ -155,6 +161,8 @@ pub enum RestorePreview<'a> {
     },
     /// Run records with a pid and no start identity, which R100 cannot judge.
     UncheckedRuns(u64),
+    /// D-1: what the replaced state's spool holds, also when that is nothing.
+    HeldFinishes(&'a HeldFinishes),
     /// All of it has been shown.
     Shown,
     /// Asked only without `--yes`: true when the owner typed the confirmation.
@@ -170,6 +178,8 @@ pub struct Done {
     pub pre_restore: String,
     /// `None` after a continuation, which does not count them again.
     pub ended_leases: Option<usize>,
+    /// After a continuation this is a recomputation, not what was shown.
+    pub held_finishes: Option<HeldFinishes>,
 }
 
 /// Why a form did not complete: its text and its exit status.
@@ -428,6 +438,7 @@ impl Session {
                 if checked.unchecked_runs > 0 {
                     show(RestorePreview::UncheckedRuns(checked.unchecked_runs))?;
                 }
+                show(RestorePreview::HeldFinishes(&checked.held))?;
                 show(RestorePreview::Shown)
             },
             consent,
@@ -447,6 +458,7 @@ impl Session {
             listed: confirmed.listed(),
             workspaces: &checked.workspaces,
             preapproval: checked.restored_preapproval,
+            held: &checked.held,
         };
         let staged = stage_bound(
             &self.data,
@@ -485,6 +497,7 @@ impl Session {
             generation: staged.generation,
             pre_restore: staged.pre_restore,
             ended_leases: Some(staged.ended.len()),
+            held_finishes: Some(again.held),
         })
     }
 
@@ -516,7 +529,7 @@ impl Session {
 
         let id = place.project_id()?;
         let directory = path_text(place.project)?;
-        no_held_finishes(root)?;
+        let mut held = held::inventory(root);
 
         let mut scan = Scan::default();
         let mut alive = None;
@@ -567,6 +580,7 @@ impl Session {
         )?;
         let workspaces = adopted_workspaces(&transaction, place.project)?;
         close::check_closable(&transaction)?;
+        held::judge(&mut held, &transaction);
         let restored_preapproval = preapproval(&transaction, &id)?;
         drop(transaction);
 
@@ -593,7 +607,11 @@ impl Session {
         note(&mut evidence, (&id, directory));
         note(&mut evidence, (restored_preapproval, replaced_preapproval));
         note(&mut evidence, &workspaces);
+        note(&mut evidence, &held);
+        // D-1: consent holds for the held bytes, not for their names alone.
+        note(&mut evidence, held::fingerprint(root));
         Ok(Checked {
+            held,
             directory: directory.to_owned(),
             id,
             root: held_backup,
@@ -622,6 +640,7 @@ struct Checked {
     workspaces: Vec<String>,
     restored_preapproval: bool,
     replaced_preapproval: bool,
+    held: HeldFinishes,
     /// Everything that was judged, apart from R78's rows, which the plan binds.
     evidence: [u8; 32],
 }
@@ -717,7 +736,7 @@ impl Recovery {
         } = self;
         legacy.verify()?;
         let observe = RefCell::new(observe);
-        let (_data, marker) = continue_restore::continue_held(
+        let (data, marker) = continue_restore::continue_held(
             guard,
             place.holder,
             &mut |found| {
@@ -741,11 +760,19 @@ impl Recovery {
         legacy.verify_after("the restore is as it was left")?;
         Ok(marker.map(|marker| {
             let pre_restore = marker.pre_restore_directory();
+            let held = recomputed(
+                data.root(),
+                &directory,
+                &pre_restore,
+                &marker.backup,
+                &marker.manifest_sha256,
+            );
             Done {
                 lineage: marker.lineage,
                 generation: marker.generation,
                 pre_restore,
                 ended_leases: None,
+                held_finishes: Some(held),
             }
         }))
     }
@@ -837,6 +864,7 @@ struct Disclosed<'a> {
     listed: [u8; 32],
     workspaces: &'a [String],
     preapproval: bool,
+    held: &'a HeldFinishes,
 }
 
 /// The third read. The staged `database` holds the bytes that the manifest
@@ -860,6 +888,12 @@ fn check_staged(database: &Path, disclosed: &Disclosed<'_>) -> Result<()> {
         || preapproval(&transaction, disclosed.id)? != disclosed.preapproval
         || adopted_workspaces(&transaction, disclosed.project)? != disclosed.workspaces
     {
+        return Err(refused("the staged copy does not hold what was disclosed"));
+    }
+    // The same finishes, each with the effect that these bytes give it.
+    let mut held = disclosed.held.clone();
+    held::judge(&mut held, &transaction);
+    if held != *disclosed.held {
         return Err(refused("the staged copy does not hold what was disclosed"));
     }
     Ok(())
@@ -964,19 +998,95 @@ fn adopted_workspaces(connection: &Connection, project: &Path) -> Result<Vec<Str
     )?)
 }
 
-/// D-1: a held finish cannot yet be listed, so none may stand.
-fn no_held_finishes(root: &ConfinedDir) -> Result<()> {
-    let held = root
-        .open_dir("spool")
-        .and_then(|spool| spool.open_dir("finish"));
-    match held {
-        Ok(held) if held.list()?.is_empty() => Ok(()),
-        Ok(_) => Err(refused(
-            "finishes are held in spool/finish, which this restore cannot list yet",
-        )),
-        Err(ConfinedError::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+/// D-1 after a continuation: the listing again, from the replaced spool below
+/// `backups/<pre_restore>`, with each effect judged by the backup the restore
+/// was made from where that still reads as the marker recorded it. The marker
+/// names it and holds no path, so it is looked for in `backups/` alone. The
+/// restore is in place by now: what cannot be read stays unjudged or unlisted.
+fn recomputed(
+    root: &ConfinedDir,
+    data_dir: &Path,
+    pre_restore: &str,
+    backup: &str,
+    manifest_sha256: &str,
+) -> HeldFinishes {
+    let replaced = root
+        .open_dir_no_mount("backups")
+        .and_then(|backups| backups.open_dir_no_mount(pre_restore));
+    let mut held = match replaced {
+        Ok(replaced) => held::inventory(&replaced),
+        Err(error) => {
+            return HeldFinishes::NotListed {
+                reason: format!("backups/{pre_restore}: {error}"),
+            };
+        }
+    };
+    // Only a valid finish has an effect to judge.
+    if matches!(&held, HeldFinishes::Listed { finishes, .. } if !finishes.is_empty()) {
+        // Left unjudged, which the report says of each finish.
+        let _ = judge_again(&mut held, root, data_dir, backup, manifest_sha256);
     }
+    held
+}
+
+/// The database is read once to verify it and again, by name, to judge. The
+/// effects are taken only where that name and the folders above it stand as
+/// they did before the first read.
+fn judge_again(
+    held: &mut HeldFinishes,
+    data: &ConfinedDir,
+    data_dir: &Path,
+    backup: &str,
+    manifest_sha256: &str,
+) -> Result<()> {
+    #[cfg(test)]
+    REJUDGED.set(REJUDGED.get() + 1);
+    let before = backup_record(data, backup)?;
+    let backup_dir = data_dir.join("backups").join(backup);
+    let root = ConfinedDir::open(&backup_dir)?;
+    if manifest_digest(&root)? != manifest_sha256 {
+        return Err(refused("the backup is not the one that was restored"));
+    }
+    let manifest = manifest::read(
+        &root,
+        Limits {
+            bytes: MAX_ARCHIVE_MANIFEST_BYTES as u64,
+            files: MAX_ARCHIVE_FILES,
+        },
+    )?;
+    let database = hash_database_file(root.open_file("orch.db", FileAccess::Untrusted)?)?;
+    if !manifest
+        .entries()
+        .iter()
+        .any(|entry| entry.name == "orch.db" && entry.sha256 == database)
+    {
+        return Err(refused("the backup's database changed"));
+    }
+    #[cfg(test)]
+    VERIFIED.with_borrow_mut(|hook| {
+        if let Some(hook) = hook {
+            hook();
+        }
+    });
+    let database = confirm::open_alone(&backup_dir.join("orch.db"))?;
+    let transaction = database.unchecked_transaction()?;
+    let mut judged = held.clone();
+    held::judge(&mut judged, &transaction);
+    if backup_record(data, backup)? != before {
+        return Err(refused("the backup changed while it was read"));
+    }
+    *held = judged;
+    Ok(())
+}
+
+/// A write, a rename or a replacement changes what one of these names records.
+fn backup_record(data: &ConfinedDir, backup: &str) -> Result<[Option<[i128; 7]>; 3]> {
+    let folder = format!("backups/{backup}");
+    Ok([
+        named(data, "backups")?,
+        named(data, &folder)?,
+        named(data, &format!("{folder}/orch.db"))?,
+    ])
 }
 
 /// The database holds exactly this project, at this directory.
@@ -1254,11 +1364,200 @@ mod tests {
             RestorePreview::Workspaces(_) => "workspaces",
             RestorePreview::Preapproval { .. } => "preapproval",
             RestorePreview::UncheckedRuns(_) => "unchecked",
+            RestorePreview::HeldFinishes(_) => "held",
             RestorePreview::Shown => "shown",
             RestorePreview::Question => "question",
             _ => "account",
         }
     }
+
+    fn nothing_held() -> HeldFinishes {
+        HeldFinishes::Listed {
+            finishes: Vec::new(),
+            failed_check: 0,
+            unreadable: 0,
+        }
+    }
+
+    /// A private `spool/finish` below `data_dir`.
+    fn spool_directory(data_dir: &Path) -> PathBuf {
+        let held = data_dir.join("spool/finish");
+        fs::create_dir_all(&held).expect("the spool");
+        for dir in [&data_dir.join("spool"), &held] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("its mode");
+        }
+        held
+    }
+
+    /// Publish a held finish of `run` as the daemon would.
+    fn hold(fixture: &Fixture, run: &str) {
+        spool_directory(&fixture.data_dir);
+        let root = ConfinedDir::open(&fixture.data_dir).expect("the data directory");
+        crate::data_dir::spool::FinishSpool::open(&root)
+            .expect("the spool")
+            .write(&crate::data_dir::spool::FinishRecord {
+                project: "p".into(),
+                run: run.into(),
+                lineage: "synthetic".into(),
+                epoch: 1,
+                status: RunStatus::Failed,
+                finished_at: "2026-11-28T00:00:00Z".into(),
+                result: None,
+                usage: None,
+                last_event_number: None,
+            })
+            .expect("a held finish");
+    }
+
+    /// Every file and directory below `root` with its bytes.
+    fn tree(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut found = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_owned()];
+        while let Some(path) = pending.pop() {
+            let meta = fs::symlink_metadata(&path).expect("an entry");
+            let bytes = if meta.is_dir() {
+                for entry in fs::read_dir(&path).expect("a directory") {
+                    pending.push(entry.expect("an entry").path());
+                }
+                Vec::new()
+            } else {
+                fs::read(&path).unwrap_or_default()
+            };
+            found.insert(path, bytes);
+        }
+        // `orch.lock` holds the holder's text, which each run writes.
+        found.remove(&root.join("orch.lock"));
+        found
+    }
+
+    /// The disclosed inventory, the outcome and whether the question was asked.
+    fn disclose(fixture: &Fixture, yes: bool) -> (Vec<HeldFinishes>, Result<Done>, bool) {
+        let holder = holder();
+        let place = fixture.place(&holder);
+        let (mut disclosed, mut asked) = (Vec::new(), false);
+        let result = Session::open(&place).and_then(|session| {
+            session.restore(
+                &place,
+                &fixture.backup,
+                yes,
+                &mut |preview| {
+                    match preview {
+                        RestorePreview::HeldFinishes(held) => disclosed.push(held.clone()),
+                        RestorePreview::Question => asked = true,
+                        _ => {}
+                    }
+                    Ok(true)
+                },
+                &mut |_, _| Ok(true),
+            )
+        });
+        (disclosed, result, asked)
+    }
+
+    #[tokio::test]
+    async fn no_held_finish_is_disclosed_before_the_question_and_in_the_report() {
+        for yes in [false, true] {
+            let fixture = Fixture::new().await;
+            let (disclosed, result, asked) = disclose(&fixture, yes);
+            assert_eq!(disclosed, [nothing_held()]);
+            assert_eq!(
+                result.expect("a restore").held_finishes,
+                Some(nothing_held())
+            );
+            assert_eq!(asked, !yes);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_finish_that_appears_while_the_question_stands_refuses() {
+        let fixture = Fixture::new().await;
+        let before = fs::read(fixture.live()).expect("the live database");
+        let mut appears = || -> io::Result<bool> {
+            hold(&fixture, "run_test1");
+            Ok(true)
+        };
+        let (result, _) = fixture.restore(Consent::Typed(&mut appears));
+        fixture.assert_refused(&before, result, "changed after it was confirmed");
+        assert!(fixture.data_dir.join("spool/finish").exists());
+    }
+
+    /// The effect disclosed for the held finish of `run_test1` over a backup and
+    /// live state that `arrange` made, and what the restore itself then does.
+    async fn predicted_and_done(
+        arrange: Option<Work>,
+        unleased: bool,
+    ) -> (held::HeldEffect, String) {
+        let mut fixture = Fixture::with(arrange).await;
+        if unleased {
+            fixture.change_backup("DELETE FROM leases");
+        }
+        hold(&fixture, "run_test1");
+        let (disclosed, result, _) = disclose(&fixture, true);
+        result.expect("a restore");
+        let [HeldFinishes::Listed { finishes, .. }] = disclosed.as_slice() else {
+            panic!("{disclosed:?}");
+        };
+        (finishes[0].effect.clone(), fixture.read(STATES))
+    }
+
+    /// Change the claimed task before the backup is taken.
+    fn retask(change: fn(&mut orch_domain::Task)) -> Work {
+        Box::new(move |u| {
+            let record = u.get(EntityKind::Task, "tsk_test1")?.expect("the task");
+            let Entity::Task(mut task) = record.entity else {
+                panic!("not a task");
+            };
+            change(&mut task);
+            u.update(Entity::Task(task), record.revision)?;
+            let mut other = make_agent();
+            other.id = "agt_other".into();
+            other.name = "other".into();
+            u.create(Entity::Agent(Box::new(other)))?;
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn each_disclosed_effect_is_what_the_restore_does() {
+        use held::HeldEffect as Effect;
+        let task = || "tsk_test1".to_owned();
+
+        let (effect, done) = predicted_and_done(None, false).await;
+        assert_eq!(effect, Effect::TaskCancelled { task: task() });
+        assert_eq!(done, "cancelled/cancelled/idle/0/0/off");
+
+        let transfer = retask(|task| {
+            task.attempts = 1;
+            task.assignee = Some("agt_other".into());
+        });
+        let (effect, done) = predicted_and_done(Some(transfer), false).await;
+        assert_eq!(effect, Effect::TaskReturned { task: task() });
+        assert!(done.starts_with("todo/cancelled/"), "{done}");
+
+        let unowned = retask(|task| task.status = TaskStatus::Review);
+        let (effect, done) = predicted_and_done(Some(unowned), false).await;
+        assert_eq!(effect, Effect::RunCancelled);
+        assert!(done.starts_with("review/cancelled/"), "{done}");
+
+        let finished: Work = Box::new(|u| {
+            let record = u.get(EntityKind::Run, "run_test1")?.expect("the run");
+            let Entity::Run(mut run) = record.entity else {
+                panic!("not a run");
+            };
+            run.status = RunStatus::Succeeded;
+            u.update(Entity::Run(run), record.revision)?;
+            Ok(())
+        });
+        let (effect, done) = predicted_and_done(Some(finished), false).await;
+        assert_eq!(effect, Effect::Finished { lease_ends: true });
+        assert!(done.starts_with("in_progress/succeeded/"), "{done}");
+
+        let (effect, done) = predicted_and_done(None, true).await;
+        assert_eq!(effect, Effect::Unleased);
+        assert!(done.starts_with("in_progress/running/"), "{done}");
+    }
+
+    mod custody;
 
     fn abandon(place: &Place<'_>) -> Result<bool> {
         Recovery::open(place)?.abandon(place)
@@ -1410,6 +1709,31 @@ mod tests {
         /// Stage the fixture's own state and stop the swap at its first move in.
         fn stop_a_swap(&self, holder: &Holder) {
             let data = DataDir::acquire(&self.data_dir, holder).expect("the lock");
+            self.swap_by_steps(&data, &mut |step| {
+                if matches!(step, swap::Step::Move(swap::Phase::In, _)) {
+                    return Err(io::Error::other("synthetic stop"));
+                }
+                Ok(())
+            })
+            .expect_err("the swap was stopped");
+            drop(data);
+        }
+
+        /// The restore by its steps, until `gate` refuses one of the swap's or
+        /// of the end's. True when it refused.
+        fn stop_restore(&self, gate: &mut dyn FnMut() -> io::Result<()>) -> bool {
+            let holder = holder();
+            let data = DataDir::acquire(&self.data_dir, &holder).expect("the lock");
+            self.swap_by_steps(&data, &mut |_| gate())
+                .and_then(|()| finish::finish_at(&data, &mut |_| gate()))
+                .is_err()
+        }
+
+        fn swap_by_steps(
+            &self,
+            data: &DataDir,
+            gate: &mut dyn FnMut(swap::Step<'_>) -> io::Result<()>,
+        ) -> std::result::Result<(), SqliteError> {
             let backup = ConfinedDir::open(&self.backup).expect("the backup");
             let files: Vec<_> = self
                 .files
@@ -1438,21 +1762,18 @@ mod tests {
                 },
                 project_directory: None,
             };
-            let staged = super::super::stage(&data, &pre, NOW).expect("a staged copy");
+            let staged = super::super::stage(data, &pre, NOW).expect("a staged copy");
             let record = swap::Record {
-                backup: "synthetic",
-                manifest_sha256: &"0".repeat(64),
+                backup: self
+                    .backup
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("a text name"),
+                manifest_sha256: &manifest_digest(&backup).expect("its digest"),
                 destination_sha256: &destination("p", self.project.to_str().expect("a text path")),
                 confirmation: marker::Confirmation::Yes,
             };
-            swap::swap_at(&data, &pre, &record, &staged, &mut |step| {
-                if matches!(step, swap::Step::Move(swap::Phase::In, _)) {
-                    return Err(io::Error::other("synthetic stop"));
-                }
-                Ok(())
-            })
-            .expect_err("the swap was stopped");
-            drop(data);
+            swap::swap_at(data, &pre, &record, &staged, gate)
         }
 
         fn workspace(&self, name: &str) {
@@ -1572,9 +1893,10 @@ mod tests {
         let (result, shown) = fixture.restore(Consent::Flag);
         let done = result.expect("a restore");
         assert_eq!(done.ended_leases, Some(1));
+        assert_eq!(done.held_finishes, Some(nothing_held()));
         assert_eq!(
-            shown[shown.len() - 3..],
-            ["workspaces", "preapproval", "shown"],
+            shown[shown.len() - 4..],
+            ["workspaces", "preapproval", "held", "shown"],
             "{shown:?}"
         );
         assert_eq!(fixture.read(STATES), "cancelled/cancelled/idle/0/0/off");
@@ -1606,16 +1928,8 @@ mod tests {
     #[tokio::test]
     async fn what_cannot_be_judged_is_refused_with_nothing_changed() {
         type Arrange = fn(&Fixture);
-        let cases: [(&str, Arrange); 5] = [
+        let cases: [(&str, Arrange); 4] = [
             ("workspace_alias", |f| f.workspace("tsk_TEST1")),
-            ("held in spool/finish", |f| {
-                let held = f.data_dir.join("spool/finish");
-                fs::create_dir_all(&held).expect("the spool");
-                for dir in [&f.data_dir.join("spool"), &held] {
-                    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("its mode");
-                }
-                write_file(&held.join("synthetic"), b"{}");
-            }),
             ("is not of this project", |f| {
                 write_file(&f.project.join(POINTER), b"q\n");
             }),
@@ -2037,6 +2351,7 @@ mod tests {
             listed: confirm::listed_digest(&connection).expect("its list"),
             workspaces: &[],
             preapproval: false,
+            held: &nothing_held(),
         };
         drop(connection);
         check_staged(&database, &disclosed).expect("what was disclosed");

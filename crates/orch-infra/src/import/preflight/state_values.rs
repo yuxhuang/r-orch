@@ -111,6 +111,23 @@ impl Check<'_> {
                 }
                 continue;
             }
+            if self
+                .long_text_notes(
+                    path,
+                    &format!("/retry_queue/{position}/error"),
+                    &entry.error,
+                )
+                .is_err()
+            {
+                self.refuse(
+                    path,
+                    "state_retry_source",
+                    None,
+                    None,
+                    "a retry error cannot be measured",
+                );
+                return;
+            }
             let conversion = match deadline(&entry.due_at) {
                 Ok(Deadline::Exact(_)) => continue,
                 Ok(Deadline::Rounded(_)) => (
