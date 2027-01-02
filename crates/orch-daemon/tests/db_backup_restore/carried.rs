@@ -338,11 +338,18 @@ async fn backup_then_restore_continues_an_emptied_tasks_counters_and_emptied_fam
 
 /// Run `change` on the database of a backup and state the new bytes in the
 /// backup's manifest, so that only what the rows say differs from a good backup.
-fn rewrite_backup(backup: &Path, scratch: &Path, change: impl FnOnce(&ConnectionHandle<'_>)) {
+/// Returns the two files as they were.
+fn rewrite_backup(
+    backup: &Path,
+    scratch: &Path,
+    change: impl FnOnce(&ConnectionHandle<'_>),
+) -> [(PathBuf, Vec<u8>); 2] {
     let database = backup.join("orch.db");
     let manifest = backup.join("manifest.json");
-    let original_database = fs::read(&database).expect("the backup database");
-    let original_manifest = fs::read(&manifest).expect("the backup manifest");
+    let originals = [database.clone(), manifest.clone()].map(|path| {
+        let bytes = fs::read(&path).expect("a backup file");
+        (path, bytes)
+    });
     let data = DataDir::acquire(scratch, &holder()).expect("a scratch directory");
     fs::copy(&database, data.database_path()).expect("a copy to change");
     set_mode(&data.database_path(), 0o600);
@@ -358,10 +365,10 @@ fn rewrite_backup(backup: &Path, scratch: &Path, change: impl FnOnce(&Connection
         "the change is left in a log"
     );
     let changed = fs::read(data.database_path()).expect("the changed database");
-    assert_ne!(changed, original_database, "the database is unchanged");
+    assert_ne!(changed, originals[0].1, "the database is unchanged");
     fs::write(&database, &changed).expect("the changed database in place");
 
-    let mut stated: Value = serde_json::from_slice(&original_manifest).expect("a manifest");
+    let mut stated: Value = serde_json::from_slice(&originals[1].1).expect("a manifest");
     let row = stated["files"]
         .as_array_mut()
         .expect("the manifest's files")
@@ -372,6 +379,13 @@ fn rewrite_backup(backup: &Path, scratch: &Path, change: impl FnOnce(&Connection
     row["sha256"] = json!(hex(&changed));
     fs::write(&manifest, serde_json::to_vec(&stated).expect("a manifest"))
         .expect("the manifest in place");
+    originals
+}
+
+fn put_back(originals: &[(PathBuf, Vec<u8>)]) {
+    for (path, bytes) in originals {
+        fs::write(path, bytes).expect("an original backup file");
+    }
 }
 
 fn due_at(database: &Database, task: &str) -> i64 {
@@ -382,7 +396,7 @@ fn due_at(database: &Database, task: &str) -> i64 {
     number(&row["due_at"])
 }
 
-/// Rewriting the database and its
+/// The control of the two damage tests below: rewriting the database and its
 /// manifest row is not itself a reason to refuse.
 #[tokio::test]
 async fn restore_accepts_a_backup_whose_database_and_manifest_were_rewritten_consistently() {
@@ -460,4 +474,127 @@ async fn restore_refuses_a_backup_with_a_missing_short_or_swapped_chunk_object()
     // The control: with its objects back, the same backup restores.
     let outcome = project.restore(&backup).await;
     assert_eq!(outcome.exit_code, 0, "{}", outcome.detail);
+}
+
+/// Give ordinal `ordinal` of the chunked retry the object `chunk`.
+fn name_chunk(conn: &ConnectionHandle<'_>, ordinal: i64, chunk: &[u8]) {
+    let size = i64::try_from(chunk.len()).expect("a chunk");
+    let changed = conn
+        .execute(
+            "UPDATE retry_blob_refs SET sha256=?1, size=?2
+             WHERE task_id='tsk_chunked' AND ordinal=?3",
+            (hex(chunk), size, ordinal),
+        )
+        .expect("rename a chunk");
+    assert_eq!(changed, 1);
+}
+
+/// The manifest is consistent and every named object is registered and present,
+/// so only a check of the chunk rows against the text they make can refuse.
+#[tokio::test]
+async fn restore_refuses_a_backup_whose_chunk_rows_are_missing_short_or_reordered() {
+    let whole = three_chunks();
+    let single = "s".repeat(BIG);
+    let project = Project::with_retries(Some(&whole), &single).await;
+    let backup = project.backed_up().await;
+    let chunks: Vec<&[u8]> = whole.as_bytes().chunks(CHUNK).collect();
+
+    type Damage<'a> = &'a dyn Fn(&ConnectionHandle<'_>);
+    let cases: [(&str, Damage<'_>); 3] = [
+        ("missing", &|conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM retry_blob_refs WHERE task_id='tsk_chunked' AND ordinal=2",
+                    [],
+                )
+                .expect("drop the tail row");
+            assert_eq!(changed, 1);
+        }),
+        // A registered object that is shorter than its place in the text.
+        ("short", &|conn| name_chunk(conn, 1, single.as_bytes())),
+        // Two objects of one size, each at the other's ordinal.
+        ("reordered", &|conn| {
+            name_chunk(conn, 0, chunks[1]);
+            name_chunk(conn, 1, chunks[0]);
+        }),
+    ];
+    let mut installed = Vec::new();
+    for (case, damage) in cases {
+        let scratch = project.base.join(format!("rewrite-{case}"));
+        let originals = rewrite_backup(&backup, &scratch, damage);
+        let outcome = project.restore(&backup).await;
+        if outcome.exit_code == 0 {
+            installed.push(case);
+        }
+        put_back(&originals);
+    }
+
+    assert_eq!(
+        installed,
+        Vec::<&str>::new(),
+        "a restore installed these damaged retry chunk rows"
+    );
+}
+
+#[tokio::test]
+async fn restore_refuses_a_backup_whose_split_task_text_lost_or_reordered_a_chunk_row() {
+    let project = Project::empty();
+    let (storage, lock) = project.open();
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            // One byte over one object, so two chunks.
+            let mut description = "d".repeat(CHUNK);
+            description.push('e');
+            unit.create(task("tsk_split", &description, "todo", None))?;
+            Ok(())
+        })
+        .await
+        .expect("a task with a split text");
+    storage.close().await.expect("a closed storage");
+    drop(lock);
+    let backup = project.backed_up().await;
+    let first = vec![b'd'; CHUNK];
+
+    type Damage<'a> = &'a dyn Fn(&ConnectionHandle<'_>);
+    let cases: [(&str, Damage<'_>); 2] = [
+        ("missing", &|conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM task_blob_refs
+                     WHERE task_id='tsk_split' AND locator='/description' AND ordinal=1",
+                    [],
+                )
+                .expect("drop the tail row");
+            assert_eq!(changed, 1);
+        }),
+        ("reordered", &|conn| {
+            for (ordinal, chunk) in [(0_i64, &b"e"[..]), (1, &first[..])] {
+                let size = i64::try_from(chunk.len()).expect("a chunk");
+                let changed = conn
+                    .execute(
+                        "UPDATE task_blob_refs SET sha256=?1, size=?2
+                         WHERE task_id='tsk_split' AND locator='/description' AND ordinal=?3",
+                        (hex(chunk), size, ordinal),
+                    )
+                    .expect("rename a chunk");
+                assert_eq!(changed, 1);
+            }
+        }),
+    ];
+    let mut installed = Vec::new();
+    for (case, damage) in cases {
+        let scratch = project.base.join(format!("rewrite-{case}"));
+        let originals = rewrite_backup(&backup, &scratch, damage);
+        let outcome = project.restore(&backup).await;
+        if outcome.exit_code == 0 {
+            installed.push(case);
+        }
+        put_back(&originals);
+    }
+
+    assert_eq!(
+        installed,
+        Vec::<&str>::new(),
+        "a restore installed these damaged task chunk rows"
+    );
 }

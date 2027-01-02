@@ -1,6 +1,6 @@
 //! What an export followed by an import carries beyond the rows of the fixture
 //! above, a retry error of several chunks and the counters and positions that
-//! outlive their rows. A consistently repacked export is also accepted.
+//! outlive their rows, and the damaged exports an import has to refuse.
 use super::*;
 use orch_core::store::{EntityKind, UnitOfWork};
 use std::io::Read as _;
@@ -397,4 +397,64 @@ async fn an_import_installs_a_repacked_export_whose_database_was_changed_harmles
     let installed = image(&destination.database());
     let retry = &installed.tables["retry_queue"].rows[&vec![PROJECT.into(), "tsk_single".into()]];
     assert_eq!(retry["due_at"], Cell::from(NOW + 1));
+}
+
+/// Give ordinal `ordinal` of the chunked retry the object `chunk`.
+fn name_chunk(conn: &Connection, ordinal: i64, chunk: &[u8]) {
+    let size = i64::try_from(chunk.len()).expect("a chunk");
+    let changed = conn
+        .execute(
+            "UPDATE retry_blob_refs SET sha256=?1, size=?2
+             WHERE task_id='tsk_chunked' AND ordinal=?3",
+            (BlobHash::of(chunk).to_string(), size, ordinal),
+        )
+        .expect("rename a chunk");
+    assert_eq!(changed, 1);
+}
+
+/// The manifest is consistent and every named object is registered and present,
+/// so only a check of the chunk rows against the text they make can refuse.
+#[tokio::test]
+async fn an_import_refuses_an_export_whose_retry_chunk_rows_are_missing_short_or_reordered() {
+    let whole = three_chunks();
+    let single = one_chunk();
+    let source = Source::with_retries().await;
+    let archive = source.exported().await;
+    let chunks: Vec<&[u8]> = whole.as_bytes().chunks(CHUNK).collect();
+
+    type Damage<'a> = &'a dyn Fn(&Connection);
+    let cases: [(&str, Damage<'_>); 3] = [
+        ("missing", &|conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM retry_blob_refs WHERE task_id='tsk_chunked' AND ordinal=2",
+                    [],
+                )
+                .expect("drop the tail row");
+            assert_eq!(changed, 1);
+        }),
+        // A registered object that is shorter than its place in the text.
+        ("short", &|conn| name_chunk(conn, 1, single.as_bytes())),
+        // Two objects of one size, each at the other's ordinal.
+        ("reordered", &|conn| {
+            name_chunk(conn, 0, chunks[1]);
+            name_chunk(conn, 1, chunks[0]);
+        }),
+    ];
+    let mut installed = Vec::new();
+    for (case, damage) in cases {
+        let (destination, data) = Destination::new();
+        let path = destination.temp.path().join(ARCHIVE);
+        repacked(&archive, &path, damage);
+        match destination.import(data, &path, |_, _| {}) {
+            Ok(_) => installed.push(case),
+            Err(_) => assert!(!destination.database().exists(), "{case}"),
+        }
+    }
+
+    assert_eq!(
+        installed,
+        Vec::<&str>::new(),
+        "an import installed these damaged retry chunk rows"
+    );
 }

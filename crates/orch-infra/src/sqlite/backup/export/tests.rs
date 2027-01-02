@@ -807,8 +807,8 @@ fn assert_staged_row_sensitivity(db: &Connection, expected: &Rows, staged: &Rows
         .position(|row| row[id] == cell_bytes(ValueRef::Text(b"task")))
         .unwrap();
     let other = 1 - task;
-    assert_eq!(task_rows[task][position], cell_bytes(ValueRef::Integer(0)));
-    assert_eq!(task_rows[other][position], cell_bytes(ValueRef::Integer(1)));
+    assert_eq!(task_rows[task][position], cell_bytes(ValueRef::Integer(1)));
+    assert_eq!(task_rows[other][position], cell_bytes(ValueRef::Integer(2)));
     assert_eq!(task_rows[task][revision], cell_bytes(ValueRef::Integer(1)));
 
     let mut swapped = staged.clone();
@@ -932,7 +932,9 @@ fn seed_every_kind(f: &Fixture) -> Seeded {
             .unwrap();
     }
 
-    for (id, title, position) in [("task", "synthetic", 0), ("emptied", "emptied", 1)] {
+    // Keys out of order and uneven spaces: only the stored bytes can match. The
+    // product's reader admits both Tasks, as an export requires.
+    for (id, title, position) in [("task", "synthetic", 1), ("emptied", "emptied", 2)] {
         writer
             .execute(
                 "INSERT INTO tasks (project_id,id,title,description,status,priority,attempts,
@@ -941,19 +943,23 @@ fn seed_every_kind(f: &Fixture) -> Seeded {
                 params![id, title, position],
             )
             .unwrap();
+        let detail = format!(
+            r#"{{ "title" : "{title}",   "id":"{id}", "description":"", "status":"todo",
+  "priority":1, "labels":[], "depends_on":[], "attempts":0, "max_attempts":3,
+  "created_at":"1970-01-01T00:00:00.000Z",  "updated_at":"1970-01-01T00:00:00.000Z" }}"#
+        );
+        writer
+            .execute(
+                "INSERT INTO task_details VALUES ('p',?1,1,?2,?3,?4)",
+                params![
+                    id,
+                    detail,
+                    detail.len() as i64,
+                    format!("{:x}", Sha256::digest(&detail))
+                ],
+            )
+            .unwrap();
     }
-    // Keys out of order and uneven spaces: only the stored bytes can match.
-    let detail = r#"{ "title" : "synthetic",   "id":"task" }"#;
-    writer
-        .execute(
-            "INSERT INTO task_details VALUES ('p','task',1,?1,?2,?3)",
-            params![
-                detail,
-                detail.len() as i64,
-                format!("{:x}", Sha256::digest(detail))
-            ],
-        )
-        .unwrap();
     // A task with no Run left, whose counters remain (R144).
     writer
         .execute_batch(
@@ -1170,7 +1176,7 @@ fn the_archive_reproduces_every_row_and_blob_of_the_backup() {
         ),
         ("event object", "SELECT count(*)=1 FROM run_events"),
         ("retry chunks", "SELECT count(*)=3 FROM retry_blob_refs"),
-        ("task detail", "SELECT count(*)=1 FROM task_details"),
+        ("task detail", "SELECT count(*)=2 FROM task_details"),
         (
             "entity reference",
             "SELECT count(*)=1 FROM entity_blob_refs",

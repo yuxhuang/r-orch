@@ -107,6 +107,7 @@ fn export_error(refused: ExportRefused) -> ErrorBody {
         ExportRefusal::Generation
         | ExportRefusal::Project
         | ExportRefusal::Naming { .. }
+        | ExportRefusal::Record { .. }
         | ExportRefusal::Unmeasured { .. }
         | ExportRefusal::TooLarge(_)
         | ExportRefusal::Failed => ErrorCode::General,

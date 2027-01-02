@@ -17,15 +17,16 @@ use std::{
     cell::Cell,
     collections::HashSet,
     ops::ControlFlow,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use orch_core::store::{Caller, Principal};
-use rusqlite::{Connection, Transaction, config::DbConfig, ffi};
+use rusqlite::{Connection, OpenFlags, Transaction, config::DbConfig, ffi, types::ValueRef};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -36,9 +37,13 @@ use super::{
     open_connection,
     read_pool::ActiveReads,
     retry_message::{RetryFinding, RetryReader, RetryVerifyStop, TaskName},
-    task_sql::verify as tasks,
+    task_sql::{TaskSql, verify as tasks},
 };
-use crate::{blob::DiskBlobStore, data_dir::DataDir, import::completion::open_integrity_reader};
+use crate::{
+    blob::DiskBlobStore,
+    data_dir::{DataDir, confined::ConfinedDir},
+    import::completion::open_integrity_reader,
+};
 use findings::Findings;
 
 /// Why a verification did not establish every check.
@@ -515,4 +520,183 @@ fn retries(
         ControlFlow::Break(RetryVerifyStop::KeyBytes) => Err(Stop::RetryKeyLimit),
         ControlFlow::Break(_) => Err(Stop::ReadFailed),
     }
+}
+
+/// Which walks a database that is not live is held to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CopyWalks {
+    /// An export's own backup: every Task in every stored form.
+    Tasks,
+    /// A staged restore: the retry rows, their text and every Task.
+    TasksAndRetries,
+}
+
+/// Why a copy is neither installed nor published.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CopyRefused {
+    /// A record that its own reader refuses, named only by an ID that is safe
+    /// to print.
+    #[error("stored task {task} failed {check} at {locator}")]
+    Record {
+        task: String,
+        check: &'static str,
+        locator: &'static str,
+    },
+    /// The first finding of a walk, with its names already redacted.
+    #[error("the stored records have a finding: {0}")]
+    Finding(String),
+    /// A walk did not finish, or a record could not be read.
+    #[error("the stored records could not be checked completely")]
+    Incomplete,
+}
+
+/// Holds `database`, a closed and standalone copy, and the objects below `root`
+/// to the Task and retry walks of [`scan`]. Any finding of those and any
+/// unfinished walk refuse. Other records and rows of no record are left to
+/// `db verify`.
+/// Nothing is written, and the failure state is the call's own, so nothing here
+/// latches the live writer.
+pub(super) fn check_copy(
+    database: &Path,
+    root: &ConfinedDir,
+    walks: CopyWalks,
+) -> Result<(), CopyRefused> {
+    let incomplete = |_| CopyRefused::Incomplete;
+    let mut reader = Connection::open_with_flags(
+        database,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(incomplete)?;
+    let tx = reader.transaction().map_err(incomplete)?;
+    let blobs = DiskBlobStore::open_read_only(root).map_err(|_| CopyRefused::Incomplete)?;
+    let projects = tx
+        // A row is walked even if the copy lost its project's own row.
+        .prepare(
+            "SELECT project_id FROM main.projects
+             UNION SELECT project_id FROM main.tasks
+             UNION SELECT project_id FROM main.retry_queue ORDER BY project_id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(incomplete)?;
+    let failure = FailureState::new();
+    let active = ActiveReads::default();
+    for project in &projects {
+        let request = Request {
+            caller: &Caller {
+                project: project.clone(),
+                principal: Principal::Owner {
+                    identity: "offline copy check".into(),
+                },
+            },
+            admitted_project: project,
+            mode: IntegrityMode::Quick,
+            blobs: false,
+            bounds: Bounds {
+                // An offline copy has no pin that a checkpoint waits for.
+                deadline: Instant::now() + Duration::from_secs(u32::MAX.into()),
+                expired: Arc::new(AtomicBool::new(false)),
+                cancel: CancellationToken::new(),
+                rows_per_walk: u64::MAX,
+            },
+            failure: &failure,
+            active: &active,
+            #[cfg(test)]
+            before_finish: None,
+            #[cfg(test)]
+            finding_limit: None,
+        };
+        copy_walks(&tx, &blobs, &request, walks)?;
+    }
+    Ok(())
+}
+
+fn copy_walks(
+    tx: &Transaction<'_>,
+    blobs: &DiskBlobStore,
+    request: &Request<'_>,
+    walks: CopyWalks,
+) -> Result<(), CopyRefused> {
+    let mut findings = Findings::default();
+    let proofs = Proofs::new(request.failure);
+    let walked = (|| {
+        if walks == CopyWalks::TasksAndRetries {
+            retries(tx, blobs, request, &mut findings)?;
+        }
+        records::task_records(tx, blobs, request, &proofs, &mut findings)
+    })();
+    if let Some(finding) = findings.items.first() {
+        return Err(refused_finding(tx, blobs, request, finding));
+    }
+    if !matches!(walked, Ok(true)) {
+        return Err(CopyRefused::Incomplete);
+    }
+    if walks == CopyWalks::TasksAndRetries {
+        retry_text(tx, blobs, request.admitted_project)?;
+    }
+    Ok(())
+}
+
+/// A finding as the refusal. The walk keeps no reason for an invalid Task, so
+/// the same reader is asked once more for it.
+fn refused_finding(
+    tx: &Transaction<'_>,
+    blobs: &DiskBlobStore,
+    request: &Request<'_>,
+    finding: &Finding,
+) -> CopyRefused {
+    if let Finding::InvalidTaskRecord { task: Name::Id(id) } = finding {
+        let admission = TaskSql {
+            tx,
+            project: request.admitted_project,
+            state: request.failure.clone(),
+            source: FailureSource::Tool,
+            disk: blobs,
+        };
+        if let Err(SqliteError::TaskCorrupt { check, locator, .. }) = admission.get(id) {
+            return CopyRefused::Record {
+                task: id.clone(),
+                check,
+                locator,
+            };
+        }
+    }
+    serde_json::to_string(finding).map_or(CopyRefused::Incomplete, CopyRefused::Finding)
+}
+
+/// [`retries`] opens no object, so chunks that are each whole and in the wrong
+/// places pass it. The product's own reader rebuilds each text and holds it to
+/// its whole length and hash.
+fn retry_text(
+    tx: &Transaction<'_>,
+    blobs: &DiskBlobStore,
+    project: &str,
+) -> Result<(), CopyRefused> {
+    let incomplete = |_| CopyRefused::Incomplete;
+    let mut statement = tx
+        .prepare("SELECT task_id FROM main.retry_queue WHERE project_id=?1 ORDER BY task_id")
+        .map_err(incomplete)?;
+    let mut rows = statement.query([project]).map_err(incomplete)?;
+    let reader = RetryReader::new(tx, project, blobs);
+    while let Some(row) = rows.next().map_err(incomplete)? {
+        let task: String = row.get(0).map_err(incomplete)?;
+        match reader.read_retry(&task) {
+            Ok(_) => {}
+            Err(SqliteError::RetryMessageCorrupt(check)) => {
+                return Err(match Name::from_value(ValueRef::Text(task.as_bytes())) {
+                    Name::Id(task) => CopyRefused::Record {
+                        task,
+                        check,
+                        locator: "retry",
+                    },
+                    _ => CopyRefused::Incomplete,
+                });
+            }
+            Err(_) => return Err(CopyRefused::Incomplete),
+        }
+    }
+    Ok(())
 }
