@@ -15,18 +15,23 @@ use orch_engine::container::OperationBoundary;
 use orch_engine::scheduler::metrics::TickSample;
 use orch_infra::sqlite::{QUERY_MAX_RUN, WalFigures};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
-use orch_proto::frame::{Part, RequestId};
+use orch_proto::frame::{MAX_FRAME_BYTES, Part, RequestId};
 use orch_proto::handshake::Session;
 use orch_proto::ndjson::FrameReader;
+use orch_proto::ndjson::encode;
 use orch_proto::ops::{OpClass, Request};
+use orch_proto::v3::db_backup::DbBackupResult;
+use orch_proto::v3::db_export::DbExportRequest;
 use orch_proto::v3::db_prune::DbPruneRequest;
 use orch_proto::v3::db_query::{self, DbQueryRequest, RowLimit};
 use orch_proto::v3::metrics_get::MetricsGetFrame;
 use orch_proto::v3::request::RequestFrame3;
-use orch_proto::v3::response::OkFrame3;
+use orch_proto::v3::response::{ErrFrame3, OkFrame3};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::{mpsc, watch};
 
+use super::super::db_backup::DbBackupBinding;
+use super::super::db_export::DbExportBinding;
 use super::super::db_prune::{DbPruneBinding, reply::prune_execution};
 use super::super::db_query::reply::{DbQuery, Encoding, reply_with};
 use super::super::db_status::DbStatusBinding;
@@ -195,18 +200,21 @@ where
         let boundary = Arc::clone(&daemon.boundary);
         let cancelled = Arc::clone(&context.cancelled);
         Box::pin(async move {
-            Answer::Read(
-                run_database(
-                    (&*runtime, &*host),
-                    &query_bytes,
-                    caller,
-                    &context,
-                    frame,
-                    called_off(cancelled),
-                    || boundary.current_commit_seq(),
-                )
-                .await,
+            match run_database(
+                (&*runtime, &*host),
+                &query_bytes,
+                caller,
+                &context,
+                frame,
+                called_off(cancelled),
+                || boundary.current_commit_seq(),
             )
+            .await
+            {
+                Ok(Reply::Read(reply)) => Answer::Read(Ok(reply)),
+                Ok(Reply::Change(line)) => Answer::Change(line),
+                Err(error) => Answer::Read(Err(error)),
+            }
         })
     };
     Ok(Requests {
@@ -339,6 +347,8 @@ impl joined::Requests for Requests<'_> {
             DbFrame::Verify(_) => (DaemonOperation::ReadDbVerify, OpClass::Read),
             DbFrame::Query(_) => (DaemonOperation::ReadDbQuery, OpClass::Read),
             DbFrame::Prune(_) => (DaemonOperation::PruneEvents, OpClass::Destructive),
+            DbFrame::Backup(_) => (DaemonOperation::BackupDatabase, OpClass::Mutate),
+            DbFrame::Export(_) => (DaemonOperation::ExportDatabase, OpClass::Mutate),
         };
         let context = self.base.for_request(id, class, None);
         let served = Served {
@@ -355,8 +365,12 @@ impl joined::Requests for Requests<'_> {
         ) {
             Ok(caller) => caller,
             Err(error) => {
-                let error = db_reply_error(read, error);
-                return Box::pin(std::future::ready(Answer::Read(Err(error))));
+                let answer = if class == OpClass::Mutate {
+                    Answer::Change(copy_error(id, error))
+                } else {
+                    Answer::Read(Err(db_reply_error(read, error)))
+                };
+                return Box::pin(std::future::ready(answer));
             }
         };
         let observed = Observed::register(
@@ -458,7 +472,7 @@ async fn run_database(
     frame: DbFrame,
     cancelled: impl Future<Output = ()>,
     commit_seq: impl Fn() -> u64,
-) -> Result<ReadReply, ErrorBody> {
+) -> Result<Reply, ErrorBody> {
     let (runtime, _host) = services;
     let project = caller.project.as_str();
     let read = frame.is_read();
@@ -531,7 +545,24 @@ async fn run_database(
                     runtime.query_database(caller, statement, limit, deadline, sink)
                 },
             )
-            .await;
+            .await
+            .map(Reply::Read);
+        }
+        DbFrame::Backup(frame) => {
+            let result = DbBackupBinding::local_owner(connection, project)
+                .run(project, connection, |_| runtime.back_up(caller.clone()))
+                .await
+                .map(|name| DbBackupResult { name });
+            return Ok(copy_reply(frame.id, result, commit_seq));
+        }
+        DbFrame::Export(frame) => {
+            let DbExportRequest::Export(args) = frame.req;
+            let result = DbExportBinding::local_owner(connection, project)
+                .run(project, connection, &args, |_, to| {
+                    runtime.export_archive(caller.clone(), to)
+                })
+                .await;
+            return Ok(copy_reply(frame.id, result, commit_seq));
         }
         DbFrame::Prune(frame) => {
             let DbPruneRequest::Prune(args) = frame.req;
@@ -561,7 +592,37 @@ async fn run_database(
     }
     // A prune result fits one frame by construction. The other operations can
     // use the joined protocol's bounded result chunks.
-    ReadReply::new(ok, || name.into())
+    ReadReply::new(ok, || name.into()).map(Reply::Read)
+}
+
+/// A copy settles in one keyless change frame. Keep the binding's refusal
+/// certainty even when it cannot establish whether the copy published.
+fn copy_reply(
+    id: RequestId,
+    result: Result<impl serde::Serialize, ErrorBody>,
+    commit_seq: impl FnOnce() -> u64,
+) -> Reply {
+    let err = match result {
+        Ok(result) => {
+            if let Ok(body) = serde_json::value::to_raw_value(&result)
+                && let Ok(line) =
+                    encode(&OkFrame3::applied(id, body, commit_seq()), MAX_FRAME_BYTES)
+            {
+                return Reply::Change(line);
+            }
+            ErrorBody::new(
+                ErrorCode::General,
+                "could not encode database copy reply",
+                Execution::Unknown,
+            )
+        }
+        Err(error) => error,
+    };
+    Reply::Change(copy_error(id, err))
+}
+
+fn copy_error(id: RequestId, err: ErrorBody) -> Vec<u8> {
+    encode(&ErrFrame3 { id, err }, MAX_FRAME_BYTES).expect("bounded refusal fits one frame")
 }
 
 /// Run one admitted query within the daemon's byte budget. The room is taken
@@ -651,6 +712,9 @@ impl Drop for Observed {
 
 #[cfg(test)]
 mod size_tests;
+
+#[cfg(test)]
+mod copy_tests;
 
 #[cfg(test)]
 mod metrics_tests;
@@ -1175,6 +1239,7 @@ mod database_tests {
                 .expect_err("the prune selection fails inside storage");
                 Err(error)
             }
+            DbFrame::Backup(_) | DbFrame::Export(_) => unreachable!("the fixture tests DB reads"),
         }
     }
 

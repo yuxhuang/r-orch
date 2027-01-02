@@ -5,6 +5,7 @@ use super::*;
 use crate::ops::authorization::db_query::reply::query_error;
 use crate::ops::authorization::joined_reads::native_error;
 use crate::ops::authorization::tests::session;
+use crate::session::JoinedSessions;
 use crate::session::joined::joined_db::DbFrame;
 use orch_core::store::wal::WalStore;
 use orch_core::store::{ConfigEntry, Entity, Lane, Principal, Storage, StorageExt};
@@ -249,6 +250,10 @@ fn joined_router_prepares_the_flag_used_by_request_cancel() {
     assert!(!base.is_cancelled());
 }
 
+type CopyAnswer<T, E> = Pin<Box<dyn Future<Output = Result<Result<T, E>, NativeReadError>> + Send>>;
+type BackupCopy = dyn Fn(Caller) -> CopyAnswer<String, BackupRefused> + Send + Sync;
+type ArchiveCopy = dyn Fn(Caller, PathBuf) -> CopyAnswer<ExportReport, ExportRefused> + Send + Sync;
+
 /// A runtime and host that serve nothing: a refusal for every read, with each
 /// call named, so that a test sees which seam the router reached and in what
 /// order.
@@ -272,6 +277,9 @@ pub(super) struct Refusing {
     bootstrap_sample: Option<orch_engine::joined_controls::Sample>,
     /// The host measures one free byte, under R85's floor, on either filesystem.
     disk_below_floor: bool,
+    pub(super) export_report: Mutex<Option<ExportReport>>,
+    backup: Option<Box<BackupCopy>>,
+    export: Option<Box<ArchiveCopy>>,
     staging: Arc<StagingChanges>,
     /// Scratch in an invented data directory. With one, the runtime hands the
     /// handle out and the host samples room and mints ids.
@@ -419,6 +427,39 @@ impl LogSource for EventSubscription {
 }
 
 impl Runtime for Refusing {
+    fn back_up(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<Result<String, BackupRefused>, NativeReadError>> + Send + 'static
+    {
+        let work: CopyAnswer<_, _> = match &self.backup {
+            Some(backup) => backup(caller),
+            None => Box::pin(self.refuse("back_up")),
+        };
+        work
+    }
+
+    fn export_archive(
+        &self,
+        caller: Caller,
+        to: PathBuf,
+    ) -> impl Future<Output = Result<Result<ExportReport, ExportRefused>, NativeReadError>>
+    + Send
+    + 'static {
+        if let Some(export) = &self.export {
+            return export(caller, to);
+        }
+        let report = self.export_report.lock().expect("the fixture reply").take();
+        let work: CopyAnswer<_, _> = match report {
+            Some(report) => {
+                self.note("export_archive");
+                Box::pin(std::future::ready(Ok(Ok(report))))
+            }
+            None => Box::pin(self.refuse("export_archive")),
+        };
+        work
+    }
+
     fn begin_event_prune(&self, _caller: Caller) -> Result<EventPrunePass, NativeReadError> {
         self.note("begin_event_prune");
         Err(NativeReadError::Stopping)
@@ -2156,6 +2197,50 @@ async fn joined_router_samples_bootstrap_only_after_host_preferences_are_read() 
         ]
     );
     storage.close().await.expect("the fixture database closes");
+}
+
+/// A session front with the real router, supplied with copy work by the fixture.
+pub(in crate::ops::authorization) fn copy_front(
+    root: &Path,
+    project: &str,
+    workspaces_below_floor: bool,
+    backup: impl Fn(Caller) -> CopyAnswer<String, BackupRefused> + Send + Sync + 'static,
+    export: impl Fn(Caller, PathBuf) -> CopyAnswer<ExportReport, ExportRefused> + Send + Sync + 'static,
+) -> Arc<dyn JoinedSessions> {
+    let mut facts = fixture_facts(
+        root,
+        Box::new(|| Box::pin(async { panic!("a copy does not run probes") })),
+        Arc::new(crate::composition::StopControl::new()),
+    );
+    if workspaces_below_floor {
+        facts.disk = Arc::new(|subject| {
+            let available_bytes = match subject {
+                DiskSubject::DataDirectory => 1 << 40,
+                DiskSubject::ProjectWorkspaces { .. } => 1,
+            };
+            Box::pin(std::future::ready(Ok(FilesystemSpace {
+                available_bytes,
+                total_bytes: 1 << 41,
+            })))
+        });
+    }
+    let clock: Arc<dyn orch_core::clock::Clock> = Arc::new(orch_infra::clock::SystemClock);
+    Arc::new(host::Front {
+        project: project.into(),
+        runtime: Arc::new(Refusing {
+            backup: Some(Box::new(backup)),
+            export: Some(Box::new(export)),
+            ..Refusing::default()
+        }),
+        metrics: None,
+        host: Arc::new(host::JoinedHost::new(facts, clock.clone())),
+        hub: Arc::default(),
+        observations: Arc::default(),
+        next_subscription: Arc::new(AtomicU64::new(1)),
+        instance: "invented".into(),
+        boundary: Arc::new(OperationBoundary::new()),
+        clock,
+    })
 }
 
 /// The daemon's side of a connection over `refusing`, serving `project` for a

@@ -6,6 +6,7 @@
 
 use std::future::Future;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,8 +27,9 @@ use orch_infra::data_dir::staging::Staging;
 #[cfg(not(target_os = "linux"))]
 use orch_infra::sqlite::DatabaseRecords;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, EventPrunePass,
-    PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, VerifyStop, WriteAttempt,
+    ActiveClaim, AttachedWork, AttachmentRead, BackupRefused, DeletionExclusion, EventPrunePass,
+    ExportRefused, ExportReport, PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions,
+    VerifyStop, WriteAttempt,
 };
 use orch_proto::error::ErrorBody;
 use serde_json::Value;
@@ -283,6 +285,25 @@ impl Runtime for HandleRuntime {
             .handle
             .query_database(caller, statement, limit, deadline, sink);
         async move { work.await.map_err(native_error)?.map_err(query_error) }
+    }
+
+    fn back_up(
+        &self,
+        caller: Caller,
+    ) -> impl Future<Output = Result<Result<String, BackupRefused>, NativeReadError>> + Send + 'static
+    {
+        self.handle.back_up(caller)
+    }
+
+    fn export_archive(
+        &self,
+        caller: Caller,
+        to: PathBuf,
+    ) -> impl Future<Output = Result<Result<ExportReport, ExportRefused>, NativeReadError>>
+    + Send
+    + 'static {
+        // The client writes the notice before sending the request.
+        self.handle.export_archive(caller, to, |_| Ok(()))
     }
 
     fn begin_event_prune(&self, caller: Caller) -> Result<EventPrunePass, NativeReadError> {
