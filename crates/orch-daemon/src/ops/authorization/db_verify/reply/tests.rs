@@ -187,7 +187,7 @@ fn report(frame: &OkFrame3) -> DbVerifyResult {
 }
 
 #[tokio::test]
-async fn the_local_owner_gets_a_report_that_never_claims_the_unbuilt_checks() {
+async fn the_local_owner_gets_a_clean_report_of_every_requested_check() {
     let Fixture {
         storage,
         root: _root,
@@ -215,14 +215,14 @@ async fn the_local_owner_gets_a_report_that_never_claims_the_unbuilt_checks() {
                     "checks": {
                         "integrity": true,
                         "foreign_keys": true,
-                        "invariants": false,
-                        "blobs": false
+                        "invariants": true,
+                        "blobs": blobs
                     },
                     "findings": [],
-                    "stop": "read_failed"
+                    "stop": null
                 })
             );
-            assert!(!report(&frame).is_clean_for(asked));
+            assert!(report(&frame).is_clean_for(asked));
         }
     }
     storage.close().await.expect("the storage closes");
@@ -231,9 +231,9 @@ async fn the_local_owner_gets_a_report_that_never_claims_the_unbuilt_checks() {
 #[tokio::test]
 async fn the_findings_of_a_reply_are_bounded() {
     for (planted, kept, stop) in [
-        (1, 1, Stop::ReadFailed),
-        (100, 100, Stop::ReadFailed),
-        (101, 100, Stop::FindingLimit),
+        (1, 1, None),
+        (100, 100, None),
+        (101, 100, Some(Stop::FindingLimit)),
     ] {
         let Fixture { storage, root } = fixture();
         plant_stray_blob_names(root.path(), planted);
@@ -250,7 +250,7 @@ async fn the_findings_of_a_reply_are_bounded() {
 
         let result = report(&frame);
         assert_eq!(result.findings().len(), kept, "planted {planted}");
-        assert_eq!(result.stop(), Some(stop), "planted {planted}");
+        assert_eq!(result.stop(), stop, "planted {planted}");
         assert_eq!(
             body(&frame)["findings"][0],
             json!({"kind": "stray_blob_name"})
@@ -350,8 +350,8 @@ async fn expiry_on_the_live_pin_keeps_the_accumulated_finding_on_the_wire() {
             "checks": {
                 "integrity": true,
                 "foreign_keys": true,
-                "invariants": false,
-                "blobs": false
+                "invariants": true,
+                "blobs": true
             },
             "findings": [{ "kind": "stray_blob_name" }],
             "stop": "snapshot_expired"
@@ -419,19 +419,28 @@ async fn the_inactive_reply_carries_all_five_position_findings() {
         json!({"kind": "nonpositive_position", "table": "tasks", "row": {"id": "a"}, "position": 0}),
         json!({"kind": "position_beyond_counter", "table": "tasks", "row": {"id": "b"}, "position": 3, "counter": 2}),
     ];
-    for (rows, count, stop) in [(3, 4, Stop::RowLimit), (4, 5, Stop::ReadFailed)] {
+    // The planted rows hold no record, which the record checks name once the
+    // position walk is through.
+    let records = [
+        json!({"kind": "invalid_task_record", "task": {"id": "a"}}),
+        json!({"kind": "invalid_task_record", "task": {"id": "b"}}),
+        json!({"kind": "invalid_entity_record", "row": {"id": "a"}}),
+        json!({"kind": "invalid_entity_record", "row": {"id": "b"}}),
+    ];
+    let every: Vec<_> = expected.iter().chain(&records).cloned().collect();
+    for (rows, count, stop) in [(3, 4, Some(Stop::RowLimit)), (4, 9, None)] {
         let limits = VerifyLimits {
             rows_per_walk: rows,
             ..limits()
         };
         let frame = ask(&storage, SessionMode::Normal, asked, limits, &ordinal).await;
         let result = report(&frame);
-        assert_eq!(result.stop(), Some(stop));
+        assert_eq!(result.stop(), stop);
         assert!(result.checks().integrity);
         assert!(result.checks().foreign_keys);
-        assert!(!result.checks().invariants);
+        assert_eq!(result.checks().invariants, stop.is_none());
         assert!(!result.is_clean_for(asked));
-        assert_eq!(body(&frame)["findings"], json!(expected[..count]));
+        assert_eq!(body(&frame)["findings"], json!(every[..count]));
     }
     assert!(
         stored_files(root.path()) == before,
@@ -593,6 +602,28 @@ fn every_stored_finding_keeps_its_kind_and_members_on_the_wire() {
             ordinal: 3,
         },
         F::StrayBlobName {},
+        F::MissingBlobRegistration { blob: digest() },
+        F::DuplicateTaskFoldKey { task: id() },
+        F::MissingTaskFoldIndex {},
+        F::InvalidTaskRecord { task: id() },
+        F::OrphanTaskDetail { task: id() },
+        F::OrphanTaskBlobRef { task: id() },
+        F::InvalidEntityRecord { row: id() },
+        F::OrphanEntityDetail { row: id() },
+        F::OrphanEntityBlobRef { row: id() },
+        F::OrphanMember { row: id() },
+        F::MissingBlob {
+            hash: "a".repeat(64),
+        },
+        F::UnreadableBlob {
+            hash: "b".repeat(64),
+        },
+        F::BlobSizeMismatch {
+            hash: "c".repeat(64),
+        },
+        F::BlobHashMismatch {
+            hash: "d".repeat(64),
+        },
     ];
     use RetryCheck as C;
     stored.extend(
@@ -645,7 +676,7 @@ fn a_key_that_the_wire_cannot_carry_is_unavailable() {
 }
 
 #[test]
-fn a_stop_is_passed_on_and_an_unbuilt_check_names_none() {
+fn a_stop_is_passed_on_and_an_unfinished_check_names_none() {
     for (stored, wire) in [
         (VerifyStop::SnapshotUnavailable, Stop::SnapshotUnavailable),
         (VerifyStop::SnapshotExpired, Stop::SnapshotExpired),
@@ -663,4 +694,49 @@ fn a_stop_is_passed_on_and_an_unbuilt_check_names_none() {
     assert_eq!(wire_stop(None).ok(), Some(None));
     let error = wire_stop(Some(VerifyStop::Refused)).expect_err("a refusal is no report");
     assert_eq!(error.code, ErrorCode::NotPermitted);
+}
+
+/// A registration whose digest cannot be read has no finding kind. The answer
+/// is not clean, which is the command's nonzero exit, keeps the other findings
+/// and carries none of the stored text.
+#[tokio::test]
+async fn an_unreadable_registration_is_an_incomplete_answer_that_keeps_the_other_findings() {
+    let absent = "0".repeat(64);
+    let planted = absent.clone();
+    let Fixture {
+        storage,
+        root: _root,
+    } = fixture_with(move |data| {
+        open_connection(data, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("the fixture database opens")
+            .execute_batch(&format!(
+                "INSERT INTO blobs VALUES
+                   ('{PROJECT}','{planted}',1,'disk',0,NULL),
+                   ('{PROJECT}','stored-marker',1,'disk',0,NULL)"
+            ))
+            .expect("the registrations are planted");
+    });
+    let asked = args(false, true);
+
+    let frame = ask(
+        &storage,
+        SessionMode::Normal,
+        asked,
+        limits(),
+        &AtomicU64::new(1),
+    )
+    .await;
+
+    let result = report(&frame);
+    assert!(!result.is_clean_for(asked));
+    assert_eq!(result.stop(), Some(Stop::ReadFailed));
+    let checks = result.checks();
+    assert!(checks.integrity && checks.foreign_keys && checks.invariants);
+    assert!(!checks.blobs);
+    assert_eq!(
+        body(&frame)["findings"],
+        json!([{"kind": "missing_blob", "hash": absent}])
+    );
+    assert!(!frame.ok.get().contains("stored-marker"));
+    storage.close().await.expect("the storage closes");
 }

@@ -7,6 +7,7 @@
 
 mod findings;
 mod positions;
+mod records;
 #[cfg(test)]
 mod tests;
 
@@ -14,6 +15,7 @@ pub use findings::{Finding, Name, RetryCheck, Source};
 
 use std::{
     cell::Cell,
+    collections::HashSet,
     ops::ControlFlow,
     sync::{
         Arc,
@@ -27,7 +29,7 @@ use rusqlite::{Connection, Transaction, config::DbConfig, ffi};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ConnectionRole, FailureSource, FailureState, SqliteError, Synchronous,
+    ConnectionRole, FailureSource, FailureState, Observation, SqliteError, Synchronous,
     blob_delete::ObjectLock,
     connection::verify::{IntegrityFailure, IntegrityMode, check_integrity},
     leases::verify as leases,
@@ -81,7 +83,7 @@ pub struct Report {
 }
 
 impl Report {
-    /// The checks that did not finish, those that are not built included.
+    /// The checks that did not finish.
     pub fn pending(&self) -> &[Check] {
         &self.pending
     }
@@ -145,6 +147,35 @@ impl Bounds {
     }
 }
 
+/// The one place where a walk hands a live record that it has decoded as corrupt
+/// to the failure policy (R140). A walk calls it where the proof is read: before
+/// it creates a finding, asks for room in the report or stops.
+pub(super) struct Proofs<'a> {
+    failure: &'a FailureState,
+    /// (table, rowid) of each record handed over, so that no later walk
+    /// observes it again.
+    rows: HashSet<(&'static str, i64)>,
+}
+
+impl<'a> Proofs<'a> {
+    pub(super) fn new(failure: &'a FailureState) -> Self {
+        Self {
+            failure,
+            rows: HashSet::new(),
+        }
+    }
+
+    pub(super) fn record(&mut self, table: &'static str, rowid: i64, error: &SqliteError) {
+        if self.rows.insert((table, rowid)) {
+            self.failure.observe(FailureSource::Tool, error);
+        }
+    }
+
+    pub(super) fn holds(&self, table: &'static str, rowid: i64) -> bool {
+        self.rows.contains(&(table, rowid))
+    }
+}
+
 pub(super) struct Request<'a> {
     pub(super) caller: &'a Caller,
     pub(super) admitted_project: &'a str,
@@ -157,6 +188,9 @@ pub(super) struct Request<'a> {
     /// Runs between the last bounds check and the end of the registration.
     #[cfg(test)]
     pub(super) before_finish: Option<&'a dyn Fn()>,
+    /// A smaller report, so that a test can refuse any finding of a walk.
+    #[cfg(test)]
+    pub(super) finding_limit: Option<usize>,
 }
 
 /// The serving layer must still check owner-local session authority before
@@ -193,6 +227,10 @@ fn run<T>(
     read: impl FnOnce(&Transaction<'_>) -> T,
 ) -> (Report, Option<Result<T, Stop>>) {
     let mut report = Report::new(request.blobs);
+    #[cfg(test)]
+    if let Some(limit) = request.finding_limit {
+        report.findings.limit = limit;
+    }
     let mut value = None;
     let result = (|| {
         if !matches!(request.caller.principal, Principal::Owner { .. })
@@ -288,6 +326,12 @@ fn open_reader(data: &DataDir) -> super::Result<Connection> {
 impl Request<'_> {
     fn observe(&self, error: &SqliteError, fallback: Stop) -> Stop {
         let observed = self.failure.observe(FailureSource::Tool, error);
+        self.stopped_by(&observed, fallback)
+    }
+
+    /// Why a walk ends on an error of this class. A fatal one keeps its own
+    /// reason even when a bound has also run out.
+    fn stopped_by(&self, observed: &Observation, fallback: Stop) -> Stop {
         if observed.is_fatal() {
             fallback
         } else {
@@ -329,9 +373,22 @@ fn scan(
     request.bounds.check()?;
     let project = request.admitted_project;
     let rows = request.bounds.rows_per_walk;
-    match leases::verify(tx, project, rows, usize::MAX, |finding| {
-        report.findings.emit(finding.into(), &request.bounds)
-    }) {
+    // Every fault that proves a Run corrupt also ends this walk incomplete, so
+    // no record reader follows: it is observed here, once (R140).
+    let mut observed = false;
+    let corrupt_run = |check| {
+        if !std::mem::replace(&mut observed, true) {
+            let error = SqliteError::EntityCorrupt {
+                family: "run",
+                form: 0,
+                check,
+                locator: "id".into(),
+            };
+            request.failure.observe(FailureSource::Tool, &error);
+        }
+    };
+    let sink = |finding: leases::Finding| report.findings.emit(finding.into(), &request.bounds);
+    match leases::verify(tx, project, rows, usize::MAX, corrupt_run, sink) {
         leases::Outcome::Incomplete(stop) => {
             return Err(match stop {
                 leases::Stop::Snapshot => Stop::SnapshotUnavailable,
@@ -372,11 +429,27 @@ fn scan(
     let blobs = DiskBlobStore::open_read_only(data.root()).map_err(|_| Stop::ReadFailed)?;
     retries(tx, &blobs, request, &mut report.findings)?;
     report.finished(Check::Retries);
-    positions::walk(tx, request, |finding| report.findings.push(finding))?;
+    let mut proofs = Proofs::new(request.failure);
+    positions::walk(tx, request, &mut proofs, |finding| {
+        report.findings.push(finding)
+    })?;
     report.finished(Check::Positions);
     if request.blobs {
         findings::blob_names(data, &request.bounds, &mut report.findings)?;
         report.finished(Check::BlobNames);
+    }
+    records::registrations(tx, request, &mut proofs, &mut report.findings)?;
+    report.finished(Check::BlobRegistrations);
+    records::fold_keys(tx, request, &mut proofs, &mut report.findings)?;
+    report.finished(Check::TaskFoldIndexAndKeys);
+    if records::tasks(tx, &blobs, request, &proofs, &mut report.findings)? {
+        report.finished(Check::TaskRecordsAndOrphans);
+    }
+    if records::entities(tx, &blobs, request, &proofs, &mut report.findings)? {
+        report.finished(Check::EntityRecordsAndOrphans);
+    }
+    if request.blobs && records::blob_bytes(tx, &blobs, request, &mut report.findings)? {
+        report.finished(Check::BlobBytes);
     }
     Ok(())
 }

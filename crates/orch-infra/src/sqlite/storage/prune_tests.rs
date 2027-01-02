@@ -994,6 +994,20 @@ async fn events_left_after_a_completed_prune_are_reported_and_never_deleted() {
     storage.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_run_with_no_events_gets_no_prune_stamp() {
+    let seed = Seed::new();
+    seed.run("p", "empty", "succeeded", FINISHED, 0);
+    seed.run("p", "full", "succeeded", FINISHED, 2);
+    let storage = seed.open(AFTER_SUCCESS);
+    let (got, _) = prune(&storage, "p", EventRetention::default(), false, frozen()).await;
+    got.unwrap();
+    assert_eq!(seed.left("p", "full"), 0);
+    assert_eq!(seed.marks("p", "full"), (Some(2), Some(AFTER_SUCCESS)));
+    assert_eq!(seed.marks("p", "empty"), (None, None));
+    storage.close().await.unwrap();
+}
+
 fn io_error() -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR), None)
 }
