@@ -828,3 +828,48 @@ fn a_fatal_admission_result_is_not_observed_a_second_time() {
     assert_eq!(stop, Some(Stop::ReadFailed));
     assert_eq!(failure.fatal_observations(), 1);
 }
+
+/// A walk that cannot finish has no finding to name, and the copy is still
+/// refused.
+#[test]
+fn a_copy_whose_walk_cannot_finish_is_refused_as_incomplete() {
+    type Damage = fn(&Connection) -> rusqlite::Result<usize>;
+    let cases: [(CopyWalks, Damage); 3] = [
+        (CopyWalks::Tasks, |conn| {
+            conn.execute("DROP TABLE task_dependencies", [])
+        }),
+        (CopyWalks::TasksAndRetries, |conn| {
+            conn.execute("DROP TABLE task_dependencies", [])
+        }),
+        (CopyWalks::TasksAndRetries, |conn| {
+            conn.execute("DROP TABLE retry_queue", [])
+        }),
+    ];
+    for (walks, damage) in cases {
+        let (_temp, data) = database();
+        seed(&data, &["a"]);
+        let path = data.database_path();
+        check_copy(&path, data.root(), walks).unwrap();
+        damage(&writer(&path)).unwrap();
+        let refused = check_copy(&path, data.root(), walks).unwrap_err();
+        assert!(
+            matches!(refused, CopyRefused::Incomplete),
+            "{walks:?}: {refused}"
+        );
+    }
+}
+
+/// The seeded database has no project row, so only the Task rows name it.
+#[test]
+fn a_copy_without_its_project_row_still_has_its_tasks_checked() {
+    let (_temp, data) = database();
+    seed(&data, &["a"]);
+    let path = data.database_path();
+    check_copy(&path, data.root(), CopyWalks::Tasks).unwrap();
+    stale(&writer(&path), "task_details", "task_id", "a");
+    let refused = check_copy(&path, data.root(), CopyWalks::Tasks).unwrap_err();
+    assert!(
+        matches!(&refused, CopyRefused::Record { task, .. } if task == "a"),
+        "{refused}"
+    );
+}
