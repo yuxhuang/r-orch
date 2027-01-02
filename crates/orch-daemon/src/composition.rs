@@ -3985,6 +3985,8 @@ mod shutdown_proof;
 
 #[cfg(test)]
 mod tests {
+    mod served_1591;
+
     use super::shutdown_proof::StatusHold;
     use super::*;
     use crate::ops::authorization::joined_controls::ledger::Outcome;

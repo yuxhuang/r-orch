@@ -1157,6 +1157,7 @@ const SITES: &[(&str, &[&str])] = &[
             // The private, uncalled T24 composer and its inline proofs.
             "orch-daemon/src/composition.rs",
             "orch-daemon/src/composition/shutdown_proof.rs",
+            "orch-daemon/src/composition/tests/served_1591.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes.rs",
             "orch-daemon/src/ops/authorization/joined_session_tests/running_changes/agent.rs",
@@ -1193,7 +1194,14 @@ const SITES: &[(&str, &[&str])] = &[
             GUARD,
         ],
     ),
-    ("joined_request_handle", &[ASSEMBLY, GUARD]),
+    (
+        "joined_request_handle",
+        &[
+            ASSEMBLY,
+            "orch-daemon/src/composition/tests/served_1591.rs",
+            GUARD,
+        ],
+    ),
     ("NativeFacade", &[CONTAINER, ASSEMBLY, GUARD]),
     // The public alias of `NativeFacade`.
     ("NativePeerOwner", &[CONTAINER, CRATE_ROOT, GUARD]),
