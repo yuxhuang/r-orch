@@ -21,6 +21,7 @@ use orch_engine::maintenance::handlers::DueTimes;
 use orch_engine::maintenance::timer::Job;
 use orch_infra::sqlite::test_support::{CommitControl, CommitFault};
 use orch_infra::sqlite::{ConnectionRole, DueJob, DueTimeStore, Synchronous, open_connection};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::support::*;
@@ -165,7 +166,15 @@ fn due_job(job: Job) -> DueJob {
     match job {
         Job::ExpireRequestKeys => DueJob::ExpireRequestKeys,
         Job::PerformIntents => DueJob::PerformIntents,
-        _ => unreachable!("only bounded deletion jobs"),
+        Job::ExpireAttention => DueJob::ExpireAttention,
+        Job::OptimizeDb => DueJob::OptimizeDb,
+        Job::CheckpointWal => DueJob::CheckpointWal,
+        Job::ExpireContext => DueJob::ExpireContext,
+        Job::ExpireMessages => DueJob::ExpireMessages,
+        Job::EvaluateAttention => DueJob::EvaluateAttention,
+        Job::PruneEvents => DueJob::PruneEvents,
+        Job::SweepBlobs => DueJob::SweepBlobs,
+        Job::LeaseExpiry => unreachable!("lease expiry keeps its own deadline"),
     }
 }
 
@@ -255,7 +264,7 @@ async fn reopen_holding(real: Real, job: Job, due: i64, revision: i64) -> Real {
     real
 }
 
-/// Inspect both committed rows together, including revisions the due-time port
+/// Inspect committed rows together, including revisions the due-time port
 /// does not expose. This reader does not feed any scheduling state to the driver.
 fn due_rows(real: &Real) -> Vec<(String, String, i64)> {
     let reader = open_connection(&real.data, ConnectionRole::Reader, Synchronous::Normal).unwrap();
@@ -368,6 +377,161 @@ async fn one_reopened_driver_runs_both_sqlite_deadlines_and_saves_each_own_row()
     assert_eq!(
         due_rows(&real),
         expected_rows(KEYS_NEXT, 2, INTENTS_NEXT, 2)
+    );
+}
+
+// The #964 order among ordinary jobs. WAL has an independent slot and lease
+// expiry uses a separate store and completion contract.
+const ORDINARY_ORDER: [Job; 9] = [
+    Job::PerformIntents,
+    Job::EvaluateAttention,
+    Job::ExpireRequestKeys,
+    Job::ExpireContext,
+    Job::ExpireMessages,
+    Job::PruneEvents,
+    Job::SweepBlobs,
+    Job::ExpireAttention,
+    Job::OptimizeDb,
+];
+
+struct TiedJobs {
+    due: SqliteDue,
+    next: BTreeMap<Job, i64>,
+    started: Mutex<Vec<Job>>,
+    release_first: Notify,
+    checkpoints: Mutex<Vec<CheckpointTrigger>>,
+}
+
+#[async_trait]
+impl Jobs for TiedJobs {
+    async fn run(&self, job: Job) -> Result<Ran, JobError> {
+        let saved = lock(&self.due.saves)
+            .iter()
+            .filter(|&&(job, _, confirmed)| job != Job::CheckpointWal && confirmed)
+            .count();
+        let first = {
+            let mut started = lock(&self.started);
+            assert_eq!(
+                started.len(),
+                saved,
+                "{job:?} started before the previous job's due save"
+            );
+            started.push(job);
+            started.len() == 1
+        };
+        if first {
+            self.release_first.notified().await;
+        }
+        Ok(Ran::Completed {
+            next_due_at: self.next[&job],
+        })
+    }
+
+    async fn look(&self) -> Result<WalSample, JobError> {
+        Ok(WalSample::BacklogBytes(0))
+    }
+
+    async fn checkpoint(&self, trigger: CheckpointTrigger) -> Result<i64, JobError> {
+        lock(&self.checkpoints).push(trigger);
+        Ok(self.next[&Job::CheckpointWal])
+    }
+
+    async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+        self.due.save(job, due_at).await
+    }
+}
+
+#[tokio::test]
+async fn all_sqlite_deadlines_due_together_after_reopen_run_in_order_and_save_separately() {
+    // The UTC clock stays at the common deadline. Give each scripted
+    // completion a distinct future deadline so a crossed save is detectable.
+    let next: BTreeMap<_, _> = ORDINARY_ORDER
+        .into_iter()
+        .chain([Job::CheckpointWal])
+        .zip(T0 + MINUTE..)
+        .collect();
+    let real = Real::with_manual_clock();
+    {
+        let store = SqliteDue::open(&real);
+        for job in ORDINARY_ORDER.into_iter().rev().chain([Job::CheckpointWal]) {
+            store
+                .save(job, T0)
+                .await
+                .expect("seed each job's due time before closing SQLite");
+        }
+    }
+
+    let real = real.reopen().await;
+    let due = SqliteDue::open(&real);
+    let reopened = due.store.load().await.expect("read the reopened deadlines");
+    assert_eq!(
+        reopened,
+        next.keys().map(|&job| (due_job(job), T0)).collect()
+    );
+    let stored = next
+        .keys()
+        .map(|&job| (job, reopened[&due_job(job)]))
+        .collect();
+    let jobs = TiedJobs {
+        due,
+        next,
+        started: Mutex::default(),
+        release_first: Notify::new(),
+        checkpoints: Mutex::default(),
+    };
+    let stop = CancellationToken::new();
+    let clock = PinnedUtc(AtomicI64::new(T0));
+    let (stopped, ()) = tokio::join!(
+        Driver::new(stored).run(&jobs, &clock, stop.clone(), Duration::from_secs(5)),
+        async {
+            until("first ordinary start and independent WAL save", || {
+                !lock(&jobs.started).is_empty() && !lock(&jobs.due.saves).is_empty()
+            })
+            .await;
+            assert_eq!(*lock(&jobs.started), [Job::PerformIntents]);
+            assert_eq!(*lock(&jobs.checkpoints), [CheckpointTrigger::Timer]);
+            assert_eq!(
+                *lock(&jobs.due.saves),
+                [(Job::CheckpointWal, jobs.next[&Job::CheckpointWal], true)]
+            );
+            jobs.release_first.notify_one();
+            until("every due job's save", || {
+                lock(&jobs.due.saves).len() >= jobs.next.len()
+            })
+            .await;
+            stop.cancel();
+        }
+    );
+    assert_eq!(*lock(&jobs.started), ORDINARY_ORDER);
+    assert_eq!(*lock(&jobs.checkpoints), [CheckpointTrigger::Timer]);
+    assert_eq!(*lock(&jobs.due.saves), {
+        [Job::CheckpointWal]
+            .into_iter()
+            .chain(ORDINARY_ORDER)
+            .map(|job| (job, jobs.next[&job], true))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(stopped.due, jobs.next);
+    assert!(stopped.unwired.is_empty());
+    assert!(stopped.interrupted.is_empty());
+    let expected = jobs
+        .next
+        .iter()
+        .map(|(&job, &due)| (due_job(job), due))
+        .collect();
+    drop(jobs);
+
+    let real = real.reopen().await;
+    let due = SqliteDue::open(&real);
+    assert_eq!(
+        due.store.load().await.expect("read the replacements"),
+        expected
+    );
+    let rows = due_rows(&real);
+    assert_eq!(rows.len(), ORDINARY_ORDER.len() + 1);
+    assert!(
+        rows.iter().all(|(_, _, revision)| *revision == 2),
+        "{rows:?}"
     );
 }
 
