@@ -14,7 +14,6 @@ fn launch_params(task: &Task) -> ExecuteParams {
         task,
         "synthetic-agent",
         &workspace,
-        "synthetic-command",
         CancellationToken::new(),
     )
 }
@@ -64,5 +63,22 @@ fn remote_criterion_launch_policy_keeps_the_exact_passthrough_name() {
     assert_eq!(
         removed,
         ["example_allowed_token", "EXAMPLE_OTHER_TOKEN"].map(OsString::from),
+    );
+}
+
+#[test]
+fn mirror_criterion_overlays_identity_and_an_empty_prompt() {
+    let mut task = make_task();
+    task.labels.push("remote-ctl:synthetic".into());
+    let params = launch_params(&task);
+    assert_eq!(params.inherit_env, EnvInheritance::WithoutSecrets);
+    assert_eq!(
+        params.env,
+        [
+            ("ORCH_AGENT_ID".into(), "synthetic-agent".into()),
+            ("ORCH_TASK_ID".into(), task.id),
+            ("ORCHESTRY_TASK_PROMPT".into(), String::new()),
+        ]
+        .into(),
     );
 }

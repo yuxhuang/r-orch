@@ -1050,11 +1050,7 @@ impl Orchestrator {
 
         // Split mode keeps the system half cacheable between runs; a
         // user-supplied `prompt.template` opts out of the split entirely.
-        let mirror_peer = task
-            .labels
-            .iter()
-            .find_map(|label| label.strip_prefix("remote:"))
-            .filter(|_| mirror_controller(task).is_some());
+        let mirror_peer = mirror_peer(task);
 
         // One prompt mode per dispatch, captured here and used for both the
         // render and the invocation config. Remote execution and mirrors
@@ -1118,28 +1114,7 @@ impl Orchestrator {
             prompt,
             system_prompt,
         } = if let Some(controller) = mirror_peer {
-            let from = task
-                .labels
-                .iter()
-                .find_map(|label| label.strip_prefix("remote-from:"))
-                .unwrap_or("cli");
-            let mut system = format!(
-                "You are {}{}\n\n## Remote execution\nYou are executing a task delegated by `{controller}`.\nPaths refer to this machine; controller files are not available. If a required input is missing, fail and say so.\nDo not use `orch task add`, `orch goal`, or `orch context` here: they are not visible to the requester.\nTo ask the requester, run `orch msg send {from}@{controller} \"…\"`.\nPut your result in your final message.",
-                agent.name,
-                agent
-                    .role
-                    .as_ref()
-                    .map(|role| format!(" ({role})"))
-                    .unwrap_or_default()
-            );
-            if let Some(block) = skills.as_deref().filter(|block| !block.is_empty()) {
-                system.push_str("\n\n");
-                system.push_str(block);
-            }
-            RenderedPrompt {
-                prompt: task.description.clone(),
-                system_prompt: Some(system),
-            }
+            mirror_prompt(controller, task, agent, skills.as_deref())
         } else {
             render_prompt(
                 self.deps().templates.as_ref(),
@@ -1400,6 +1375,48 @@ pub(super) fn check_preparation(
     }
 }
 
+/// The name of the controller a mirror task was delegated by. `None` for
+/// ordinary local work.
+pub(super) fn mirror_peer(task: &Task) -> Option<&str> {
+    task.labels
+        .iter()
+        .find_map(|label| label.strip_prefix("remote:"))
+        .filter(|_| mirror_controller(task).is_some())
+}
+
+/// A mirror's whole prompt: who delegated it, the agent's own identity and
+/// skills, and the delegated description alone. Nothing of this project (its
+/// context, messages, goals, feedback, roster or templates) goes to it.
+fn mirror_prompt(
+    controller: &str,
+    task: &Task,
+    agent: &orch_domain::Agent,
+    skills: Option<&str>,
+) -> RenderedPrompt {
+    let from = task
+        .labels
+        .iter()
+        .find_map(|label| label.strip_prefix("remote-from:"))
+        .unwrap_or("cli");
+    let mut system = format!(
+        "You are {}{}\n\n## Remote execution\nYou are executing a task delegated by `{controller}`.\nPaths refer to this machine; controller files are not available. If a required input is missing, fail and say so.\nDo not use `orch task add`, `orch goal`, or `orch context` here: they are not visible to the requester.\nTo ask the requester, run `orch msg send {from}@{controller} \"…\"`.\nPut your result in your final message.",
+        agent.name,
+        agent
+            .role
+            .as_ref()
+            .map(|role| format!(" ({role})"))
+            .unwrap_or_default()
+    );
+    if let Some(block) = skills.filter(|block| !block.is_empty()) {
+        system.push_str("\n\n");
+        system.push_str(block);
+    }
+    RenderedPrompt {
+        prompt: task.description.clone(),
+        system_prompt: Some(system),
+    }
+}
+
 /// Running entries that hold a local slot: everything except remote runs.
 /// The controller instance a mirror task belongs to, from its `remote-ctl:`
 /// label. `None` for ordinary local work.
@@ -1448,6 +1465,13 @@ pub(super) async fn render_local_prompt(
     workspace: &str,
     agents: &[orch_domain::Agent],
 ) -> Result<(String, Option<String>)> {
+    if let Some(controller) = mirror_peer(task) {
+        let loaded = skills
+            .load_skills(agent.config.skills.as_deref().unwrap_or_default())
+            .await?;
+        let mirrored = mirror_prompt(controller, task, agent, Some(&loaded));
+        return Ok((mirrored.prompt, mirrored.system_prompt));
+    }
     let options = BuildPromptOptions {
         all_agents: agents,
         feedback: task.feedback.clone(),
@@ -1654,5 +1678,66 @@ mod retry_exhaustion_tests {
         assert_eq!(replacement.attempt, queued.attempt);
         assert_eq!(replacement.error, queued.error);
         assert_ne!(replacement.due_at, queued.due_at);
+    }
+}
+
+/// The local render is what an outbound submit and an assembly without a
+/// project prompt source use. A mirror gets the 1.0 mirror prompt there too.
+#[cfg(test)]
+mod mirror_prompt_tests {
+    use orch_core::test_support::{FakeSkillLoader, make_agent, make_task};
+    use orch_infra::template::LiquidTemplateEngine;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn local_render_of_a_mirror_ignores_the_project_template() {
+        let templates = LiquidTemplateEngine::new();
+        let skills = FakeSkillLoader::new();
+        let mut agent = make_agent();
+        agent.role = None;
+        let mut config = orch_domain::default_config();
+        config.prompt = Some(orch_domain::PromptConfig {
+            template: Some("template-marker {{ task.title }}".into()),
+            ..Default::default()
+        });
+        let mut task = make_task();
+        task.description = "delegated-input".into();
+        task.feedback = Some("feedback-marker".into());
+        // A `remote:` label without a controller instance is ordinary work.
+        task.labels = vec!["remote:controller".into()];
+        let local = render_local_prompt(
+            &templates,
+            &skills,
+            &task,
+            &agent,
+            &config,
+            "workspace",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(local.0, format!("template-marker {}", task.title));
+
+        task.labels.push("remote-ctl:controller-1".into());
+        let (prompt, system) = render_local_prompt(
+            &templates,
+            &skills,
+            &task,
+            &agent,
+            &config,
+            "workspace",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(prompt, "delegated-input");
+        assert_eq!(
+            system.unwrap(),
+            format!(
+                "You are {}\n\n## Remote execution\nYou are executing a task delegated by `controller`.\nPaths refer to this machine; controller files are not available. If a required input is missing, fail and say so.\nDo not use `orch task add`, `orch goal`, or `orch context` here: they are not visible to the requester.\nTo ask the requester, run `orch msg send cli@controller \"…\"`.\nPut your result in your final message.",
+                agent.name
+            )
+        );
     }
 }

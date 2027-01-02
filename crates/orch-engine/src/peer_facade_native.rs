@@ -632,7 +632,11 @@ impl Inbound {
                 .filter(|task| {
                     controller_of(task) == Some(id)
                         && key_of(task).is_some_and(|key| !active.contains(key))
-                        && !terminal(task.status)
+                        // A finished mirror awaiting review is not orphaned work.
+                        && matches!(
+                            task.status,
+                            TaskStatus::Todo | TaskStatus::InProgress | TaskStatus::Retrying
+                        )
                 })
                 .collect()
         };
@@ -3177,6 +3181,54 @@ mod tests {
             "the phase must be waiting for the writer"
         );
         phase
+    }
+
+    #[tokio::test]
+    async fn sync_keeps_an_untracked_review_mirror_until_explicit_cancel() {
+        let gated = gated(3).await;
+        seed(
+            &gated,
+            &[("review1", TaskStatus::Review), ("todo1", TaskStatus::Todo)],
+            &[],
+        )
+        .await;
+        let before = stored(&gated, "tsk_review1").await.expect("review mirror");
+        let inbound = inbound(&gated);
+        let controller = admit(inbound.as_ref()).await;
+
+        PeerWorker::handle(
+            inbound.as_ref(),
+            &controller,
+            PeerWorkerRequest::Sync { active: vec![] },
+        )
+        .await
+        .expect("sync");
+        assert_eq!(stored(&gated, "tsk_review1").await, Some(before));
+        assert_eq!(
+            stored(&gated, "tsk_todo1")
+                .await
+                .expect("todo mirror")
+                .status,
+            TaskStatus::Cancelled
+        );
+
+        let replies = PeerWorker::handle(
+            inbound.as_ref(),
+            &controller,
+            PeerWorkerRequest::Cancel {
+                exec_key: "review1".into(),
+            },
+        )
+        .await
+        .expect("explicit cancel");
+        assert!(matches!(&replies[..], [Reply::CancelAck { exec_key }] if exec_key == "review1"));
+        assert_eq!(
+            stored(&gated, "tsk_review1")
+                .await
+                .expect("review mirror")
+                .status,
+            TaskStatus::Cancelled
+        );
     }
 
     #[tokio::test]
