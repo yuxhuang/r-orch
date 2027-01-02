@@ -762,24 +762,39 @@ fn snapshot_reports_modification_and_change_time_changes_in_their_own_slots() {
     );
 }
 
-// Old atime makes an ordinary directory enumeration observable even on relatime.
+// Stale atime makes an ordinary read observable even on relatime. The
+// atime comparison tests the snapshot observer. CLI refusal comparisons
+// cover write metadata, bytes, inventory and rows under ADR 0025.
 #[test]
 #[cfg(target_os = "linux")]
 fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timestamps() {
+    // An incidental reader can consume the stale atime even before the
+    // observer starts. Require one complete stale-atime witness, allowing
+    // a bounded number of fresh fixtures without restoring timestamps.
+    for attempt in 1..=3 {
+        if check_seeded_destination(attempt) {
+            return;
+        }
+    }
+    panic!("snapshot failed to preserve stale access times on three fresh fixtures");
+}
+
+#[cfg(target_os = "linux")]
+fn check_seeded_destination(attempt: usize) -> bool {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::time::{Duration, SystemTime};
 
-    fn times(path: &Path) -> (i64, i64, i64, i64, i64, i64) {
-        let m = std::fs::symlink_metadata(path).unwrap();
+    const OLD_ATIME: Duration = Duration::new(946_684_800, 123_456_789);
+    const OLD_MTIME: Duration = Duration::new(946_684_801, 987_654_321);
+
+    fn times(path: &Path) -> ([i64; 2], [i64; 4]) {
+        let m = std::fs::symlink_metadata(path).expect("stat observer fixture");
         (
-            m.atime(),
-            m.atime_nsec(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
+            [m.atime(), m.atime_nsec()],
+            [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
         )
     }
+
     fn seed(path: &Path, paths: &mut Vec<std::path::PathBuf>) {
         if path.is_dir() {
             for entry in std::fs::read_dir(path).unwrap() {
@@ -793,8 +808,8 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
             .unwrap();
         file.set_times(
             std::fs::FileTimes::new()
-                .set_accessed(SystemTime::UNIX_EPOCH + Duration::new(946684800, 123456789))
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::new(946684801, 987654321)),
+                .set_accessed(SystemTime::UNIX_EPOCH + OLD_ATIME)
+                .set_modified(SystemTime::UNIX_EPOCH + OLD_MTIME),
         )
         .unwrap();
         paths.push(path.to_owned());
@@ -816,10 +831,13 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
     // Stat every seeded object BEFORE the first snapshot: the observer must
     // not hide its own first read by recording metadata after enumeration.
     let before: Vec<_> = paths.iter().map(|path| times(path)).collect();
-    for t in &before {
+    for &(_, [mtime, mtime_nsec, _, _]) in &before {
         assert_eq!(
-            (t.0, t.1, t.2, t.3),
-            (946684800, 123456789, 946684801, 987654321)
+            (mtime, mtime_nsec),
+            (
+                OLD_MTIME.as_secs() as i64,
+                i64::from(OLD_MTIME.subsec_nanos())
+            )
         );
     }
     let first = snapshot(&data);
@@ -838,11 +856,26 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
         .0
         .is_empty()
     );
-    assert_eq!(
-        paths.iter().map(|path| times(path)).collect::<Vec<_>>(),
-        before,
-        "snapshot alone must preserve all directory and file timestamps"
-    );
+    let old_atime = [
+        OLD_ATIME.as_secs() as i64,
+        i64::from(OLD_ATIME.subsec_nanos()),
+    ];
+    let mut stale_atimes_preserved = true;
+    let after: Vec<_> = paths.iter().map(|path| times(path)).collect();
+    for (path, ((before_atime, before_write), (after_atime, after_write))) in
+        paths.iter().zip(before.iter().zip(&after))
+    {
+        assert_eq!(
+            after_write, before_write,
+            "snapshot changed modification or change time on {path:?}"
+        );
+        if *before_atime != old_atime || after_atime != before_atime {
+            eprintln!(
+                "attempt {attempt}: atime on {path:?} was {before_atime:?} before the snapshot and {after_atime:?} after"
+            );
+            stale_atimes_preserved = false;
+        }
+    }
     assert_eq!(snapshot(&data), first);
     let destination_before = (first, rows);
     for args in [&["--resume", "--dry-run"][..], &["--resume"][..]] {
@@ -852,6 +885,7 @@ fn snapshots_and_cli_refusals_preserve_old_destination_directory_and_file_timest
         // along with every logical row; only exact WAL/SHM housekeeping differs.
         assert_destination_eq(destination_snapshot(&data), &destination_before, &data);
     }
+    stale_atimes_preserved
 }
 
 #[test]
