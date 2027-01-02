@@ -8175,6 +8175,8 @@ mod tests {
             crate::RestoreRequest::Restore {
                 backup: fixture.data.join("backups").join(backup),
                 yes: true,
+                stop_runs: false,
+                assume_stopped: Vec::new(),
             },
             &mut |_| Ok(true),
         ))

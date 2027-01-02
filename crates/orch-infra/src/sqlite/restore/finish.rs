@@ -11,16 +11,15 @@
 //! removal is [`super::continue_restore`]'s. An archive import's marker is
 //! refused, since none of R115's discovery checks is made here.
 use super::{
-    GENERATION, Result, SqliteError, hash_database_file,
+    GENERATION, Result, SqliteError, Staged, hash_database_file,
     layout::{Observed, RecoveryRead, classify},
-    marker::{self, Direction, MAX_BYTES, MEMBERS, Marker},
+    marker::{self, MAX_BYTES, MEMBERS, Marker},
     read_generation_file,
     swap::present,
 };
-use crate::data_dir::{
-    DataDir,
-    confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess},
-};
+#[cfg(test)]
+use crate::data_dir::DataDir;
+use crate::data_dir::confined::{ConfinedDir, ConfinedError, EntryIdentity, FileAccess};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read},
@@ -39,14 +38,16 @@ type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
 /// The caller holds `data` under the restore lock from step 1 on, and nothing
 /// has a database of it open.
+#[cfg(test)]
 pub(crate) fn finish(data: &DataDir) -> Result<()> {
     finish_at(data, &mut |_| Ok(()))
 }
 
+#[cfg(test)]
 pub(super) fn finish_at(data: &DataDir, gate: Gate<'_>) -> Result<()> {
     let root = data.root();
     let (marker, identity) = standing(root)?;
-    if marker.direction != Direction::Forward {
+    if marker.direction != marker::Direction::Forward {
         return Err(refused("the marker's direction is back"));
     }
     let staging_name = marker.staging_directory();
@@ -55,15 +56,42 @@ pub(super) fn finish_at(data: &DataDir, gate: Gate<'_>) -> Result<()> {
         &directory(root, "backups")?,
         &marker.pre_restore_directory(),
     )?;
-    check_layout(root, &staging, &replaced, &marker)?;
-    check_state(root, &marker)?;
+    finish_members(root, &staging, &replaced, &marker, identity, gate)
+}
+
+pub(super) fn finish_held(root: &ConfinedDir, staged: &Staged, expected: &Marker) -> Result<()> {
+    staged.check_directories(root)?;
+    let (marker, identity) = standing(root)?;
+    if &marker != expected {
+        return Err(refused("the published marker changed"));
+    }
+    finish_members(
+        root,
+        &staged.directories.staging,
+        &staged.directories.replaced,
+        &marker,
+        identity,
+        &mut |_| Ok(()),
+    )
+}
+
+fn finish_members(
+    root: &ConfinedDir,
+    staging: &ConfinedDir,
+    replaced: &ConfinedDir,
+    marker: &Marker,
+    identity: EntryIdentity,
+    gate: Gate<'_>,
+) -> Result<()> {
+    check_layout(root, staging, replaced, marker)?;
+    check_state(root, marker)?;
 
     // The marker is all that tells of an unfinished restore, so the moves are
     // synced once more before anything goes.
-    sync(&replaced, gate)?;
+    sync(replaced, gate)?;
     sync(root, gate)?;
     gate(Step::RemoveStaging)?;
-    root.remove_empty_child(&staging_name, &staging)?;
+    root.remove_empty_child(marker.staging_directory(), staging)?;
     sync(root, gate)?;
     gate(Step::RemoveMarker)?;
     // Only the file that was read: another one by this name stays.
@@ -151,6 +179,7 @@ fn check_state(root: &ConfinedDir, marker: &Marker) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn directory(parent: &ConfinedDir, name: &str) -> Result<ConfinedDir> {
     parent
         .open_dir_no_mount(name)

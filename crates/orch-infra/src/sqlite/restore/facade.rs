@@ -15,6 +15,10 @@
 //! run sweeps. A recovery runs only for the project and the directory that the
 //! marker names, and holds the marker to the bytes that it admitted.
 //!
+//! The one effect outside the files is `--stop-runs` (R100): after consent it
+//! stops the processes that the replaced state records, and a restore that
+//! refuses later does not bring them back.
+//!
 //! What the restore cannot yet judge it refuses: a database it cannot read and
 //! an open peer reservation of the replaced database (D8). A held finish (D-1)
 //! refuses nothing: it is disclosed and, on consent, set aside with the replaced
@@ -26,9 +30,9 @@ use super::{
     finish, hash_database_file,
     held::{self, HeldFinishes},
     marker::{self, Marker},
-    process_check::{Alive, RecordedBy, RecordedRun, Scan},
+    process_check::{Alive, PreparedStop, Processes, RecordedBy, RecordedRun, Scan},
     recover::Boundary,
-    stage_bound, swap, sweep,
+    stage_disclosed, swap, sweep,
 };
 use crate::{
     data_dir::{
@@ -52,12 +56,13 @@ use crate::{
     },
 };
 use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
-use orch_core::process::ProcessStart;
+use orch_core::process::{IdentifiedStop, ProcessIdentity, ProcessStart};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
+    collections::{BTreeSet, HashSet},
     fmt::Debug,
     io::{self, Read},
     path::{Path, PathBuf},
@@ -199,6 +204,8 @@ enum Cause {
     Workspaces(workspaces::Refusal),
     #[error("restore refused: {0}")]
     Refused(String),
+    #[error("{cause}; already stopped: {groups}")]
+    AfterStops { cause: Box<Refusal>, groups: String },
 }
 
 impl From<DataDirError> for Refusal {
@@ -261,6 +268,7 @@ impl Refusal {
             Cause::Confirm(error) => error.exit_code().unwrap_or(1),
             Cause::Workspaces(error) => error.exit_code().unwrap_or(1),
             Cause::Restore(_) | Cause::Refused(_) => 1,
+            Cause::AfterStops { cause, .. } => cause.exit_code(),
         }
     }
 }
@@ -269,6 +277,17 @@ type Result<T> = std::result::Result<T, Refusal>;
 
 fn refused(reason: impl Into<String>) -> Refusal {
     Refusal(Cause::Refused(reason.into()))
+}
+
+fn after_stops(cause: Refusal, stopped: &[String]) -> Refusal {
+    if stopped.is_empty() {
+        cause
+    } else {
+        Refusal(Cause::AfterStops {
+            cause: Box::new(cause),
+            groups: stopped.join(", "),
+        })
+    }
 }
 
 /// R31: 1.0's lock, where the project has its file. Where it has none, that
@@ -346,6 +365,24 @@ pub struct Session {
     #[cfg(all(test, target_os = "linux"))]
     release_probe: tests::ReleaseProbe,
     legacy: Legacy,
+    /// R100: `--stop-runs` and the run ids of `--assume-stopped`.
+    stop_runs: bool,
+    assume_stopped: BTreeSet<String>,
+    processes: Box<dyn Processes>,
+    #[cfg(test)]
+    after_stage: Option<StageProbe>,
+    #[cfg(test)]
+    staged_mount_probe: Option<Box<swap::MountProbe>>,
+}
+
+#[cfg(test)]
+type StageProbe = Box<dyn Fn(StageBoundary, &super::Staged) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageBoundary {
+    Created,
+    Handoff,
 }
 
 impl Session {
@@ -359,7 +396,24 @@ impl Session {
             #[cfg(all(test, target_os = "linux"))]
             release_probe: tests::ReleaseProbe(None),
             legacy,
+            stop_runs: false,
+            assume_stopped: BTreeSet::new(),
+            processes: Box::new(Kernel),
+            #[cfg(test)]
+            after_stage: None,
+            #[cfg(test)]
+            staged_mount_probe: None,
         })
+    }
+
+    /// R100's two options. `stop_runs` stops the process groups that the
+    /// replaced state records; `assume_stopped` is the owner's statement that
+    /// the named runs have stopped.
+    #[must_use]
+    pub fn with_run_controls(mut self, stop_runs: bool, assume_stopped: Vec<String>) -> Self {
+        self.stop_runs = stop_runs;
+        self.assume_stopped = assume_stopped.into_iter().collect();
+        self
     }
 
     /// The caller has found no listener. `yes` is `--yes`; without it `show` is
@@ -398,7 +452,8 @@ impl Session {
         room: &mut dyn FnMut(&Path, u64) -> io::Result<bool>,
     ) -> Result<Done> {
         self.legacy.verify()?;
-        let backup = std::fs::canonicalize(backup)?;
+        let requested_backup = backup;
+        let backup = std::fs::canonicalize(requested_backup)?;
         let checked = self.check(place, &backup, room)?;
         let entries = checked.manifest.entries();
         let mut pre = Preconditions {
@@ -446,10 +501,39 @@ impl Session {
         let confirmation = confirmed.confirmation();
         pre.confirmed = true;
 
-        // Everything again, the processes included, and compared once.
-        let again = self.check(place, &backup, room)?;
+        // Nothing is signalled unless the whole plan still stands.
         self.legacy.verify()?;
-        sweep::sweep(&self.data)?;
+        let current_backup = std::fs::canonicalize(requested_backup)?;
+        let name = current_backup
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| refused("the backup directory's name is not text"))?;
+        if !marker::is_name(name) {
+            return Err(refused(
+                "the backup directory's name is outside the marker bounds",
+            ));
+        }
+        let before = self.check(place, &current_backup, room)?;
+        if current_backup != backup
+            || before.stops != checked.stops
+            || (!checked.stops.is_empty() && before.evidence != checked.evidence)
+        {
+            return Err(refused(
+                "what was checked changed while the question stood; nothing was stopped",
+            ));
+        }
+        confirm::held_to(
+            &self.data,
+            &pre,
+            &current_backup,
+            &confirmed,
+            before.evidence,
+        )?;
+        self.legacy.verify()?;
+        self.data.check_lock_names()?;
+        for member in &marker::MEMBERS {
+            swap::present(self.data.root(), member)?;
+        }
         let disclosed = Disclosed {
             project: place.project,
             id: &checked.id,
@@ -460,45 +544,172 @@ impl Session {
             preapproval: checked.restored_preapproval,
             held: &checked.held,
         };
-        let staged = stage_bound(
+        // Finish the real cleanup and stage the candidate once. Both can
+        // refuse an unchanged tree, so neither may run after a signal.
+        let now = now_ms()?;
+        sweep::sweep(&self.data)?;
+        let staged = stage_disclosed(
             &self.data,
             &pre,
-            &backup,
-            confirmed,
-            again.evidence,
-            &|database: &Path| {
-                check_staged(database, &disclosed)
+            &|database| {
+                check_disclosed(database, &disclosed)
                     .map_err(|error| io::Error::other(error.to_string()).into())
             },
-            now_ms()?,
+            now,
         )?;
+        #[cfg(test)]
+        if let Some(probe) = &self.after_stage {
+            probe(StageBoundary::Created, &staged);
+        }
+        let record = swap::Record {
+            backup: name,
+            manifest_sha256: &checked.manifest_sha256,
+            destination_sha256: &destination(&checked.id, &checked.directory),
+            confirmation,
+        };
+        let prepared = swap::prepare(&self.data, &pre, &record, staged)?;
+        let root = self.data.root();
+        let check_custody = || {
+            self.legacy.verify()?;
+            self.data.check_lock_names()?;
+            if file_record(root)? != before.replaced_files
+                || held::inventory(root) != before.held_inventory
+                || held::fingerprint(root) != before.held_fingerprint
+            {
+                return Err(refused(
+                    "the replaced database or held finishes changed after consent",
+                ));
+            }
+            Ok(())
+        };
+        let check_source = || {
+            if std::fs::canonicalize(requested_backup)? != current_backup
+                || manifest_digest(pre.backup)? != checked.manifest_sha256
+            {
+                return Err(refused("the confirmed backup changed after consent"));
+            }
+            confirm::held_to(
+                &self.data,
+                &pre,
+                &current_backup,
+                &confirmed,
+                before.evidence,
+            )?;
+            check_disclosed(&current_backup.join("orch.db"), &disclosed)
+        };
+        #[cfg(test)]
+        let mount_probe = self.staged_mount_probe.as_deref().unwrap_or(&|_| Ok(()));
+        let discard = |error| {
+            // If cleanup itself cannot finish, R138 leaves the scratch for
+            // the next markerless sweep. Keep the original refusal.
+            let _ = prepared.staged().discard(root);
+            error
+        };
 
-        self.legacy.verify()?;
-        self.data.check_lock_names()?;
-        let name = backup
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| refused("the backup directory's name is not text"))?;
-        swap::swap(
-            &self.data,
-            &pre,
-            &swap::Record {
-                backup: name,
-                manifest_sha256: &checked.manifest_sha256,
-                destination_sha256: &destination(&checked.id, &checked.directory),
-                confirmation,
-            },
-            &staged,
-        )?;
-        finish::finish(&self.data)?;
-        self.legacy.verify_after("the restore is in place")?;
-        Ok(Done {
-            lineage: staged.lineage,
-            generation: staged.generation,
-            pre_restore: staged.pre_restore,
-            ended_leases: Some(staged.ended.len()),
-            held_finishes: Some(again.held),
-        })
+        let stopped = (|| {
+            if !before.stops.is_empty() {
+                check_source()?;
+            }
+            prepared.check_staging(
+                root,
+                pre.files,
+                #[cfg(test)]
+                mount_probe,
+            )?;
+            check_custody()?;
+            self.stop(&before.stops)
+        })()
+        .map_err(discard)?;
+
+        let revalidate = || {
+            self.check_stopped(&before.stops)?;
+            check_custody()?;
+            if !before.stops.is_empty() {
+                check_source()?;
+            }
+            Ok(())
+        };
+        revalidate()
+            .map_err(discard)
+            .map_err(|error| after_stops(error, &stopped))?;
+
+        let install = || {
+            #[cfg(test)]
+            if let Some(probe) = &self.after_stage {
+                probe(StageBoundary::Handoff, prepared.staged());
+            }
+            let staged = swap::install(
+                &self.data,
+                prepared,
+                pre.files,
+                check_custody,
+                #[cfg(test)]
+                mount_probe,
+            )?;
+            self.legacy.verify_after("the restore is in place")?;
+            Ok(Done {
+                lineage: staged.lineage,
+                generation: staged.generation,
+                pre_restore: staged.pre_restore,
+                ended_leases: Some(staged.ended.len()),
+                held_finishes: Some(before.held),
+            })
+        };
+        install().map_err(|error| after_stops(error, &stopped))
+    }
+
+    fn check_stopped(&self, stops: &[(String, ProcessIdentity)]) -> Result<()> {
+        let mut alive = Vec::new();
+        for (run, identity) in stops {
+            let pid = identity.pid;
+            let live = match self.processes.observe(pid) {
+                Ok(Some(observed)) => Ok(observed == identity.start),
+                Ok(None) => self.processes.group_remains(pid, identity.start.as_str()),
+                Err(error) => Err(error),
+            };
+            match live {
+                Ok(false) => {}
+                Ok(true) => alive.push(format!(
+                    "process group {pid} of run {run:?}, recorded in the database to be replaced, is still alive after the stop"
+                )),
+                Err(error) => alive.push(format!(
+                    "process group {pid} of run {run:?}, recorded in the database to be replaced, cannot be checked: {error}"
+                )),
+            }
+        }
+        if !alive.is_empty() {
+            return Err(refused(alive.join("; ")));
+        }
+        Ok(())
+    }
+
+    /// Prepare every group before the first signal, then stop one at a time.
+    fn stop(&self, stops: &[(String, ProcessIdentity)]) -> Result<Vec<String>> {
+        let mut unique = HashSet::new();
+        let prepared = stops
+            .iter()
+            .filter(|(_, identity)| unique.insert(identity.clone()))
+            .map(|(run, identity)| {
+                let group = format!("process group {} of run {run:?}", identity.pid);
+                let stop = self.processes.prepare_stop(identity).map_err(|error| {
+                    refused(format!("{group} could not be prepared for a stop: {error}"))
+                })?;
+                Ok((group, stop))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut stopped = Vec::with_capacity(prepared.len());
+        for (group, stop) in prepared {
+            let outcome = stop().map_err(|error| {
+                after_stops(
+                    refused(format!("{group} could not be stopped: {error}")),
+                    &stopped,
+                )
+            })?;
+            if outcome == IdentifiedStop::Stopped {
+                stopped.push(group);
+            }
+        }
+        Ok(stopped)
     }
 
     /// Every check of R138 step 1 that asks nothing. It writes nothing.
@@ -529,11 +740,11 @@ impl Session {
 
         let id = place.project_id()?;
         let directory = path_text(place.project)?;
-        let mut held = held::inventory(root);
+        let held_inventory = held::inventory(root);
+        let mut held = held_inventory.clone();
 
-        let mut scan = Scan::default();
-        let mut alive = None;
-        let mut observe = observe;
+        let mut scan = Scan::new(self.stop_runs, &self.assume_stopped);
+        let mut alive = Vec::new();
         let before = file_record(root)?;
         let (replaced_runs, replaced_preapproval) = {
             let (state, connection) = confirm::open_replaced(data)?;
@@ -553,11 +764,33 @@ impl Session {
                     "the database to be replaced holds an open peer reservation",
                 ));
             }
+            let authority = close::stop_authority(&connection, &id)?;
             let runs = read_runs(
                 &connection,
                 RecordedBy::Replaced,
-                Some((&mut scan, &mut alive, &mut observe)),
+                Some(Judge {
+                    scan: &mut scan,
+                    alive: &mut alive,
+                    processes: self.processes.as_ref(),
+                    authority: Some(&authority),
+                }),
             )?;
+            scan.check_stops(|run, identity| {
+                let reason = if !authority.contains(run) {
+                    "has no active local lease in its current lineage for that run; this process cannot be signalled"
+                } else {
+                    match close::records_process(&connection, &id, run, identity) {
+                        Ok(true) => return true,
+                        Ok(false) => "has inline run detail that disagrees with the recorded process",
+                        Err(_) => "cannot authorize a stop without verified inline run detail",
+                    }
+                };
+                alive.push(format!(
+                    "process {} of run {run:?} is alive, but the database to be replaced {reason}",
+                    identity.pid
+                ));
+                false
+            });
             (runs, preapproval(&connection, &id)?)
         };
         if file_record(root)? != before {
@@ -576,17 +809,28 @@ impl Session {
         let backup_runs = read_runs(
             &transaction,
             RecordedBy::Backup,
-            Some((&mut scan, &mut alive, &mut observe)),
+            Some(Judge {
+                scan: &mut scan,
+                alive: &mut alive,
+                processes: self.processes.as_ref(),
+                authority: None,
+            }),
         )?;
+        if !alive.is_empty() {
+            return Err(refused(alive.join("; ")));
+        }
         let workspaces = adopted_workspaces(&transaction, place.project)?;
         close::check_closable(&transaction)?;
         held::judge(&mut held, &transaction);
         let restored_preapproval = preapproval(&transaction, &id)?;
         drop(transaction);
 
-        if let Some(alive) = alive {
-            return Err(refused(alive));
+        if let Some(run) = scan.unrecorded_name() {
+            return Err(refused(format!(
+                "--assume-stopped names run {run:?}, which neither state records"
+            )));
         }
+        let stops = scan.stops().to_vec();
         scan.finish().map_err(|error| refused(error.to_string()))?;
 
         let size = manifest
@@ -601,7 +845,7 @@ impl Session {
         let mut evidence = Sha256::new();
         note(&mut evidence, (replaced_runs.digest, replaced_runs.count));
         note(&mut evidence, (backup_runs.digest, backup_runs.count));
-        note(&mut evidence, before);
+        note(&mut evidence, &before);
         note(&mut evidence, &manifest_sha256);
         note(&mut evidence, identities(data, place.project)?);
         note(&mut evidence, (&id, directory));
@@ -609,8 +853,10 @@ impl Session {
         note(&mut evidence, &workspaces);
         note(&mut evidence, &held);
         // D-1: consent holds for the held bytes, not for their names alone.
-        note(&mut evidence, held::fingerprint(root));
+        let held_fingerprint = held::fingerprint(root);
+        note(&mut evidence, held_fingerprint);
         Ok(Checked {
+            stops,
             held,
             directory: directory.to_owned(),
             id,
@@ -623,6 +869,9 @@ impl Session {
             restored_preapproval,
             replaced_preapproval,
             evidence: evidence.finalize().into(),
+            replaced_files: before,
+            held_inventory,
+            held_fingerprint,
         })
     }
 }
@@ -641,8 +890,15 @@ struct Checked {
     restored_preapproval: bool,
     replaced_preapproval: bool,
     held: HeldFinishes,
+    /// What `--stop-runs` has yet to stop.
+    stops: Vec<(String, ProcessIdentity)>,
     /// Everything that was judged, apart from R78's rows, which the plan binds.
     evidence: [u8; 32],
+    replaced_files: Vec<Option<[i128; 7]>>,
+    // The fingerprint covers finish files; the inventory also verifies each
+    // error object they reference.
+    held_inventory: HeldFinishes,
+    held_fingerprint: Option<[u8; 32]>,
 }
 
 fn listed(row: &confirm::Preview) -> RestorePreview<'_> {
@@ -867,10 +1123,9 @@ struct Disclosed<'a> {
     held: &'a HeldFinishes,
 }
 
-/// The third read. The staged `database` holds the bytes that the manifest
-/// states, and the two reads before it opened the backup by name. Everything
-/// that was shown from those has to read from this one as it was shown.
-fn check_staged(database: &Path, disclosed: &Disclosed<'_>) -> Result<()> {
+/// Hold the database about to be used to what was shown. Staging checks its
+/// own verified copy again before stamping it.
+fn check_disclosed(database: &Path, disclosed: &Disclosed<'_>) -> Result<()> {
     let connection = confirm::open_alone(database)?;
     let transaction = connection.unchecked_transaction()?;
     if read_runs(&transaction, RecordedBy::Backup, None)?.digest != disclosed.runs {
@@ -910,6 +1165,42 @@ fn observe(pid: u32) -> orch_core::Result<Option<ProcessStart>> {
     Err(orch_core::Error::other(format!(
         "process {pid} cannot be looked at on this system"
     )))
+}
+
+/// This host's process table.
+struct Kernel;
+
+impl Processes for Kernel {
+    fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>> {
+        observe(pid)
+    }
+
+    fn group_remains(&self, pid: u32, start: &str) -> orch_core::Result<bool> {
+        #[cfg(target_os = "linux")]
+        return crate::process::held::RecordedGroup::remains_without_leader(pid, start);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, start);
+            Err(orch_core::Error::other(
+                "process groups cannot be checked on this system",
+            ))
+        }
+    }
+
+    fn prepare_stop(&self, identity: &ProcessIdentity) -> orch_core::Result<PreparedStop<'_>> {
+        #[cfg(target_os = "linux")]
+        {
+            let group = crate::process::held::RecordedGroup::prepare(identity)?;
+            Ok(Box::new(move || group.stop()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = identity;
+            Err(orch_core::Error::other(
+                "no process can be stopped on this system",
+            ))
+        }
+    }
 }
 
 fn manifest_digest(backup: &ConfinedDir) -> Result<String> {
@@ -1168,8 +1459,13 @@ struct Runs {
     unchecked: u64,
 }
 
-type Observe<'a> = &'a mut dyn FnMut(u32) -> orch_core::Result<Option<ProcessStart>>;
-type Judge<'a> = (&'a mut Scan, &'a mut Option<String>, Observe<'a>);
+struct Judge<'a> {
+    scan: &'a mut Scan,
+    alive: &'a mut Vec<String>,
+    processes: &'a dyn Processes,
+    /// Only the replaced state can supply current local lease authority.
+    authority: Option<&'a BTreeSet<String>>,
+}
 
 /// Every run record, in key order, inside the caller's read transaction. A
 /// record that cannot be read in full refuses; none is taken as ended.
@@ -1222,26 +1518,67 @@ fn read_runs(
         unchecked += u64::from(pid.is_some() && start.is_none());
         count += 1;
         note(&mut digest, (&project, &run, pid, start));
-        if let Some((scan, alive, observe)) = &mut judge {
+        if let Some(Judge {
+            scan,
+            alive,
+            processes,
+            authority,
+        }) = &mut judge
+        {
             let record = RecordedRun {
                 source,
                 run: &run,
                 pid,
                 start,
             };
-            let found = scan
-                .record(&record, observe)
-                .map_err(|_| refused(format!("the process of run {run:?} cannot be checked")))?;
+            let mut leader_absent = false;
+            let found = match scan.record(&record, &mut |pid| {
+                processes
+                    .observe(pid)
+                    .inspect(|seen| leader_absent = seen.is_none())
+            }) {
+                Ok(found) => found,
+                Err(error) => {
+                    let origin = recording_source(source);
+                    let pid =
+                        pid.map_or_else(|| "no recorded PID".into(), |pid| format!("PID {pid}"));
+                    alive.push(format!(
+                        "the process of run {run:?} cannot be checked ({pid}, recorded in the {origin}): {error}"
+                    ));
+                    continue;
+                }
+            };
             if let Some(found) = found {
-                alive.get_or_insert_with(|| alive_text(found));
+                let mut message = alive_text(found);
+                if found.source == RecordedBy::Replaced {
+                    message.push_str("; use --stop-runs to request an identified stop");
+                }
+                alive.push(message);
+            }
+            // A later attempt still refuses a surviving group while the
+            // replaced database holds the lease. A reused live PID is not
+            // an absent leader.
+            if leader_absent
+                && authority.is_some_and(|authority| authority.contains(&run))
+                && let (Some(pid), Some(start)) = (pid, start)
+            {
+                match processes.group_remains(pid, start) {
+                    Ok(false) => {}
+                    Ok(true) => alive.push(format!(
+                        "process group {pid} of run {run:?} still has members without its verified leader, recorded in the database to be replaced"
+                    )),
+                    Err(error) => alive.push(format!(
+                        "process group {pid} of run {run:?}, recorded in the database to be replaced, cannot be checked: {error}"
+                    )),
+                }
             }
         }
     }
     if i64::try_from(count).ok() != Some(expected) {
         return Err(refused("not every run record was read"));
     }
-    if let Some((scan, ..)) = judge {
-        scan.read_whole(source);
+    if let Some(judge) = judge {
+        judge.scan.read_whole(source);
     }
     Ok(Runs {
         digest: digest.finalize().into(),
@@ -1251,14 +1588,18 @@ fn read_runs(
 }
 
 fn alive_text(found: Alive<'_>) -> String {
-    let origin = match found.source {
-        RecordedBy::Replaced => "database to be replaced",
-        RecordedBy::Backup => "backup",
-    };
+    let origin = recording_source(found.source);
     format!(
         "process {} of run {:?}, recorded in the {origin}, is alive",
         found.pid, found.run
     )
+}
+
+fn recording_source(source: RecordedBy) -> &'static str {
+    match source {
+        RecordedBy::Replaced => "database to be replaced",
+        RecordedBy::Backup => "backup",
+    }
 }
 
 /// Invented data only. No agent or process is started and nothing is dispatched.
@@ -1558,6 +1899,7 @@ mod tests {
     }
 
     mod custody;
+    mod run_controls;
 
     fn abandon(place: &Place<'_>) -> Result<bool> {
         Recovery::open(place)?.abandon(place)
@@ -2354,14 +2696,14 @@ mod tests {
             held: &nothing_held(),
         };
         drop(connection);
-        check_staged(&database, &disclosed).expect("what was disclosed");
+        check_disclosed(&database, &disclosed).expect("what was disclosed");
 
         // The hash is the credential. It is not shown and still has to be the one.
         change(
             &database,
             "UPDATE identity_tokens SET token_sha256='second'",
         );
-        let message = check_staged(&database, &disclosed)
+        let message = check_disclosed(&database, &disclosed)
             .expect_err("another token")
             .to_string();
         assert!(

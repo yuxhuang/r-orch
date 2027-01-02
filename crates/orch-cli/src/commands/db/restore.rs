@@ -498,13 +498,12 @@ pub(super) async fn run(cli: &crate::tree::Cli, args: &RestoreArgs, cwd: &Path) 
     {
         return usage("db restore is owner-only");
     }
-    if args.stop_runs || !args.assume_stopped.is_empty() {
-        return usage("--stop-runs and --assume-stopped are not available yet");
-    }
     let request = match (&args.backup, args.continue_restore, args.abandon) {
         (Some(backup), false, false) => RestoreRequest::Restore {
             backup: cwd.join(backup),
             yes: args.yes,
+            stop_runs: args.stop_runs,
+            assume_stopped: args.assume_stopped.clone(),
         },
         (None, true, false) => RestoreRequest::Continue,
         (None, false, true) => RestoreRequest::Abandon,

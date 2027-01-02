@@ -279,7 +279,7 @@ pub(super) fn is_time(text: &str) -> bool {
 }
 
 /// One path component, as a report shows it and a continuation looks it up.
-fn is_name(text: &str) -> bool {
+pub(super) fn is_name(text: &str) -> bool {
     !matches!(text, "" | "." | "..")
         && text.len() <= BACKUP_NAME_BYTES
         && !text.chars().any(|c| c == '/' || c.is_control())

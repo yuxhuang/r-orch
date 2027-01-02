@@ -170,6 +170,8 @@ impl Project {
         RestoreRequest::Restore {
             backup: self.backup.clone(),
             yes,
+            stop_runs: false,
+            assume_stopped: Vec::new(),
         }
     }
 }

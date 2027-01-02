@@ -105,6 +105,11 @@ impl Swapped {
             confirmation: Confirmation::Yes,
         };
         let staged = Staged {
+            directories: crate::sqlite::restore::StageDirectories::fixture(
+                data.root(),
+                STAGING,
+                PRE_RESTORE,
+            ),
             directory: STAGING.into(),
             pre_restore: PRE_RESTORE.into(),
             number: 1,
