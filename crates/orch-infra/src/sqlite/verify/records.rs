@@ -4,7 +4,7 @@
 
 use rusqlite::{Transaction, params, types::ValueRef};
 
-use super::{Finding, Findings, Name, Request, Stop, positions::row_name};
+use super::{Finding, Findings, Name, Proofs, Request, Stop, positions::row_name};
 use crate::{
     blob::{BlobError, BlobHash, DiskBlobStore, INLINE_TEXT_MAX_BYTES, MAX_BLOB_BYTES},
     sqlite::{
@@ -24,6 +24,13 @@ const UNREGISTERED: &str = "SELECT n.sha256 FROM (
     ) n
     WHERE NOT EXISTS (SELECT 1 FROM main.blobs b WHERE b.project_id = ?1 AND b.sha256 = n.sha256)
     ORDER BY n.sha256";
+
+/// Each live task that names an object which no registration has: its own
+/// admission read refuses it.
+const UNREGISTERED_TASKS: &str = "SELECT n.rowid FROM main.tasks n
+    WHERE n.project_id = ?1 AND EXISTS (SELECT 1 FROM main.task_blob_refs r
+        WHERE r.project_id = ?1 AND r.task_id = n.id AND NOT EXISTS
+            (SELECT 1 FROM main.blobs b WHERE b.project_id = ?1 AND b.sha256 = r.sha256))";
 
 /// Whether the index of schema 001 still keeps R117's fold keys unique: over
 /// every row, on these keys in this order and with these collations.
@@ -109,11 +116,58 @@ fn hash_name(value: ValueRef<'_>) -> Name {
     }
 }
 
+/// Hands over each live record that refers to an unregistered object, before the
+/// first of those objects is named.
+fn prove_references(
+    tx: &Transaction<'_>,
+    request: &Request<'_>,
+    proofs: &mut Proofs<'_>,
+) -> Result<(), Stop> {
+    for_each_row(tx, request, UNREGISTERED_TASKS, |row| {
+        let rowid = row.get(0).map_err(|error| request.sql(error))?;
+        let error = SqliteError::TaskCorrupt {
+            task: String::new(),
+            check: "blob registration",
+            locator: "blob_ref",
+        };
+        proofs.record("tasks", rowid, &error);
+        Ok(())
+    })?;
+    for (family, table, key) in ENTITIES {
+        // A corrupt message is an ordinary result.
+        if family == "message" {
+            continue;
+        }
+        let sql = format!(
+            "SELECT n.rowid, n.{key}_form FROM main.{table} n
+                WHERE n.project_id = ?1 AND EXISTS (SELECT 1 FROM main.entity_blob_refs r
+                    WHERE r.project_id = ?1 AND r.family = '{family}'
+                        AND r.key_form = n.{key}_form AND r.entity_key = n.{key} AND NOT EXISTS
+                            (SELECT 1 FROM main.blobs b
+                                WHERE b.project_id = ?1 AND b.sha256 = r.sha256))"
+        );
+        for_each_row(tx, request, &sql, |row| {
+            let rowid = row.get(0).map_err(|error| request.sql(error))?;
+            let error = SqliteError::EntityCorrupt {
+                family,
+                form: row.get(1).map_err(|error| request.sql(error))?,
+                check: "blob registration",
+                locator: "blob_ref".into(),
+            };
+            proofs.record(table, rowid, &error);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 pub(super) fn registrations(
     tx: &Transaction<'_>,
     request: &Request<'_>,
+    proofs: &mut Proofs<'_>,
     findings: &mut Findings,
 ) -> Result<(), Stop> {
+    prove_references(tx, request, proofs)?;
     for_each_row(tx, request, UNREGISTERED, |row| {
         findings.push(Finding::MissingBlobRegistration {
             blob: hash_name(column(request, row, 0)?),
@@ -124,6 +178,7 @@ pub(super) fn registrations(
 pub(super) fn fold_keys(
     tx: &Transaction<'_>,
     request: &Request<'_>,
+    proofs: &mut Proofs<'_>,
     findings: &mut Findings,
 ) -> Result<(), Stop> {
     let indexed: bool = tx
@@ -135,11 +190,17 @@ pub(super) fn fold_keys(
     for_each_row(
         tx,
         request,
-        "SELECT min(id) FROM main.tasks WHERE project_id = ?1
+        // With `min`, SQLite takes `rowid` from the row that holds it.
+        "SELECT min(id), rowid FROM main.tasks WHERE project_id = ?1
             GROUP BY id COLLATE NOCASE HAVING count(*) > 1 ORDER BY 1",
         |row| {
+            let value = column(request, row, 0)?;
+            if !matches!(value, ValueRef::Text(id) if std::str::from_utf8(id).is_ok()) {
+                let rowid = row.get(1).map_err(|error| request.sql(error))?;
+                proofs.record("tasks", rowid, &unreadable_task());
+            }
             findings.push(Finding::DuplicateTaskFoldKey {
-                task: Name::from_value(column(request, row, 0)?),
+                task: Name::from_value(value),
             })
         },
     )
@@ -177,8 +238,17 @@ pub(super) fn admitted(
     }
 }
 
+/// An identity that no writer stores. The stored key stays out of the error.
+fn unreadable_task() -> SqliteError {
+    SqliteError::TaskCorrupt {
+        task: String::new(),
+        check: "identity",
+        locator: "id",
+    }
+}
+
 /// An identity that no writer stores proves its live record corrupt, before any
-/// reader is asked (R140). The stored key stays out of the error.
+/// reader is asked (R140).
 fn invalid_identity(request: &Request<'_>, error: SqliteError) -> Admitted {
     request.failure.observe(FailureSource::Tool, &error);
     Admitted::Invalid
@@ -190,6 +260,7 @@ pub(super) fn tasks(
     tx: &Transaction<'_>,
     blobs: &DiskBlobStore,
     request: &Request<'_>,
+    proofs: &Proofs<'_>,
     findings: &mut Findings,
 ) -> Result<bool, Stop> {
     let admission = TaskSql {
@@ -201,7 +272,7 @@ pub(super) fn tasks(
     };
     let mut complete = true;
     let ids = format!(
-        "SELECT CASE WHEN octet_length(id) <= {INLINE_TEXT_MAX_BYTES} THEN id END
+        "SELECT CASE WHEN octet_length(id) <= {INLINE_TEXT_MAX_BYTES} THEN id END, rowid
             FROM main.tasks WHERE project_id = ?1 ORDER BY id"
     );
     for_each_row(tx, request, &ids, |row| {
@@ -210,16 +281,12 @@ pub(super) fn tasks(
             ValueRef::Text(id) => std::str::from_utf8(id).ok(),
             _ => None,
         };
+        let rowid = row.get(1).map_err(|error| request.sql(error))?;
         let outcome = match read {
+            // Already handed over: a second read would observe it again.
+            _ if proofs.holds("tasks", rowid) => Admitted::Invalid,
             Some(id) => admitted(request, admission.get(id).map(|record| record.is_some()))?,
-            None => invalid_identity(
-                request,
-                SqliteError::TaskCorrupt {
-                    task: String::new(),
-                    check: "identity",
-                    locator: "id",
-                },
-            ),
+            None => invalid_identity(request, unreadable_task()),
         };
         match outcome {
             Admitted::Sound => Ok(()),
@@ -276,13 +343,14 @@ pub(super) fn entities(
     tx: &Transaction<'_>,
     blobs: &DiskBlobStore,
     request: &Request<'_>,
+    proofs: &Proofs<'_>,
     findings: &mut Findings,
 ) -> Result<bool, Stop> {
     let project = request.admitted_project;
     let mut complete = true;
     for (family, table, key) in ENTITIES {
         let sql = format!(
-            "SELECT {key}_form, {key} FROM main.{table} WHERE project_id = ?1
+            "SELECT {key}_form, {key}, rowid FROM main.{table} WHERE project_id = ?1
                 ORDER BY {key}_form, {key}"
         );
         for_each_row(tx, request, &sql, |row| {
@@ -292,7 +360,9 @@ pub(super) fn entities(
                 ValueRef::Text(stored) => std::str::from_utf8(stored).ok(),
                 _ => None,
             };
+            let rowid = row.get(2).map_err(|error| request.sql(error))?;
             let outcome = match stored {
+                _ if proofs.holds(table, rowid) => Admitted::Invalid,
                 Some(stored) => {
                     // Unlike the Task reader, these observe nothing themselves.
                     let read = entity(tx, blobs, project, family, form, stored);

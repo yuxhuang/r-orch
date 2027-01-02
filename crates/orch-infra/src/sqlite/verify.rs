@@ -15,6 +15,7 @@ pub use findings::{Finding, Name, RetryCheck, Source};
 
 use std::{
     cell::Cell,
+    collections::HashSet,
     ops::ControlFlow,
     sync::{
         Arc,
@@ -146,6 +147,35 @@ impl Bounds {
     }
 }
 
+/// The one place where a walk hands a live record that it has decoded as corrupt
+/// to the failure policy (R140). A walk calls it where the proof is read: before
+/// it creates a finding, asks for room in the report or stops.
+pub(super) struct Proofs<'a> {
+    failure: &'a FailureState,
+    /// (table, rowid) of each record handed over, so that no later walk
+    /// observes it again.
+    rows: HashSet<(&'static str, i64)>,
+}
+
+impl<'a> Proofs<'a> {
+    pub(super) fn new(failure: &'a FailureState) -> Self {
+        Self {
+            failure,
+            rows: HashSet::new(),
+        }
+    }
+
+    pub(super) fn record(&mut self, table: &'static str, rowid: i64, error: &SqliteError) {
+        if self.rows.insert((table, rowid)) {
+            self.failure.observe(FailureSource::Tool, error);
+        }
+    }
+
+    pub(super) fn holds(&self, table: &'static str, rowid: i64) -> bool {
+        self.rows.contains(&(table, rowid))
+    }
+}
+
 pub(super) struct Request<'a> {
     pub(super) caller: &'a Caller,
     pub(super) admitted_project: &'a str,
@@ -158,6 +188,9 @@ pub(super) struct Request<'a> {
     /// Runs between the last bounds check and the end of the registration.
     #[cfg(test)]
     pub(super) before_finish: Option<&'a dyn Fn()>,
+    /// A smaller report, so that a test can refuse any finding of a walk.
+    #[cfg(test)]
+    pub(super) finding_limit: Option<usize>,
 }
 
 /// The serving layer must still check owner-local session authority before
@@ -194,6 +227,10 @@ fn run<T>(
     read: impl FnOnce(&Transaction<'_>) -> T,
 ) -> (Report, Option<Result<T, Stop>>) {
     let mut report = Report::new(request.blobs);
+    #[cfg(test)]
+    if let Some(limit) = request.finding_limit {
+        report.findings.limit = limit;
+    }
     let mut value = None;
     let result = (|| {
         if !matches!(request.caller.principal, Principal::Owner { .. })
@@ -339,9 +376,8 @@ fn scan(
     // Every fault that proves a Run corrupt also ends this walk incomplete, so
     // no record reader follows: it is observed here, once (R140).
     let mut observed = false;
-    match leases::verify(tx, project, rows, usize::MAX, |finding| {
-        if let Some(check) = finding.corrupt_run().filter(|_| !observed) {
-            observed = true;
+    let corrupt_run = |check| {
+        if !std::mem::replace(&mut observed, true) {
             let error = SqliteError::EntityCorrupt {
                 family: "run",
                 form: 0,
@@ -350,8 +386,9 @@ fn scan(
             };
             request.failure.observe(FailureSource::Tool, &error);
         }
-        report.findings.emit(finding.into(), &request.bounds)
-    }) {
+    };
+    let sink = |finding: leases::Finding| report.findings.emit(finding.into(), &request.bounds);
+    match leases::verify(tx, project, rows, usize::MAX, corrupt_run, sink) {
         leases::Outcome::Incomplete(stop) => {
             return Err(match stop {
                 leases::Stop::Snapshot => Stop::SnapshotUnavailable,
@@ -392,20 +429,23 @@ fn scan(
     let blobs = DiskBlobStore::open_read_only(data.root()).map_err(|_| Stop::ReadFailed)?;
     retries(tx, &blobs, request, &mut report.findings)?;
     report.finished(Check::Retries);
-    positions::walk(tx, request, |finding| report.findings.push(finding))?;
+    let mut proofs = Proofs::new(request.failure);
+    positions::walk(tx, request, &mut proofs, |finding| {
+        report.findings.push(finding)
+    })?;
     report.finished(Check::Positions);
     if request.blobs {
         findings::blob_names(data, &request.bounds, &mut report.findings)?;
         report.finished(Check::BlobNames);
     }
-    records::registrations(tx, request, &mut report.findings)?;
+    records::registrations(tx, request, &mut proofs, &mut report.findings)?;
     report.finished(Check::BlobRegistrations);
-    records::fold_keys(tx, request, &mut report.findings)?;
+    records::fold_keys(tx, request, &mut proofs, &mut report.findings)?;
     report.finished(Check::TaskFoldIndexAndKeys);
-    if records::tasks(tx, &blobs, request, &mut report.findings)? {
+    if records::tasks(tx, &blobs, request, &proofs, &mut report.findings)? {
         report.finished(Check::TaskRecordsAndOrphans);
     }
-    if records::entities(tx, &blobs, request, &mut report.findings)? {
+    if records::entities(tx, &blobs, request, &proofs, &mut report.findings)? {
         report.finished(Check::EntityRecordsAndOrphans);
     }
     if request.blobs && records::blob_bytes(tx, &blobs, request, &mut report.findings)? {

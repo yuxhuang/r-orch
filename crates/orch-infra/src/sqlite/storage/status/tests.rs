@@ -15,8 +15,12 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use super::super::tests::without_admission_expiry;
 use super::*;
-use crate::sqlite::{
-    FailureSource, FindingName, RetryCheck, SqliteError, VerifyCheck, VerifyFinding, VerifyStop,
+use crate::{
+    data_dir::DataDir,
+    sqlite::{
+        FailureSource, FindingName, RetryCheck, SqliteError, VerifyCheck, VerifyFinding,
+        VerifyStop, connection::verify::IntegrityMode, verify,
+    },
 };
 
 fn owner() -> Caller {
@@ -802,6 +806,280 @@ async fn a_live_run_the_lease_walk_proves_corrupt_refuses_the_next_write_after_o
         assert_eq!(state.fatal_observations(), before + 1, "{case}");
         assert!(!a_write_is_admitted(&storage, &data).await, "{case}");
         storage.close().await.unwrap();
+    }
+}
+
+/// One verification whose report holds at most `limit` findings.
+fn verified_with_room_for(limit: usize, data: &DataDir, storage: &SqliteStorage) {
+    let shared = &storage.owner.shared;
+    let caller = owner();
+    let request = verify::Request {
+        caller: &caller,
+        admitted_project: "p",
+        mode: IntegrityMode::Full,
+        blobs: false,
+        bounds: verify::Bounds {
+            deadline: Instant::now() + Duration::from_secs(120),
+            expired: Arc::default(),
+            cancel: CancellationToken::new(),
+            rows_per_walk: 1024,
+        },
+        failure: &shared.state,
+        active: &shared.active_reads,
+        before_finish: None,
+        finding_limit: Some(limit),
+    };
+    verify::verify_then(data, &request, |_| ());
+}
+
+/// A digest that no object and no registration has.
+fn unregistered(digit: char) -> String {
+    digit.to_string().repeat(64)
+}
+
+/// One walk of the verifier with a fault of its own.
+struct Walk {
+    case: String,
+    /// What proves a live record corrupt. Empty where the walk decodes no record.
+    proof: String,
+    /// One ordinary fault that the report meets before that proof.
+    ahead: String,
+    /// `ahead` is planted with a report of no room too: it is the walk's own.
+    always_ahead: bool,
+    /// Observations of the proof with room for no finding, for one and for all.
+    observed: [u64; 3],
+}
+
+fn walks() -> Vec<Walk> {
+    let stale = |family: &str| {
+        format!(
+            "UPDATE entity_details SET detail_sha256=printf('%064d',0) WHERE family='{family}';"
+        )
+    };
+    let stale_task = "UPDATE task_details SET detail_sha256='not-a-digest';".to_owned();
+    let ordinary_message = "UPDATE messages SET position=0;".to_owned();
+    let walk = |case: &str, proof: String, ahead: String| Walk {
+        case: case.into(),
+        proof,
+        ahead,
+        always_ahead: false,
+        observed: [1, 1, 1],
+    };
+    let mut walks = vec![
+        // The same lease names an epoch that its run does not hold.
+        walk(
+            "leases",
+            format!(
+                "{CLAIMED} {LEASED} UPDATE leases SET epoch=2;
+                UPDATE runs SET status='unrecognized';"
+            ),
+            "INSERT INTO task_epochs(project_id,task_id,next_epoch) VALUES ('p','0',2);
+             INSERT INTO leases(project_id,task_id,run_id,agent_id,worker_id,epoch,lineage,state,
+                    granted_at,renewed_at,expires_at)
+                VALUES ('p','0','absent','other','worker',1,'lineage','active',0,0,1);"
+                .to_owned(),
+        ),
+        walk("tasks", stale_task.clone(), ordinary_message.clone()),
+        walk("entities", stale("goal"), ordinary_message.clone()),
+        walk(
+            "blobs of an entity",
+            format!(
+                "INSERT INTO entity_blob_refs VALUES ('p','goal',0,'goal','/title',0,'{}',1);",
+                unregistered('f')
+            ),
+            format!(
+                "INSERT INTO task_attachments VALUES ('p','a','one','{}');",
+                unregistered('0')
+            ),
+        ),
+        walk(
+            "blobs of a task",
+            format!(
+                "INSERT INTO task_blob_refs VALUES ('p','a','/title',0,'{}',1);",
+                unregistered('f')
+            ),
+            format!(
+                "INSERT INTO task_attachments VALUES ('p','a','one','{}');",
+                unregistered('0')
+            ),
+        ),
+        // The orphan walk follows the task records in one function.
+        Walk {
+            always_ahead: true,
+            ..walk(
+                "orphans",
+                stale_task,
+                "INSERT INTO task_labels VALUES ('p','ghost','x');".to_owned(),
+            )
+        },
+        // A retry row is no record, and the walk that names it comes before the
+        // positions: with no room it ends before any record is decoded.
+        Walk {
+            always_ahead: true,
+            observed: [0, 1, 1],
+            ..walk(
+                "retries",
+                "UPDATE goals SET position=0;".to_owned(),
+                "INSERT INTO retry_queue(project_id,task_id,attempt,due_at,error)
+                    VALUES ('p','a',1,0,'not a document');"
+                    .to_owned(),
+            )
+        },
+        // The missing index is named before any id is read. Each of the two
+        // records is observed where the report has room for both.
+        Walk {
+            always_ahead: true,
+            observed: [0, 1, 2],
+            ..walk(
+                "fold keys",
+                "DROP INDEX tasks_id_ascii_case;
+                 CREATE TEMP TABLE copy AS SELECT * FROM tasks WHERE id='a';
+                 UPDATE copy SET id=CAST(X'41ff' AS TEXT), position=2;
+                 INSERT INTO tasks SELECT * FROM copy;
+                 UPDATE copy SET id=CAST(X'61ff' AS TEXT), position=3;
+                 INSERT INTO tasks SELECT * FROM copy;
+                 UPDATE counters SET value=3 WHERE name='position:task';"
+                    .to_owned(),
+                String::new(),
+            )
+        },
+    ];
+    // Every family of record that holds a position, with the finding of its
+    // table and with a finding of its own row ahead of it.
+    for (table, counter) in [
+        ("agents", "position:agent"),
+        ("context_entries", "position:context"),
+        ("goals", "position:goal"),
+        ("project_config", "position:config"),
+        ("runs", "position:run"),
+        ("tasks", "position:task"),
+        ("teams", "position:team"),
+        ("templates", "position:template"),
+    ] {
+        let zero = format!("UPDATE {table} SET position=0;");
+        walks.push(walk(
+            &format!("positions of {table}"),
+            zero.clone(),
+            format!("UPDATE counters SET value=-1 WHERE name='{counter}';"),
+        ));
+        walks.push(Walk {
+            always_ahead: true,
+            ..walk(
+                &format!("positions of {table}, no counter"),
+                zero,
+                format!("DELETE FROM counters WHERE name='{counter}';"),
+            )
+        });
+    }
+    // An identity that only the position walk has decoded when it must stop.
+    walks.push(walk(
+        "positions, identity",
+        "UPDATE agents SET position=0, id=CAST(X'ff' AS TEXT);".to_owned(),
+        "UPDATE counters SET value=-1 WHERE name='position:agent';".to_owned(),
+    ));
+    walks.push(Walk {
+        always_ahead: true,
+        ..walk(
+            "positions, identity beyond the counter",
+            "UPDATE agents SET position=9, id=CAST(X'ff' AS TEXT);".to_owned(),
+            "DELETE FROM counters WHERE name='position:config';".to_owned(),
+        )
+    });
+    walks
+}
+
+/// R140: what a walk decodes that proves a live record corrupt reaches the
+/// writer's failure state before the report can refuse a finding, and once
+/// however many walks meet the record.
+#[tokio::test]
+async fn every_walk_hands_a_proven_record_over_before_the_report_refuses_a_finding() {
+    let mut wrong = Vec::new();
+    for walk in walks() {
+        // The full report is where a second walk meets the record again.
+        for (limit, expected) in [0, 1, 100].into_iter().zip(walk.observed) {
+            let (_temp, data, storage) = database();
+            every_family(&storage).await;
+            damage(&data, &walk.proof);
+            if walk.always_ahead || limit == 1 {
+                damage(&data, &walk.ahead);
+            }
+            let state = &storage.owner.shared.state;
+            let before = state.fatal_observations();
+
+            verified_with_room_for(limit, &data, &storage);
+
+            let observed = state.fatal_observations() - before;
+            let source = state.failure().map(|failure| failure.source);
+            let admitted = a_write_is_admitted(&storage, &data).await;
+            let latched = (expected > 0).then_some(FailureSource::Tool);
+            if (observed, source, admitted) != (expected, latched, expected == 0) {
+                wrong.push(format!(
+                    "{} with room for {limit}: {observed} observations, latch {source:?}, \
+                     write admitted {admitted}",
+                    walk.case
+                ));
+            }
+            storage.close().await.unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same decodes where no live record is proved corrupt: a message, a row of
+/// no record and a position that only the counter disputes.
+#[tokio::test]
+async fn a_walk_that_proves_no_live_record_corrupt_admits_the_next_write() {
+    let reference = |family: &str, key: &str| {
+        format!(
+            "INSERT INTO entity_blob_refs VALUES ('p','{family}',0,'{key}','/title',0,'{}',1);",
+            unregistered('f')
+        )
+    };
+    for (case, sql) in [
+        (
+            "message position",
+            "UPDATE messages SET position=0;".to_owned(),
+        ),
+        ("message reference", reference("message", "message")),
+        ("orphan entity reference", reference("goal", "ghost")),
+        (
+            "orphan task reference",
+            format!(
+                "INSERT INTO task_blob_refs VALUES ('p','ghost','/title',0,'{}',1);",
+                unregistered('f')
+            ),
+        ),
+        (
+            "attachment",
+            format!(
+                "INSERT INTO task_attachments VALUES ('p','a','one','{}');",
+                unregistered('f')
+            ),
+        ),
+        (
+            "position beyond the counter",
+            "UPDATE agents SET position=9;".to_owned(),
+        ),
+        (
+            "lease of another epoch",
+            format!("{CLAIMED} {LEASED} UPDATE leases SET epoch=2;"),
+        ),
+    ] {
+        for limit in [0, 1, 100] {
+            let (_temp, data, storage) = database();
+            every_family(&storage).await;
+            damage(&data, &sql);
+
+            verified_with_room_for(limit, &data, &storage);
+
+            let state = &storage.owner.shared.state;
+            assert!(state.failure().is_none(), "{case} with room for {limit}");
+            assert!(
+                a_write_is_admitted(&storage, &data).await,
+                "{case} with room for {limit}"
+            );
+            storage.close().await.unwrap();
+        }
     }
 }
 

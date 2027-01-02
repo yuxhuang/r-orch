@@ -1,5 +1,5 @@
 use super::super::{
-    Finding,
+    Finding, Proofs,
     positions::{PositionTable, walk},
 };
 use super::{
@@ -43,10 +43,15 @@ fn counter(db: &Connection, project: &str, counter: &str, value: i64) {
 fn collect(db: &mut Connection, options: &super::Request<'_>) -> (Result<(), Stop>, Vec<Finding>) {
     let tx = db.transaction().unwrap();
     let mut findings = Vec::new();
-    let result = walk(&tx, options, |finding| {
-        findings.push(finding);
-        Ok(())
-    });
+    let result = walk(
+        &tx,
+        options,
+        &mut Proofs::new(&FailureState::new()),
+        |finding| {
+            findings.push(finding);
+            Ok(())
+        },
+    );
     (result, findings)
 }
 
@@ -148,13 +153,18 @@ fn named_damage_keeps_its_prefix_at_the_row_or_finding_limit() {
     let tx = reader.transaction().unwrap();
     let mut findings = Vec::new();
     assert_eq!(
-        walk(&tx, &options, |item| {
-            if findings.len() == 2 {
-                return Err(Stop::FindingLimit);
+        walk(
+            &tx,
+            &options,
+            &mut Proofs::new(&FailureState::new()),
+            |item| {
+                if findings.len() == 2 {
+                    return Err(Stop::FindingLimit);
+                }
+                findings.push(item);
+                Ok(())
             }
-            findings.push(item);
-            Ok(())
-        }),
+        ),
         Err(Stop::FindingLimit)
     );
     assert_eq!(findings, expected[..2]);
@@ -186,10 +196,15 @@ fn the_walk_sees_the_old_row_and_counter_in_one_read_only_pin() {
         .unwrap();
     let before = std::fs::read(data.database_path()).unwrap();
     let mut findings = Vec::new();
-    walk(&pin, &options, |f| {
-        findings.push(f);
-        Ok(())
-    })
+    walk(
+        &pin,
+        &options,
+        &mut Proofs::new(&FailureState::new()),
+        |f| {
+            findings.push(f);
+            Ok(())
+        },
+    )
     .unwrap();
     assert_eq!(
         findings,
@@ -235,11 +250,16 @@ fn cancellation_keeps_the_findings_already_given_to_the_sink() {
     let tx = reader.transaction().unwrap();
     let mut findings = Vec::new();
     assert_eq!(
-        walk(&tx, &options, |finding| {
-            findings.push(finding);
-            options.bounds.cancel.cancel();
-            Ok(())
-        }),
+        walk(
+            &tx,
+            &options,
+            &mut Proofs::new(&FailureState::new()),
+            |finding| {
+                findings.push(finding);
+                options.bounds.cancel.cancel();
+                Ok(())
+            }
+        ),
         Err(Stop::Cancelled)
     );
     assert_eq!(

@@ -121,20 +121,6 @@ pub(in crate::sqlite) struct Finding {
     pub problem: Problem,
 }
 
-impl Finding {
-    /// The check of the Run's own record that this finding proves failed, if it
-    /// does. A damaged lease or epoch counter proves no record corrupt.
-    pub(in crate::sqlite) fn corrupt_run(&self) -> Option<&'static str> {
-        match (self.source, &self.problem) {
-            (Source::Run, Problem::UnreadableIdentity) => Some("identity"),
-            (Source::Run, Problem::UnreadableEpoch) => Some("claim tuple"),
-            // Read through the lease, but it is the named Run's own column.
-            (Source::Lease, Problem::UnreadableStatus) => Some("projection"),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::sqlite) enum Stop {
     Snapshot,
@@ -163,7 +149,10 @@ pub(in crate::sqlite) enum Outcome {
     Incomplete(Stop),
 }
 
-struct Scan<F> {
+struct Scan<C, F> {
+    /// Told the failed check where a Run's own record is proved corrupt, before
+    /// any finding of that row. A damaged lease or epoch counter proves none.
+    corrupt_run: C,
     sink: F,
     rows_left: u64,
     findings_left: usize,
@@ -171,7 +160,7 @@ struct Scan<F> {
     unreadable: bool,
 }
 
-impl<F: FnMut(Finding) -> ControlFlow<()>> Scan<F> {
+impl<C: FnMut(&'static str), F: FnMut(Finding) -> ControlFlow<()>> Scan<C, F> {
     fn row(&mut self) -> Result<(), Stop> {
         self.rows_left = self.rows_left.checked_sub(1).ok_or(Stop::RowLimit)?;
         Ok(())
@@ -250,7 +239,7 @@ fn counter(tx: &Transaction<'_>, project: &str, task: &str) -> Result<Option<i64
 fn leases(
     tx: &Transaction<'_>,
     project: &str,
-    scan: &mut Scan<impl FnMut(Finding) -> ControlFlow<()>>,
+    scan: &mut Scan<impl FnMut(&'static str), impl FnMut(Finding) -> ControlFlow<()>>,
 ) -> Result<(), Stop> {
     let mut query = tx.prepare(LEASES)?;
     let mut rows = query.query(params![project, MAX_ID_BYTES as i64])?;
@@ -281,6 +270,10 @@ fn leases(
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()?;
+            // Read through the lease, but it is the named Run's own column.
+            if matches!(named, Some((_, None))) {
+                (scan.corrupt_run)("projection");
+            }
             if !named.is_some_and(|(matched, _)| matched) {
                 scan.emit(Finding {
                     source: Source::Lease,
@@ -321,7 +314,7 @@ struct IndirectCounters {
 fn counters(
     tx: &Transaction<'_>,
     project: &str,
-    scan: &mut Scan<impl FnMut(Finding) -> ControlFlow<()>>,
+    scan: &mut Scan<impl FnMut(&'static str), impl FnMut(Finding) -> ControlFlow<()>>,
 ) -> Result<IndirectCounters, Stop> {
     let mut result = IndirectCounters::default();
     let mut query = tx.prepare(COUNTERS)?;
@@ -366,7 +359,7 @@ fn runs(
     tx: &Transaction<'_>,
     project: &str,
     counters: &IndirectCounters,
-    scan: &mut Scan<impl FnMut(Finding) -> ControlFlow<()>>,
+    scan: &mut Scan<impl FnMut(&'static str), impl FnMut(Finding) -> ControlFlow<()>>,
 ) -> Result<(), Stop> {
     let mut query = tx.prepare(RUNS)?;
     let mut rows = query.query(params![project, INLINE_TEXT_MAX_BYTES as i64])?;
@@ -375,6 +368,7 @@ fn runs(
         let run = Key::stored(text(row.get_ref(0)?), row.get(1)?);
         let task = Key::stored(text(row.get_ref(2)?), row.get(3)?);
         if run.is_none() || task.is_none() {
+            (scan.corrupt_run)("identity");
             scan.unreadable(
                 Source::Run,
                 run.as_ref().map(Key::name),
@@ -390,6 +384,7 @@ fn runs(
             .get::<_, Option<i64>>(5)?
             .filter(|_| allocated == Some(true))
         else {
+            (scan.corrupt_run)("claim tuple");
             scan.unreadable(
                 Source::Run,
                 run.as_ref().map(Key::name),
@@ -410,6 +405,7 @@ fn runs(
                 match counters.by_digest.get(&digest) {
                     Some(&(actual, next)) if bytes == Some(actual as i64) => next,
                     known if !valid_length || known.is_some() => {
+                        (scan.corrupt_run)("identity");
                         scan.unreadable(
                             Source::Run,
                             Some(run.name()),
@@ -438,12 +434,14 @@ pub(in crate::sqlite) fn verify(
     project: &str,
     max_rows: u64,
     max_findings: usize,
+    corrupt_run: impl FnMut(&'static str),
     sink: impl FnMut(Finding) -> ControlFlow<()>,
 ) -> Outcome {
     if tx.is_autocommit() {
         return Outcome::Incomplete(Stop::Snapshot);
     }
     let mut scan = Scan {
+        corrupt_run,
         sink,
         rows_left: max_rows,
         findings_left: max_findings,
@@ -520,10 +518,17 @@ mod tests {
 
     fn collect(tx: &Transaction<'_>, project: &str) -> (Outcome, Vec<Finding>) {
         let mut findings = Vec::new();
-        let result = verify(tx, project, 1000, 1000, |finding| {
-            findings.push(finding);
-            ControlFlow::Continue(())
-        });
+        let result = verify(
+            tx,
+            project,
+            1000,
+            1000,
+            |_| (),
+            |finding| {
+                findings.push(finding);
+                ControlFlow::Continue(())
+            },
+        );
         (result, findings)
     }
 
@@ -855,10 +860,17 @@ mod tests {
 
         let walk = || {
             let mut findings = Vec::new();
-            let outcome = verify(&tx, "p", 10_000, 10, |finding| {
-                findings.push(finding);
-                ControlFlow::Continue(())
-            });
+            let outcome = verify(
+                &tx,
+                "p",
+                10_000,
+                10,
+                |_| (),
+                |finding| {
+                    findings.push(finding);
+                    ControlFlow::Continue(())
+                },
+            );
             (outcome, findings)
         };
         let earlier = || {
@@ -901,14 +913,21 @@ mod tests {
             (0, 2, false, Outcome::Incomplete(Stop::RowLimit), 0),
         ] {
             let mut seen = Vec::new();
-            let result = verify(&tx, "p", max_rows, max_findings, |finding| {
-                seen.push(finding);
-                if sink_stops {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            });
+            let result = verify(
+                &tx,
+                "p",
+                max_rows,
+                max_findings,
+                |_| (),
+                |finding| {
+                    seen.push(finding);
+                    if sink_stops {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+            );
             assert_eq!(result, expected);
             assert_eq!(seen.len(), count);
             if let Some(first) = seen.first() {
@@ -919,7 +938,7 @@ mod tests {
             }
         }
         assert_eq!(
-            verify(&tx, "empty", 0, 0, |_| unreachable!()),
+            verify(&tx, "empty", 0, 0, |_| (), |_| unreachable!()),
             Outcome::Clean
         );
     }
@@ -1026,11 +1045,18 @@ mod tests {
         set_counter(&tx, "p", "a", 0);
         set_counter(&tx, "p", "b", 0);
         let mut seen = Vec::new();
-        let result = verify(&tx, "p", 10, 10, |finding| {
-            seen.push(finding);
-            interrupt.interrupt();
-            ControlFlow::Continue(())
-        });
+        let result = verify(
+            &tx,
+            "p",
+            10,
+            10,
+            |_| (),
+            |finding| {
+                seen.push(finding);
+                interrupt.interrupt();
+                ControlFlow::Continue(())
+            },
+        );
         assert_eq!(
             result,
             Outcome::Incomplete(Stop::Sqlite(rusqlite::ffi::SQLITE_INTERRUPT))
