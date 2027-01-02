@@ -17,6 +17,8 @@ use orch_infra::sqlite::{
     ConnectionHandle, ConnectionRole, CustodyClaim, ExportRefusal, ExportRefused, FailureSource,
     FatalCause, Role, Synchronous, open_connection, test_support::hook_next_export,
 };
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -1103,6 +1105,159 @@ fn native_stop_closes_storage_even_when_the_retained_drain_panics() {
     });
 }
 
+#[cfg(target_os = "linux")]
+async fn assert_status_host_joins_after_retirement(runtime: &NativeRuntime) {
+    use orch_core::store::wal::WalStore;
+
+    let storage = runtime.inner.storage.clone();
+    let start = Instant::now();
+    let limit = Duration::from_secs(5);
+    let origin = Origin::Local;
+
+    storage.fail_next_read();
+    let failed = runtime.status_with_host(
+        caller(),
+        origin,
+        limit,
+        move || start,
+        |_| -> std::future::Ready<()> {
+            panic!("a failed snapshot cannot start the host supplier")
+        },
+    );
+    assert!(matches!(failed.await, Err(NativeReadError::Store(_))));
+
+    let (entered, entry) = oneshot::channel();
+    let (release, held) = oneshot::channel();
+    let request = runtime.status_with_host(
+        caller(),
+        origin,
+        limit,
+        move || start,
+        |deadline| async move {
+            entered
+                .send(deadline)
+                .expect("the test observes host entry");
+            held.await.expect("release the host sample")
+        },
+    );
+    assert_eq!(entry.await.expect("the host joins"), start + limit);
+    let wal = storage
+        .wal_backlog(caller())
+        .expect("read backlog while host is held");
+    assert_eq!(wal.oldest_read, None, "status retired its own SQL snapshot");
+    storage
+        .transaction(caller(), Lane::Entities, |unit| {
+            let mut task = orch_core::test_support::make_task();
+            task.id = "tsk_status_after_snapshot".into();
+            unit.create(Entity::Task(Box::new(task))).map(|_| ())
+        })
+        .await
+        .expect("a write commits with the host supplier held");
+    release.send(17).expect("the held sampler is still owned");
+    let (wal, status, sample) = request.await.expect("status finishes");
+    assert_eq!(
+        wal.oldest_read, None,
+        "WAL age does not include this status"
+    );
+    assert_eq!(sample, 17);
+    assert_eq!(
+        status.records.status.tasks, 1,
+        "the earlier snapshot supplies tasks"
+    );
+    assert!(matches!(status.legacy, Err(LegacyStatusError::NoImport)));
+}
+
+#[cfg(target_os = "linux")]
+async fn assert_status_compares_only_the_bound_project(runtime: &NativeRuntime, root: &Path) {
+    use orch_infra::import::{
+        completion::{ImportComplete, LegacyFile},
+        preflight::{LegacyFileStatus, LegacyState},
+    };
+    use sha2::{Digest, Sha256};
+
+    let decoy = root.join("decoy");
+    let decoy_state = decoy.join(".orchestry");
+    std::fs::create_dir_all(&decoy_state).expect("create invented decoy state");
+    std::fs::write(decoy_state.join("state.json"), b"longer decoy")
+        .expect("seed the decoy with distinct bytes");
+    let served_state = root.join(".orchestry");
+    std::fs::write(served_state.join("state.json"), b"current").expect("seed the served file");
+    let decoy_meta = std::fs::metadata(&decoy).expect("read invented decoy identity");
+    let file = LegacyFile {
+        path: "state.json".into(),
+        size: 7,
+        sha256: format!("{:x}", Sha256::digest(b"initial")),
+    };
+    let marker = ImportComplete {
+        version: 1,
+        project_id: caller().project,
+        project_dir_dev: decoy_meta.dev(),
+        project_dir_ino: decoy_meta.ino(),
+        completed_at: 3,
+        legacy_files: vec![file.path.clone()],
+    };
+    {
+        let directory = runtime
+            .inner
+            .directory
+            .upgrade()
+            .expect("live synthetic data");
+        let writer = open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open fixture storage");
+        writer
+            .execute(
+                "INSERT INTO daemon_config(key,value,revision) VALUES('project-directory',?1,1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                [decoy.to_str().expect("synthetic path is UTF-8")],
+            )
+            .expect("plant a decoy directory in the stored row");
+        writer
+            .execute(
+                "INSERT INTO daemon_config(key,value,revision) VALUES(?1,?2,1)",
+                (
+                    ImportComplete::key(&marker.project_id),
+                    serde_json::to_string(&marker).expect("valid marker"),
+                ),
+            )
+            .expect("seed the import marker");
+        writer
+            .execute(
+                "INSERT INTO import_manifest(project_id,entity,entity_id,source_sha256,imported_at)
+             VALUES('synthetic-stop','legacy_file_v1',?1,?2,3)",
+                (
+                    file.entity_id().expect("bounded manifest name"),
+                    file.sha256,
+                ),
+            )
+            .expect("seed the recorded file");
+    }
+    let read = || {
+        runtime.status_suppliers(
+            caller(),
+            Origin::Local,
+            Duration::from_secs(5),
+            Instant::now,
+        )
+    };
+    let report = read().await.expect("status compares the served file");
+    assert_eq!(
+        report.legacy.expect("served comparison"),
+        [LegacyFileStatus {
+            name: "state.json",
+            state: LegacyState::Changed { bytes: 7 }
+        }]
+    );
+    std::fs::remove_file(served_state.join("state.json")).expect("remove the served fixture");
+    let report = read().await.expect("status compares the removed file");
+    assert_eq!(
+        report.legacy.expect("served comparison"),
+        [LegacyFileStatus {
+            name: "state.json",
+            state: LegacyState::Absent
+        }]
+    );
+}
+
 #[test]
 fn native_db_status_refuses_before_reading_and_returns_the_served_count() {
     with_stop_test_runtime(|| async {
@@ -1146,6 +1301,21 @@ fn native_db_status_refuses_before_reading_and_returns_the_served_count() {
             (caller(), Origin::Agent),
             (caller(), Origin::Remote),
         ] {
+            #[cfg(target_os = "linux")]
+            assert!(matches!(
+                runtime
+                    .status_with_host(
+                        caller.clone(),
+                        origin,
+                        Duration::from_secs(5),
+                        Instant::now,
+                        |_| -> std::future::Ready<()> {
+                            panic!("a refused status cannot start the host supplier")
+                        },
+                    )
+                    .await,
+                Err(NativeReadError::NotPermitted)
+            ));
             assert!(matches!(
                 runtime.db_status(caller, origin).await,
                 Err(DbStatusError::NotPermitted)
@@ -1234,6 +1404,11 @@ fn native_db_status_refuses_before_reading_and_returns_the_served_count() {
             2
         );
         assert_dropped_verify_reply_keeps_the_slot(&runtime).await;
+        #[cfg(target_os = "linux")]
+        {
+            assert_status_host_joins_after_retirement(&runtime).await;
+            assert_status_compares_only_the_bound_project(&runtime, root.path()).await;
+        }
         assert_closed_store_error_parity(&runtime).await;
         runtime.stop().wait().await.as_ref().unwrap();
     });
@@ -1287,6 +1462,35 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
             finished.send(()).unwrap();
         });
         runtime.inner.events.emit(log_event("buffered at Stop"));
+        #[cfg(target_os = "linux")]
+        let status_hosts = {
+            let mut hosts = Vec::new();
+            for drop_reply in [false, true] {
+                let (entered, entry) = oneshot::channel();
+                let (release, held) = oneshot::channel::<()>();
+                let (completed, done) = oneshot::channel();
+                let request = runtime.status_with_host(
+                    caller(),
+                    Origin::Local,
+                    Duration::from_secs(5),
+                    Instant::now,
+                    |_| async move {
+                        entered.send(()).expect("observe the host entry");
+                        held.await.expect("release the held host worker");
+                        completed.send(()).expect("observe host settlement");
+                    },
+                );
+                let request = if drop_reply {
+                    drop(request);
+                    None
+                } else {
+                    Some(request)
+                };
+                entry.await.expect("the host runs inside the owned read");
+                hosts.push((request, release, done));
+            }
+            hosts
+        };
         let mut stop = runtime.stop();
         assert!(
             follower.next().await.is_none(),
@@ -1313,7 +1517,22 @@ fn native_stop_closes_open_snapshots_and_joins_owned_reads() {
             "stop returned before its joined read ended"
         );
         resume.send(()).unwrap();
+        #[cfg(target_os = "linux")]
+        let status_hosts: Vec<_> = status_hosts
+            .into_iter()
+            .map(|(request, release, done)| {
+                release.send(()).expect("Stop kept the host worker owned");
+                (request, done)
+            })
+            .collect();
         assert!(stop.wait().await.is_ok());
+        #[cfg(target_os = "linux")]
+        for (request, mut done) in status_hosts {
+            done.try_recv().expect("host settled before Stop finished");
+            if let Some(request) = request {
+                assert!(matches!(request.await, Err(NativeReadError::Stopping)));
+            }
+        }
         done.try_recv()
             .expect("owned reader ended before stop succeeded");
         assert!(
@@ -2468,6 +2687,27 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
     storage.close().await.unwrap();
     let options = verify_options();
     let status = storage.wal_backlog(caller()).unwrap_err();
+    #[cfg(target_os = "linux")]
+    {
+        let report = runtime
+            .status_with_host(
+                caller(),
+                Origin::Local,
+                Duration::from_secs(5),
+                Instant::now,
+                |_| -> std::future::Ready<()> {
+                    panic!("closed storage cannot start the host supplier")
+                },
+            )
+            .await;
+        assert!(matches!(
+            (report, &status),
+            (
+                Err(NativeReadError::Store(StoreError::Backend(actual))),
+                StoreError::Backend(expected),
+            ) if actual.to_string() == expected.to_string()
+        ));
+    }
     let verify = storage
         .verified_status(caller(), &caller().project, options)
         .await

@@ -30,6 +30,8 @@ use tokio::sync::{mpsc, watch};
 use super::super::db_prune::{DbPruneBinding, reply::prune_execution};
 use super::super::db_query::reply::{DbQuery, Encoding, reply_with};
 use super::super::db_status::DbStatusBinding;
+#[cfg(target_os = "linux")]
+use super::super::db_status::reply::report::{HostSpace, sample_space};
 use super::super::db_verify::DbVerifyBinding;
 use super::super::joined_changes::database::prune_events;
 use super::super::joined_changes::staging::StagingChanges;
@@ -189,12 +191,13 @@ where
     let run_db = move |caller, frame, context: OpContext| -> Work {
         let query_bytes = query_bytes.clone();
         let runtime = Arc::clone(&daemon.runtime);
+        let host = Arc::clone(&daemon.host);
         let boundary = Arc::clone(&daemon.boundary);
         let cancelled = Arc::clone(&context.cancelled);
         Box::pin(async move {
             Answer::Read(
                 run_database(
-                    &*runtime,
+                    (&*runtime, &*host),
                     &query_bytes,
                     caller,
                     &context,
@@ -448,7 +451,7 @@ async fn production_owner_front_binds_the_kernel_identity_without_a_lease() {
 /// reply bindings still provide their closed codecs and limits. Their
 /// synthetic caller is never passed to the joined runtime.
 async fn run_database(
-    runtime: &impl Runtime,
+    services: (&impl Runtime, &impl Host),
     query_bytes: &QueryBytes,
     caller: Caller,
     connection: &OpContext,
@@ -456,6 +459,7 @@ async fn run_database(
     cancelled: impl Future<Output = ()>,
     commit_seq: impl Fn() -> u64,
 ) -> Result<ReadReply, ErrorBody> {
+    let (runtime, _host) = services;
     let project = caller.project.as_str();
     let read = frame.is_read();
     let name = frame.name();
@@ -463,6 +467,26 @@ async fn run_database(
         return Err(cancelled_read());
     }
     let ok = match frame {
+        #[cfg(target_os = "linux")]
+        DbFrame::Status(frame) => {
+            DbStatusBinding::local_owner(connection, project)
+                .report(
+                    project,
+                    connection,
+                    frame,
+                    |_| {
+                        let sample = _host.disk_sampler();
+                        let project = caller.project.clone();
+                        let host: HostSpace = Box::new(move |deadline| {
+                            Box::pin(sample_space(sample, project, deadline, Instant::now))
+                        });
+                        runtime.database_status(caller.clone(), host)
+                    },
+                    commit_seq,
+                )
+                .await?
+        }
+        #[cfg(not(target_os = "linux"))]
         DbFrame::Status(frame) => {
             DbStatusBinding::local_owner(connection, project)
                 .reply(
@@ -943,13 +967,16 @@ mod database_tests {
                     .expect("read the response")
                     .expect("one response")
             };
-            let assert_failure = |answer: String, request: &[u8], execution| {
+            let assert_message = |answer: String, request: &[u8], message, execution| {
                 let reply: ErrFrame3 = serde_json::from_str(&answer).expect("a typed wire error");
                 assert_eq!(reply.id, typed(request).id());
                 assert_eq!(
                     reply.err,
-                    ErrorBody::new(ErrorCode::General, "storage operation failed", execution,)
+                    ErrorBody::new(ErrorCode::General, message, execution)
                 );
+            };
+            let assert_failure = |answer, request, execution| {
+                assert_message(answer, request, "storage operation failed", execution);
             };
 
             let fault_writer = || {
@@ -965,10 +992,67 @@ mod database_tests {
                             [],
                         )
                         .expect("store a malformed generation");
-                    assert_failure(ask(READS[0]).await, READS[0], Execution::NotExecuted);
+                    let assert_damage = |answer, damage| {
+                        let message = if cfg!(target_os = "linux") {
+                            damage
+                        } else {
+                            "storage operation failed"
+                        };
+                        assert_message(answer, READS[0], message, Execution::NotExecuted);
+                    };
+                    assert_damage(ask(READS[0]).await, "damaged generation");
                     fault_writer()
                         .execute("DELETE FROM daemon_config WHERE key = 'generation'", [])
                         .expect("restore the invented generation state before Stop");
+
+                    fault_writer()
+                        .execute(
+                            "INSERT INTO daemon_config (key, value, revision)
+                             VALUES ('import-complete:v1:invented-db-router', 'invalid', 1)",
+                            [],
+                        )
+                        .expect("store a malformed import record");
+                    assert_damage(ask(READS[0]).await, "damaged import record");
+                    fault_writer()
+                        .execute(
+                            "DELETE FROM daemon_config
+                             WHERE key = 'import-complete:v1:invented-db-router'",
+                            [],
+                        )
+                        .expect("restore the invented import state");
+
+                    fault_writer()
+                        .execute(
+                            "INSERT INTO maintenance_jobs
+                                (project_id, job, lineage, due_at, submission, step, pass_due, at)
+                             VALUES ('invented-db-router', 'leases.expire',
+                                     'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz', 10001, 1, 'complete', NULL, 1)",
+                            [],
+                        )
+                        .expect("store a malformed expiry row");
+                    assert_damage(ask(READS[0]).await, "damaged lease expiry record");
+                    fault_writer()
+                        .execute_batch(
+                            "UPDATE maintenance_jobs SET lineage='00000000000000000000000000000000';
+                             INSERT INTO daemon_config (key, value, revision)
+                             VALUES ('lineage', 'invalid', 1)
+                             ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
+                        )
+                        .expect("keep a valid expiry row and plant malformed persisted lineage");
+                    assert_damage(ask(READS[0]).await, "damaged lease lineage");
+                    fault_writer()
+                        .execute_batch(
+                            "DELETE FROM maintenance_jobs WHERE project_id='invented-db-router';
+                             DELETE FROM daemon_config WHERE key='lineage';
+                             ALTER TABLE daemon_config RENAME TO synthetic_daemon_config;",
+                        )
+                        .expect("force an ordinary SQLite statement error");
+                    assert_failure(ask(READS[0]).await, READS[0], Execution::NotExecuted);
+                    fault_writer()
+                        .execute_batch(
+                            "ALTER TABLE synthetic_daemon_config RENAME TO daemon_config",
+                        )
+                        .expect("restore the invented table before closing");
                 }
                 StorageFailure::Verify => {
                     store.before_next_verified_facts(|| {
@@ -1020,7 +1104,12 @@ mod database_tests {
                     .database_records(caller)
                     .await
                     .expect_err("the malformed records fail inside storage");
-                Err(native_error(NativeReadError::Store(error)))
+                let error = NativeReadError::Store(error);
+                #[cfg(target_os = "linux")]
+                let error = super::super::super::db_status::reply::report::status_error(error);
+                #[cfg(not(target_os = "linux"))]
+                let error = native_error(error);
+                Err(error)
             }
             DbFrame::Verify(_) => {
                 let error = storage

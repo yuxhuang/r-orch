@@ -16,6 +16,10 @@ mod export;
 #[cfg(target_os = "linux")]
 mod export_tests;
 mod file_facts;
+#[cfg(target_os = "linux")]
+pub use file_facts::{
+    Sizes as StatusSizes, Stopped as StatusFilesStopped, Unavailable as StatusFileUnavailable,
+};
 mod finish;
 mod generation;
 mod import_batch;
@@ -54,7 +58,7 @@ mod retained;
 mod sampled;
 pub use sampled::{ActiveClaim, PeerRoute};
 mod status;
-pub use status::{DatabaseRecords, DatabaseStatus, LeaseExpiry};
+pub use status::{DamagedStatusRecord, DatabaseRecords, DatabaseStatus, LeaseExpiry};
 pub use status::{VerifiedFacts, VerifiedStatus, VerifyOptions};
 mod sweep;
 pub use sweep::BlobRetirement;

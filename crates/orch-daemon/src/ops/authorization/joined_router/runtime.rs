@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use orch_core::clock::Clock;
+#[cfg(not(target_os = "linux"))]
 use orch_core::store::wal::WalBacklog;
 use orch_core::store::{Caller, Page, PageRequest, ReadSnapshot, Record, StoreError, WriteWork};
 use orch_engine::container::{
@@ -22,8 +23,10 @@ use orch_engine::joined_controls::{Answer, Sample, SetRefusal, Setting};
 use orch_engine::peer_facade::PeerListenerSnapshot;
 use orch_engine::{CancelTask, NativeReadError, SnapshotWork, TaskCancelled};
 use orch_infra::data_dir::staging::Staging;
+#[cfg(not(target_os = "linux"))]
+use orch_infra::sqlite::DatabaseRecords;
 use orch_infra::sqlite::{
-    ActiveClaim, AttachedWork, AttachmentRead, DatabaseRecords, DeletionExclusion, EventPrunePass,
+    ActiveClaim, AttachedWork, AttachmentRead, DeletionExclusion, EventPrunePass,
     PublishedAttachments, SqliteStorage, VerifiedStatus, VerifyOptions, VerifyStop, WriteAttempt,
 };
 use orch_proto::error::ErrorBody;
@@ -31,6 +34,8 @@ use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use super::super::db_query::reply::{Encoding, query_error};
+#[cfg(target_os = "linux")]
+use super::super::db_status::reply::report::{HostSpace, STATUS_READ_LIMIT, StatusRead};
 use super::super::joined_reads::{RetiredRead, native_error};
 use super::Runtime;
 use super::host::{DispatchRequests, Front, HostFacts, JoinedHost};
@@ -227,12 +232,28 @@ impl Runtime for HandleRuntime {
         self.handle.peer_listener()
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn database_records(
         &self,
         caller: Caller,
     ) -> impl Future<Output = Result<(WalBacklog, DatabaseRecords), NativeReadError>> + Send + 'static
     {
         self.handle.database_records(caller)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn database_status(
+        &self,
+        caller: Caller,
+        host: HostSpace,
+    ) -> impl Future<Output = Result<StatusRead, NativeReadError>> + Send + 'static {
+        self.handle.status_with_host(
+            caller,
+            orch_engine::db_status::Origin::Local,
+            STATUS_READ_LIMIT,
+            Instant::now,
+            host,
+        )
     }
 
     fn verify_database(

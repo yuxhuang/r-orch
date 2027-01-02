@@ -52,6 +52,11 @@ use orch_infra::{
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,
 };
+#[cfg(target_os = "linux")]
+use orch_infra::{
+    import::preflight::{BoundLegacyState, LegacyFileStatus, LegacyStatusError},
+    sqlite::StatusSizes,
+};
 // What the joined export test names; its own file may not reach `orch-infra`.
 #[cfg(test)]
 use orch_infra::{
@@ -89,6 +94,8 @@ use tracing::instrument::WithSubscriber as _;
 
 mod attachment_read;
 mod database;
+#[cfg(target_os = "linux")]
+pub use database::StatusSuppliers;
 mod health;
 mod launches;
 mod request_handle;
@@ -271,6 +278,8 @@ pub(crate) struct Inactive {
     request_stop_steps:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<stop_tests::RequestStopStep>>>,
     database_walk: Arc<tokio::sync::Semaphore>,
+    #[cfg(target_os = "linux")]
+    legacy_status: database::LegacyStatusBinding,
     authority: Arc<super::restart_authority::Authority>,
     earlier_survivors: Arc<EarlierSurvivors>,
     timers: timers::Timers,
@@ -3714,6 +3723,8 @@ async fn build_gated(
     let paths = Paths::new(&project_root);
     paths.require_init().await?;
     let state_root = paths.root();
+    #[cfg(target_os = "linux")]
+    let legacy_status = database::bind_legacy_status(project_root.clone()).await;
     let source: Arc<dyn ConfigStore> = Arc::new(FileConfigStore::new(paths.clone()));
     let config = source.read().await?;
     let domain = SpawnDomain::default();
@@ -3969,6 +3980,8 @@ async fn build_gated(
         #[cfg(test)]
         request_stop_steps: Default::default(),
         database_walk: Arc::new(tokio::sync::Semaphore::new(1)),
+        #[cfg(target_os = "linux")]
+        legacy_status,
         authority,
         earlier_survivors,
         timers,

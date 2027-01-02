@@ -12,7 +12,7 @@ use nix::sys::statvfs::fstatvfs;
 use crate::data_dir::{DataDir, confined::ConfinedDir};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::sqlite) enum Unavailable {
+pub enum Unavailable {
     Absent,
     ReadFailed,
     TimedOut,
@@ -20,12 +20,12 @@ pub(in crate::sqlite) enum Unavailable {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::sqlite) struct Stopped;
+pub struct Stopped;
 
 type Fact<T> = Result<T, Unavailable>;
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::sqlite) struct Sizes {
+pub struct Sizes {
     pub database_bytes: Fact<u64>,
     pub blob_bytes: Fact<u64>,
     pub wal_file_bytes: Fact<u64>,

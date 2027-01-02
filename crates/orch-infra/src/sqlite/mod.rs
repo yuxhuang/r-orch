@@ -363,12 +363,12 @@ mod non_task_cursor;
 mod storage;
 pub use storage::{
     ActiveClaim, AttachedWork, AttachmentDamage, AttachmentRead, BlobReplayFence, BlobRetirement,
-    BootstrapSnapshot, CloseState, CustodyRefused, DatabaseRecords, DatabaseStatus, DispatchEnd,
-    DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry, MAX_ATTACHED_FILE_BYTES,
-    MAX_ATTACHED_WRITE_BYTES, PeerRoute, PendingBlobPage, PublishedAttachments, RetainedWrite,
-    SavedDispatch, SavedDispatchStore, SnapshotRetirement, SqliteStorage, SqliteTickSnapshot,
-    StagedRunPrompt, StorageOptions, VerifiedFacts, VerifiedStatus, VerifyOptions, WalFigures,
-    WriteAttempt, import_working_bytes,
+    BootstrapSnapshot, CloseState, CustodyRefused, DamagedStatusRecord, DatabaseRecords,
+    DatabaseStatus, DispatchEnd, DueJob, DueTimeStore, ImportTaskSession, LeaseExpiry,
+    MAX_ATTACHED_FILE_BYTES, MAX_ATTACHED_WRITE_BYTES, PeerRoute, PendingBlobPage,
+    PublishedAttachments, RetainedWrite, SavedDispatch, SavedDispatchStore, SnapshotRetirement,
+    SqliteStorage, SqliteTickSnapshot, StagedRunPrompt, StorageOptions, VerifiedFacts,
+    VerifiedStatus, VerifyOptions, WalFigures, WriteAttempt, import_working_bytes,
 };
 
 #[cfg(test)]
@@ -381,6 +381,8 @@ pub use storage::ImportReadWindow;
 pub use storage::{
     EventPruneAdmission, EventPrunePass, FAILED_RETENTION_KEY, SUCCESS_RETENTION_KEY,
 };
+#[cfg(target_os = "linux")]
+pub use storage::{StatusFileUnavailable, StatusFilesStopped, StatusSizes};
 
 /// Opt-in synthetic SQLite settlement fixtures. Never enabled by default.
 #[cfg(any(test, feature = "test-support"))]
