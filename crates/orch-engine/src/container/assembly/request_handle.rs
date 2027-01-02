@@ -18,6 +18,7 @@ use orch_core::store::wal::WalBacklog;
 
 use crate::joined_controls::{Answer, Sample, SetRefusal, Setting};
 use crate::peer_facade::{PeerListenerSnapshot, RegistryEdit, RemoveAnswer};
+use crate::scheduler::metrics::TickSample;
 
 use super::launches::{self, LaunchError, LaunchKind, LaunchTicket, Round, RoundResult};
 use super::switch_writer::SwitchWriter;
@@ -243,6 +244,11 @@ impl JoinedRequestHandle {
     /// Subscribe to live events from now without keeping the runtime alive.
     pub fn follow_events(&self, caller: &Caller) -> Result<NativeEvents, NativeReadError> {
         self.owner.lend(|runtime| runtime.follow_events(caller))?
+    }
+
+    /// Copy the last scheduler tick for the admitted caller without retaining the owner.
+    pub fn last_tick(&self, caller: &Caller) -> Result<Option<TickSample>, NativeReadError> {
+        self.owner.lend(|runtime| runtime.last_tick(caller))?
     }
 
     pub fn read_attachment(
@@ -554,5 +560,42 @@ impl JoinedRequestHandle {
     pub fn begin_event_prune(&self, caller: Caller) -> Result<EventPrunePass, NativeReadError> {
         self.owner
             .lend(|runtime| runtime.begin_event_prune(caller))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::RequestGate;
+    use super::*;
+    use orch_core::store::Principal;
+    use std::sync::Weak;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn last_tick_refuses_a_dropped_owner_and_a_closed_gate() {
+        let root = tempfile::tempdir().expect("an invented project");
+        let gate = Arc::new(RequestGate::default());
+        let handle = JoinedRequestHandle::new(RequestOwner {
+            gate: gate.clone(),
+            owner: Weak::new(),
+            upgrades: Default::default(),
+        });
+        let caller = Caller {
+            project: root.path().to_str().expect("a UTF-8 fixture path").into(),
+            principal: Principal::Owner {
+                identity: "synthetic".into(),
+            },
+        };
+        assert!(matches!(
+            handle.last_tick(&caller),
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 1);
+        gate.close();
+        assert!(matches!(
+            handle.last_tick(&caller),
+            Err(NativeReadError::Stopping)
+        ));
+        assert_eq!(handle.owner.upgrades.load(Ordering::Relaxed), 1);
     }
 }

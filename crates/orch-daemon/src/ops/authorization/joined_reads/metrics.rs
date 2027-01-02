@@ -1,6 +1,5 @@
-//! `metrics.get` answered from the joined owner's memory, **inactive**: the
-//! operation is not registered, no connection reaches this and nothing records a
-//! tick on that owner yet. No snapshot is opened.
+//! `metrics.get` answered from the joined owner's memory. Only the inactive
+//! joined session front routes here. No snapshot is opened.
 //!
 //! `commit_seq` is the daemon's ordinal at admission, as for every joined read.
 //! The sample may come from an older tick: the reply does not claim the two
