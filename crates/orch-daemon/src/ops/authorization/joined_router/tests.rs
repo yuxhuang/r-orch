@@ -2126,6 +2126,7 @@ pub(super) fn daemon_over(
         project: project.into(),
         caller,
         runtime: Arc::clone(refusing),
+        last_tick: None,
         host: Arc::clone(refusing),
         hub: Arc::default(),
         observations: Arc::default(),

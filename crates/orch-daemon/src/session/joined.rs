@@ -16,6 +16,7 @@ use orch_proto::handshake::Session;
 use orch_proto::ndjson::{CodecError, FrameReader};
 use orch_proto::ops::results::SubscribeAck;
 use orch_proto::ops::{OpClass, Request};
+use orch_proto::v3::metrics_get::{self, MetricsGetFrame};
 use orch_proto::v3::request::{RequestError, RequestFrame3};
 use orch_proto::v3::response::ErrFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -48,6 +49,8 @@ pub(crate) enum Answer {
 }
 
 pub(crate) type Work = Pin<Box<dyn Future<Output = Answer> + Send>>;
+
+type MetricsHandler = Box<dyn Fn(MetricsGetFrame) -> Work + Send + Sync>;
 
 /// A refusal on its way into the output: whether it got there.
 type Refusal = Pin<Box<dyn Future<Output = bool> + Send>>;
@@ -83,6 +86,7 @@ pub(crate) struct Channel {
     outbox: Outbox,
     queued: mpsc::Receiver<Queued>,
     events: Arc<EventOutput>,
+    metrics: Option<MetricsHandler>,
 }
 
 /// The daemon's context for a connection of `session`, and its output.
@@ -102,11 +106,21 @@ pub(crate) fn open(session: Session, peer: Peer) -> (OpContext, Channel) {
             outbox,
             queued,
             events,
+            metrics: None,
         },
     )
 }
 
 impl Channel {
+    /// Bind the inactive joined front's metrics route to this connection.
+    pub(crate) fn with_metrics(
+        mut self,
+        handler: impl Fn(MetricsGetFrame) -> Work + Send + Sync + 'static,
+    ) -> Self {
+        self.metrics = Some(Box::new(handler));
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn output_capacity_probe(&self) -> impl Fn() -> Option<(usize, usize)> + use<> {
         let queue = self.outbox.queue.downgrade();
@@ -143,6 +157,7 @@ impl Channel {
             outbox,
             queued,
             events,
+            metrics,
         } = self;
         // The connection owns both I/O futures. Cancelling the connection
         // drops its socket immediately, even while a write is backpressured.
@@ -158,7 +173,8 @@ impl Channel {
             read_loop(reader, lines).await;
             std::future::pending::<()>().await;
         };
-        let serving = Self::serve_requests(outbox, events, incoming, drain, requests, written);
+        let serving =
+            Self::serve_requests(outbox, events, incoming, drain, requests, written, metrics);
         tokio::select! {
             () = serving => {}
             () = writing => {}
@@ -173,6 +189,7 @@ impl Channel {
         mut drain: watch::Receiver<bool>,
         requests: &mut impl Requests,
         written: oneshot::Receiver<()>,
+        metrics: Option<MetricsHandler>,
     ) {
         let mut event_closed = events.closed();
         let outstanding: Arc<Mutex<HashSet<RequestId>>> = Arc::default();
@@ -260,6 +277,13 @@ impl Channel {
                     false,
                     limits::MAX_INFLIGHT_PER_SESSION,
                 ),
+                Frame::Metrics(frame) => (
+                    frame.id,
+                    metrics_get::OP,
+                    true,
+                    false,
+                    limits::MAX_INFLIGHT_PER_SESSION,
+                ),
             };
             if !lock(&outstanding).insert(id) {
                 tracing::debug!(id = id.0.get(), "duplicate request id; closing session");
@@ -304,6 +328,17 @@ impl Channel {
                 }
                 Frame::Catalogue(frame) => (tokio::spawn(requests.accept(frame)), None),
                 Frame::Database(frame) => (tokio::spawn(requests.accept_db(frame)), None),
+                Frame::Metrics(frame) => {
+                    let work = match &metrics {
+                        Some(handler) => handler(frame),
+                        None => Box::pin(std::future::ready(Answer::Read(Err(ErrorBody::new(
+                            ErrorCode::General,
+                            "metrics are unavailable",
+                            Execution::NotExecuted,
+                        ))))),
+                    };
+                    (tokio::spawn(work), None)
+                }
             };
             let asked = Asked {
                 id,
@@ -335,16 +370,19 @@ impl Channel {
 enum Frame {
     Catalogue(RequestFrame3),
     Database(DbFrame),
+    Metrics(MetricsGetFrame),
 }
 
 fn decode(line: &[u8]) -> Result<Frame, RequestError> {
     match RequestFrame3::decode(line) {
         Ok(frame) => Ok(Frame::Catalogue(frame)),
-        // The DB operations are outside the catalogue and otherwise use the
-        // same envelope. Every valid DB frame reaches this generic error.
+        // The standalone operations use the same envelope. Try their typed
+        // decoders only after the catalogue decoder checks the frame limits.
         Err(RequestError::Arguments) => match DbFrame::decode(line) {
             Some(result) => result.map(Frame::Database),
-            None => Err(RequestError::Arguments),
+            None => MetricsGetFrame::decode(line)
+                .map(Frame::Metrics)
+                .map_err(|_| RequestError::Arguments),
         },
         Err(error) => Err(error),
     }
