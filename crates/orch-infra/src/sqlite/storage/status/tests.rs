@@ -810,7 +810,7 @@ async fn a_live_run_the_lease_walk_proves_corrupt_refuses_the_next_write_after_o
 }
 
 /// One verification whose report holds at most `limit` findings.
-fn verified_with_room_for(limit: usize, data: &DataDir, storage: &SqliteStorage) {
+fn verified_with_room_for(limit: usize, data: &DataDir, storage: &SqliteStorage) -> verify::Report {
     let shared = &storage.owner.shared;
     let caller = owner();
     let request = verify::Request {
@@ -829,7 +829,7 @@ fn verified_with_room_for(limit: usize, data: &DataDir, storage: &SqliteStorage)
         before_finish: None,
         finding_limit: Some(limit),
     };
-    verify::verify_then(data, &request, |_| ());
+    verify::verify_then(data, &request, |_| ()).0
 }
 
 /// A digest that no object and no registration has.
@@ -1017,6 +1017,84 @@ async fn every_walk_hands_a_proven_record_over_before_the_report_refuses_a_findi
                     "{} with room for {limit}: {observed} observations, latch {source:?}, \
                      write admitted {admitted}",
                     walk.case
+                ));
+            }
+            storage.close().await.unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// R140: the fold-key walk reads the shared id of its representative, so one
+/// over the inline bound is proved there, although it is well-formed UTF-8. The
+/// fold decode proves nothing of an id at the bound.
+#[tokio::test]
+async fn a_shared_fold_key_over_the_bound_is_handed_over_before_the_report_refuses_it() {
+    use crate::blob::{BlobHash, INLINE_TEXT_MAX_BYTES};
+
+    let mut wrong = Vec::new();
+    // At the bound there is no room for all: what the task reader then says of
+    // these two ids is not this walk's decode.
+    for (length, observations) in [
+        (INLINE_TEXT_MAX_BYTES + 1, &[(0, 0), (1, 1), (100, 2)][..]),
+        (INLINE_TEXT_MAX_BYTES, &[(0, 0), (1, 0)][..]),
+    ] {
+        // Two tasks of healthy positions whose ids differ in the case of their
+        // first letter. The uppercase one is the group's `min(id)`.
+        let rest = "x".repeat(length - 1);
+        let sql = format!(
+            "DROP INDEX tasks_id_ascii_case;
+             CREATE TEMP TABLE copy AS SELECT * FROM tasks WHERE id='a';
+             UPDATE copy SET id='B{rest}', position=2;
+             INSERT INTO tasks SELECT * FROM copy;
+             UPDATE copy SET id='b{rest}', position=3;
+             INSERT INTO tasks SELECT * FROM copy;
+             UPDATE counters SET value=3 WHERE name='position:task';"
+        );
+        let shared = BlobHash::of(format!("B{rest}").as_bytes()).to_string();
+        for &(limit, expected) in observations {
+            let (_temp, data, storage) = database();
+            every_family(&storage).await;
+            damage(&data, &sql);
+            let state = &storage.owner.shared.state;
+            let before = state.fatal_observations();
+
+            let report = verified_with_room_for(limit, &data, &storage);
+
+            let case = format!("{length} bytes with room for {limit}");
+            let findings = report.findings();
+            // R117's finding stays ahead of the keys it no longer holds apart.
+            let mut named = vec![
+                VerifyFinding::MissingTaskFoldIndex {},
+                VerifyFinding::DuplicateTaskFoldKey {
+                    task: FindingName::Sha256(shared.clone()),
+                },
+            ];
+            // The record walk then names both ids over the bound.
+            if length > INLINE_TEXT_MAX_BYTES {
+                let unnamed = || VerifyFinding::InvalidTaskRecord {
+                    task: FindingName::Unavailable,
+                };
+                named.extend([unnamed(), unnamed()]);
+            }
+            named.truncate(limit);
+            assert!(findings.starts_with(&named), "{case}: {findings:?}");
+            if limit < 100 {
+                assert_eq!(findings.len(), limit, "{case}");
+                assert_eq!(report.stop(), Some(VerifyStop::FindingLimit), "{case}");
+            }
+            let json = serde_json::to_string(findings).unwrap();
+            assert!(
+                !json.contains(&rest[..64]),
+                "{case}: the id is not redacted"
+            );
+            let observed = state.fatal_observations() - before;
+            let source = state.failure().map(|failure| failure.source);
+            let admitted = a_write_is_admitted(&storage, &data).await;
+            let latched = (expected > 0).then_some(FailureSource::Tool);
+            if (observed, source, admitted) != (expected, latched, expected == 0) {
+                wrong.push(format!(
+                    "{case}: {observed} observations, latch {source:?}, write admitted {admitted}"
                 ));
             }
             storage.close().await.unwrap();
