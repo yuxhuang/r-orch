@@ -9,7 +9,7 @@ use super::{Result, leases};
 
 pub(super) const PERIOD_MS: i64 = 10_000;
 
-const READ: &str = "
+pub(super) const READ: &str = "
 SELECT lineage, due_at, submission, step, pass_due, task_id, run_id,
        agent_id, epoch, effect, finding, at
   FROM maintenance_jobs
@@ -128,7 +128,7 @@ fn effect_text(effect: ExpiryEffect) -> &'static str {
     }
 }
 
-fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
+pub(super) fn decode(row: &Row<'_>) -> rusqlite::Result<ExpiryJob> {
     let lineage: String = row.get(0)?;
     check_lineage(&lineage)?;
     let due_at: Option<i64> = row.get(1)?;
@@ -198,7 +198,7 @@ fn unsigned(column: usize, value: i64) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|_| damaged(column, Type::Integer, "negative expiry counter"))
 }
 
-fn check_lineage(lineage: &str) -> rusqlite::Result<()> {
+pub(super) fn check_lineage(lineage: &str) -> rusqlite::Result<()> {
     if lineage.len() == 32
         && lineage
             .bytes()

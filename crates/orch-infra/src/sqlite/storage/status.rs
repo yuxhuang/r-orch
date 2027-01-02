@@ -18,6 +18,37 @@ pub(super) use records::import as import_record;
 #[cfg(test)]
 mod tests;
 
+/// The record whose stored representation could not be decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DamagedStatusRecord {
+    #[error("damaged generation")]
+    Generation,
+    #[error("damaged import record")]
+    Import,
+    #[error("damaged lease expiry record")]
+    LeaseExpiry,
+    #[error("damaged lease lineage")]
+    LeaseLineage,
+}
+
+impl DamagedStatusRecord {
+    /// Recover the fixed record name from a storage error.
+    pub fn from_store_error(error: &StoreError) -> Option<Self> {
+        let StoreError::Backend(orch_core::Error::Io { source, .. }) = error else {
+            return None;
+        };
+        source.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    fn into_sqlite(self) -> SqliteError {
+        SqliteError::Store(StoreError::Backend(orch_core::Error::Io {
+            context: self.to_string(),
+            path: None,
+            source: std::io::Error::other(self),
+        }))
+    }
+}
+
 /// What one status read found. It is not one state of the database: the count,
 /// the schema version and the journal mode come from one pinned snapshot, and the
 /// writer's mode is what SQLite confirmed when the writer opened.
@@ -102,6 +133,34 @@ pub enum VerifiedFacts {
 }
 
 impl SqliteStorage {
+    /// Read lengths from this database's held data directory. The blocking
+    /// caller supplies the clock and Stop signal and holds no reader or writer.
+    #[cfg(target_os = "linux")]
+    pub fn status_file_sizes(
+        &self,
+        deadline: Instant,
+        now: &dyn Fn() -> Instant,
+        stopped: &dyn Fn() -> bool,
+    ) -> store::Result<(
+        std::path::PathBuf,
+        std::result::Result<StatusSizes, StatusFilesStopped>,
+    )> {
+        let data = self
+            .owner
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| backend("SQLite storage is closed"))?;
+        let control = super::file_facts::Control {
+            deadline,
+            now,
+            stopped,
+        };
+        let sizes = super::file_facts::collect_sizes(&data, 1_000_000, &control);
+        Ok((data.database_path(), sizes))
+    }
+
     /// Test support: the next [`Self::verified_status`] that gets as far as its
     /// facts runs `hook` first, on the pinned transaction's thread, after the
     /// walk and before the first status query. Its own transaction stays open
@@ -209,8 +268,9 @@ impl SqliteStorage {
     /// It counts every row of each table, so it takes longer as they grow.
     pub async fn database_records(&self, caller: Caller) -> store::Result<DatabaseRecords> {
         outbound::owner(&caller)?;
-        let snapshot = self.snapshot(caller).await?;
-        read_records(&snapshot, self.owner.sync).await
+        let sync = self.owner.sync;
+        self.read_settled(caller, move |view| records_of(view, sync))
+            .await
     }
 
     /// The startup check reads the records and whether a completed import lacks
@@ -240,16 +300,6 @@ pub(super) async fn read(
 ) -> store::Result<DatabaseStatus> {
     snapshot
         .call(move |view| status_of(view, writer_sync))
-        .await
-}
-
-/// [`read`] and the records of the same snapshot.
-async fn read_records(
-    snapshot: &Snapshot,
-    writer_sync: Synchronous,
-) -> store::Result<DatabaseRecords> {
-    snapshot
-        .call(move |view| records_of(view, writer_sync))
         .await
 }
 

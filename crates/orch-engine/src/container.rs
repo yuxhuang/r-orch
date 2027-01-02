@@ -28,8 +28,8 @@ pub use assembly::{
     NativeFacade as NativePeerOwner, NativeJob, NativeReadError, NativeRemoteDispatch,
     NativeRemoteError, NativeRemoteOutcome, NativeRuntime, NativeShutdown, NativeStop,
     NativeStopError, PrunePreview, PrunePreviewError, PruneSession, Round, RoundResult,
-    SnapshotWork, StartupReceipt, StartupSaveError, StopPart, StopReporter, TaskCancelled,
-    preview_event_prune,
+    SnapshotWork, StartupReceipt, StartupSaveError, StatusSuppliers, StopPart, StopReporter,
+    TaskCancelled, preview_event_prune,
 };
 pub use operation::{OperationBoundary, OperationOutcome};
 

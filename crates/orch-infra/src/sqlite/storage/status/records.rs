@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, Transaction};
 
 use super::*;
 use crate::import::completion::{ImportComplete, LEGACY_FAMILY, LEGACY_PATHS, LegacyFile};
-use crate::sqlite::{expiry, leases, restore};
+use crate::sqlite::{expiry, restore};
 
 /// Tables with a `project_id`.
 const PROJECT_TABLES: [&str; 38] = [
@@ -84,10 +84,6 @@ const MAX_GENERATION_BYTES: i64 = 64;
 const MAX_COMPLETION_BYTES: i64 = 4096;
 const MAX_MANIFEST_ID_BYTES: i64 = 128;
 
-fn damaged(record: &str) -> SqliteError {
-    SqliteError::Store(backend(&format!("damaged {record}")))
-}
-
 fn count(tx: &Transaction<'_>, sql: &str, args: impl rusqlite::Params) -> rusqlite::Result<u64> {
     tx.query_row(sql, args, |row| row.get::<_, i64>(0))
         .map(|rows| rows as u64)
@@ -136,26 +132,43 @@ pub(super) fn daemon_rows(tx: &Transaction<'_>) -> Result<Vec<(&'static str, u64
 }
 
 pub(super) fn generation(tx: &Transaction<'_>) -> Result<Option<String>> {
+    let fault = || DamagedStatusRecord::Generation.into_sqlite();
     let stored = tx
         .query_row(
             "SELECT CASE WHEN octet_length(value) <= ?1 THEN value END
                FROM daemon_config WHERE key='generation'",
             [MAX_GENERATION_BYTES],
-            |row| row.get::<_, Option<String>>(0),
+            |row| Ok(row.get::<_, Option<String>>(0)),
         )
         .optional()?;
     match stored {
         None => Ok(None),
-        Some(Some(value)) if restore::is_generation(&value) => Ok(Some(value)),
-        Some(_) => Err(damaged("generation")),
+        Some(Ok(Some(value))) if restore::is_generation(&value) => Ok(Some(value)),
+        Some(_) => Err(fault()),
     }
 }
 
 pub(super) fn lease_expiry(tx: &Transaction<'_>, project: &str) -> Result<Option<LeaseExpiry>> {
-    let Some(job) = expiry::read_job(tx, project)? else {
+    let Some(job) = tx
+        .query_row(expiry::READ, [project], |row| Ok(expiry::decode(row)))
+        .optional()?
+    else {
         return Ok(None);
     };
-    let current_lineage = job.lineage == leases::lineage(tx)?;
+    let job = job.map_err(|_| DamagedStatusRecord::LeaseExpiry.into_sqlite())?;
+    let lineage = tx
+        .query_row(
+            "SELECT CASE WHEN octet_length(value) = 32 THEN value END
+               FROM daemon_config WHERE key='lineage'",
+            [],
+            |row| Ok(row.get::<_, Option<String>>(0)),
+        )
+        .optional()?;
+    let Some(Ok(Some(lineage))) = lineage else {
+        return Err(DamagedStatusRecord::LeaseLineage.into_sqlite());
+    };
+    expiry::check_lineage(&lineage).map_err(|_| DamagedStatusRecord::LeaseLineage.into_sqlite())?;
+    let current_lineage = job.lineage == lineage;
     Ok(Some(LeaseExpiry {
         job,
         current_lineage,
@@ -179,13 +192,13 @@ pub(in crate::sqlite::storage) fn import(
     tx: &Transaction<'_>,
     project: &str,
 ) -> Result<Option<(ImportComplete, Vec<LegacyFile>)>> {
-    let fault = || damaged("import record");
+    let fault = || DamagedStatusRecord::Import.into_sqlite();
     let marker = tx
         .query_row(
             "SELECT CASE WHEN octet_length(value) <= ?2 THEN value END
                FROM daemon_config WHERE key=?1",
             (ImportComplete::key(project), MAX_COMPLETION_BYTES),
-            |row| row.get::<_, Option<String>>(0),
+            |row| Ok(row.get::<_, Option<String>>(0)),
         )
         .optional()?;
     // One row more than can be valid, so that an excess is seen and not cut off.
@@ -206,23 +219,23 @@ pub(in crate::sqlite::storage) fn import(
             ),
             |row| {
                 Ok((
-                    row.get::<_, Option<String>>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(0),
+                    row.get::<_, Option<String>>(1),
+                    row.get::<_, i64>(2),
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let record = match marker {
         None if manifests.is_empty() => return Ok(None),
-        Some(Some(record)) if manifests.len() <= LEGACY_PATHS.len() => record,
+        Some(Ok(Some(record))) if manifests.len() <= LEGACY_PATHS.len() => record,
         _ => return Err(fault()),
     };
     let complete: ImportComplete = serde_json::from_str(&record).map_err(|_| fault())?;
     let files = manifests
         .into_iter()
         .map(|manifest| match manifest {
-            (Some(id), Some(sha256), at) if at == complete.completed_at => {
+            (Ok(Some(id)), Ok(Some(sha256)), Ok(at)) if at == complete.completed_at => {
                 LegacyFile::from_row(&id, sha256).map_err(|_| fault())
             }
             _ => Err(fault()),
