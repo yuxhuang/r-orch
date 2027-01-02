@@ -295,6 +295,50 @@ async fn an_unresolved_or_relative_destination_is_refused_without_a_write() {
 }
 
 #[tokio::test]
+async fn a_refusal_after_discovery_leaves_the_pointer_and_record_access_times() {
+    use std::time::{Duration, SystemTime};
+    let fixture = Fixture::new().await;
+    let pointer = fixture.path("project/.orch-project");
+    fs::write(&pointer, format!("{PROJECT}\n")).expect("the pointer");
+    orch_infra::data_dir::paths::write_project_record(
+        &fixture.path("home"),
+        PROJECT,
+        &fixture.path("data"),
+    )
+    .expect("the project record");
+    let mut records = fs::read_dir(fixture.path("home/projects")).expect("the records");
+    let record = records
+        .next()
+        .expect("one record")
+        .expect("its entry")
+        .path();
+    let socket = fixture.path("out/live.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a synthetic listener");
+    let mut request = fixture.request(true);
+    request.place.data_dir = None;
+    request.place.socket = Some(socket);
+
+    // Older than the modification time, so that any ordinary read moves it.
+    let stale = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+    for path in [&pointer, &record] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_times(fs::FileTimes::new().set_accessed(stale)))
+            .expect("set a stale access time");
+    }
+    let (outcome, asked) = fixture.import(request, true).await;
+    // The listener is looked for after discovery chose the destination.
+    assert_eq!((outcome.exit_code, asked), (4, 0), "{}", outcome.detail);
+    for path in [&pointer, &record] {
+        let accessed = fs::metadata(path)
+            .and_then(|m| m.accessed())
+            .expect("times");
+        assert_eq!(accessed, stale, "{}", path.display());
+    }
+}
+
+#[tokio::test]
 async fn a_source_that_is_not_an_archive_never_falls_back_to_the_directory_import() {
     let fixture = Fixture::new().await;
     // A 1.0 project directory offered to the archive route.
