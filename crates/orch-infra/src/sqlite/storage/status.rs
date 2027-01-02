@@ -321,6 +321,8 @@ fn on_one_pin(
         active: &shared.active_reads,
         #[cfg(test)]
         before_finish: None,
+        #[cfg(test)]
+        finding_limit: None,
     };
     let fatal = shared.state.fatal_observations();
     let (verification, read) = verify::verify_then(&data, &request, |tx| {

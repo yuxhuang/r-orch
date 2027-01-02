@@ -55,6 +55,7 @@ fn request<'a>(
         failure,
         active,
         before_finish: None,
+        finding_limit: None,
     }
 }
 
