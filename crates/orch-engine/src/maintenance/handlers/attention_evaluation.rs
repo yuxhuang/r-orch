@@ -136,3 +136,191 @@ impl Jobs for WithAttentionEvaluation<'_> {
         self.jobs.save_due(job, due_at).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io;
+    use std::path::Path;
+    use std::time::Duration;
+
+    use orch_core::store::{Caller, Principal, fake::FakeStorage};
+    use orch_core::test_support::clock::FixedClock;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::{advance, timeout};
+    use tokio_util::sync::CancellationToken;
+
+    use super::*;
+    use crate::attention::inputs::DiskProbe;
+    use crate::disk_floor::FilesystemSpace;
+    use crate::maintenance::dispatch::SavedDispatch;
+    use crate::maintenance::driver::Driver;
+    use crate::scheduler::metrics::SystemMonotonic;
+
+    const JOB: Job = Job::EvaluateAttention;
+    const GRACE: Duration = Duration::from_secs(5);
+    const DATA: &str = "synthetic-data";
+    const WORKSPACES: &str = "synthetic-workspaces";
+
+    struct CountedProbe {
+        clock: Arc<FixedClock>,
+        samples: mpsc::UnboundedSender<(&'static str, i64)>,
+    }
+
+    #[async_trait]
+    impl DiskProbe for CountedProbe {
+        async fn space(&self, path: &Path) -> io::Result<FilesystemSpace> {
+            let subject = if path == Path::new(DATA) {
+                DATA
+            } else {
+                assert_eq!(path, Path::new(WORKSPACES));
+                WORKSPACES
+            };
+            self.samples
+                .send((subject, self.clock.now_ms()))
+                .expect("the test is reading samples");
+            Ok(FilesystemSpace {
+                available_bytes: 20 << 30,
+                total_bytes: 40 << 30,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct Deadlines {
+        saved: Notify,
+        times: std::sync::Mutex<Vec<i64>>,
+    }
+
+    #[async_trait]
+    impl Jobs for Deadlines {
+        async fn run(&self, job: Job) -> Result<Ran, JobError> {
+            panic!("unexpected delegated job {job:?}");
+        }
+
+        async fn look(&self) -> Result<WalSample, JobError> {
+            Ok(WalSample::NotWired)
+        }
+
+        async fn checkpoint(&self, _: CheckpointTrigger) -> Result<i64, JobError> {
+            panic!("checkpoint is not scheduled");
+        }
+
+        async fn save_due(&self, job: Job, due_at: i64) -> store::Result<()> {
+            assert_eq!(job, JOB);
+            self.times.lock().expect("deadline log").push(due_at);
+            self.saved.notify_one();
+            Ok(())
+        }
+    }
+
+    struct DispatchOff;
+
+    #[async_trait]
+    impl SavedDispatch for DispatchOff {
+        async fn load(&self) -> store::Result<Option<bool>> {
+            Ok(Some(false))
+        }
+
+        async fn save(&self, _: bool) -> store::Result<()> {
+            panic!("evaluation only reads dispatch");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_samples_both_filesystems_at_each_thirty_second_boundary() {
+        const START: i64 = 1_800_000_000_000;
+        let clock = Arc::new(FixedClock::at(START));
+        let storage = Arc::new(FakeStorage::default());
+        let caller = Caller {
+            project: "synthetic-project".into(),
+            principal: Principal::Owner {
+                identity: "synthetic-owner".into(),
+            },
+        };
+        let (samples, mut observed) = mpsc::unbounded_channel();
+        let probe = Arc::new(CountedProbe {
+            clock: clock.clone(),
+            samples,
+        });
+        let evaluation = AttentionEvaluation::new(AttentionSubjects {
+            evaluator: Arc::new(Evaluator::new(storage.clone(), caller.principal.clone())),
+            project: caller.project.clone(),
+            clock: clock.clone(),
+            data: DiskInput::new(probe.clone(), DATA),
+            workspaces: DiskInput::new(probe, WORKSPACES),
+            waiting: Mutex::new(WaitingInput::new(
+                storage,
+                Arc::new(DispatchOff),
+                caller,
+                None,
+                clock.clone(),
+                Arc::new(SystemMonotonic::new()),
+            )),
+        });
+        let deadlines = Deadlines::default();
+        let jobs = WithAttentionEvaluation {
+            jobs: &deadlines,
+            evaluation: &evaluation,
+        };
+        let stop = CancellationToken::new();
+        let driver = Driver::new(BTreeMap::from([(JOB, START)]));
+        let mut running = std::pin::pin!(driver.run(&jobs, clock.as_ref(), stop.clone(), GRACE));
+
+        let mut elapsed = 0;
+        for (offset, due) in [
+            (0, true),
+            (29_999, false),
+            (30_000, true),
+            (30_001, false),
+            (59_999, false),
+            (60_000, true),
+        ] {
+            let now = START + offset;
+            clock.set_ms(now);
+            advance(Duration::from_millis(
+                u64::try_from(offset - elapsed).expect("offsets increase"),
+            ))
+            .await;
+            elapsed = offset;
+
+            if due {
+                // Wait for the save while the UTC clock stays at the boundary.
+                let saved = timeout(GRACE, deadlines.saved.notified());
+                tokio::select! {
+                    _ = &mut running => panic!("driver stopped at {offset} ms"),
+                    result = saved => result.unwrap_or_else(|_| panic!("no due save at {offset} ms")),
+                }
+            } else {
+                assert!(futures::poll!(&mut running).is_pending());
+                // A premature pass could still be waiting for its blocking task.
+                assert!(
+                    evaluation.flight.try_lock().is_ok(),
+                    "evaluation started early at {offset} ms"
+                );
+            }
+
+            let mut actual = Vec::new();
+            while let Ok(sample) = observed.try_recv() {
+                actual.push(sample);
+            }
+            actual.sort();
+            let expected = if due {
+                &[(DATA, now), (WORKSPACES, now)][..]
+            } else {
+                &[]
+            };
+            assert_eq!(actual, expected, "filesystem samples at {offset} ms");
+        }
+
+        stop.cancel();
+        let stopped = running.await;
+        assert!(stopped.interrupted.is_empty());
+        assert_eq!(stopped.due[&JOB], START + 90_000);
+        assert_eq!(
+            *deadlines.times.lock().expect("deadline log"),
+            [START + 30_000, START + 60_000, START + 90_000]
+        );
+        evaluation.retire().await;
+    }
+}
