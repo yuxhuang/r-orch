@@ -52,6 +52,13 @@ pub(super) enum Step<'a> {
 
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
+// Runs where a restart first looks for the marker, so that a test can read what
+// stands on disk at that moment.
+#[cfg(test)]
+thread_local! {
+    static AT_MARKER_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+}
+
 /// [`resume`] from its first read of the restore on, for the first run of an
 /// import: it published its marker under `data`, which is not let go in between,
 /// and both run the same checks from here.
@@ -107,6 +114,10 @@ fn held_at(
 ) -> std::result::Result<Option<Resumed>, ResumeError> {
     data.check_lock_names()?;
     let root = data.root();
+    #[cfg(test)]
+    if let Some(look) = AT_MARKER_READ.take() {
+        look();
+    }
     if !root
         .has_entry(OsStr::new(marker::NAME))
         .map_err(SqliteError::from)?
