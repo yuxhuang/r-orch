@@ -653,6 +653,148 @@ fn assert_admission_refused(
 }
 
 #[tokio::test]
+async fn a_substituted_candidate_directory_is_neither_installed_nor_removed() {
+    for (boundary, archive) in [
+        (StageBoundary::Created, false),
+        (StageBoundary::Created, true),
+        (StageBoundary::Handoff, false),
+        (StageBoundary::Handoff, true),
+    ] {
+        let fixture = Fixture::new().await;
+        change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+        let table = Table::with(&[REPLACED_PID]);
+        let before = fs::read(fixture.live()).expect("the live database");
+        let holder = holder();
+        let place = fixture.place(&holder);
+        let mut session = Session::open(&place)
+            .expect("the stopped restore session")
+            .with_run_controls(true, Vec::new());
+        session.processes = Box::new(table.clone());
+
+        let data = fixture.data_dir.clone();
+        let original = data.join("held-original");
+        let seen = Arc::new(Mutex::new(None));
+        let replacement = seen.clone();
+        let moved = original.clone();
+        session.after_stage = Some(Box::new(move |point, staged| {
+            if point != boundary {
+                return;
+            }
+            let path = if archive {
+                data.join("backups").join(&staged.pre_restore)
+            } else {
+                data.join(&staged.directory)
+            };
+            fs::rename(&path, &moved).expect("move the invented directory aside");
+            fs::create_dir(&path).expect("substitute an invented directory");
+            for entry in fs::read_dir(&moved).expect("the original directory") {
+                let entry = entry.expect("an original member");
+                fs::rename(entry.path(), path.join(entry.file_name()))
+                    .expect("transfer the same staged members");
+            }
+            *replacement.lock().expect("the substitute path") =
+                Some((fs::metadata(&path).expect("the substitute").ino(), path));
+        }));
+
+        let result = session.restore_agreed(
+            &place,
+            &fixture.backup,
+            &mut |_| Ok(()),
+            Consent::Flag,
+            &mut |_, _| Ok(true),
+        );
+        if boundary == StageBoundary::Created {
+            assert_admission_refused(&fixture, &before, &table, result, "identity changed");
+        } else {
+            let message = result.expect_err("the directory changed").to_string();
+            assert!(message.contains("identity changed"), "{message}");
+            assert!(
+                message.contains("already stopped: process group 4000001"),
+                "{message}"
+            );
+            assert_eq!(table.signalled(), [REPLACED_PID]);
+            assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+            assert!(!fixture.data_dir.join(marker::NAME).exists());
+        }
+        let (inode, path) = seen
+            .lock()
+            .expect("the substitute path")
+            .take()
+            .expect("staging completed");
+        assert_eq!(
+            fs::metadata(&path).expect("the substitute remains").ino(),
+            inode
+        );
+        assert!(original.is_dir());
+        if !archive {
+            assert!(path.join("orch.db").is_file());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_nested_staged_mount_refuses_before_any_signal_and_at_handoff() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    for appears_at_handoff in [false, true] {
+        let fixture = Fixture::new().await;
+        change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;
+        let before = fs::read(fixture.live()).expect("the live database");
+        let mut table = Table::with(&[REPLACED_PID]);
+        let mount = Arc::new(AtomicBool::new(!appears_at_handoff));
+        let after_stop = mount.clone();
+        Arc::get_mut(&mut table).expect("the only owner").after_stop = Some(Box::new(move || {
+            after_stop.store(true, Ordering::Relaxed);
+        }));
+
+        let holder = holder();
+        let place = fixture.place(&holder);
+        let mut session = Session::open(&place)
+            .expect("the stopped restore session")
+            .with_run_controls(true, Vec::new());
+        session.processes = Box::new(table.clone());
+        session.staged_mount_probe = Some(Box::new(move |name| {
+            // The blob store's sha256 directory is below the top-level blobs
+            // member. Simulate the no-cross-mount open refusing this descent.
+            if name == "sha256" && mount.load(Ordering::Relaxed) {
+                return Err(io::Error::other("synthetic staged mount crossing"));
+            }
+            Ok(())
+        }));
+        let result = session.restore_agreed(
+            &place,
+            &fixture.backup,
+            &mut |_| Ok(()),
+            Consent::Flag,
+            &mut |_, _| Ok(true),
+        );
+
+        if appears_at_handoff {
+            let message = result.expect_err("the staged mount changed").to_string();
+            assert!(
+                message.contains("synthetic staged mount crossing"),
+                "{message}"
+            );
+            assert!(
+                message.contains("already stopped: process group 4000001"),
+                "{message}"
+            );
+            assert_eq!(table.signalled(), [REPLACED_PID]);
+            assert_eq!(fs::read(fixture.live()).expect("the live database"), before);
+            assert!(!fixture.data_dir.join(marker::NAME).exists());
+        } else {
+            assert_admission_refused(
+                &fixture,
+                &before,
+                &table,
+                result,
+                "synthetic staged mount crossing",
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn consent_to_a_valid_backup_stops_the_local_group_and_installs() {
     let fixture = Fixture::new().await;
     change_replaced(&fixture, recording("run_test1", Some(REPLACED_PID))).await;

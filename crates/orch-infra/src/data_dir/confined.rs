@@ -286,6 +286,22 @@ impl ConfinedDir {
         self.check_child_file(name, &child.file)
     }
 
+    /// Recheck a held child's name and reject an overmount without reopening it.
+    pub(crate) fn check_child_dir_no_mount(&self, name: &str, child: &Self) -> Result<()> {
+        self.check_child_dir(name, child)?;
+        #[cfg(target_os = "linux")]
+        super::provenance::check_unmounted_child(&self.file, OsStr::new(name))
+            .map_err(ConfinedError::from)?;
+        #[cfg(not(target_os = "linux"))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mount-refusing directory check requires Linux mountinfo",
+        )
+        .into());
+        #[cfg(target_os = "linux")]
+        Ok(())
+    }
+
     /// Check an exact child against a borrowed directory descriptor, including
     /// after `into_file`. Retain this parent and repeat at the handoff boundary.
     /// A match observes current identity only; it grants no cleanup authority.

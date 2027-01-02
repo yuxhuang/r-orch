@@ -31,7 +31,6 @@ use super::{
     held::{self, HeldFinishes},
     marker::{self, Marker},
     process_check::{Alive, PreparedStop, Processes, RecordedBy, RecordedRun, Scan},
-    read_generation_file,
     recover::Boundary,
     stage_disclosed, swap, sweep,
 };
@@ -40,7 +39,7 @@ use crate::{
         DataDir, DataDirError, Holder, LegacyGuard,
         backup::{
             restore::{
-                self as backup_restore, Kind,
+                Kind,
                 manifest::{
                     self, FullManifest, Limits,
                     admission::{MAX_ARCHIVE_FILES, MAX_ARCHIVE_MANIFEST_BYTES},
@@ -370,6 +369,20 @@ pub struct Session {
     stop_runs: bool,
     assume_stopped: BTreeSet<String>,
     processes: Box<dyn Processes>,
+    #[cfg(test)]
+    after_stage: Option<StageProbe>,
+    #[cfg(test)]
+    staged_mount_probe: Option<Box<swap::MountProbe>>,
+}
+
+#[cfg(test)]
+type StageProbe = Box<dyn Fn(StageBoundary, &super::Staged) + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StageBoundary {
+    Created,
+    Handoff,
 }
 
 impl Session {
@@ -386,6 +399,10 @@ impl Session {
             stop_runs: false,
             assume_stopped: BTreeSet::new(),
             processes: Box::new(Kernel),
+            #[cfg(test)]
+            after_stage: None,
+            #[cfg(test)]
+            staged_mount_probe: None,
         })
     }
 
@@ -540,13 +557,17 @@ impl Session {
             },
             now,
         )?;
+        #[cfg(test)]
+        if let Some(probe) = &self.after_stage {
+            probe(StageBoundary::Created, &staged);
+        }
         let record = swap::Record {
             backup: name,
             manifest_sha256: &checked.manifest_sha256,
             destination_sha256: &destination(&checked.id, &checked.directory),
             confirmation,
         };
-        let prepared = swap::prepare(&self.data, &pre, &record, &staged)?;
+        let prepared = swap::prepare(&self.data, &pre, &record, staged)?;
         let root = self.data.root();
         let check_custody = || {
             self.legacy.verify()?;
@@ -576,35 +597,25 @@ impl Session {
             )?;
             check_disclosed(&current_backup.join("orch.db"), &disclosed)
         };
-        let check_staging = || {
-            prepared.check_directories(root)?;
-            let staging = &prepared.staging;
-            let database = staging.open_file_no_mount("orch.db", FileAccess::Untrusted)?;
-            if hash_database_file(database)? != staged.database_sha256 {
-                return Err(refused("the staged database changed after admission"));
-            }
-            let generation = staging.open_file_no_mount("generation", FileAccess::Untrusted)?;
-            if read_generation_file(generation)? != staged.generation {
-                return Err(refused("the staged generation changed after admission"));
-            }
-            if !staging.open_dir_no_mount("spool")?.list()?.is_empty() {
-                return Err(refused("the staged spool is not empty"));
-            }
-            backup_restore::verify_staged_payload(staging, pre.files)?;
-            Ok(())
-        };
+        #[cfg(test)]
+        let mount_probe = self.staged_mount_probe.as_deref().unwrap_or(&|_| Ok(()));
         let discard = |error| {
             // If cleanup itself cannot finish, R138 leaves the scratch for
             // the next markerless sweep. Keep the original refusal.
-            let _ = prepared.discard(root);
+            let _ = prepared.staged().discard(root);
             error
         };
 
         let stopped = (|| {
             if !before.stops.is_empty() {
                 check_source()?;
-                check_staging()?;
             }
+            prepared.check_staging(
+                root,
+                pre.files,
+                #[cfg(test)]
+                mount_probe,
+            )?;
             check_custody()?;
             self.stop(&before.stops)
         })()
@@ -615,8 +626,6 @@ impl Session {
             check_custody()?;
             if !before.stops.is_empty() {
                 check_source()?;
-                check_staging()?;
-                check_custody()?;
             }
             Ok(())
         };
@@ -625,8 +634,18 @@ impl Session {
             .map_err(|error| after_stops(error, &stopped))?;
 
         let install = || {
-            swap::swap(&self.data, &pre, &record, &staged)?;
-            finish::finish(&self.data)?;
+            #[cfg(test)]
+            if let Some(probe) = &self.after_stage {
+                probe(StageBoundary::Handoff, prepared.staged());
+            }
+            let staged = swap::install(
+                &self.data,
+                prepared,
+                pre.files,
+                check_custody,
+                #[cfg(test)]
+                mount_probe,
+            )?;
             self.legacy.verify_after("the restore is in place")?;
             Ok(Done {
                 lineage: staged.lineage,

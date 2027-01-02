@@ -13,7 +13,7 @@ use super::{
         recover,
         recover::archive::record,
     },
-    Gate, Prepared, Record, prepare, publish_whole, refused,
+    Gate, Record, prepare_marker, publish_whole, refused,
 };
 use crate::data_dir::{DataDir, backup::restore::Kind};
 use std::ffi::OsStr;
@@ -30,7 +30,7 @@ pub(in crate::sqlite::restore) fn publish_forward(
     confirmed: &record::Record,
     gate: Gate<'_>,
 ) -> Result<ArchiveMarker> {
-    let Prepared { marker, .. } = prepare(data, pre, restore, staged)?;
+    let marker = prepare_marker(data, pre, restore, staged)?;
     if pre.kind != Kind::Full {
         return Err(refused("an archive holds a full backup"));
     }
@@ -48,8 +48,8 @@ pub(in crate::sqlite::restore) fn publish_forward(
     // The bytes that will be installed, and the directory that they record: the
     // source's until the stamp binds the confirmed one.
     let directory = marker.staging_directory();
-    let staging = data.root().open_dir(&directory)?;
-    if hash_database(&staging)? != staged.database_sha256 {
+    let staging = &staged.directories.staging;
+    if hash_database(staging)? != staged.database_sha256 {
         return Err(refused("the staged database changed after it was staged"));
     }
     let database = data
@@ -60,6 +60,7 @@ pub(in crate::sqlite::restore) fn publish_forward(
     check_archive_destination(&connection, Some(&confirmed.project_dir.path))?;
     connection.close().map_err(|(_, error)| error)?;
 
+    staged.check_directories(data.root())?;
     let marker = ArchiveMarker::new(marker, &confirmed.project_id, &confirmed.archive_sha256)?;
     publish(data, &marker, None, gate)?;
     Ok(marker)

@@ -1,6 +1,6 @@
 //! Locate aliases of the held source; decide protection by walking directories
 //! relative to their descriptors. The protected root never needs a pathname.
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd};
@@ -48,6 +48,18 @@ pub(super) fn outside(held: &File, root: &impl AsFd) -> io::Result<()> {
     }
     if mount_table()? != table {
         return Err(unproved("the mount table changed"));
+    }
+    Ok(())
+}
+
+/// A self-bind at the child's name leaves its device and inode unchanged.
+pub(super) fn check_unmounted_child(parent: &File, name: &OsStr) -> io::Result<()> {
+    let path = descriptor_path(parent)?.join(name);
+    if parse(&mount_table()?)?
+        .iter()
+        .any(|mount| mount.point == path)
+    {
+        return Err(nix::errno::Errno::EXDEV.into());
     }
     Ok(())
 }

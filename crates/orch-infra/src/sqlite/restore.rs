@@ -32,6 +32,8 @@ use jiff::Timestamp;
 use orch_core::{clock::iso_from_epoch_ms, store::leases::Lease};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, types::ValueRef};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use std::ffi::OsStr;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -157,6 +159,58 @@ pub(crate) struct Staged {
     pub database_sha256: String,
     /// Each ended lease with its project.
     pub ended: Vec<(String, Lease)>,
+    directories: StageDirectories,
+}
+
+#[derive(Debug)]
+struct StageDirectories {
+    staging: ConfinedDir,
+    backups: ConfinedDir,
+    replaced: ConfinedDir,
+}
+
+impl Staged {
+    fn check_directories(&self, root: &ConfinedDir) -> Result<()> {
+        let dirs = &self.directories;
+        root.check_child_dir_no_mount(&self.directory, &dirs.staging)?;
+        root.check_child_dir_no_mount("backups", &dirs.backups)?;
+        dirs.backups
+            .check_child_dir_no_mount(&self.pre_restore, &dirs.replaced)?;
+        Ok(())
+    }
+
+    /// Discard only the scratch that this staging call acquired. A change of
+    /// custody or an existing marker leaves recovery to its own entry point.
+    fn discard(&self, root: &ConfinedDir) -> Result<()> {
+        if root.has_entry(marker::NAME.as_ref())? {
+            return Err(refused("a marker of an unfinished restore stands"));
+        }
+        self.check_directories(root)?;
+        let dirs = &self.directories;
+        dirs.staging.remove_contents()?;
+        root.remove_empty_child(&self.directory, &dirs.staging)?;
+        dirs.backups
+            .remove_empty_child(&self.pre_restore, &dirs.replaced)?;
+        dirs.backups.sync()?;
+        Ok(root.sync()?)
+    }
+}
+
+#[cfg(test)]
+impl StageDirectories {
+    /// Cut-point fixtures construct their staged members directly on disk.
+    fn fixture(root: &ConfinedDir, directory: &str, pre_restore: &str) -> Self {
+        let staging = root.open_dir_no_mount(directory).expect("fixture staging");
+        let backups = root.open_dir_no_mount("backups").expect("fixture backups");
+        let replaced = backups
+            .open_dir_no_mount(pre_restore)
+            .expect("fixture archive");
+        Self {
+            staging,
+            backups,
+            replaced,
+        }
+    }
 }
 
 /// The points at which a test changes or fails the staging.
@@ -248,21 +302,24 @@ fn stage_checked(
         .map_err(|e| refused(e.to_string()))?;
 
     let root = data.root();
-    let staging = root.create_dir(&directory)?;
+    let staging = root.claim_dir_private(&directory)?;
     let path = data.database_path().with_file_name(&directory);
     #[cfg(test)]
     probe(Point::Verified, &path)?;
+    root.check_child_dir_no_mount(&directory, &staging)?;
     restore::copy_into(pre.backup, pre.kind, pre.files, &staging)
         .map_err(|e| refused(e.to_string()))?;
     // The third read, from the bytes that will be installed.
     if let Some(third) = third {
+        root.check_child_dir_no_mount(&directory, &staging)?;
         third(&path.join("orch.db"))?;
     }
+    root.check_child_dir_no_mount(&directory, &staging)?;
     upgrade(&staging, &path, now_ms)?;
 
     let full = pre.kind == Kind::Full;
     let database = path.join("orch.db");
-    root.check_child_dir(&directory, &staging)?;
+    root.check_child_dir_no_mount(&directory, &staging)?;
     let (lineage, generation, ended) = stamp(
         &database,
         now_ms,
@@ -280,7 +337,7 @@ fn stage_checked(
         &["orch.db"]
     };
     let seal = || -> Result<String> {
-        root.check_child_dir(&directory, &staging)?;
+        root.check_child_dir_no_mount(&directory, &staging)?;
         if staging.list()? != members.iter().map(OsString::from).collect::<Vec<_>>() {
             return Err(refused("an entry that is not a staged member is left"));
         }
@@ -307,12 +364,22 @@ fn stage_checked(
             "the generation file does not hold what was written",
         ));
     }
-    sync_tree(&staging, fsync)?;
+    walk_staged_tree(
+        &staging,
+        0,
+        fsync,
+        #[cfg(test)]
+        &|_| Ok(()),
+    )?;
     fsync(root.as_fd())?;
 
-    let backups = root.ensure_dir("backups")?;
-    // Exclusive creation, so it is empty.
-    let replaced = backups.create_dir(&pre_restore)?;
+    let backups = match root.open_dir_no_mount("backups") {
+        Err(ConfinedError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
+            root.claim_dir_private("backups")?
+        }
+        result => result?,
+    };
+    let replaced = backups.claim_dir_private(&pre_restore)?;
     for dir in [&replaced, &backups, root] {
         fsync(dir.as_fd())?;
     }
@@ -324,6 +391,11 @@ fn stage_checked(
         lineage,
         database_sha256,
         ended,
+        directories: StageDirectories {
+            staging,
+            backups,
+            replaced,
+        },
     })
 }
 
@@ -559,19 +631,38 @@ fn hash_database_file(mut file: impl Read) -> Result<String> {
     Ok(BlobHash::from_digest(digest.finalize().into()).to_string())
 }
 
-/// Sync every file and directory below and including `dir`. The tree is the
-/// staged layout, a few levels deep.
-fn sync_tree(dir: &ConfinedDir, fsync: Fsync<'_>) -> Result<()> {
+/// Visit every member of the held staged tree without crossing mounts. The
+/// layout is shallow (a blob is at depth five); cap depth even on drift.
+fn walk_staged_tree(
+    dir: &ConfinedDir,
+    depth: usize,
+    visit: Fsync<'_>,
+    #[cfg(test)] probe: &dyn Fn(&OsStr) -> io::Result<()>,
+) -> Result<()> {
+    if depth >= 8 {
+        return Err(refused("the staged tree exceeds its depth bound"));
+    }
     for name in dir.list()? {
-        match dir.open_dir(&name) {
-            Ok(child) => sync_tree(&child, fsync)?,
-            Err(ConfinedError::WrongType(_)) => {
-                fsync(dir.open_file(&name, FileAccess::Untrusted)?.as_fd())?;
+        #[cfg(test)]
+        probe(&name)?;
+        match dir.open_dir_no_mount(&name) {
+            Ok(child) => walk_staged_tree(
+                &child,
+                depth + 1,
+                visit,
+                #[cfg(test)]
+                probe,
+            )?,
+            Err(ConfinedError::Io(error)) if error.kind() == io::ErrorKind::NotADirectory => {
+                visit(
+                    dir.open_file_no_mount(&name, FileAccess::Untrusted)?
+                        .as_fd(),
+                )?;
             }
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(fsync(dir.as_fd())?)
+    Ok(visit(dir.as_fd())?)
 }
 
 fn refused(message: impl Into<String>) -> SqliteError {
