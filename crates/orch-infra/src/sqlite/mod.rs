@@ -30,6 +30,7 @@ mod memory;
     reason = "T23 restore staging stays switched off pending first-use admission"
 )]
 pub(crate) mod restore;
+pub use restore::archive_session::{ArchiveImportPlace, ArchiveImportSession};
 pub use restore::facade::{
     Done as RestoreDone, Place as RestorePlace, Recovery as RestoreRecovery,
     Refusal as RestoreRefusal, RestorePreview, Session as RestoreSession,
