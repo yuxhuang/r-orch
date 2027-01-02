@@ -160,12 +160,8 @@ async fn assert_entity_revisions(storage: &impl Storage) {
         })
         .await
         .expect("commit the linked task update");
-    let goal = point_body(
-        storage,
-        &authority,
-        r#"{"op":"goal.get","args":{"id":"goal_1"}}"#,
-    )
-    .await;
+    let goal_get = r#"{"op":"goal.get","args":{"id":"goal_1"}}"#;
+    let goal = point_body(storage, &authority, goal_get).await;
     assert_eq!(goal["goal"]["id"], "goal_1");
     assert_eq!(goal["goal"]["revision"], 3, "unchanged goal revision");
     assert_eq!(goal["goal"]["title"], "changed again");
@@ -175,6 +171,45 @@ async fn assert_entity_revisions(storage: &impl Storage) {
     assert_eq!(linked["id"], "tsk_1");
     assert_eq!(linked["revision"], 4, "independently updated task revision");
     assert_eq!(linked["title"], "task changed independently");
+
+    // The newer update sorts the second insertion first in the default task order.
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            let mut linked = task("tsk_2");
+            linked.goal_id = Some("goal_1".into());
+            linked.title = "new linked task".into();
+            linked.updated_at = "2025-01-02T00:00:00.000Z".into();
+            unit.create(Entity::Task(Box::new(linked)))?;
+            Ok(())
+        })
+        .await
+        .expect("commit the second linked task");
+    let before = point_body(storage, &authority, goal_get).await;
+    assert_eq!(before["goal"]["revision"], 3);
+    let [first, second] = before["tasks"].as_array().expect("goal tasks").as_slice() else {
+        panic!("goal.get: expected exactly two linked tasks");
+    };
+    assert_eq!(first["id"], "tsk_2");
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["title"], "new linked task");
+    assert_eq!(second, linked);
+
+    storage
+        .transaction(me.clone(), Lane::Entities, |unit| {
+            let [(goal, ..), ..] = revision_rows("goal changed independently");
+            update_entity(unit, goal, rev(3))?;
+            Ok(())
+        })
+        .await
+        .expect("commit the goal-only update");
+    let after = point_body(storage, &authority, goal_get).await;
+    assert_eq!(after["goal"]["id"], "goal_1");
+    assert_eq!(after["goal"]["revision"], 4);
+    assert_eq!(after["goal"]["title"], "goal changed independently");
+    assert_eq!(
+        after["tasks"], before["tasks"],
+        "goal-only update kept both tasks"
+    );
 
     for key in ["project", "project.description"] {
         let request = format!(r#"{{"op":"config.get","args":{{"key":"{key}"}}}}"#);
