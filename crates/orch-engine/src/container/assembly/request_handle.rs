@@ -661,14 +661,21 @@ mod tests {
                 identity: "local_owner".into(),
             },
         };
-        for close in [false, true] {
+        for (close, expected_upgrades) in [(false, 1), (true, 0)] {
             if close {
                 gate.close();
             }
+            let before_backup = handle.owner.upgrades.load(Ordering::Relaxed);
             assert!(matches!(
                 handle.back_up(caller.clone()).await,
                 Err(NativeReadError::Stopping)
             ));
+            let before_export = handle.owner.upgrades.load(Ordering::Relaxed);
+            assert_eq!(
+                before_export - before_backup,
+                expected_upgrades,
+                "backup owner upgrade attempts with gate closed={close}"
+            );
             assert!(matches!(
                 handle
                     .export_archive(
@@ -679,6 +686,11 @@ mod tests {
                     .await,
                 Err(NativeReadError::Stopping)
             ));
+            assert_eq!(
+                handle.owner.upgrades.load(Ordering::Relaxed) - before_export,
+                expected_upgrades,
+                "export owner upgrade attempts with gate closed={close}"
+            );
         }
     }
 
