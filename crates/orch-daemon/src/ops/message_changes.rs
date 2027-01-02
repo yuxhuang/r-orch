@@ -264,10 +264,185 @@ fn reply(messages: &[Versioned<Message>]) -> Result<String, Refusal> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-    use crate::ops::authorization::tests::{PROJECT, owner, storages};
-    use orch_core::store::{Lane, StorageExt};
-    use serde_json::json;
+    use crate::ops::authorization::session::{Authenticated, Served};
+    use crate::ops::authorization::tests::{PROJECT, authority, owner, session, storages};
+    use crate::ops::protocol3::dispatch_reference_change;
+    use orch_core::store::{Lane, Storage, StorageExt};
+    use orch_infra::data_dir::{DataDir, Holder, LockKind};
+    use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+    use orch_infra::storage::v2::FileStorage;
+    use orch_proto::handshake::{CallerKind, SessionMode};
+    use orch_proto::v3::request::RequestFrame3;
+    use serde_json::{Value, json};
+
+    const NOW: i64 = 1_768_003_200_000;
+    const RECIPIENT: &str = "agt_recipient";
+
+    #[tokio::test]
+    async fn message_send_and_repeated_mark_read_return_file_row_revisions() {
+        let root = tempfile::tempdir().expect("create a temporary file project");
+        let storage = FileStorage::new(root.path().join("files"));
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let caller = owner(PROJECT);
+        let authority = authority(&caller, &connection);
+        assert_message_revisions(&storage, async |frame, now| {
+            let request = frame.req.clone();
+            dispatch_reference_change(&storage, &authority, &frame, now, move |unit| {
+                let result = match request {
+                    Request::MessageSend(args) => send(unit, args, now, Ok(false)),
+                    Request::MessageMarkRead(args) => mark_read(unit, args, now),
+                    _ => panic!("the reference fixture only sends or acknowledges messages"),
+                };
+                match result {
+                    Ok(reply) => Ok(reply),
+                    Err(Refusal::Store(error)) => Err(error),
+                    Err(Refusal::Handler(error)) => panic!("message change refused: {error:?}"),
+                }
+            })
+            .await
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn message_send_and_repeated_mark_read_return_sqlite_row_revisions() {
+        let root = tempfile::tempdir().expect("create a temporary SQLite project");
+        let data = DataDir::acquire(
+            &root.path().join("sqlite"),
+            &Holder {
+                kind: LockKind::Daemon,
+                pid: std::process::id(),
+                started_at: "synthetic".into(),
+                binary_version: "test".into(),
+                executable: "/synthetic/orch".into(),
+            },
+        )
+        .expect("lock the fixture data directory");
+        let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+            .expect("open the fixture SQLite store");
+        let connection = session(CallerKind::Cli, SessionMode::Normal);
+        let authenticated = Authenticated {
+            session_id: connection.session_id,
+            caller: owner(PROJECT),
+            lease: None,
+        };
+        assert_message_revisions(&storage, async |frame, now_ms| {
+            let served = Served {
+                project: PROJECT,
+                lease: None,
+                now_ms,
+            };
+            AdmittedChange::admit(&served, &connection, Some(&authenticated), &frame)
+                .expect("admit the fixture owner")
+                .run_message_change(async |caller, work| {
+                    storage
+                        .retained_write(caller, Lane::Entities, None)
+                        .attempt(work)
+                        .await
+                        .map_err(NativeReadError::Store)
+                })
+                .await
+                .map(|reply| reply.expect("message change takes the inactive route"))
+        })
+        .await;
+    }
+
+    async fn assert_message_revisions(
+        storage: &dyn Storage,
+        run: impl AsyncFn(RequestFrame3, i64) -> Result<Executed, ErrorBody>,
+    ) {
+        let agent = serde_json::from_value(json!({
+            "id": RECIPIENT, "name": "Recipient", "status": "idle", "adapter": "shell", "config": {},
+            "stats": {
+                "tasks_completed": 0, "tasks_failed": 0, "total_runs": 0, "total_runtime_ms": 0
+            }
+        }))
+        .expect("decode a synthetic recipient");
+        storage
+            .transaction(owner(PROJECT), Lane::Entities, move |unit| {
+                unit.create(Entity::Agent(Box::new(agent)))
+            })
+            .await
+            .expect("store the local recipient");
+
+        let sent = message_reply(
+            run(
+                frame(
+                    "message.send",
+                    json!({
+                        "from_agent_id": CLI_SENDER, "to_agent_id": RECIPIENT,
+                        "subject": "revision proof", "body": "synthetic message"
+                    }),
+                ),
+                NOW,
+            )
+            .await,
+        );
+        let id = sent.entity.id.clone();
+        assert_eq!(sent.entity.status, MessageStatus::Pending);
+        assert_eq!(sent.entity.to_agent_id.as_deref(), Some(RECIPIENT));
+        let mut previous = assert_stored_message(storage, &id, &sent).await;
+
+        for now in [NOW + 1, NOW + 2] {
+            let acknowledged = message_reply(
+                run(
+                    frame(
+                        "message.mark_read",
+                        json!({ "ids": [&id], "agent_id": RECIPIENT }),
+                    ),
+                    now,
+                )
+                .await,
+            );
+            assert_eq!(acknowledged.entity.status, MessageStatus::Delivered);
+            assert_eq!(
+                acknowledged.entity.delivered_at.as_deref(),
+                Some(iso_from_epoch_ms(now).as_str())
+            );
+            let revision = assert_stored_message(storage, &id, &acknowledged).await;
+            assert!(revision > previous, "each acknowledgement revises the row");
+            previous = revision;
+        }
+    }
+
+    fn frame(op: &str, args: Value) -> RequestFrame3 {
+        RequestFrame3::parse(&json!({ "id": 7, "req": { "op": op, "args": args } }).to_string())
+            .expect("decode an unkeyed message request")
+    }
+
+    fn message_reply(result: Result<Executed, ErrorBody>) -> Versioned<Message> {
+        let Executed::Applied(result) = result.expect("commit the message change") else {
+            panic!("the unkeyed message change must apply");
+        };
+        let [message] = serde_json::from_str(&result).expect("decode the single versioned message");
+        message
+    }
+
+    async fn assert_stored_message(
+        storage: &dyn Storage,
+        id: &str,
+        reply: &Versioned<Message>,
+    ) -> u64 {
+        let snapshot = storage.read(owner(PROJECT)).await.expect("open a snapshot");
+        let stored = snapshot
+            .get(EntityKind::Message, id)
+            .await
+            .expect("read the committed message")
+            .expect("the message row exists");
+        assert_eq!(
+            stored.entity,
+            Entity::Message(Box::new(reply.entity.clone()))
+        );
+        assert_eq!(
+            reply.revision.get(),
+            stored.revision.get(),
+            "the reply carries the committed message revision"
+        );
+        stored.revision.get()
+    }
 
     #[tokio::test]
     async fn mark_read_accepts_retained_messages_at_and_past_expiry_as_in_1_0() {

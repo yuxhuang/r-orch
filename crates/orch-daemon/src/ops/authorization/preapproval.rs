@@ -148,7 +148,9 @@ mod tests {
     use orch_core::store::{Caller, Lane, Principal, Storage, StorageExt};
     use orch_infra::data_dir::{DataDir, Holder, LockKind};
     use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+    use orch_infra::storage::v2::FileStorage;
     use orch_proto::handshake::{CallerKind, SessionMode};
+    use serde_json::json;
 
     use super::*;
     use crate::ops::authorization::tests::{
@@ -240,7 +242,7 @@ mod tests {
 
     /// The entry, with `storage` lending the snapshot.
     async fn read_as(
-        storage: &SqliteStorage,
+        storage: &dyn Storage,
         served: &Served<'_>,
         connection: &OpContext,
         authenticated: Option<&Authenticated>,
@@ -292,7 +294,7 @@ mod tests {
 
     /// The owner's own record, through the entry.
     async fn read(
-        storage: &SqliteStorage,
+        storage: &dyn Storage,
         connection: &OpContext,
     ) -> Result<PolicyResult, ErrorBody> {
         let record = authenticated(connection, owner(PROJECT), None);
@@ -616,6 +618,69 @@ mod tests {
                 .expect("the policy is readable")
                 .preapproval
         );
+        storage.close().await.expect("the database closes");
+    }
+
+    async fn assert_missing_and_stored_policy_revisions(storage: &dyn Storage) {
+        let connection = cli();
+        let decoy_revision = storage
+            .transaction(owner(PROJECT), Lane::Entities, |unit| {
+                unit.create(Entity::Config(ConfigEntry {
+                    key: "unrelated.policy".into(),
+                    value: "false".into(),
+                }))
+                .map(|row| row.revision.get())
+            })
+            .await
+            .expect("the unrelated config row commits");
+        assert_eq!(decoy_revision, 1);
+
+        assert_eq!(stored(storage).await, None);
+        let missing = read(storage, &connection)
+            .await
+            .expect("read missing policy");
+        assert_eq!(
+            serde_json::to_value(missing).expect("serialize missing policy"),
+            json!({"preapproval": false, "revision": null})
+        );
+
+        storage
+            .transaction(owner(PROJECT), Lane::Entities, |unit| {
+                let policy = |value: &str| {
+                    Entity::Config(ConfigEntry {
+                        key: KEY.into(),
+                        value: value.into(),
+                    })
+                };
+                let created = unit.create(policy("true"))?;
+                unit.update(policy("false"), created.revision)
+            })
+            .await
+            .expect("the stored policy commits at a later revision");
+        let (value, policy_revision) = stored(storage).await.expect("read the committed row");
+        assert_eq!((value.as_str(), policy_revision), ("false", 2));
+
+        let result = read(storage, &connection)
+            .await
+            .expect("read stored policy");
+        assert_eq!(
+            serde_json::to_value(result).expect("serialize stored policy"),
+            json!({"preapproval": false, "revision": policy_revision})
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_get_distinguishes_a_missing_revision_from_a_stored_file_revision() {
+        let root = tempfile::tempdir().expect("an invented directory");
+        let storage = FileStorage::new(root.path().join("files"));
+        assert_missing_and_stored_policy_revisions(&storage).await;
+    }
+
+    #[tokio::test]
+    async fn policy_get_distinguishes_a_missing_revision_from_a_stored_sqlite_revision() {
+        let root = tempfile::tempdir().expect("an invented directory");
+        let storage = open(&root);
+        assert_missing_and_stored_policy_revisions(&storage).await;
         storage.close().await.expect("the database closes");
     }
 

@@ -7,7 +7,7 @@ use crate::orchestrator::lifecycle_v2::assembly::recovery_fixture::OfflineDataba
 use crate::orchestrator::lifecycle_v2::finish::{
     owner::{Disposition, Failure, Owner},
     owner_tests::{CommitFault, spool, synthetic_sqlite},
-    tests::seed,
+    tests::{seed, seed_for},
 };
 use orch_core::store::{StorageExt, events::EventGap};
 
@@ -64,53 +64,93 @@ async fn stored(
 
 #[tokio::test]
 async fn a_resumed_collector_numbers_above_the_stored_event_gap_and_stop_highs() {
-    // Stored events, one stored gap and the stop record's high. Each source
-    // holds the greatest number, 9, in one case.
-    let cases: [(&[u64], (u64, u64), u64); 3] = [
-        (&[1, 2, 9], (2, 3), 4),
-        (&[1, 2], (2, 7), 4),
-        (&[1, 2], (2, 3), 9),
+    // The event tail, inclusive gap end, and stop record each win one case.
+    let cases = [
+        (&[1, 2, 9][..], (2, 3), 4, 10),
+        (&[1, 2][..], (2, 10), 4, 13),
+        (&[1, 2][..], (2, 3), 15, 16),
     ];
     for kind in BACKENDS {
-        for (events, (after, dropped), stop_high) in cases {
+        for (events, (after, dropped), stop_high, next) in cases {
             let context = format!("{kind} {events:?} gap {after}+{dropped} stop {stop_high}");
             let f = Fixture::new(kind).await;
             let storage = f.storage.as_ref();
             let mut record = seed(storage).await;
+            let mut other = seed_for(storage, "p", "other-run", "other-task", "other-agent").await;
             let earlier: Vec<_> = events.iter().copied().map(numbered).collect();
             let (run, lineage, epoch) = (record.run.clone(), record.lineage.clone(), record.epoch);
+            let (other_run, other_lineage, other_epoch) =
+                (other.run.clone(), other.lineage.clone(), other.epoch);
             let rows = earlier.clone();
             storage
                 .transaction(caller(), Lane::Events, move |u| {
                     u.append_events(&run, &lineage, epoch, &rows)?;
-                    u.record_event_gap(&run, after, dropped)
+                    u.record_event_gap(&run, after, dropped)?;
+                    u.append_events(&other_run, &other_lineage, other_epoch, &[numbered(1)])
                 })
                 .await
-                .unwrap();
+                .expect("commit both runs' histories");
 
             let mut collector = resumed(storage, &record.run, stop_high).await;
-            assert_eq!(collector.last_sequence(), 9, "{context}");
-            collector.push(output("event 10")).unwrap();
-            collector.push(output("event 11")).unwrap();
-            assert_eq!(collector.last_sequence(), 11, "{context}");
-            collector.drain(storage, caller(), &mut record).await;
-
-            assert_eq!(record.last_event_number, Some(11), "{context}");
-            assert!(record.event_gaps.is_empty(), "{context}");
-            let expected: Vec<_> = earlier.into_iter().chain([10, 11].map(numbered)).collect();
+            let mut other_collector = resumed(storage, &other.run, 0).await;
+            assert_eq!(
+                collector
+                    .keep(numbered(next).event)
+                    .expect("hand over first line"),
+                Some(next),
+                "{context}"
+            );
+            assert_eq!(
+                other_collector
+                    .keep(numbered(2).event)
+                    .expect("hand over other run's line"),
+                Some(2),
+                "{context}"
+            );
+            assert_eq!(
+                collector
+                    .keep(numbered(next + 1).event)
+                    .expect("hand over second line"),
+                Some(next + 1),
+                "{context}"
+            );
+            let gap = EventGap {
+                after_seq: after,
+                dropped,
+            };
             assert_eq!(
                 stored(storage, &record.run, 0).await,
-                (
-                    expected,
-                    vec![EventGap {
-                        after_seq: after,
-                        dropped
-                    }]
-                ),
+                (earlier.clone(), vec![gap]),
+                "{context}: before drain"
+            );
+            assert_eq!(
+                stored(storage, &other.run, 0).await,
+                (vec![numbered(1)], vec![]),
+                "{context}: other run before drain"
+            );
+
+            collector.drain(storage, caller(), &mut record).await;
+            other_collector.drain(storage, caller(), &mut other).await;
+
+            assert_eq!(record.last_event_number, Some(next + 1), "{context}");
+            assert!(record.event_gaps.is_empty(), "{context}");
+            let expected: Vec<_> = earlier
+                .into_iter()
+                .chain([next, next + 1].map(numbered))
+                .collect();
+            assert_eq!(
+                stored(storage, &record.run, 0).await,
+                (expected, vec![gap]),
+                "{context}"
+            );
+            assert_eq!(other.last_event_number, Some(2), "{context}");
+            assert_eq!(
+                stored(storage, &other.run, 0).await,
+                (vec![numbered(1), numbered(2)], vec![]),
                 "{context}"
             );
             if let Some(sqlite) = &f.sqlite {
-                sqlite.close().await.unwrap();
+                sqlite.close().await.expect("close storage");
             }
         }
     }

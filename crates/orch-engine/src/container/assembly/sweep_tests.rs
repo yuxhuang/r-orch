@@ -105,6 +105,8 @@ fn open(
         data.clone(),
         StorageOptions {
             clock,
+            // Keep the pooled snapshot alive across the bounded sweep and replay.
+            snapshot_idle: Duration::from_secs(120),
             ..StorageOptions::default()
         },
     )
@@ -389,13 +391,26 @@ async fn unreferenced_blob_is_deleted_after_seven_days() {
 
     let rig = rig.restart().await;
     assert_eq!(rig.pending().await, [hash]);
+    let page = replay_deletion(&rig).await;
+    assert_eq!((page.scanned, page.settled, page.next), (1, 1, None));
+    assert!(rig.pending().await.is_empty());
+    let disk = DiskBlobStore::open(rig.data.root()).expect("open the reopened object store");
+    assert!(matches!(disk.get(&object), Err(BlobError::NotFound(_))));
+    assert_eq!(disk.get(&named).expect("the named object stays"), kept);
+    assert_eq!(
+        rig.hash_where("SELECT sha256 FROM blobs"),
+        named.to_string()
+    );
+}
+
+async fn replay_deletion(rig: &Rig) -> orch_infra::sqlite::PendingBlobPage {
     let through = rig
         .storage
         .highest_pending_intent(owner())
         .await
-        .expect("read the reopened pending bound")
+        .expect("read the pending bound")
         .expect("the sweep queued one deletion");
-    let page = tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let page = rig
                 .storage
@@ -409,16 +424,91 @@ async fn unreferenced_blob_is_deleted_after_seven_days() {
         }
     })
     .await
-    .expect("the deletion settles");
-    assert_eq!((page.scanned, page.settled, page.next), (1, 1, None));
-    assert!(rig.pending().await.is_empty());
-    let disk = DiskBlobStore::open(rig.data.root()).expect("open the reopened object store");
-    assert!(matches!(disk.get(&object), Err(BlobError::NotFound(_))));
-    assert_eq!(disk.get(&named).expect("the named object stays"), kept);
-    assert_eq!(
-        rig.hash_where("SELECT sha256 FROM blobs"),
-        named.to_string()
+    .expect("the deletion replay answers")
+}
+
+#[tokio::test]
+async fn an_older_snapshot_keeps_swept_blob_bytes_until_it_retires() {
+    let rig = Rig::new();
+    let id = "tsk_snapshot";
+    let bytes = "s".repeat(65_537);
+    let object = BlobHash::of(bytes.as_bytes());
+    rig.create_task(id, "s").await;
+    let old = rig
+        .storage
+        .read_bootstrap(owner())
+        .await
+        .expect("pin the snapshot before deletion");
+    let original = old
+        .snapshot()
+        .get(EntityKind::Task, id)
+        .await
+        .expect("read the original task")
+        .expect("the task exists in the old snapshot");
+    let Entity::Task(task) = &original.entity else {
+        panic!("the original record must be a task");
+    };
+    assert_eq!(task.description, bytes);
+
+    rig.delete_task(id).await;
+    let fresh = rig
+        .storage
+        .read_bootstrap(owner())
+        .await
+        .expect("open a fresh snapshot");
+    assert!(
+        fresh
+            .snapshot()
+            .get(EntityKind::Task, id)
+            .await
+            .expect("read after deletion")
+            .is_none()
     );
+    fresh.retire().await.expect("release the fresh snapshot");
+
+    let sweeper = rig.sweeper();
+    let jobs = rig.jobs(&sweeper);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + DAY);
+    assert_eq!(rig.marks(), [Some(T0)]);
+    assert!(rig.pending().await.is_empty());
+
+    // Advance the job's clock while the actual read transaction remains pinned.
+    rig.at(T0 + WEEK);
+    assert_eq!(due(&jobs, &sweeper).await, T0 + WEEK + DAY);
+    assert!(rig.marks().is_empty());
+    let hash = object.to_string();
+    assert_eq!(rig.pending().await, std::slice::from_ref(&hash));
+    let page = replay_deletion(&rig).await;
+    assert_eq!(
+        (page.scanned, page.deferred, page.settled, page.next),
+        (1, 1, 0, None)
+    );
+    assert_eq!(rig.pending().await, std::slice::from_ref(&hash));
+
+    let disk = DiskBlobStore::open(rig.data.root()).expect("open the fixture object store");
+    assert_eq!(
+        disk.get(&object).expect("the original bytes remain"),
+        bytes.as_bytes()
+    );
+    assert_eq!(
+        old.snapshot()
+            .get(EntityKind::Task, id)
+            .await
+            .expect("hydrate the deleted task from the old snapshot"),
+        Some(original)
+    );
+    old.retire()
+        .await
+        .expect("release the snapshot's read custody");
+
+    let page = replay_deletion(&rig).await;
+    assert_eq!(
+        (page.scanned, page.deferred, page.settled, page.next),
+        (1, 0, 1, None)
+    );
+    assert!(rig.pending().await.is_empty());
+    assert!(rig.marks().is_empty());
+    assert!(matches!(disk.get(&object), Err(BlobError::NotFound(_))));
 }
 
 #[tokio::test]
