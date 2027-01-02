@@ -735,12 +735,19 @@ async fn exercise_task_caller() {
         );
     }
 
-    // A session bound to an earlier epoch is refused at admission.
-    let mut earlier = lease.clone();
-    earlier.epoch += 1;
+    // A session bound to another epoch than the current lease's is refused at
+    // admission, whether its own epoch is the later or the earlier one.
+    let mut advanced = lease.clone();
+    advanced.epoch += 1;
     refused(
         fixture
-            .admit_task(&create("earlier"), &earlier, &lease)
+            .admit_task(&create("later"), &advanced, &lease)
+            .map(|_| ()),
+        ErrorCode::NotPermitted,
+    );
+    refused(
+        fixture
+            .admit_task(&create("earlier"), &lease, &advanced)
             .map(|_| ()),
         ErrorCode::NotPermitted,
     );

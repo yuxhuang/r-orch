@@ -4103,6 +4103,38 @@ async fn a_claim_whose_answer_is_lost_is_settled_by_reading_the_rows(storage: &d
         panic!("the claimed run is stored");
     };
     assert_eq!(run.status, RunStatus::Preparing);
+    // A lease alone would refuse a second grant with the task left half done,
+    // so the rest of the claim is read from the same snapshot.
+    let task = snapshot.get(EntityKind::Task, "tsk_b").await.unwrap();
+    let Some(Entity::Task(task)) = task.map(|row| row.entity) else {
+        panic!("the claimed task is stored");
+    };
+    assert_eq!(
+        (task.status, task.attempts, task.assignee.as_deref()),
+        (InProgress, 2, Some("agt_1"))
+    );
+    assert_eq!(
+        (
+            run.id.as_str(),
+            run.task_id.as_str(),
+            run.agent_id.as_str(),
+            run.attempt,
+        ),
+        ("run_lost", "tsk_b", "agt_1", 2)
+    );
+    let bound = Lease {
+        task: "tsk_b".into(),
+        agent: "agt_1".into(),
+        run: "run_lost".into(),
+        lineage: lease.lineage.clone(),
+        epoch: 1,
+        expires_at: DUE + LEASE_MS,
+    };
+    assert_eq!(lease, bound);
+    assert_eq!(
+        snapshot.read_agent_lease("agt_1").await.unwrap(),
+        Some(bound)
+    );
     assert_eq!(claimable_state(storage).await.2, [retry("tsk_a", DUE)]);
 
     // The other selection of the same pair is spent for nothing, and the next
@@ -4137,11 +4169,13 @@ async fn a_delayed_claim_uses_the_shifted_retry_deadline_and_writer_time(storage
     for (selection, now_ms) in [(before_due, shifted - 1), (due, shifted)] {
         clock.set_ms(DUE);
         writer_now.store(now_ms, Ordering::SeqCst);
-        let claim = desk
-            .provider
-            .claim(selection, caller(), "run_delayed".into(), clock.clone())
-            .await
-            .unwrap();
+        let claim = stage(
+            "the delayed claim on the writer",
+            desk.provider
+                .claim(selection, caller(), "run_delayed".into(), clock.clone()),
+        )
+        .await
+        .unwrap();
         if now_ms < shifted {
             assert!(stale(&claim), "{claim:?}");
             assert_eq!(claimable_state(storage).await, before);
@@ -4886,6 +4920,15 @@ async fn a_retirement_waits_for_a_claim_on_the_writer(storage: &dyn TickStore) {
     replacement_during_a_claim(storage, false, true).await;
 }
 
+/// Bounds one stage of a claim held open, so that a stage which cannot finish
+/// fails by its name.
+async fn stage<T>(name: &str, work: impl Future<Output = T>) -> T {
+    let limit = Duration::from_secs(20);
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not finish within {limit:?}"))
+}
+
 /// A store whose request writes wait, outside the writer, until released.
 struct Delayed<'a> {
     inner: &'a dyn TickStore,
@@ -4944,17 +4987,28 @@ async fn a_claim_reaching_the_writer_too_late(storage: &dyn TickStore, retire: b
         "run_late".into(),
         Arc::new(FixedClock::at(DUE)),
     ));
-    tokio::select! {
-        result = &mut claiming => panic!("the claim did not wait: {result:?}"),
-        () = delayed.entered.notified() => {}
-    }
+    stage("the claim reaching its write", async {
+        tokio::select! {
+            result = &mut claiming => panic!("the claim did not wait: {result:?}"),
+            () = delayed.entered.notified() => {}
+        }
+    })
+    .await;
+    // A fence queued behind the parked write would never take its turn.
     if retire {
-        desk.provider.retire().await.unwrap();
+        stage("the retirement's fence", desk.provider.retire())
+            .await
+            .unwrap();
     } else {
-        refresh(&desk, AdmissionPolicy::new()).await.unwrap();
+        stage(
+            "the replacement's fence",
+            refresh(&desk, AdmissionPolicy::new()),
+        )
+        .await
+        .unwrap();
     }
     delayed.release.notify_one();
-    let result = claiming.await.unwrap();
+    let result = stage("the released claim", claiming).await.unwrap();
     assert!(stale(&result), "{result:?}");
     assert_eq!(claimable_state(storage).await, before);
 }
