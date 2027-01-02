@@ -43,7 +43,9 @@ mod gitignore;
 mod guard;
 mod hub;
 mod import;
-pub use import::{ImportOutcome, ImportRequest, import_offline};
+pub use import::{
+    ArchiveImportRequest, ImportOutcome, ImportRequest, import_archive_stopped, import_offline,
+};
 // Public only so an integration test can hand the check to the joined build.
 #[doc(hidden)]
 pub mod legacy_change;

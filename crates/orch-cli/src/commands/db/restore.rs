@@ -142,14 +142,17 @@ enum Phase {
 
 /// Writes one preview event at a time. JSON and YAML each form one sequence
 /// document. A failed write or a malformed sequence cannot complete it.
-pub(super) struct PreviewWriter<'a> {
+pub(in crate::commands) struct PreviewWriter<'a> {
     output: &'a mut dyn Write,
     format: Option<StructuredFormat>,
     phase: Option<Phase>,
 }
 
 impl<'a> PreviewWriter<'a> {
-    pub(super) fn new(output: &'a mut dyn Write, format: Option<StructuredFormat>) -> Self {
+    pub(in crate::commands) fn new(
+        output: &'a mut dyn Write,
+        format: Option<StructuredFormat>,
+    ) -> Self {
         Self {
             output,
             format,
@@ -525,11 +528,7 @@ pub(super) async fn run(cli: &crate::tree::Cli, args: &RestoreArgs, cwd: &Path) 
 
     let format = StructuredFormat::from_flags(cli.json, cli.yaml);
     let mut stdout = io::stdout();
-    let mut disclosure = Disclosure {
-        writer: Some(PreviewWriter::new(&mut stdout, format)),
-        shown: None,
-        unasked: None,
-    };
+    let mut disclosure = Disclosure::new(PreviewWriter::new(&mut stdout, format));
     let mut show = |preview: RestorePreview<'_>| disclosure.take(preview);
     let mut outcome = restore_offline(place, request, &mut show).await;
     if let Some(refusal) = disclosure.unasked {
@@ -554,7 +553,7 @@ fn usage(reason: &str) -> ExitCode {
 }
 
 /// The disclosure of one run and the answer to it.
-struct Disclosure<'a> {
+pub(in crate::commands) struct Disclosure<'a> {
     writer: Option<PreviewWriter<'a>>,
     /// Set once the whole disclosure is written and flushed.
     shown: Option<ShownPreview>,
@@ -562,9 +561,23 @@ struct Disclosure<'a> {
     unasked: Option<Refusal>,
 }
 
-impl Disclosure<'_> {
+impl<'a> Disclosure<'a> {
+    pub(in crate::commands) fn new(writer: PreviewWriter<'a>) -> Self {
+        Self {
+            writer: Some(writer),
+            shown: None,
+            unasked: None,
+        }
+    }
+
+    /// For a caller that asks its own question: succeeds once, after the whole
+    /// disclosure is written and flushed.
+    pub(in crate::commands) fn shown(&mut self) -> io::Result<()> {
+        self.shown.take().map(drop).ok_or_else(malformed)
+    }
+
     /// True, but for a question that is not answered with the phrase.
-    fn take(&mut self, preview: RestorePreview<'_>) -> io::Result<bool> {
+    pub(in crate::commands) fn take(&mut self, preview: RestorePreview<'_>) -> io::Result<bool> {
         match preview {
             RestorePreview::Shown => {
                 let writer = self.writer.take().ok_or_else(malformed)?;
