@@ -877,6 +877,41 @@ impl ConfinedDir {
         Ok(())
     }
 
+    /// Obtain length through a checked metadata handle. This avoids taking an
+    /// I/O descriptor whose close could drop SQLite's POSIX locks.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn readable_length_if_present(&self, name: &OsStr) -> Result<Option<u64>> {
+        use nix::fcntl::{OpenHow, ResolveFlag, openat2};
+        use nix::unistd::{AccessFlags, faccessat};
+
+        component(name)?;
+        let fd = match openat2(
+            &self.file,
+            name,
+            OpenHow::new()
+                .flags(OFlag::O_PATH | OFlag::O_CLOEXEC)
+                .resolve(ResolveFlag::RESOLVE_NO_XDEV | ResolveFlag::RESOLVE_NO_SYMLINKS),
+        ) {
+            Ok(fd) => fd,
+            Err(nix::errno::Errno::ENOENT) => return Ok(None),
+            Err(e) => return Err(error(name, e)),
+        };
+        let stat = fstat(&fd).map_err(io::Error::from)?;
+        if SFlag::from_bits_truncate(stat.st_mode) != SFlag::S_IFREG {
+            return Err(ConfinedError::WrongType(name.to_owned()));
+        }
+        faccessat(
+            &fd,
+            "",
+            AccessFlags::R_OK,
+            AtFlags::AT_EMPTY_PATH | AtFlags::AT_EACCESS,
+        )
+        .map_err(io::Error::from)?;
+        let len = u64::try_from(stat.st_size)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        Ok(Some(len))
+    }
+
     pub fn open_file(&self, name: impl AsRef<OsStr>, access: FileAccess) -> Result<File> {
         let name = name.as_ref();
         self.open_file_if_present(name, access)?
@@ -1162,10 +1197,20 @@ impl ConfinedDir {
 
     /// A fresh descriptor-confined stream. Names remain untrusted components.
     pub(crate) fn entries(&self) -> Result<Dir> {
+        self.entries_with_flags(OFlag::empty())
+    }
+
+    /// Refuse if the held directory cannot be listed without changing atime.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn entries_preserving_atime(&self) -> Result<Dir> {
+        self.entries_with_flags(OFlag::O_NOATIME)
+    }
+
+    fn entries_with_flags(&self, flags: OFlag) -> Result<Dir> {
         let fd = openat(
             &self.file,
             ".",
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | flags,
             Mode::empty(),
         )
         .map_err(io::Error::from)?;
