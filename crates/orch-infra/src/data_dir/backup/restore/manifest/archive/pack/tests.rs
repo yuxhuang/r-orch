@@ -1,3 +1,4 @@
+use super::super::tests::limits::{CEILING, measured};
 use super::*;
 use crate::data_dir::confined::{PUBLICATION_FAULT, PublicationPhase};
 use std::{
@@ -718,17 +719,20 @@ fn pack_at_both_real_e539_limits() {
         fs::metadata(backup.join(MANIFEST)).unwrap().len(),
         201_326_592
     );
-    let result = pack(
-        &f.backup,
-        1_048_576,
-        &f.parent,
-        OsStr::new(NAME),
-        &mut |_| Ok(()),
-        &mut |_| Ok(()),
-    )
-    .unwrap();
+    let (result, peak) = measured("write", || {
+        pack(
+            &f.backup,
+            1_048_576,
+            &f.parent,
+            OsStr::new(NAME),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        )
+        .unwrap()
+    });
     assert!(matches!(result.publication, Publication::Durable));
     assert_eq!(fs::metadata(f.output()).unwrap().len(), result.bytes);
+    assert!(peak <= CEILING, "{peak}");
 }
 
 fn fixture_command(mut command: Command, f: &Fixture) -> Command {
@@ -764,9 +768,14 @@ fn system_tar_lists_the_emitted_members_in_order() {
         Publication::Durable
     ));
     let listing = f.root.path().join("listing");
+    let extracted = f.root.path().join("extracted");
+    fs::create_dir(&extracted).expect("create the extraction folder");
+    // Extracting verbosely lists each name as it is read, in archive order.
     let child = fixture_command(Command::new("/usr/bin/tar"), &f)
-        .arg("-tf")
+        .arg("-xvf")
         .arg(f.output())
+        .arg("-C")
+        .arg(&extracted)
         .stdout(File::create(&listing).unwrap())
         .spawn()
         .unwrap();
@@ -792,6 +801,14 @@ fn system_tar_lists_the_emitted_members_in_order() {
             "repos/"
         ],
     );
+    // And each file holds the bytes of the backup that was packed.
+    for name in [MANIFEST, &abc, &empty, DATABASE] {
+        assert_eq!(
+            fs::read(extracted.join(name)).expect(name),
+            fs::read(f.root.path().join("backup").join(name)).expect(name),
+            "{name}"
+        );
+    }
 }
 
 #[test]
