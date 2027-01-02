@@ -607,3 +607,271 @@ async fn a_continuation_without_its_backup_completes_and_says_what_it_cannot_jud
         Some(listed("run_test1", held::HeldEffect::NotJudged))
     );
 }
+
+/// Where a spool stands, if it is one of the two that a restore may leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Spool {
+    /// Byte for byte the one that stood before the restore.
+    Held,
+    /// A directory with nothing in it, as the staged state has.
+    Empty,
+    Absent,
+}
+
+#[track_caller]
+fn spool_at(state: Option<PathBuf>, held: &BTreeMap<PathBuf, Vec<u8>>) -> Spool {
+    let Some(spool) = state.map(|state| state.join("spool")) else {
+        return Spool::Absent;
+    };
+    if fs::symlink_metadata(&spool).is_err() {
+        return Spool::Absent;
+    }
+    let found = below(&spool);
+    if found == *held {
+        return Spool::Held;
+    }
+    assert_eq!(
+        found,
+        BTreeMap::from([(PathBuf::new(), Vec::new())]),
+        "neither the held spool nor an empty one"
+    );
+    Spool::Empty
+}
+
+/// The one directory in `dir` whose name begins with `start`, if any.
+#[track_caller]
+fn only(dir: &Path, start: &str) -> Option<PathBuf> {
+    let mut found: Vec<_> = fs::read_dir(dir)
+        .expect("a directory")
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(start))
+        })
+        .collect();
+    assert!(found.len() <= 1, "{found:?}");
+    found.pop()
+}
+
+/// The restore by its steps, stopped at the one after the first `cut`, which is
+/// named. `None` when there is no such step.
+fn stop_at_step(fixture: &Fixture, cut: usize) -> Option<String> {
+    let holder = holder();
+    let data = DataDir::acquire(&fixture.data_dir, &holder).expect("the lock");
+    let steps = std::cell::RefCell::new(Vec::new());
+    let reach = |step: String| -> io::Result<()> {
+        steps.borrow_mut().push(step);
+        if steps.borrow().len() > cut {
+            return Err(io::Error::other("synthetic stop"));
+        }
+        Ok(())
+    };
+    let stopped = fixture
+        .swap_by_steps(&data, &mut |step| reach(format!("{step:?}")))
+        .and_then(|()| finish::finish_at(&data, &mut |step| reach(format!("{step:?}"))))
+        .is_err();
+    stopped.then(|| steps.borrow().last().expect("the refused step").clone())
+}
+
+/// TV-4: at every step of the swap and of its end, the spool moves included, the
+/// held finish stands byte for byte in exactly one place, and while the marker
+/// stands a start and a second restore are refused with nothing changed.
+#[tokio::test]
+async fn every_restore_stop_keeps_the_held_spool_bytes_and_refuses_a_start() {
+    let mut refused_at = Vec::new();
+    for cut in 0.. {
+        let fixture = held().await;
+        write_file(
+            &spool_directory(&fixture.data_dir).join("stray"),
+            b"not a record",
+        );
+        let spool = below(&fixture.data_dir.join("spool"));
+        let Some(step) = stop_at_step(&fixture, cut) else {
+            break;
+        };
+
+        let places = (
+            spool_at(Some(fixture.data_dir.clone()), &spool),
+            spool_at(
+                only(&fixture.data_dir.join("backups"), "pre-restore-"),
+                &spool,
+            ),
+            spool_at(only(&fixture.data_dir, "restore-staging-"), &spool),
+        );
+        if !fixture.data_dir.join(marker::NAME).exists() {
+            // Before the marker is published, or after it is gone.
+            assert!(
+                matches!(
+                    places,
+                    (Spool::Held, Spool::Absent, _) | (Spool::Empty, Spool::Held, Spool::Absent)
+                ),
+                "{step}: {places:?}"
+            );
+            continue;
+        }
+        assert!(
+            matches!(
+                places,
+                (Spool::Held, Spool::Absent, Spool::Empty)
+                    | (Spool::Absent, Spool::Held, Spool::Empty)
+                    | (Spool::Empty, Spool::Held, Spool::Absent)
+            ),
+            "{step}: {places:?}"
+        );
+
+        let before = tree(&fixture.data_dir);
+        let mut daemon = holder();
+        daemon.kind = LockKind::Daemon;
+        let legacy = LegacyGuard::acquire(&fixture.project.join(STATE)).expect("1.0's lock");
+        let error = DataDir::acquire_linked_for_start(&fixture.data_dir, &daemon, legacy)
+            .expect_err("a start beside a marker");
+        assert!(
+            matches!(error, DataDirError::UnfinishedRestore),
+            "{step}: {error}"
+        );
+        assert_eq!(tree(&fixture.data_dir), before, "{step}: a refused start");
+
+        let (result, shown) = fixture.restore(Consent::Flag);
+        result.expect_err("a restore beside a marker");
+        assert!(shown.is_empty(), "{step}: {shown:?}");
+        assert_eq!(tree(&fixture.data_dir), before, "{step}: a refused restore");
+        refused_at.push(step);
+    }
+    for moved in [r#"Move(Out, "spool")"#, r#"Move(In, "spool")"#] {
+        assert!(
+            refused_at.iter().any(|step| step == moved),
+            "no stop at {moved}: {refused_at:?}"
+        );
+    }
+}
+
+/// The fixture, and after its backup a second claimed run that only the live
+/// state records, with a held finish. The backup is unrelated to that finish.
+async fn held_since_the_backup() -> Fixture {
+    let fixture = Fixture::new().await;
+    let holder = holder();
+    let data = Arc::new(DataDir::acquire(&fixture.data_dir, &holder).expect("the lock"));
+    let storage = SqliteStorage::open(data, StorageOptions::default()).expect("the storage");
+    write(&storage, |u| {
+        let mut agent = make_agent();
+        agent.id = "agt_later".into();
+        agent.name = "later".into();
+        agent.status = AgentStatus::Running;
+        agent.current_task = Some("tsk_later".into());
+        u.create(Entity::Agent(Box::new(agent)))?;
+        let mut task = make_task();
+        task.id = "tsk_later".into();
+        task.status = TaskStatus::InProgress;
+        task.assignee = Some("agt_later".into());
+        u.create(Entity::Task(Box::new(task)))?;
+        let mut run = make_run();
+        run.id = "run_later".into();
+        run.task_id = "tsk_later".into();
+        run.agent_id = "agt_later".into();
+        let ClaimedRunOutcome::Granted { record, .. } = u.allocate_claimed_run(run, 0)? else {
+            panic!("the run was not claimed");
+        };
+        let Entity::Run(mut run) = record.entity else {
+            panic!("not a run");
+        };
+        run.status = RunStatus::Running;
+        u.update(Entity::Run(run), record.revision)?;
+        Ok(())
+    })
+    .await;
+    storage.close().await.expect("a closed storage");
+    hold(&fixture, "run_later");
+    assert_eq!(
+        read(&fixture.backup.join("orch.db"), LATER),
+        "0/0/0",
+        "the backup records nothing of the held run"
+    );
+    assert_eq!(fixture.read(LATER), "1/1/1");
+    fixture
+}
+
+/// The task, the run and the lease of the run that only the live state has.
+const LATER: &str = "SELECT
+    (SELECT count(*) FROM tasks WHERE id='tsk_later') || '/' ||
+    (SELECT count(*) FROM runs WHERE id='run_later') || '/' ||
+    (SELECT count(*) FROM leases WHERE run_id='run_later')";
+
+/// TV-6a on both sides: the live state is the backup, closed, and the replaced
+/// one is whole in the archive.
+#[track_caller]
+fn assert_unrelated_restore(fixture: &Fixture, done: &Done, spool: &BTreeMap<PathBuf, Vec<u8>>) {
+    assert_eq!(
+        done.held_finishes,
+        Some(listed("run_later", held::HeldEffect::Absent))
+    );
+    assert_eq!(fixture.read(STATES), "cancelled/cancelled/idle/0/0/off");
+    assert_eq!(fixture.read(LATER), "0/0/0");
+    assert_eq!(
+        below(&fixture.data_dir.join("spool")),
+        BTreeMap::from([(PathBuf::new(), Vec::new())]),
+        "the live spool"
+    );
+    let archive = pre_restore(fixture, &done.pre_restore);
+    assert_eq!(&below(&archive.join("spool")), spool, "the archived spool");
+    let replaced = archive.join("orch.db");
+    assert_eq!(read(&replaced, LATER), "1/1/1");
+    assert_eq!(fixture.read(LINEAGE), done.lineage);
+    assert_ne!(done.lineage, read(&replaced, LINEAGE));
+    assert_ne!(done.generation, "synthetic-generation1");
+    assert_eq!(
+        fs::read_to_string(fixture.data_dir.join("generation")).expect("the generation"),
+        done.generation
+    );
+    assert!(!fixture.data_dir.join(marker::NAME).exists());
+}
+
+#[tokio::test]
+async fn a_held_run_that_the_backup_never_saw_is_listed_as_absent_and_archived_whole() {
+    let fixture = held_since_the_backup().await;
+    let spool = below(&fixture.data_dir.join("spool"));
+
+    let (disclosed, result, asked) = disclose(&fixture, false);
+
+    let done = result.expect("a restore");
+    assert!(asked);
+    assert_eq!(
+        disclosed,
+        [listed("run_later", held::HeldEffect::Absent)],
+        "listed before the question"
+    );
+    assert_unrelated_restore(&fixture, &done, &spool);
+}
+
+/// TV-6a continued from every forward cut. Once the staging directory is gone
+/// the restore cannot be abandoned.
+#[tokio::test]
+async fn a_continued_unrelated_restore_lists_the_held_run_as_absent_from_every_cut() {
+    let (mut marked, mut past_staging) = (0, 0);
+    for cut in 0.. {
+        let fixture = held_since_the_backup().await;
+        let spool = below(&fixture.data_dir.join("spool"));
+        if !fixture.stop_restore(&mut step_limit(cut)) {
+            break;
+        }
+        if !fixture.data_dir.join(marker::NAME).exists() {
+            continue;
+        }
+        marked += 1;
+        let holder = holder();
+        let place = fixture.place(&holder);
+        if only(&fixture.data_dir, "restore-staging-").is_none() {
+            past_staging += 1;
+            let before = tree(&fixture.data_dir);
+            let message = abandon(&place).expect_err("no abandonment").to_string();
+            assert!(
+                message.ends_with("staging is gone; use --continue"),
+                "{message}"
+            );
+            assert_eq!(tree(&fixture.data_dir), before, "cut {cut}");
+        }
+        let done = resume(&place).expect("a continuation").expect("unfinished");
+        assert_unrelated_restore(&fixture, &done, &spool);
+    }
+    assert!(marked > 10, "only {marked} cuts leave a marker");
+    assert!(past_staging > 0, "no cut after the staging directory");
+}
