@@ -321,7 +321,7 @@ pub(super) fn existing(
 
 /// What stands at one discovery name.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Found {
+pub(in crate::sqlite::restore) enum Found {
     Absent,
     /// One regular file with one link and exactly the expected mapping.
     Mapping {
@@ -340,7 +340,11 @@ impl Found {
     }
 }
 
-pub(super) fn found(parent: &ConfinedDir, name: &str, mapping: &[u8]) -> Result<Found> {
+pub(in crate::sqlite::restore) fn found(
+    parent: &ConfinedDir,
+    name: &str,
+    mapping: &[u8],
+) -> Result<Found> {
     let stat = match fstatat(parent, OsStr::new(name), AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(Errno::ENOENT) => return Ok(Found::Absent),
@@ -351,9 +355,21 @@ pub(super) fn found(parent: &ConfinedDir, name: &str, mapping: &[u8]) -> Result<
     }
     let file = parent.open_file(name, FileAccess::Untrusted)?;
     let stat = fstat(&file).map_err(io::Error::from)?;
+    crate::data_dir::paths::preserve_access_time(&file).map_err(refused)?;
     let mut bytes = Vec::new();
-    file.take(mapping.len() as u64 + 1)
+    (&file)
+        .take(mapping.len() as u64 + 1)
         .read_to_end(&mut bytes)?;
+    let named =
+        fstatat(parent, OsStr::new(name), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
+    if SFlag::from_bits_truncate(named.st_mode) != SFlag::S_IFREG
+        || named.st_nlink != 1
+        || Identity::of(&named) != Identity::of(&stat)
+    {
+        return Err(refused(format_args!(
+            "discovery entry {name:?} changed while read"
+        )));
+    }
     Ok(if bytes == mapping {
         Found::Mapping {
             identity: Identity::of(&stat),

@@ -67,6 +67,8 @@ pub(super) enum Step<'a> {
     Sync(BorrowedFd<'a>),
 }
 
+pub(in crate::sqlite::restore) const MAX_RECORD_BYTES: u64 = record::MAX_BYTES;
+
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
 /// Make the private scratch directory, which must not exist yet, and sync it and
@@ -386,11 +388,38 @@ fn sync_input(directory: &ConfinedDir, gate: Gate<'_>) -> Result<()> {
 
 /// One JSON object within the reader's bound.
 fn encode(record: &Record) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(record).map_err(io::Error::from)?;
-    if bytes.len() as u64 > record::MAX_BYTES {
-        return Err(refused("the recovery record is larger than its bound"));
+    let mut bytes = BoundedRecord {
+        bytes: Vec::new(),
+        limit: MAX_RECORD_BYTES as usize,
+    };
+    serde_json::to_writer(&mut bytes, record).map_err(io::Error::from)?;
+    Ok(bytes.bytes)
+}
+
+struct BoundedRecord {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl Write for BoundedRecord {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit - self.bytes.len();
+        if bytes.len() > remaining {
+            return Err(io::Error::other(
+                "the recovery record is larger than its bound",
+            ));
+        }
+        if self.bytes.len() + bytes.len() > self.bytes.capacity() {
+            self.bytes
+                .reserve_exact(bytes.len().max(self.bytes.capacity()).min(remaining));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
     }
-    Ok(bytes)
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Written under a name of its own, 0600, synced and renamed onto the record's
@@ -425,3 +454,25 @@ fn sync(fd: BorrowedFd<'_>, gate: Gate<'_>) -> Result<()> {
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn recovery_record_json_writer_stops_at_its_byte_bound() {
+    let mut output = BoundedRecord {
+        bytes: Vec::new(),
+        limit: 7,
+    };
+    serde_json::to_writer(&mut output, &["abc"]).expect("exact limit");
+    assert_eq!(output.bytes, b"[\"abc\"]");
+
+    let mut output = BoundedRecord {
+        bytes: Vec::new(),
+        limit: 6,
+    };
+    let error = serde_json::to_writer(&mut output, &["abc"]).expect_err("one byte over");
+    assert!(
+        error.to_string().contains("larger than its bound"),
+        "{error}"
+    );
+    assert_eq!(output.bytes, b"[\"abc\"");
+}
