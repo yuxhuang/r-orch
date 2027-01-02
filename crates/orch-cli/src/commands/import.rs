@@ -4,6 +4,8 @@ use crate::commands::db::restore::{Disclosure, PreviewWriter};
 #[cfg(target_os = "linux")]
 use crate::output::StructuredFormat;
 use clap::Args;
+#[cfg(target_os = "linux")]
+use orch_daemon::RestorePreview;
 use std::io::Write;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
@@ -343,7 +345,7 @@ fn disclose_and_import(
     let mut outcome = orch_daemon::import_archive_stopped(
         request,
         &mut |preview| {
-            if !matches!(preview, orch_daemon::RestorePreview::Question) {
+            if !matches!(preview, RestorePreview::Question) {
                 return disclosure.take(preview);
             }
             disclosure.shown()?;

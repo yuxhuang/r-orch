@@ -521,6 +521,32 @@ fn whole_source_refusals_match_for_dry_run_and_writer() {
     assert!(!root.path().join("data").exists());
 }
 
+// `orch import` has no archive route yet: a regular file gets the directory
+// importer's refusal.
+#[test]
+fn a_regular_file_source_is_refused_as_no_source_directory_and_writes_nothing() {
+    let root = tempfile::tempdir().expect("create the regular source project");
+    let root = root.path();
+    std::fs::write(root.join("source"), b"synthetic archive bytes")
+        .expect("write the regular file");
+    let before = snapshot(root);
+    let document = concat!(
+        r#"{"preflight":null,"imported":0,"unfinished":false,"procedural_exclusion":false,"#,
+        r#""detail":"cannot open source directory","exit_code":2}"#,
+        "\n",
+    );
+    let text = format!("cannot open source directory\n{document}");
+    for (global_args, expected) in [(None, document), (Some(&[][..]), text.as_str())] {
+        let output = command_at_home(root, &[], &root.join("data"), global_args)
+            .output()
+            .expect("run the isolated offline import");
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout.as_slice(), expected.as_bytes(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(snapshot(root), before, "the import wrote something");
+    }
+}
+
 #[test]
 fn missing_destination_below_a_source_alias_is_refused_before_creation() {
     let root = fixture();
