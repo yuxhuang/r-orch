@@ -505,13 +505,18 @@ fn stage_checked(
         return Err(refused("the staged database changed between its hashes"));
     }
 
-    #[cfg(test)]
-    let change = cut::change("create-write", || cut::entry(&staging, GENERATION));
-    staging
-        .create_file(GENERATION)?
-        .write_all(generation.as_bytes())?;
-    #[cfg(test)]
-    drop(change);
+    {
+        #[cfg(test)]
+        let change = cut::change("create", || cut::entry(&staging, GENERATION));
+        let mut file = staging.create_file(GENERATION)?;
+        #[cfg(test)]
+        drop(change);
+        #[cfg(test)]
+        let change = cut::change("write", || cut::held(&file));
+        file.write_all(generation.as_bytes())?;
+        #[cfg(test)]
+        drop(change);
+    }
     #[cfg(test)]
     let change = cut::change("create", || cut::entry(&staging, "spool"));
     staging.create_dir("spool")?;

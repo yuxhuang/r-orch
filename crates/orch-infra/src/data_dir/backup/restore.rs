@@ -134,11 +134,18 @@ pub(crate) fn copy_into(
     into: &ConfinedDir,
 ) -> Result<(), DataDirError> {
     if kind == Kind::Full {
-        #[cfg(test)]
-        let change = cut::change("create", || cut::entry(into, "blobs/sha256"));
-        into.create_dir("blobs")?.create_dir("sha256")?;
-        #[cfg(test)]
-        drop(change);
+        {
+            #[cfg(test)]
+            let change = cut::change("create", || cut::entry(into, "blobs"));
+            let blobs = into.create_dir("blobs")?;
+            #[cfg(test)]
+            drop(change);
+            #[cfg(test)]
+            let change = cut::change("create", || cut::entry(&blobs, "sha256"));
+            blobs.create_dir("sha256")?;
+            #[cfg(test)]
+            drop(change);
+        }
         #[cfg(test)]
         let change = cut::change("create", || cut::entry(into, "repos"));
         into.create_dir("repos")?;
@@ -155,17 +162,21 @@ pub(crate) fn copy_into(
             // `open_blob` holds the stated hash to the name, so it is 64 hex digits.
             let input = open_blob(root, file)?;
             let hex = file.sha256;
-            #[cfg(test)]
-            let change = cut::change("create", || {
-                cut::entry(into, format!("blobs/sha256/{}/{}", &hex[..2], &hex[2..4]))
-            });
-            let shard = into
-                .open_dir("blobs")?
-                .open_dir("sha256")?
-                .ensure_dir(&hex[..2])?
-                .ensure_dir(&hex[2..4])?;
-            #[cfg(test)]
-            drop(change);
+            let shard = {
+                let blobs = into.open_dir("blobs")?;
+                let sha256 = blobs.open_dir("sha256")?;
+                #[cfg(test)]
+                let change = cut::change("create", || cut::entry(&sha256, &hex[..2]));
+                let outer = sha256.ensure_dir(&hex[..2])?;
+                #[cfg(test)]
+                drop(change);
+                #[cfg(test)]
+                let change = cut::change("create", || cut::entry(&outer, &hex[2..4]));
+                let inner = outer.ensure_dir(&hex[2..4])?;
+                #[cfg(test)]
+                drop(change);
+                inner
+            };
             #[cfg(test)]
             let _change = cut::change("create", || cut::entry(&shard, hex));
             (input, shard.create_file(hex)?)

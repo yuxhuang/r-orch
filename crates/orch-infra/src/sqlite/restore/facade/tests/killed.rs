@@ -19,13 +19,20 @@ use crate::{
         cut::{self, Edge},
     },
 };
-use nix::sys::signal::{Signal, raise};
+use nix::{
+    fcntl::{OFlag, open, openat},
+    sys::{
+        signal::{Signal, raise},
+        stat::{Mode, fstat},
+    },
+    unistd::{UnlinkatFlags, unlinkat},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     io::Write as _,
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        process::ExitStatusExt,
+    os::{
+        fd::AsFd as _,
+        unix::{fs::MetadataExt, process::ExitStatusExt},
     },
     process::{Child, Command, ExitStatus, Stdio},
     rc::Rc,
@@ -36,18 +43,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The invented folder that the child works in.
-const ROOT: &str = "RESTORE_KILL_ROOT";
-/// The point where the child dies, or [`RECORD`] for a child that runs to its
-/// end.
-const CUT: &str = "RESTORE_KILL_CUT";
-/// The random value that the parent also wrote into the folder.
-const PROOF: &str = "RESTORE_KILL_PROOF";
+/// The point of a child that runs to its end and dies nowhere.
 const RECORD: &str = "record";
 /// The parent's files in the folder. None of them is part of the restore.
 const PROOF_FILE: &str = "kill-proof";
 const TRACE: &str = "trace";
 const STAGED: &str = "staged.json";
+/// The lock of the data directory, whose text every locker rewrites.
+const LIVE_LOCK: &str = "data/orch.lock";
+/// A file that the replaced state has under `repos/` and under `spool/`, so
+/// that a restore that leaves either in place is seen.
+const REPLACED_PAYLOAD: &str = "of-the-replaced-state";
 /// Where a backup lies that is not below `backups/`.
 const OUTSIDE: &str = "backup";
 /// A line of the trace that tells of a change that no point announced.
@@ -76,22 +82,43 @@ const HALF_COPIED: &str = "mid write data/restore-staging-*/orch.db";
 /// Every entry below a folder: its inode, its mode and its bytes.
 type Tree = BTreeMap<PathBuf, (u64, u32, Vec<u8>)>;
 
-/// The folder as the restore left it, without the parent's files. `orch.lock`
-/// keeps the text of whoever locked it last, which even a refusal writes, so its
-/// bytes count only where `holder_text` says so.
-fn everything(root: &Path, holder_text: bool) -> Tree {
+/// What a snapshot of a folder leaves out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    /// Nothing: the parent's own files are part of it.
+    Whole,
+    /// The parent's own files.
+    Restore,
+    /// Those, and the text in [`LIVE_LOCK`], which a refusal rewrites. Every
+    /// other file counts by its bytes, one of the same name included.
+    Refusal,
+    /// Those of [`View::Restore`], and the bytes of every database file, which
+    /// is looked at by size and time alone. The recording child takes this view
+    /// while SQLite holds its files: closing any other descriptor of one of
+    /// them would let go of the process's locks on it.
+    Watched,
+}
+
+/// The folder as it stands. No file that `view` takes no bytes of is opened.
+fn everything(root: &Path, view: View) -> Tree {
     let mut found = Tree::new();
     let mut pending = vec![root.to_owned()];
     while let Some(path) = pending.pop() {
         let meta = fs::symlink_metadata(&path).expect("an entry");
+        let below = path.strip_prefix(root).expect("below the folder");
+        let database = path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"orch.db"));
         let bytes = if meta.is_dir() {
             for entry in fs::read_dir(&path).expect("a directory") {
                 pending.push(entry.expect("an entry").path());
             }
             Vec::new()
         } else if meta.is_file() {
-            if !holder_text && path.file_name().is_some_and(|name| name == "orch.lock") {
+            if view == View::Refusal && below == Path::new(LIVE_LOCK) {
                 Vec::new()
+            } else if view == View::Watched && database {
+                format!("{} {} {}", meta.len(), meta.mtime(), meta.mtime_nsec()).into_bytes()
             } else {
                 fs::read(&path).expect("a file")
             }
@@ -101,15 +128,23 @@ fn everything(root: &Path, holder_text: bool) -> Tree {
                 .into_os_string()
                 .into_encoded_bytes()
         };
-        let below = path.strip_prefix(root).expect("below the folder");
-        if ![PROOF_FILE, TRACE, STAGED]
+        let parents_own = [PROOF_FILE, TRACE, STAGED]
             .iter()
-            .any(|name| below == Path::new(name))
-        {
+            .any(|name| below == Path::new(name));
+        if view == View::Whole || !parents_own {
             found.insert(below.to_owned(), (meta.ino(), meta.mode(), bytes));
         }
     }
     found
+}
+
+/// Every entry of a folder by name, type and bytes: what two folders that hold
+/// the same have in common.
+fn contents(dir: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    everything(dir, View::Restore)
+        .into_iter()
+        .map(|(below, (_, mode, bytes))| (below, mode & nix::libc::S_IFMT, bytes))
+        .collect()
 }
 
 /// The paths at which two trees differ.
@@ -134,7 +169,7 @@ fn members(dir: &Path) -> Members {
         .filter_map(|name| {
             let path = dir.join(name);
             let found = match fs::symlink_metadata(&path) {
-                Ok(meta) if meta.is_dir() => everything(&path, true)
+                Ok(meta) if meta.is_dir() => everything(&path, View::Restore)
                     .into_iter()
                     .map(|(below, (_, _, bytes))| (below, bytes))
                     .collect(),
@@ -191,19 +226,48 @@ fn add_blob(fixture: &Fixture, data: &DataDir, bytes: &[u8]) {
     conn.close().expect("a closed database");
 }
 
-/// What the parent puts before the child to show that the folder is its own.
-fn handoff(proof: &str, cut: &str, root: &Path) -> Vec<u8> {
-    format!("{proof}\n{cut}\n{}\n", root.display()).into_bytes()
+/// What the parent writes to the child's standard input and, byte for byte,
+/// into the folder: a random value, the folder's device and inode, and the
+/// point where the child dies.
+fn handoff(proof: &str, folder: (u64, u64), cut: &str) -> Vec<u8> {
+    let (device, inode) = folder;
+    format!("{proof}\n{device}\n{inode}\n{cut}\n").into_bytes()
 }
 
+/// How the parent hands the folder to a child. Every form but the first has to
+/// leave the folder as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handoff {
     Proven,
+    /// Started alone: the proof stands and nothing is on the standard input.
+    NoInput,
+    /// The right words, from a file and not from a pipe.
+    FileInput,
+    /// A pipe that closes with nothing in it.
+    EmptyInput,
     NoProofFile,
-    NoProofVariable,
     OtherProof,
     OtherCut,
+    /// Pipe and proof agree on a device that is not the folder's.
+    OtherDevice,
+    /// Pipe and proof agree on an inode that is not the folder's.
+    OtherInode,
 }
+
+/// A folder made ready for one child: what its standard input will be.
+struct Handed {
+    cut: String,
+    input: Input,
+}
+
+enum Input {
+    Pipe(Vec<u8>),
+    Null,
+    File(PathBuf),
+}
+
+/// Where [`Handoff::FileInput`] keeps the words.
+const INPUT_FILE: &str = "handoff";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layout {
@@ -269,6 +333,12 @@ impl Case {
         for name in ["orch.db-wal", "orch.db-shm", "generation"] {
             write_file(&fixture.data_dir.join(name), name.as_bytes());
         }
+        for member in ["repos", "spool"] {
+            write_file(
+                &fixture.data_dir.join(member).join(REPLACED_PAYLOAD),
+                member.as_bytes(),
+            );
+        }
 
         let dead = fixture.data_dir.join(OLD_STAGING);
         fs::create_dir(&dead).expect("a dead staging directory");
@@ -289,7 +359,7 @@ impl Case {
 
         let before = members(&fixture.data_dir);
         assert_eq!(before.len(), MEMBERS.len(), "every member is replaced");
-        let backup = everything(&fixture.backup, true);
+        let backup = everything(&fixture.backup, View::Restore);
         Self {
             fixture,
             root,
@@ -298,9 +368,44 @@ impl Case {
         }
     }
 
+    /// Put the proof into the folder and make the child's standard input ready.
+    fn hand(&self, cut: &str, given: Handoff) -> Handed {
+        let meta = fs::symlink_metadata(&self.root).expect("the folder");
+        let mut folder = (meta.dev(), meta.ino());
+        match given {
+            Handoff::OtherDevice => folder.0 += 1,
+            Handoff::OtherInode => folder.1 += 1,
+            _ => {}
+        }
+        let proof = nanoid::nanoid!(32);
+        let words = handoff(&proof, folder, cut);
+        let written = match given {
+            Handoff::OtherProof => handoff(&nanoid::nanoid!(32), folder, cut),
+            Handoff::OtherCut => handoff(&proof, folder, "before create nothing"),
+            _ => words.clone(),
+        };
+        if given != Handoff::NoProofFile {
+            write_file(&self.root.join(PROOF_FILE), &written);
+        }
+        let input = match given {
+            Handoff::NoInput => Input::Null,
+            Handoff::FileInput => {
+                let path = self.root.join(INPUT_FILE);
+                write_file(&path, &words);
+                Input::File(path)
+            }
+            Handoff::EmptyInput => Input::Pipe(Vec::new()),
+            _ => Input::Pipe(words),
+        };
+        Handed {
+            cut: cut.to_owned(),
+            input,
+        }
+    }
+
     /// Run the child to its end or its death. It is killed at the bound, and
     /// reaped however this returns. This is the one place that starts it.
-    fn run(&self, cut: &str, given: Handoff) -> Ran {
+    fn run(&self, handed: Handed) -> Ran {
         struct Reaped(Child);
         impl Drop for Reaped {
             fn drop(&mut self) {
@@ -309,23 +414,7 @@ impl Case {
             }
         }
 
-        let proof = nanoid::nanoid!(32);
-        if given != Handoff::NoProofFile {
-            let written = if given == Handoff::OtherProof {
-                nanoid::nanoid!(32)
-            } else {
-                proof.clone()
-            };
-            let bound_to = if given == Handoff::OtherCut {
-                "before create nothing"
-            } else {
-                cut
-            };
-            write_file(
-                &self.root.join(PROOF_FILE),
-                &handoff(&written, bound_to, &self.root),
-            );
-        }
+        let cut = handed.cut.as_str();
         let selector = concat!(module_path!(), "::killed_restore_child")
             .split_once("::")
             .expect("a module path")
@@ -338,15 +427,21 @@ impl Case {
             .env("TMPDIR", &self.root)
             .env("ORCHESTRY_GLOBAL_CONFIG_PATH", self.root.join("global.yml"))
             .env("ORCH_DATA_HOME", self.root.join("daemons"))
-            .env(ROOT, &self.root)
-            .env(CUT, cut)
-            .current_dir(&self.fixture.project)
-            .stdin(Stdio::null())
+            // The folder that the child opens. No path reaches it otherwise.
+            .current_dir(&self.root)
             .stdout(Stdio::null());
-        if given != Handoff::NoProofVariable {
-            command.env(PROOF, &proof);
-        }
+        command.stdin(match &handed.input {
+            Input::Pipe(_) => Stdio::piped(),
+            Input::Null => Stdio::null(),
+            Input::File(path) => Stdio::from(fs::File::open(path).expect("the words")),
+        });
         let mut child = Reaped(command.spawn().expect("the child"));
+        if let (Some(mut pipe), Input::Pipe(words)) = (child.0.stdin.take(), &handed.input) {
+            // A child that ends without reading has closed its end.
+            if let Err(error) = pipe.write_all(words) {
+                assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{cut}");
+            }
+        }
         let bound = Instant::now() + Duration::from_secs(60);
         let status = loop {
             if let Some(status) = child.0.try_wait().expect("the child's status") {
@@ -410,11 +505,7 @@ impl Case {
             text("generation").as_bytes(),
             "{case}"
         );
-        assert_eq!(
-            live["blobs"],
-            members(&self.fixture.backup)["blobs"],
-            "{case}"
-        );
+        self.assert_payload(case);
         assert_eq!(
             members(&self.data_dir().join("backups").join(text("pre_restore"))),
             self.before,
@@ -424,6 +515,23 @@ impl Case {
             names(self.data_dir(), "restore-"),
             Vec::<String>::new(),
             "{case}"
+        );
+    }
+
+    /// The live blobs and repositories are the backup's, entry for entry, and
+    /// the spool is a directory with nothing in it.
+    fn assert_payload(&self, case: &str) {
+        for member in ["blobs", "repos"] {
+            assert_eq!(
+                contents(&self.data_dir().join(member)),
+                contents(&self.fixture.backup.join(member)),
+                "{case}: {member}/"
+            );
+        }
+        assert_eq!(
+            contents(&self.data_dir().join("spool")),
+            [(PathBuf::new(), nix::libc::S_IFDIR, Vec::new())],
+            "{case}: spool/"
         );
     }
 
@@ -442,11 +550,7 @@ impl Case {
             )
             .expect("its rows");
         assert_eq!(later, 0, "{case}");
-        assert_eq!(
-            members(self.data_dir())["blobs"],
-            members(&self.fixture.backup)["blobs"],
-            "{case}"
-        );
+        self.assert_payload(case);
         assert_eq!(
             names(self.data_dir(), "restore-"),
             Vec::<String>::new(),
@@ -461,24 +565,30 @@ impl Case {
     }
 
     /// A marker stands: a start and a second restore are refused, and nothing
-    /// below the folder differs afterwards, the marker, what is staged and what
-    /// was replaced included.
+    /// below the folder differs after either, the marker, what is staged and
+    /// what was replaced included.
     fn assert_refused(&self, case: &str) {
         assert!(self.data_dir().join(marker::NAME).is_file(), "{case}");
-        let standing = everything(&self.root, false);
+        let standing = everything(&self.root, View::Refusal);
         let error = self.start().expect_err("a start beside a marker");
         assert!(
             matches!(error, DataDirError::UnfinishedRestore),
             "{case}: {error}"
         );
+        self.assert_unchanged(&standing, &format!("{case}: a refused start"));
         let (result, _) = self.fixture.restore(Consent::Flag);
         let error = result.expect_err("a restore beside a marker");
         assert_eq!(error.exit_code(), 1, "{case}: {error}");
         assert!(error.to_string().contains(marker::NAME), "{case}: {error}");
+        self.assert_unchanged(&standing, &format!("{case}: a refused restore"));
+    }
+
+    /// The tree is as it stood before the refusal.
+    fn assert_unchanged(&self, standing: &Tree, refusal: &str) {
         assert_eq!(
-            differences(&standing, &everything(&self.root, false)),
+            differences(standing, &everything(&self.root, View::Refusal)),
             Vec::<PathBuf>::new(),
-            "{case}: a refusal changed the tree"
+            "{refusal} changed the tree"
         );
     }
 
@@ -511,7 +621,7 @@ impl Case {
 /// The parent's record of what a restore that nothing kills does to the disk.
 fn record(runtime: &tokio::runtime::Runtime, layout: Layout) -> Vec<Passed> {
     let case = runtime.block_on(Case::new(layout));
-    let ran = case.run(RECORD, Handoff::Proven);
+    let ran = case.run(case.hand(RECORD, Handoff::Proven));
     assert!(ran.status.success(), "{layout:?}: {}", ran.status);
     let unseen: Vec<_> = ran
         .passed
@@ -521,7 +631,7 @@ fn record(runtime: &tokio::runtime::Runtime, layout: Layout) -> Vec<Passed> {
     assert!(unseen.is_empty(), "{layout:?}: {unseen:#?}");
     case.assert_complete("uncut");
     assert_eq!(
-        everything(&case.fixture.backup, true),
+        everything(&case.fixture.backup, View::Restore),
         case.backup,
         "{layout:?}"
     );
@@ -554,11 +664,27 @@ fn record(runtime: &tokio::runtime::Runtime, layout: Layout) -> Vec<Passed> {
     }
     let has = |name: &str| ran.passed.iter().any(|passed| passed.name == name);
     for (name, _, _) in &case.fixture.files {
-        for done in ["write", "sync"] {
+        for done in ["create", "write", "sync"] {
             let point = format!("after {done} data/restore-staging-*/{name}");
             assert!(has(&point), "{layout:?}: no point {point}");
         }
     }
+    // Each create and write of the staging has points of its own: none shares
+    // them with the change that follows it.
+    let shards = case
+        .fixture
+        .files
+        .iter()
+        .flat_map(|(name, _, _)| name.match_indices('/').skip(2).map(|(end, _)| &name[..end]));
+    for made in ["blobs", "blobs/sha256", "repos", "generation", "spool"]
+        .into_iter()
+        .chain(shards)
+    {
+        let point = format!("after create data/restore-staging-*/{made}");
+        assert!(has(&point), "{layout:?}: no point {point}");
+    }
+    let written = "after write data/restore-staging-*/generation";
+    assert!(has(written), "{layout:?}: no point {written}");
     for name in MEMBERS {
         let out = format!("after rename data/backups/pre-restore-*/{name} <- data/{name}");
         assert!(has(&out), "{layout:?}: no point {out}");
@@ -580,6 +706,23 @@ fn assert_copied(case: &Case, point: &str) {
         .filter(|name| name != OLD_STAGING)
         .collect();
     let files = &case.fixture.files;
+    // The state between a create and what follows it is the one named.
+    let staged = || case.data_dir().join(&staging[0]);
+    if let Some(made) = point.strip_prefix("after create data/restore-staging-*/") {
+        if made == "blobs" {
+            assert!(staged().join("blobs").is_dir(), "{point}");
+            assert!(!staged().join("blobs/sha256").exists(), "{point}");
+        } else if made == "generation" {
+            let found = fs::read(staged().join("generation")).expect("the file just made");
+            assert_eq!(found, b"", "{point}");
+        } else if made
+            .strip_prefix("blobs/sha256/")
+            .is_some_and(|first| first.len() == 2)
+        {
+            let below = names(&staged().join(made), "");
+            assert_eq!(below, Vec::<String>::new(), "{point}");
+        }
+    }
     if point == HALF_COPIED {
         let (name, size, _) = files
             .iter()
@@ -603,7 +746,7 @@ fn assert_copied(case: &Case, point: &str) {
         return;
     };
     let directory = case.data_dir().join(&staging[0]);
-    let copied: BTreeMap<_, _> = everything(&directory, true)
+    let copied: BTreeMap<_, _> = everything(&directory, View::Restore)
         .into_iter()
         .filter(|(below, _)| directory.join(below).is_file())
         .map(|(below, (_, _, bytes))| (below, bytes))
@@ -633,7 +776,7 @@ fn judge(runtime: &tokio::runtime::Runtime, layout: Layout, points: &[Passed], i
     let label = format!("{layout:?} {index} {point}");
     let killed = || {
         let case = runtime.block_on(Case::new(layout));
-        let ran = case.run(point, Handoff::Proven);
+        let ran = case.run(case.hand(point, Handoff::Proven));
         assert_eq!(
             ran.status.signal(),
             Some(nix::libc::SIGKILL),
@@ -652,7 +795,7 @@ fn judge(runtime: &tokio::runtime::Runtime, layout: Layout, points: &[Passed], i
             "{label}"
         );
         assert_eq!(
-            everything(&case.fixture.backup, true),
+            everything(&case.fixture.backup, View::Restore),
             case.backup,
             "{label}"
         );
@@ -671,7 +814,7 @@ fn judge(runtime: &tokio::runtime::Runtime, layout: Layout, points: &[Passed], i
         case.assert_refused(&label);
         case.assert_continues(&label);
         assert_eq!(
-            everything(&case.fixture.backup, true),
+            everything(&case.fixture.backup, View::Restore),
             case.backup,
             "{label}"
         );
@@ -681,7 +824,7 @@ fn judge(runtime: &tokio::runtime::Runtime, layout: Layout, points: &[Passed], i
         let case = killed();
         let holder = holder();
         let place = case.fixture.place(&holder);
-        let standing = everything(&case.root, false);
+        let standing = everything(&case.root, View::Refusal);
         let abandoned = abandon(&place);
         if index < at(SCRATCH_GONE) {
             assert!(
@@ -695,7 +838,7 @@ fn judge(runtime: &tokio::runtime::Runtime, layout: Layout, points: &[Passed], i
                 "{label}"
             );
             assert_eq!(
-                everything(&case.fixture.backup, true),
+                everything(&case.fixture.backup, View::Restore),
                 case.backup,
                 "{label}"
             );
@@ -709,15 +852,11 @@ fn judge(runtime: &tokio::runtime::Runtime, layout: Layout, points: &[Passed], i
                     .ends_with("staging is gone; use --continue"),
                 "{label}: {error}"
             );
-            assert_eq!(
-                differences(&standing, &everything(&case.root, false)),
-                Vec::<PathBuf>::new(),
-                "{label}: a refused abandonment changed the tree"
-            );
+            case.assert_unchanged(&standing, &format!("{label}: a refused abandonment"));
             case.assert_refused(&label);
             case.assert_continues(&label);
             assert_eq!(
-                everything(&case.fixture.backup, true),
+                everything(&case.fixture.backup, View::Restore),
                 case.backup,
                 "{label}"
             );
@@ -803,24 +942,73 @@ fn a_kill_child_without_the_parents_proof_ends_and_touches_nothing() {
         .build()
         .expect("a runtime");
     for given in [
+        Handoff::NoInput,
+        Handoff::FileInput,
+        Handoff::EmptyInput,
         Handoff::NoProofFile,
-        Handoff::NoProofVariable,
         Handoff::OtherProof,
         Handoff::OtherCut,
+        Handoff::OtherDevice,
+        Handoff::OtherInode,
     ] {
         let case = runtime.block_on(Case::new(Layout::Beside));
-        // The holder text counts here: a child that locks anything writes it.
-        let untouched = everything(&case.root, true);
-        let ran = case.run(RECORD, given);
+        let handed = case.hand(RECORD, given);
+        // Everything counts: a child that locks anything writes the holder
+        // text, and a proof that is refused stays as it was.
+        let untouched = everything(&case.root, View::Whole);
+        let ran = case.run(handed);
         assert!(ran.status.success(), "{given:?}: {}", ran.status);
         assert_eq!(ran.passed, [], "{given:?}");
-        assert!(!case.root.join(STAGED).exists(), "{given:?}");
         assert_eq!(
-            differences(&untouched, &everything(&case.root, true)),
+            differences(&untouched, &everything(&case.root, View::Whole)),
             Vec::<PathBuf>::new(),
             "{given:?}"
         );
     }
+}
+
+#[test]
+fn a_refusal_comparison_leaves_out_only_the_text_of_the_live_lock() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let root = temp.path();
+    let locks = [LIVE_LOCK, "data/backups/orch.lock", "project/orch.lock"];
+    for lock in locks {
+        fs::create_dir_all(root.join(lock).parent().expect("its folder")).expect("a folder");
+        write_file(&root.join(lock), b"one holder");
+    }
+    let standing = everything(root, View::Refusal);
+    for lock in locks {
+        write_file(&root.join(lock), b"another holder");
+    }
+    assert_eq!(
+        differences(&standing, &everything(root, View::Refusal)),
+        [PathBuf::from(locks[1]), PathBuf::from(locks[2])]
+    );
+}
+
+#[test]
+fn the_recording_view_opens_no_database_file() {
+    let temp = tempfile::tempdir().expect("a temporary directory");
+    let root = temp.path();
+    let files = ["orch.db", "orch.db-journal", "orch.db-shm", "orch.db-wal"];
+    let mode = |name: &str, mode: u32| {
+        fs::set_permissions(root.join(name), fs::Permissions::from_mode(mode)).expect("its mode");
+    };
+    // Nothing may open these, so a view that tries fails.
+    for name in files {
+        write_file(&root.join(name), b"as it was");
+        mode(name, 0);
+    }
+    let standing = everything(root, View::Watched);
+    for name in files {
+        mode(name, 0o600);
+        write_file(&root.join(name), b"longer than it was");
+        mode(name, 0);
+    }
+    assert_eq!(
+        differences(&standing, &everything(root, View::Watched)),
+        files.map(PathBuf::from)
+    );
 }
 
 /// What the child tells the parent of the changes that it hears of.
@@ -881,7 +1069,7 @@ impl Witness {
             match edge {
                 Edge::Before => {
                     if open == 0 {
-                        self.compare(&everything(&self.root, true), &name);
+                        self.compare(&everything(&self.root, View::Watched), &name);
                     }
                     self.watch.as_mut().expect("watching").1 += 1;
                 }
@@ -890,7 +1078,7 @@ impl Witness {
                     let watch = self.watch.as_mut().expect("watching");
                     watch.1 -= 1;
                     if watch.1 == 0 {
-                        watch.0 = everything(&self.root, true);
+                        watch.0 = everything(&self.root, View::Watched);
                     }
                 }
             }
@@ -925,28 +1113,53 @@ fn general(target: &str) -> String {
         .join("/")
 }
 
-/// The folder and the point that the parent's own handoff vouches for. Only the
-/// proof is opened before it matches, and it is good for one run.
+/// The folder and the point that the parent's own handoff vouches for.
+///
+/// The parent starts the child in the folder and writes the handoff into a pipe.
+/// The folder is opened once. The device and inode that the handoff names have
+/// to be those of the folder so held, and the proof in it has to be the handoff,
+/// byte for byte. Only that proof is opened below it before then, and it is good
+/// for one run. A test run that starts the child's test by itself has no proof
+/// where it stands and does not read its standard input.
 fn admitted() -> Option<(PathBuf, String)> {
-    let root = PathBuf::from(std::env::var_os(ROOT)?);
-    let cut = std::env::var(CUT).ok()?;
-    let proof = std::env::var(PROOF).ok()?;
-    let file = root.join(PROOF_FILE);
-    let opened = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&file)
-        .ok()?;
-    if !opened.metadata().ok()?.is_file() {
+    let folder = open(
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let proof = openat(
+        &folder,
+        PROOF_FILE,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let proof = fs::File::from(proof);
+    if !proof.metadata().ok()?.is_file() {
+        return None;
+    }
+    let input = io::stdin();
+    if fstat(input.as_fd()).ok()?.st_mode & nix::libc::S_IFMT != nix::libc::S_IFIFO {
+        return None;
+    }
+    let mut given = Vec::new();
+    input.lock().take(4096).read_to_end(&mut given).ok()?;
+    let mut lines = std::str::from_utf8(&given).ok()?.lines();
+    let value = lines.next()?;
+    let cut = lines.nth(2)?.to_owned();
+    let held = fstat(&folder).ok()?;
+    // The words are good only as the parent writes them for the folder held.
+    if value.len() != 32 || given != handoff(value, (held.st_dev, held.st_ino), &cut) {
         return None;
     }
     let mut found = Vec::new();
-    opened.take(4096).read_to_end(&mut found).ok()?;
-    if proof.len() != 32 || found != handoff(&proof, &cut, &root) {
+    proof.take(4096).read_to_end(&mut found).ok()?;
+    if found != given {
         return None;
     }
-    fs::remove_file(&file).ok()?;
-    Some((root, cut))
+    unlinkat(&folder, PROOF_FILE, UnlinkatFlags::NoRemoveDir).ok()?;
+    Some((std::env::current_dir().ok()?, cut))
 }
 
 /// The child of the tests above. Without their proof it ends at once.
@@ -1001,7 +1214,7 @@ fn killed_restore_child() {
                 // The consent. Every change from here on is heard.
                 if matches!(preview, RestorePreview::Question) {
                     if dies_at == RECORD {
-                        witness.borrow_mut().watch = Some((everything(&root, true), 0));
+                        witness.borrow_mut().watch = Some((everything(&root, View::Watched), 0));
                     }
                     let witness = Rc::clone(&witness);
                     cut::arm(
@@ -1019,5 +1232,5 @@ fn killed_restore_child() {
     cut::disarm();
     witness
         .borrow_mut()
-        .compare(&everything(&root, true), "after the last change");
+        .compare(&everything(&root, View::Watched), "after the last change");
 }
