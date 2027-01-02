@@ -195,7 +195,11 @@ pub(super) fn fold_keys(
             GROUP BY id COLLATE NOCASE HAVING count(*) > 1 ORDER BY 1",
         |row| {
             let value = column(request, row, 0)?;
-            if !matches!(value, ValueRef::Text(id) if std::str::from_utf8(id).is_ok()) {
+            // The record walk's predicate: an id over the inline bound or not
+            // UTF-8 is one that no writer stores.
+            if !matches!(value, ValueRef::Text(id)
+                if id.len() <= INLINE_TEXT_MAX_BYTES && std::str::from_utf8(id).is_ok())
+            {
                 let rowid = row.get(1).map_err(|error| request.sql(error))?;
                 proofs.record("tasks", rowid, &unreadable_task());
             }
