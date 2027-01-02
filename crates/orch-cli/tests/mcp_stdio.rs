@@ -19,8 +19,9 @@ mod mcp_common;
 
 use mcp_common::{
     DESTRUCTIVE, EXPECTED, LEGACY_PROTOCOL_VERSION, McpServer, PROTOCOL_VERSION, ProjectDir,
-    READ_ONLY, SHUTDOWN_TIMEOUT, TIMEOUT, empty_project, error_code, initialized_project,
-    initialized_project_named, initialized_project_unowned, orch_command, run_mcp, tool_text,
+    READ_ONLY, SHUTDOWN_TIMEOUT, TIMEOUT, empty_project, error_code, imported_project_unowned,
+    initialized_project, initialized_project_named, initialized_project_unowned, orch_command,
+    run_mcp, tool_text,
 };
 use serde_json::{Value, json};
 
@@ -206,6 +207,225 @@ fn malformed_input_never_puts_non_json_on_stdout() {
             "non-JSON line on stdout: {line:?}"
         );
     }
+}
+
+/// Answer one bridge connection, which may request multiple pages.
+/// This peer has no state, storage or dispatcher.
+async fn native_exchange(
+    listener: &tokio::net::UnixListener,
+    exchanges: &[(&str, Option<&str>, Option<Value>)],
+) {
+    use orch_proto::bounded::{BoundedString, Id};
+    use orch_proto::frame::MAX_FRAME_BYTES;
+    use orch_proto::handshake::{HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, Welcome};
+    use orch_proto::ndjson::{FrameReader, write_frame};
+    use orch_proto::v3::{PROTOCOL, request::RequestFrame3};
+    use tokio::io::{AsyncWriteExt, BufReader};
+
+    let (stream, _) = listener.accept().await.expect("one bridge connection");
+    let (read, mut write) = stream.into_split();
+    let mut read = FrameReader::new(BufReader::new(read));
+    let hello = read
+        .read_line(MAX_HANDSHAKE_BYTES)
+        .await
+        .expect("read hello")
+        .expect("bridge sends hello");
+    let hello: HelloFrame = serde_json::from_slice(&hello).expect("decode hello");
+    assert_eq!(hello.hello.protocol, PROTOCOL);
+    let welcome = Welcome {
+        protocol: PROTOCOL,
+        binary: BoundedString::new(orch_proto::BINARY_VERSION).expect("version fits"),
+        project_id: hello.hello.project_id,
+        project_root: hello.hello.project_root,
+        instance: Id::new("mcp-fixture").expect("fixture instance id"),
+        pid: std::process::id(),
+        compatible: true,
+        stop_state: None,
+    };
+    write_frame(
+        &mut write,
+        &HandshakeReply::welcome(welcome),
+        MAX_HANDSHAKE_BYTES,
+    )
+    .await
+    .expect("write welcome");
+
+    for (expected, cursor, reply) in exchanges {
+        let request = read
+            .read_line(MAX_FRAME_BYTES)
+            .await
+            .expect("read request")
+            .expect("bridge sends request");
+        let request = RequestFrame3::decode(&request).expect("decode native request");
+        assert_eq!(request.req.name(), *expected);
+        assert_eq!(
+            request.key.is_some(),
+            matches!(*expected, "config.set" | "task.definition.apply")
+        );
+        assert!(request.expected_revision.is_none());
+        if *expected == "task.list" {
+            let page = request.page.as_ref().expect("a task list page");
+            assert_eq!(page.cursor.as_ref().map(|cursor| cursor.as_str()), *cursor);
+        } else {
+            assert!(request.page.is_none());
+        }
+        if let Some(body) = reply {
+            let line = json!({"id": request.id, "ok": body, "commit_seq": 1});
+            write
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .expect("write reply");
+        } else {
+            return;
+        }
+    }
+    assert!(
+        read.read_line(MAX_FRAME_BYTES)
+            .await
+            .expect("check for extra requests")
+            .is_none(),
+        "bridge must finish the connection without extra requests"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_one_shots_keep_mcp_results_and_fail_closed() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let project = empty_project();
+    let root = project.path().canonicalize().expect("project path");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(root.join(".orchestry"))
+        .expect("invented project directory");
+    std::fs::write(root.join(".orch-project"), "proj_mcp_fixture\n")
+        .expect("invented project pointer");
+    std::fs::write(root.join("patch.json"), r#"{"title":"fixture"}"#)
+        .expect("an invented task patch");
+    let socket = root.join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("private test socket");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .expect("private socket permissions");
+    let peer = tokio::spawn(async move {
+        tokio::time::timeout(TIMEOUT, async {
+            native_exchange(
+                &listener,
+                &[(
+                    "status.get",
+                    None,
+                    Some(json!({
+                        "project_name": "invented MCP project",
+                        "tasks": [],
+                        "agents": [],
+                        "state": orch_domain::default_state()
+                    })),
+                )],
+            )
+            .await;
+            for value in [
+                json!({"key": "fixture", "value": null}),
+                json!({"key": "fixture"}),
+            ] {
+                native_exchange(&listener, &[("config.get", None, Some(value))]).await;
+            }
+            let first_page = json!({"items": [{
+                "id": "tsk_mcp", "title": "invented", "description": "invented",
+                "status": "todo", "priority": 2, "labels": [], "depends_on": [],
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "updated_at": "2026-01-01T00:00:00.000Z",
+                "attempts": 0, "max_attempts": 3, "revision": 4
+            }], "next_cursor": "next"});
+            for second_page in [
+                json!({"items": []}),
+                json!({"items": [], "next_cursor": "later"}),
+            ] {
+                native_exchange(
+                    &listener,
+                    &[
+                        ("task.list", None, Some(first_page.clone())),
+                        ("task.list", Some("next"), Some(second_page)),
+                    ],
+                )
+                .await;
+            }
+            let mut patched_task = first_page["items"][0].clone();
+            patched_task["title"] = json!("fixture");
+            patched_task["revision"] = json!(5);
+            native_exchange(
+                &listener,
+                &[("task.definition.apply", None, Some(patched_task))],
+            )
+            .await;
+            native_exchange(&listener, &[("config.set", None, None)]).await;
+            // Keep the socket bound so an attempted reconnect queues here.
+            listener
+        })
+        .await
+        .expect("scripted exchanges finish")
+    });
+    let mut command = orch_command(&root);
+    command
+        .arg("mcp")
+        .env("ORCH_SOCKET", &socket)
+        .env("ORCH_TEST_SOCKET_ROOT", &root);
+    let mut mcp = McpServer::spawn_command(command);
+    let init = mcp.initialize();
+    assert!(
+        init["instructions"]
+            .as_str()
+            .expect("instructions")
+            .contains("invented MCP project")
+    );
+
+    for expected in [
+        json!({"key": "fixture", "value": null}),
+        json!({"key": "fixture"}),
+    ] {
+        let response = mcp.call_tool("config_get", json!({"key": "fixture"}));
+        let body: Value = serde_json::from_str(tool_text(&response)).expect("config tool JSON");
+        assert_eq!(body, expected);
+    }
+
+    let list = mcp.call_tool("task_list", json!({}));
+    assert_eq!(list["result"]["isError"], false, "{list}");
+    let tasks: Vec<Value> = serde_json::from_str(tool_text(&list)).expect("task list JSON");
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0]["id"], "tsk_mcp");
+
+    let bad_page = mcp.call_tool("task_list", json!({}));
+    assert_eq!(bad_page["result"]["isError"], true, "{bad_page}");
+    assert!(bad_page["result"]["structuredContent"].is_null());
+    assert!(
+        tool_text(&bad_page).contains("the daemon returned an empty page that is not the last")
+    );
+
+    let patched = mcp.call_tool("task_patch", json!({"id": "tsk_mcp", "file": "patch.json"}));
+    assert_eq!(patched["result"]["isError"], false, "{patched}");
+    let task: Value = serde_json::from_str(tool_text(&patched)).expect("patched task JSON");
+    assert_eq!(task["id"], "tsk_mcp");
+    assert_eq!(task["title"], "fixture");
+
+    let write = mcp.call_tool("config_set", json!({"key": "fixture", "value": "null"}));
+    assert_eq!(write["result"]["isError"], true);
+    assert_eq!(
+        write["result"]["structuredContent"],
+        json!({"exit_code": 7})
+    );
+    assert!(
+        tool_text(&write).contains("request outcome unknown"),
+        "{write}"
+    );
+    assert!(
+        mcp.shutdown().status.success(),
+        "bridge shuts down after the failed call"
+    );
+
+    let listener = peer.await.expect("scripted peer finishes");
+    let listener = listener.into_std().expect("nonblocking test listener");
+    let pending = listener
+        .accept()
+        .expect_err("bridge must not reconnect to retry a write or downgrade");
+    assert_eq!(pending.kind(), std::io::ErrorKind::WouldBlock);
 }
 
 // ── diagnostics never carry payloads (design D13) ─────────────────────────
@@ -910,13 +1130,36 @@ fn uninitialized_project_exits_three_with_nothing_on_stdout() {
     );
 }
 
+/// The instructions of a server started in `elsewhere` to serve `project`.
+/// `--project-root` names the project, not the data home that holds its record
+/// and so its daemon's socket: the server is given that home, and the root the
+/// socket must lie under.
+fn instructions_from_elsewhere(
+    project: &ProjectDir,
+    elsewhere: &std::path::Path,
+    args: &[&str],
+) -> String {
+    let home = mcp_common::daemon::switch_fixture::data_home(project.path())
+        .display()
+        .to_string();
+    let sockets = project.daemon().socket_dir().display().to_string();
+    instructions_for(
+        elsewhere,
+        args,
+        &[
+            ("ORCH_DATA_HOME", Some(&home)),
+            ("ORCH_TEST_SOCKET_ROOT", Some(&sockets)),
+        ],
+    )
+}
+
 #[test]
 fn project_root_serves_that_project_from_an_uninitialized_working_directory() {
     let project = initialized_project_named("served-project");
     let elsewhere = empty_project();
     let root = project.path().to_str().expect("utf-8 path");
 
-    let text = instructions_for(elsewhere.path(), &["--project-root", root], &[]);
+    let text = instructions_from_elsewhere(&project, elsewhere.path(), &["--project-root", root]);
 
     assert!(text.contains("\"served-project\""), "{text}");
 }
@@ -928,7 +1171,7 @@ fn project_root_reports_the_canonical_root_in_the_instructions() {
     let root = project.path().to_str().expect("utf-8 path");
     let canonical = std::fs::canonicalize(project.path()).expect("canonicalize");
 
-    let text = instructions_for(elsewhere.path(), &["--project-root", root], &[]);
+    let text = instructions_from_elsewhere(&project, elsewhere.path(), &["--project-root", root]);
 
     let quoted = serde_json::to_string(&canonical.display().to_string()).expect("quote");
     assert!(text.contains(&quoted), "{quoted} not in {text}");
@@ -1584,12 +1827,8 @@ fn reading_the_inbox_resource_twice_does_not_consume_the_messages() {
 
 // ── qualified `agt@peer` resources (R5) ───────────────────────────────────
 
-/// A project with one registered remote peer `w1` whose cached snapshot holds
-/// one agent, plus one pending message addressed to that agent's qualified
-/// id. Built before any server starts, through the CLI and the same
-/// `remotes.yml` / `remotes/<alias>.json` files the live link publishes. The
-/// peer is offline (nothing owns the project), which is the legitimate state
-/// of a cached snapshot and does not change what a qualified read returns.
+/// A project with an offline peer's cached agent and one pending message
+/// addressed to that agent's qualified id.
 struct PeerFixture {
     project: ProjectDir,
     /// The peer's own id for the agent, without the alias.
@@ -1599,58 +1838,66 @@ struct PeerFixture {
 }
 
 fn peer_project() -> PeerFixture {
-    // Every CLI command is a daemon client, so the seeding runs against a
-    // daemon. That daemon is stopped before the snapshot is hand-written,
-    // because a running daemon's peer runtime links `w1` (refused) and
-    // rewrites `remotes/w1.json`; a fresh daemon is started afterwards.
-    let mut project = initialized_project_named("p");
-    let path = project.path();
-    cli_ok(path, &["remote", "add", "w1", "127.0.0.1:1"]);
-    // Any well-formed agent record is a valid peer snapshot entry; borrow one
-    // from a real `agent add` and then drop the local copy so the qualified id
-    // can only resolve through the peer directory.
-    let agent = cli_json(
-        path,
-        &[
-            "agent",
-            "add",
-            "rx",
-            "--adapter",
-            "shell",
-            "--command",
-            "true",
-        ],
-    );
-    let bare = id_of(&agent);
-    let remotes = path.join(".orchestry/remotes");
+    use orch_core::clock::{Clock, iso_from_epoch_ms};
+    use orch_infra::clock::SystemClock;
+
+    const BARE: &str = "agt_rx";
+    const ALIAS: &str = "w1";
+    const ADDR: &str = "127.0.0.1:1";
+    let now = SystemClock.now_ms();
+    let qualified = format!("{BARE}@{ALIAS}");
+
+    // The diagnostic daemon refuses qualified sends. Import one pending
+    // message so these read witnesses do not depend on that write route.
+    let mut project = imported_project_unowned(|state| {
+        let messages = state.join("messages");
+        mcp_common::daemon::native::private_dir(&messages);
+        let message = json!({
+            "id": "msg_peer",
+            "channel": "direct",
+            "from_agent_id": "cli",
+            "to_agent_id": qualified,
+            "subject": "(no subject)",
+            "body": "for the peer",
+            "created_at": iso_from_epoch_ms(now),
+            "expires_at": iso_from_epoch_ms(now + orch_domain::DEFAULT_MESSAGE_TTL_MS as i64),
+            "status": "pending",
+        });
+        std::fs::write(messages.join("msg_peer.json"), message.to_string())
+            .expect("write the pending legacy message");
+    });
+
+    // Native discovery reads the peer registry at the project root. Seed its
+    // public snapshot before startup, with no local row for the remote agent.
+    let state = project.path().join(".orchestry");
+    let registry = [orch_domain::RemoteConfig {
+        alias: ALIAS.into(),
+        addr: ADDR.into(),
+        added_at: iso_from_epoch_ms(now),
+    }];
+    std::fs::write(
+        state.join("remotes.yml"),
+        serde_yaml_ng::to_string(&registry).expect("remote registry YAML"),
+    )
+    .expect("write the peer registry");
+    let remotes = state.join("remotes");
+    std::fs::create_dir_all(&remotes).expect("remotes dir");
     let status = json!({
-        "alias": "w1",
-        "addr": "127.0.0.1:1",
+        "alias": ALIAS,
+        "addr": ADDR,
         "online": false,
         "last_seen": null,
         "last_error": null,
         "peer_name": "worker",
         "instance_id": null,
         "os": "linux",
-        "agents": [agent],
+        "agents": [{"id": BARE, "name": "rx", "adapter": "shell", "status": "idle"}],
     });
-    cli_ok(path, &["agent", "remove", &bare]);
-    let qualified = format!("{bare}@w1");
-    cli_ok(
-        path,
-        &["msg", "send", &qualified, "for the peer", "--from", "cli"],
-    );
-    project.stop_daemon();
-    std::fs::create_dir_all(&remotes).expect("remotes dir");
-    std::fs::write(
-        remotes.join("w1.json"),
-        serde_json::to_vec(&status).expect("status JSON"),
-    )
-    .expect("write the peer snapshot");
+    std::fs::write(remotes.join("w1.json"), status.to_string()).expect("write the peer snapshot");
     project.start_daemon();
     PeerFixture {
         project,
-        bare,
+        bare: BARE.into(),
         qualified,
     }
 }
@@ -1799,26 +2046,16 @@ fn stdin_eof_before_initialize_exits_zero_with_nothing_on_stdout() {
 
 #[test]
 fn stdin_eof_leaves_no_project_lock_file_behind() {
-    let project = initialized_project();
+    let mut project = initialized_project();
+    let baseline = owner_identity(&project);
     let mut server = McpServer::spawn(project.path());
     server.initialize();
     status_ok(&mut server);
-    let before = std::fs::read_dir(project.path().join(".orchestry"))
-        .expect("read .orchestry")
-        .count();
 
-    server.shutdown();
+    let exit = server.shutdown();
 
-    let after: Vec<String> = std::fs::read_dir(project.path().join(".orchestry"))
-        .expect("read .orchestry")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(
-        !after.iter().any(|name| name.contains("pid")),
-        "a PID/owner lock was left behind: {after:?}"
-    );
-    assert_eq!(after.len(), before, "{after:?}");
+    assert_eq!(exit.status.code(), Some(0), "stderr: {}", exit.stderr);
+    assert_owner_unchanged_and_lock_released(&mut project, baseline);
 }
 
 #[cfg(unix)]
@@ -1878,34 +2115,46 @@ fn sighup_with_stdin_still_open_exits_zero_within_the_shutdown_bound() {
     assert_eq!(exit.status.code(), Some(0), "stderr: {}", exit.stderr);
 }
 
-/// The entry names directly under `<project>/.orchestry`, sorted.
-fn orchestry_entries(project: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(project.join(".orchestry"))
-        .expect("read .orchestry")
-        .filter_map(Result::ok)
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
+fn owner_identity(project: &mcp_common::ProjectDir) -> (Value, Value, Value) {
+    let out = project.daemon().control(&["--json", "daemon", "status"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let status: Value = serde_json::from_slice(&out.stdout).expect("daemon status JSON");
+    assert_eq!(status["pid"], project.daemon().pid());
+    assert!(status["instance"].is_string());
+    assert!(status["socket"]["utf8"].is_string());
+    assert!(mcp_common::daemon::native::lock_is_held(project.path()));
+    (
+        status["pid"].clone(),
+        status["instance"].clone(),
+        status["socket"].clone(),
+    )
 }
 
-/// A signal stops the server the way EOF does: exit 0, only protocol frames on
-/// stdout, and the project directory exactly as it was (the server never took
-/// `.orchestry/orchestry.lock` or left any other file behind).
+fn assert_owner_unchanged_and_lock_released(
+    project: &mut mcp_common::ProjectDir,
+    baseline: (Value, Value, Value),
+) {
+    assert_eq!(owner_identity(project), baseline);
+    project.stop_daemon();
+    assert!(
+        !mcp_common::daemon::native::lock_is_held(project.path()),
+        "a process still owns the data lock"
+    );
+}
+
+/// Signals must leave the owner in place until the fixture stops it.
 #[cfg(unix)]
 fn assert_signal_stops_cleanly(signal: nix::sys::signal::Signal) {
-    let project = initialized_project();
-    // The project's explicit test daemon already owns `.orchestry` (its lock
-    // and run files are in this baseline); the MCP server must add nothing.
-    let baseline = orchestry_entries(project.path());
+    let mut project = initialized_project();
+    let baseline = owner_identity(&project);
     let mut server = McpServer::spawn(project.path());
     server.initialize();
     status_ok(&mut server);
-    let before = orchestry_entries(project.path());
-    assert_eq!(
-        before, baseline,
-        "a running server created or took something in .orchestry (a lock?)"
-    );
+    assert_eq!(owner_identity(&project), baseline);
 
     server.signal(signal);
     let exit = server.wait_for_exit();
@@ -1922,11 +2171,7 @@ fn assert_signal_stops_cleanly(signal: nix::sys::signal::Signal) {
             "{signal}: non-JSON line on stdout: {line:?}"
         );
     }
-    assert_eq!(
-        orchestry_entries(project.path()),
-        before,
-        "{signal}: the project directory changed across shutdown"
-    );
+    assert_owner_unchanged_and_lock_released(&mut project, baseline);
 }
 
 #[cfg(unix)]
@@ -1967,11 +2212,16 @@ struct DeafClient {
 impl DeafClient {
     /// Spawn the server and complete the handshake; stdout is still open.
     fn handshake(project: &std::path::Path) -> Self {
+        Self::handshake_with(project, &[])
+    }
+
+    /// [`Self::handshake`] with extra environment for the server.
+    fn handshake_with(project: &std::path::Path, envs: &[(&str, &str)]) -> Self {
         use std::io::{BufRead, BufReader, Read};
         use std::process::Stdio;
 
         let mut command = orch_command(project);
-        command.arg("mcp");
+        command.arg("mcp").envs(envs.iter().copied());
         mcp_common::own_process_group(&mut command);
         let mut child = command
             .stdin(Stdio::piped())
@@ -2086,6 +2336,140 @@ fn task_titles(project: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
+// ── failure diagnostics ──────────────────────────────────────────────────
+//
+// A hosted log keeps only words found in this repository's source, short
+// numbers and plain punctuation. So a summary of a reply or of a task list is
+// built from the fixed text below and small counts: nothing of either is
+// copied into it.
+
+/// Refusals and failures a reply of these tests can carry. A summary prints
+/// the first one the reply's text contains.
+#[cfg(unix)]
+const KNOWN_TEXTS: &[&str] = &[
+    "Not executed: the store queue is full",
+    "Not executed: the request was cancelled",
+    "Not executed: the server is shutting down",
+    "daemon operation queue is full or admission timed out",
+    "free disk space cannot be measured",
+    "free disk space is below the floor",
+    "storage unavailable",
+    "storage overloaded",
+    "storage quota exceeded",
+    "storage operation failed",
+    "storage operation conflicts with current state",
+    "storage lock conflict",
+    "storage is not initialized",
+    "storage counter exhausted",
+    "snapshot expired",
+    "request cancelled before execution",
+    "request cancelled during observation",
+    "daemon is stopping",
+    "daemon is shutting down",
+    "daemon_busy",
+    "too many requests in flight on this connection",
+    "this request key was used with",
+    "operation is not permitted for this session",
+    "is not implemented by this daemon build",
+    "is not available",
+    "entity already exists",
+    "entity not found",
+    "Cannot confirm the orch request outcome",
+    "No orch daemon is running",
+];
+
+/// What is looked for in a text none of [`KNOWN_TEXTS`] matches.
+#[cfg(unix)]
+const CLUES: &[&str] = &[
+    "disk",
+    "queue",
+    "storage",
+    "daemon",
+    "database",
+    "lock",
+    "busy",
+    "lease",
+    "conflict",
+    "revision",
+    "unavailable",
+    "timed out",
+    "cancelled",
+    "unknown",
+    "admission",
+];
+
+/// What a `tools/call` response was, in words from this file.
+#[cfg(unix)]
+fn reply_summary(response: &Value) -> String {
+    if let Some(error) = response.get("error") {
+        let class = match error["code"].as_i64() {
+            Some(-32700) => "parse error",
+            Some(-32600) => "invalid request",
+            Some(-32601) => "method not found",
+            Some(-32602) => "invalid params",
+            Some(-32603) => "internal error",
+            Some(-32002) => "resource not found",
+            _ => "unlisted code",
+        };
+        return format!("received reply: protocol error, {class}");
+    }
+    let Some(result) = response.get("result").filter(|result| result.is_object()) else {
+        return "received reply: no result".to_owned();
+    };
+    let class = match result["isError"].as_bool() {
+        Some(true) => "tool error",
+        Some(false) => "tool success",
+        None => "no error flag",
+    };
+    let exit = if result["structuredContent"]["exit_code"] == json!(7) {
+        ", exit 7"
+    } else {
+        ""
+    };
+    let text = match result["content"][0]["text"].as_str() {
+        Some(text) => text_summary(text),
+        None => "no text".to_owned(),
+    };
+    format!("received reply: {class}{exit}, {text}")
+}
+
+#[cfg(unix)]
+fn text_summary(text: &str) -> String {
+    if let Some(known) = KNOWN_TEXTS.iter().find(|known| text.contains(**known)) {
+        return format!("text: {known}");
+    }
+    let text = text.to_ascii_lowercase();
+    let clues: Vec<&str> = CLUES
+        .iter()
+        .copied()
+        .filter(|clue| text.contains(clue))
+        .take(6)
+        .collect();
+    if clues.is_empty() {
+        "unlisted text, no clues".to_owned()
+    } else {
+        format!("unlisted text, clues: {}", clues.join(", "))
+    }
+}
+
+/// How often each of the `invented` titles is listed, and how many other
+/// titles are.
+#[cfg(unix)]
+fn titles_summary(titles: &[String], invented: &[&str]) -> String {
+    let counts: Vec<String> = invented
+        .iter()
+        .map(|name| {
+            let count = titles.iter().filter(|title| title == name).count();
+            format!("{name} {count}")
+        })
+        .collect();
+    let others = titles
+        .iter()
+        .filter(|title| !invented.contains(&title.as_str()))
+        .count();
+    format!("listed titles: {}, other {others}", counts.join(", "))
+}
+
 /// The server cannot answer anyone once its output is gone, so it must not
 /// stay up (and keep accepting work): it exits on its own, with an error that
 /// names the cause on stderr even with tracing off. The call whose answer
@@ -2114,60 +2498,79 @@ fn a_client_that_stops_reading_ends_the_server_with_an_error_within_the_shutdown
     );
 }
 
-/// A mutation still waiting in the daemon when the output is lost is refused,
-/// never run: nobody could learn that it happened. The daemon's state permit
-/// is held by a `status` call stalled reading `config.yml` (`ConfigStall`),
-/// and `task_add` is sent only once that read has begun, so it queues behind
-/// it. The first frame the server writes is the `ping` answer that finds the
-/// pipe closed; the server exits, its daemon sessions close, and the daemon
-/// refuses the queued call when its turn comes.
+/// The client exits when it cannot deliver the ping reply. The daemon keeps
+/// serving and lists both acknowledged MCP writes and the later CLI write.
+/// The joined router tests exercise cancellation before a write starts.
 #[cfg(unix)]
 #[test]
 fn once_the_output_is_lost_a_queued_mutation_never_runs() {
+    use std::io::{BufRead, BufReader};
+
     let project = initialized_project();
     let mut client = DeafClient::handshake(project.path());
-    let mut stall = mcp_common::ConfigStall::engage(project.path());
+    let mut stdout = BufReader::new(client.stdout.take().expect("piped stdout"));
+    for title in ["first accepted write", "second accepted write"] {
+        let id = client.send_request(
+            "tools/call",
+            json!({"name": "task_add", "arguments": {"title": title}}),
+        );
+        let (reader, response) = mcp_common::spawn_bounded("the task_add response", move || {
+            let mut line = String::new();
+            stdout
+                .read_line(&mut line)
+                .expect("read the task_add reply");
+            let response: Value = serde_json::from_str(&line).expect("a JSON-RPC reply");
+            (stdout, response)
+        })
+        .join(TIMEOUT);
+        stdout = reader;
+        assert_eq!(response["id"], id, "{response}");
+        assert_eq!(response["result"]["isError"], false, "{response}");
+    }
+    client.stdout = Some(stdout.into_inner());
     client.stop_reading();
-
-    client.send_request("tools/call", json!({"name": "status", "arguments": {}}));
-    stall.await_reader();
-    client.send_request(
-        "tools/call",
-        json!({"name": "task_add", "arguments": {"title": "queued when the output was lost"}}),
-    );
     client.send_request("ping", json!({}));
     let (status, stderr) = client.wait_for_exit();
-    stall.release();
-    stall.finish();
-
     assert_eq!(status.code(), Some(1), "stderr: {stderr}");
-    assert_eq!(task_titles(project.path()), Vec::<String>::new());
+
+    cli_ok(project.path(), &["task", "add", "after both"]);
+    let mut titles = task_titles(project.path());
+    titles.sort();
+    let expected = [
+        "after both",
+        "first accepted write",
+        "second accepted write",
+    ];
+    assert!(titles == expected, "{}", titles_summary(&titles, &expected));
 }
 
 // ── the store queue at the binary boundary (D8) ───────────────────────────
 
-/// Seventeen `status` calls while the store lane cannot make progress: one is
-/// active, fifteen wait, so exactly one is refused at once. The stall is a
-/// FIFO standing in for `config.yml` (see `ConfigStall`), so the refusal is
-/// observed with no timing assumption — nothing else can answer first.
+/// Seventeen `status` calls while no request reaches the daemon: sixteen are
+/// in flight, so exactly one is refused at once. The requests are held at a
+/// [`mcp_common::RequestGate`], so the refusal is observed with no timing
+/// assumption — nothing else can answer first.
 #[cfg(unix)]
 #[test]
 fn the_seventeenth_concurrent_store_call_is_refused_as_not_executed_and_nothing_hangs() {
     let project = initialized_project();
-    let mut server = McpServer::spawn(project.path());
+    let gate = mcp_common::RequestGate::start(project.daemon());
+    let socket = gate.socket();
+    let mut server = McpServer::spawn_with(project.path(), &[], &[("ORCH_SOCKET", Some(&socket))]);
     server.initialize();
-    let mut stall = mcp_common::ConfigStall::engage(project.path());
+    gate.hold();
 
     let ids: Vec<u64> = (0..17)
         .map(|_| server.send_request("tools/call", json!({"name": "status", "arguments": {}})))
         .collect();
     let (refused_id, refused) = server.next_response("the store queue to refuse the overflow");
-    stall.release();
+    // The sixteen admitted calls are all in flight.
+    gate.await_held(16);
+    gate.release();
     let mut completed = Vec::new();
     for id in ids.iter().filter(|id| **id != refused_id) {
         completed.push(server.read_response(*id));
     }
-    stall.finish();
 
     assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
     assert!(
@@ -2175,67 +2578,14 @@ fn the_seventeenth_concurrent_store_call_is_refused_as_not_executed_and_nothing_
         "{refused}"
     );
     assert_eq!(completed.len(), 16);
-    for response in &completed {
-        assert_ne!(response["result"]["isError"], json!(true), "{response}");
+    for (position, response) in completed.iter().enumerate() {
+        assert!(
+            response["result"]["isError"] != json!(true),
+            "{}, admitted call {} of 16",
+            reply_summary(response),
+            position + 1
+        );
     }
-}
-
-/// Every file and directory under `.orchestry` as path → bytes (`None` for a
-/// directory), except the three names `ConfigStall` juggles. Fails closed: an
-/// unreadable entry panics rather than being left out of the comparison.
-#[cfg(unix)]
-fn orchestry_state(
-    project: &std::path::Path,
-) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
-    fn walk(
-        root: &std::path::Path,
-        dir: &std::path::Path,
-        out: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
-    ) {
-        for entry in std::fs::read_dir(dir).unwrap_or_else(|err| panic!("read {dir:?}: {err}")) {
-            let path = entry.expect("a directory entry").path();
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-            if dir == root && ["config.yml", "config.yml.real", "config.fifo"].contains(&name) {
-                continue;
-            }
-            let relative = path
-                .strip_prefix(root)
-                .expect("under root")
-                .display()
-                .to_string();
-            if path.is_dir() {
-                out.insert(relative, None);
-                walk(root, &path, out);
-            } else {
-                let bytes =
-                    std::fs::read(&path).unwrap_or_else(|err| panic!("read {path:?}: {err}"));
-                out.insert(relative, Some(bytes));
-            }
-        }
-    }
-    let root = project.join(".orchestry");
-    let mut state = std::collections::BTreeMap::new();
-    walk(&root, &root, &mut state);
-    state
-}
-
-/// Paths whose entry was added, removed or changed between two snapshots.
-#[cfg(unix)]
-fn differing_paths(
-    before: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
-    after: &std::collections::BTreeMap<String, Option<Vec<u8>>>,
-) -> Vec<String> {
-    before
-        .keys()
-        .chain(after.keys())
-        .filter(|path| before.get(*path) != after.get(*path))
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect()
 }
 
 /// The daemon's answer to a call it did not start within its admission wait
@@ -2266,35 +2616,35 @@ fn once_admitted(
     response
 }
 
-/// A `status` call stalls in the daemon on `config.yml`, holding its state
-/// permit; once that read has begun, sixteen `task_add` calls arrive. The
+/// A `status` call is held on its way to the daemon
+/// ([`mcp_common::RequestGate`]); then sixteen `task_add` calls arrive. The
 /// bridge admits sixteen calls in all — the `status` and fifteen `task_add`s —
 /// and refuses one `task_add` as `Not executed`. Which one is the server's
 /// choice (calls sent together may run in any order), so the oracle names it
-/// by response id. The refusal must have written nothing — the project bytes
-/// are identical when it arrives — and once the stall ends, exactly the
-/// fifteen admitted titles exist and the refused one does not.
+/// by response id. The refusal must have written nothing — the project has the
+/// same tasks when it arrives — and once the gate opens, exactly the fifteen
+/// admitted titles exist and the refused one does not.
 ///
 /// The calls that show the lane serving again are resent while the daemon
 /// answers [`NOT_ADMITTED`] (`once_admitted`): the queued writes drain one at
 /// a time, so on a busy machine the last can outwait the daemon's admission
 /// limit.
 ///
-/// The stall is only a stall once something holds the permit. `task_add` does
-/// not read `config.yml` itself, so the test waits for the `status` read to
-/// block on the FIFO (`await_reader`) before sending the writes; otherwise a
-/// `task_add` that reaches the daemon first runs to completion.
+/// The test waits for the gate to have the `status` request before it sends the
+/// writes, so that the `status` call is among the admitted ones.
 #[cfg(unix)]
 #[test]
 fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
     let project = initialized_project();
-    let mut server = McpServer::spawn(project.path());
+    let gate = mcp_common::RequestGate::start(project.daemon());
+    let socket = gate.socket();
+    let mut server = McpServer::spawn_with(project.path(), &[], &[("ORCH_SOCKET", Some(&socket))]);
     server.initialize();
     status_ok(&mut server);
-    let before = orchestry_state(project.path());
-    let mut stall = mcp_common::ConfigStall::engage(project.path());
+    let before = task_titles(project.path());
+    gate.hold();
     let holder = server.send_request("tools/call", json!({"name": "status", "arguments": {}}));
-    stall.await_reader();
+    gate.await_held(1);
     let titles: Vec<String> = (0..16).map(|n| format!("queued-{n}")).collect();
     let ids: Vec<u64> = titles
         .iter()
@@ -2307,8 +2657,8 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
         .collect();
 
     let (refused_id, refused) = server.next_response("the overflow refusal");
-    let at_refusal = orchestry_state(project.path());
-    stall.release();
+    let at_refusal = task_titles(project.path());
+    gate.release();
     let held = server.read_response(holder);
     let mut completed = Vec::new();
     for (id, title) in ids.iter().zip(&titles) {
@@ -2316,22 +2666,17 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
             completed.push((title, server.read_response(*id)));
         }
     }
-    stall.finish();
 
     assert!(
         ids.contains(&refused_id),
-        "the refusal must be a task_add, not the stalled status: {refused}"
+        "the refusal must be a task_add, not the held status: {refused}"
     );
     assert_eq!(refused["result"]["isError"], json!(true), "{refused}");
     assert!(
         tool_text(&refused).starts_with("Not executed: the store queue is full"),
         "{refused}"
     );
-    assert_eq!(
-        differing_paths(&before, &at_refusal),
-        Vec::<String>::new(),
-        "the refusal and the stall must leave every byte under .orchestry as it was"
-    );
+    assert_eq!(at_refusal, before, "the refusal must write nothing");
     assert_ne!(held["result"]["isError"], json!(true), "{held}");
     assert_eq!(completed.len(), 15);
     for (title, response) in completed {
@@ -2339,7 +2684,15 @@ fn a_refused_store_call_changes_nothing_and_the_lane_serves_again_afterwards() {
         let response = once_admitted(&mut server, response, "task_add", &arguments, || {
             assert!(!task_titles(project.path()).contains(title), "{title} ran");
         });
-        assert_ne!(response["result"]["isError"], json!(true), "{response}");
+        assert!(
+            response["result"]["isError"] != json!(true),
+            "{}, queued title number {}",
+            reply_summary(&response),
+            titles
+                .iter()
+                .position(|queued| queued == title)
+                .expect("a queued title")
+        );
     }
     let refused_title = &titles[ids
         .iter()

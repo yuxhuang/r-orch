@@ -140,16 +140,17 @@ fn global_config(dir: &Path) -> PathBuf {
 }
 
 fn orch(dir: &Path, args: &[&str]) {
-    let output = Command::new(orch_binary())
+    let mut command = Command::new(orch_binary());
+    command
         .args(args)
         .current_dir(dir)
         .env_clear()
         .env("HOME", dir.join("home"))
         .env("PATH", "/usr/bin:/bin")
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", global_config(dir))
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("orch runs");
+        .env("NO_COLOR", "1");
+    daemon::switch_fixture::apply_paths(&mut command, dir);
+    let output = command.output().expect("orch runs");
     assert!(
         output.status.success(),
         "orch {args:?} failed: {}",
@@ -160,7 +161,7 @@ fn orch(dir: &Path, args: &[&str]) {
 /// A shell project (no default AI agent) with no tasks, so the test daemon
 /// (dispatch off) has nothing to run.
 fn project() -> Project {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
@@ -175,7 +176,7 @@ struct Project {
     // Dropped first: the daemon stops (process table checked) before its
     // directory is removed.
     daemon: TestDaemon,
-    dir: tempfile::TempDir,
+    dir: daemon::switch_fixture::ProjectDir,
 }
 
 impl Project {

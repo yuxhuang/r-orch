@@ -2,10 +2,12 @@
 //!
 //! Git discovers the enclosing repository from the start directory. Init must
 //! use it: no nested repository, a committed parent keeps its history, index and
-//! working tree untouched, and an unborn parent receives its first commit, which
-//! (like `git add -A`) covers the whole parent working tree, not only the start
-//! directory. The environment is the normal one: no inherited routing or inline
-//! configuration, which are covered by `init_git.rs`.
+//! working tree untouched outside the project. An unborn parent keeps its
+//! index and has no first commit, because that would commit outside the project.
+//! Inherited routing and inline Git configuration are covered by `init_git.rs`.
+use orch_domain::WorkspaceMode;
+use orch_infra::data_dir::{DataDir, Holder, LockKind, paths::default_name};
+use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,10 +80,10 @@ impl Fixture {
         String::from_utf8(run(cmd).stdout).unwrap()
     }
 
-    fn init(&self, cwd: &Path) {
+    fn init(&self, cwd: &Path) -> Output {
         let mut cmd = self.command(env!("CARGO_BIN_EXE_orch"), cwd);
         cmd.args(["init", "--adapter", "shell"]);
-        run(cmd);
+        run(cmd)
     }
 
     fn start(&self, relative: &str) -> PathBuf {
@@ -189,13 +191,15 @@ fn assert_discovers_parent(fixture: &Fixture, start: &Path, relative: &str) {
         fs::canonicalize(&fixture.parent).unwrap(),
         "{relative}: Git no longer resolves the parent as the repository"
     );
-    assert!(
-        start.join(".orchestry/config.yml").is_file(),
-        "{relative}: project state was not written in the start directory"
+    let id = default_name(start).expect("derive the fixture project ID");
+    assert_eq!(
+        fs::read_to_string(start.join(".orch-project")).expect("read the native project pointer"),
+        format!("{id}\n"),
+        "{relative}: the pointer must name the project at the start directory"
     );
     for ancestor in start.ancestors().skip(1) {
         assert!(
-            !ancestor.join(".orchestry").exists(),
+            !ancestor.join(".orchestry").exists() && !ancestor.join(".orch-project").exists(),
             "{relative}: project state leaked into {}",
             ancestor.display()
         );
@@ -232,29 +236,70 @@ fn committed_parent_is_preserved(relative: &str) {
     );
 }
 
-fn unborn_parent_gets_its_first_commit(relative: &str, expected: &[&str]) {
+fn unborn_parent_keeps_its_index_and_uses_shared_workspaces(relative: &str) {
     let fixture = Fixture::new(false);
     let start = fixture.start(relative);
-    let mut probe = fixture.command("git", &fixture.parent);
-    probe.args(["rev-parse", "--verify", "--quiet", "HEAD"]);
-    assert!(
-        !probe.output().unwrap().status.success(),
-        "fixture parent must be unborn"
-    );
-    fixture.init(&start);
+    let head_is_unborn = || {
+        fixture
+            .command("git", &fixture.parent)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()
+            .expect("probe the parent HEAD")
+            .status
+            .code()
+            == Some(1)
+    };
+    assert!(head_is_unborn(), "fixture parent must be unborn");
+    let git_dir = fixture.parent.join(".git");
+    let before = snapshot(&git_dir);
+    let initialized = fixture.init(&start);
     assert_discovers_parent(&fixture, &start, relative);
-    assert_eq!(
-        fixture.commit_count(),
-        1,
-        "{relative}: expected exactly one initial commit in the parent"
-    );
-    assert_eq!(
-        fixture.head_tree(),
-        expected,
-        "{relative}: first commit tree membership"
-    );
+    assert!(head_is_unborn(), "{relative}: init created a parent commit");
+    assert_unchanged(&git_dir, &before);
     let status = fixture.git(&fixture.parent, &["status", "--porcelain", "-uall"]);
-    assert_eq!(status, "", "{relative}: working tree not clean after init");
+    assert!(
+        status.contains("A  staged-outside\n"),
+        "{relative}: staged file left the index: {status:?}"
+    );
+    assert!(
+        status.contains("?? outside-sibling/file\n"),
+        "{relative}: outside sibling was staged: {status:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&initialized.stderr).contains(
+            "no initial Git commit made because the repository root is outside the project; using shared workspaces"
+        ),
+        "{relative}: missing shared-workspace warning: {initialized:?}"
+    );
+
+    let id = default_name(&start).expect("derive the fixture project ID");
+    let home = fixture.temp.path().join("home/.orchestry/daemons");
+    let data = orch_client::resolve_data_dir(None, &home, &id).expect("locate the native database");
+    let directory = DataDir::acquire_existing(
+        &data,
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "2026-01-01T00:00:00Z".into(),
+            binary_version: "fixture".into(),
+            executable: "fixture".into(),
+        },
+    )
+    .expect("lock the isolated data directory for a read-only check");
+    let db = open_connection(&directory, ConnectionRole::Reader, Synchronous::Normal)
+        .expect("open the initialized fixture database");
+    let stored: String = db
+        .query_row(
+            "SELECT value FROM project_config WHERE key = 'defaults.agent.workspace_mode'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the seeded workspace mode");
+    assert_eq!(
+        serde_json::from_str::<WorkspaceMode>(&stored).expect("decode the stored workspace mode"),
+        WorkspaceMode::Shared,
+        "{relative}: the stored mode must agree with the warning"
+    );
 }
 
 #[test]
@@ -268,31 +313,11 @@ fn init_two_levels_below_committed_parent_preserves_history_and_index() {
 }
 
 #[test]
-fn init_one_level_below_unborn_parent_makes_one_parent_commit_with_outside_sibling() {
-    unborn_parent_gets_its_first_commit(
-        "sub",
-        &[
-            "outside-sibling/file",
-            "sentinel",
-            "staged-outside",
-            "sub/.gitignore",
-            "sub/deeper/deepfile",
-            "sub/subfile",
-        ],
-    );
+fn init_one_level_below_unborn_parent_preserves_index_and_uses_shared_workspaces() {
+    unborn_parent_keeps_its_index_and_uses_shared_workspaces("sub");
 }
 
 #[test]
-fn init_two_levels_below_unborn_parent_makes_one_parent_commit_with_outside_sibling() {
-    unborn_parent_gets_its_first_commit(
-        "sub/deeper",
-        &[
-            "outside-sibling/file",
-            "sentinel",
-            "staged-outside",
-            "sub/deeper/.gitignore",
-            "sub/deeper/deepfile",
-            "sub/subfile",
-        ],
-    );
+fn init_two_levels_below_unborn_parent_preserves_index_and_uses_shared_workspaces() {
+    unborn_parent_keeps_its_index_and_uses_shared_workspaces("sub/deeper");
 }

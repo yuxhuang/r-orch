@@ -6,6 +6,11 @@
 //! a client's behalf.
 
 // Inactive until T24 wires the start to the recorded project directory.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "slice 5 supplies locked native startup")
+)]
+pub(crate) mod native;
 #[allow(dead_code, reason = "inactive until T24 wires the daemon start")]
 pub(crate) mod relocation;
 
@@ -15,6 +20,7 @@ use nix::errno::Errno;
 use nix::fcntl::{OFlag, openat};
 use nix::libc;
 use nix::sys::stat::Mode;
+use orch_infra::data_dir::confined::{ConfinedDir, FileAccess};
 use orch_proto::discovery::{
     DISCOVERY_FILE, DaemonRecord, MAX_DISCOVERY_BYTES, MAX_SOCKET_PATH_BYTES,
 };
@@ -60,6 +66,37 @@ pub fn select_project_root(explicit: Option<&Path>, cwd: &Path) -> Result<PathBu
         .map_err(|source| io_error("resolve the project root", source))
 }
 
+/// R107: whether `root` holds a project pointer, which makes it a SQLite
+/// project. Read from the opened directory, following no link. Anything there
+/// that is not exactly one project id and a newline is refused, never taken
+/// for an absent pointer.
+pub(crate) fn is_pointed(root: &Path) -> Result<bool, DaemonError> {
+    let refused = || {
+        DaemonError::InvalidArguments(format!(
+            "refusing `{}`: it is not a readable project pointer",
+            orch_proto::path::escape_controls(&root.join(".orch-project").to_string_lossy())
+        ))
+    };
+    let dir = ConfinedDir::open(root).map_err(|_| refused())?;
+    let Some(file) = dir
+        .open_file_if_present(".orch-project", FileAccess::Untrusted)
+        .map_err(|_| refused())?
+    else {
+        return Ok(false);
+    };
+    let mut bytes = Vec::new();
+    // One byte past the longest pointer: a 63-byte id and its newline.
+    file.take(65)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused())?;
+    let id = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .ok_or_else(refused)?;
+    orch_infra::data_dir::paths::validate_project_id(id).map_err(|_| refused())?;
+    Ok(true)
+}
+
 /// Reject what can never be dialled: empty, relative, NUL or over the
 /// 100-byte budget. Never truncates (D4).
 pub(crate) fn validate_socket_path(path: &Path) -> Result<(), DaemonError> {
@@ -95,16 +132,25 @@ pub(crate) fn endpoint(
     explicit: Option<&Path>,
     tmpdir: &Path,
 ) -> Result<PathBuf, DaemonError> {
+    endpoint_in(&root.join(STATE_DIR).join(RUN_DIR), root, explicit, tmpdir)
+}
+
+fn endpoint_in(
+    run: &Path,
+    identity: &Path,
+    explicit: Option<&Path>,
+    tmpdir: &Path,
+) -> Result<PathBuf, DaemonError> {
     if let Some(path) = explicit {
         validate_socket_path(path)?;
         return Ok(path.to_path_buf());
     }
-    let default = root.join(STATE_DIR).join(RUN_DIR).join(SOCKET_NAME);
+    let default = run.join(SOCKET_NAME);
     if default.as_os_str().len() <= MAX_SOCKET_PATH_BYTES {
         return Ok(default);
     }
     let fallback = tmpdir
-        .join(format!("orch-{}", root_hash(root)))
+        .join(format!("orch-{}", root_hash(identity)))
         .join(SOCKET_NAME);
     validate_socket_path(&fallback)?;
     Ok(fallback)
@@ -964,7 +1010,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&run).unwrap().mode() & 0o777, 0o700);
     }
 
-    fn record(root: &Path, instance: &str) -> DaemonRecord {
+    pub(super) fn record(root: &Path, instance: &str) -> DaemonRecord {
         use orch_proto::path::WirePath;
         DaemonRecord {
             schema: orch_proto::discovery::DISCOVERY_SCHEMA,

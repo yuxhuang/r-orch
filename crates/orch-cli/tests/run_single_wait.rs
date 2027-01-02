@@ -26,6 +26,7 @@ impl Fixture {
             .expect("tempdir");
         std::fs::create_dir_all(dir.path().join("home")).expect("home");
         std::fs::create_dir_all(dir.path().join("p")).expect("project");
+        daemon::switch_fixture::prepare_data_home(&dir.path().join("p"));
         let fx = Fixture { dir };
         let init = fx.orch(None, &["init", "--name", "run-wait", "--adapter", "shell"]);
         assert!(init.status.success(), "init: {}", stderr(&init));
@@ -53,6 +54,7 @@ impl Fixture {
             )
             .args(args)
             .stdin(Stdio::null());
+        daemon::switch_fixture::apply_paths(&mut command, &self.root());
         if let Some(daemon) = daemon {
             daemon.apply(&mut command);
         }

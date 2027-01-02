@@ -71,9 +71,18 @@ If you worry about API keys in agent settings, read [Secrets in agent config](..
   2. Look at the file: `cat .orchestry/orchestry.lock`. A number is a real process; anything else is damage.
   3. If it is damaged, delete it: `rm .orchestry/orchestry.lock`, then run your command again.
 
-  If a daemon does run when you delete the lock, it reports `ownership: LOST` at its next check (within about 10 seconds) and turns dispatch off, and it attempts to write one notice line to its standard error (best effort; `orch daemon status` is the authoritative signal). See [Lost ownership](18-daemon.md#status).
+  If a daemon does run when you delete the lock, it reports `ownership: LOST` at its next check (within about 10 seconds) and turns dispatch off, and it attempts to write one notice line to its standard error (best effort; `orch daemon status` is the authoritative signal). See [Against 1.0](18-daemon.md#status). That is the 1.0 file backend; a SQLite daemon is fenced by the lock in its data directory instead, and losing that one ends it: see the next entry.
 
   More detail: [Corrupt lock file](../RUNBOOK.md#corrupt-lock-file).
+
+### The daemon stopped by itself with `⚠ ownership lost: the data directory lock …`
+
+```text
+  ⚠ ownership lost: the data directory lock is missing or belongs to something else; dispatch is off and this daemon is stopping. Check the data folder, then start it again with `orch daemon start`
+```
+
+- **Cause.** This is a SQLite project. While the daemon ran, `orch.lock` in its data directory, or the directory itself, was deleted, replaced or made public, so the daemon can no longer prove that it alone holds the data. It notices within about a second and then stops by itself in its ordinary clean stop, and its foreground start exits with code 1: a fault, not a stop you asked for. It does not recreate or repair anything. In 1.0 a daemon in this situation stayed up and reported `ownership: LOST` instead ([Against 1.0](../RUNBOOK.md#against-10)).
+- **Do.** Find what changed the data folder and make it yours and private again (`0700`), then run `orch daemon start`. It starts with dispatch off. If it exits 4 with `data directory held by …`, another process holds the folder: a daemon started meanwhile. Check that process and stop it first. More detail: [A daemon that stopped because it lost its data lock](../RUNBOOK.md#a-daemon-that-stopped-because-it-lost-its-data-lock).
 
 ### `orch serve` or `orch run --watch` exits 4 with `Use: orch daemon dispatch on`
 

@@ -396,7 +396,7 @@ pub struct ProjectDir {
     // Declared first: the daemon is stopped (and the process table checked)
     // before the directory it serves is removed.
     daemon: Option<TestDaemon>,
-    dir: tempfile::TempDir,
+    dir: daemon::switch_fixture::ProjectDir,
 }
 
 impl ProjectDir {
@@ -462,7 +462,7 @@ pub fn initialized_project_named(name: &str) -> ProjectDir {
 /// owner-managed state by hand (a cached peer snapshot) and must do so before
 /// the daemon exists, because a running daemon's peer runtime rewrites it.
 pub fn initialized_project_unowned(name: &str) -> ProjectDir {
-    let dir = empty_project();
+    let dir = daemon::switch_fixture::ProjectDir::in_scratch(empty_project());
     let output =
         output_of(orch_command(dir.path()).args(["init", "--name", name, "--adapter", "shell"]));
     assert!(
@@ -473,12 +473,39 @@ pub fn initialized_project_unowned(name: &str) -> ProjectDir {
     ProjectDir { daemon: None, dir }
 }
 
+/// A project imported from invented 1.0 files, with no daemon yet: the way to
+/// seed what no operation of 1.1 makes, such as a finished run or a task that
+/// waits for a retry. `seed` writes below the project's `.orchestry`.
+pub fn imported_project_unowned(seed: impl FnOnce(&Path)) -> ProjectDir {
+    daemon::switch_fixture::require_hosted_ci();
+    let dir = daemon::switch_fixture::ProjectDir::in_scratch(empty_project());
+    let root = dir.path();
+    daemon::native::private_dir(&root.join(".test-home"));
+    let state = root.join(".orchestry");
+    daemon::native::private_dir(&state);
+    std::fs::write(state.join("config.yml"), "project: {name: p}\n")
+        .expect("write the invented 1.0 config");
+    seed(&state);
+    let output = output_of(
+        orch_command(root)
+            .env("TMPDIR", root.parent().expect("a scratch directory"))
+            .stdin(Stdio::null())
+            .args(["--json", "import", "--from"])
+            .arg(root),
+    );
+    assert!(output.status.success(), "`orch import` failed: {output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("the import report");
+    assert_eq!(report["detail"], "import complete", "{report}");
+    ProjectDir { daemon: None, dir }
+}
+
 /// The `orch` binary, isolated from the developer's machine: a private `HOME`,
 /// a private global config (set per child, never in this process) and a `PATH`
 /// with no agent CLIs on it (so nothing real is ever exec'd).
 pub fn orch_command(cwd: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orch"));
     command
+        .env_clear()
         .current_dir(cwd)
         .env("HOME", cwd.join(".test-home"))
         .env(
@@ -489,6 +516,7 @@ pub fn orch_command(cwd: &Path) -> Command {
         .env("PATH", "/usr/bin:/bin")
         .env_remove("ORCHESTRY_DEBUG")
         .env_remove("ORCH_AGENT_ID");
+    daemon::switch_fixture::apply_paths(&mut command, cwd);
     daemon::apply_for(cwd, &mut command);
     command
 }
@@ -1103,129 +1131,244 @@ pub fn tool_text(response: &Value) -> &str {
         .unwrap_or_else(|| panic!("no text content in {response}"))
 }
 
-/// A deterministic stall for the daemon's state permit: while engaged, reading
-/// `.orchestry/config.yml` blocks. Only some daemon operations read it (a
-/// `status` call, the dispatch loop's interval poll; not `task_add`), so a test
-/// that needs the permit held calls [`Self::await_reader`] after sending one of
-/// those. Nothing here is a timing oracle — the file is a FIFO with no writer
-/// until [`Self::release`].
+/// A private socket in front of a project's test daemon. The hello and every
+/// reply pass at once; a request frame waits while the gate is held, so a test
+/// keeps calls in flight with no timing assumption. Point a client at it with
+/// `ORCH_SOCKET`; it lies in the daemon's own test socket root.
 #[cfg(unix)]
-pub struct ConfigStall {
-    config: std::path::PathBuf,
-    real: std::path::PathBuf,
-    fifo: std::path::PathBuf,
-    content: Vec<u8>,
-    writer: Option<Worker>,
-    /// The write end [`Self::await_reader`] opened; it keeps the stalled
-    /// reader blocked in `read` until [`Self::release`] feeds it.
-    held: Option<std::fs::File>,
+pub struct RequestGate {
+    socket: std::path::PathBuf,
+    state: GateState,
+    accepting: Option<JoinHandle<()>>,
 }
 
 #[cfg(unix)]
-impl ConfigStall {
-    /// Swap `config.yml` for a FIFO (hard-linked, so the test keeps a second
-    /// name for it after it restores the real file).
-    pub fn engage(project: &Path) -> Self {
-        let dir = project.join(".orchestry");
-        let config = dir.join("config.yml");
-        let real = dir.join("config.yml.real");
-        let fifo = dir.join("config.fifo");
-        let content = std::fs::read(&config).expect("read config.yml");
-        std::fs::rename(&config, &real).expect("move the real config aside");
-        let made = output_of(Command::new("mkfifo").arg(&fifo));
-        assert!(made.status.success(), "mkfifo failed");
-        std::fs::hard_link(&fifo, &config).expect("link the fifo as config.yml");
+type GateState = Arc<(Mutex<Gate>, Condvar)>;
+
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct Gate {
+    held: bool,
+    stopped: bool,
+    /// The operation of each request frame, in the order they arrived since the
+    /// last [`RequestGate::hold`].
+    received: Vec<String>,
+    /// The operation of each request frame passed on to the daemon.
+    forwarded: Vec<String>,
+    /// The operation of each passed-on request whose client has since closed its
+    /// connection, after that end of stream was passed on too.
+    hung_up: Vec<String>,
+}
+
+#[cfg(unix)]
+impl RequestGate {
+    pub fn start(daemon: &TestDaemon) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let socket = daemon.socket_dir().join("gate.sock");
+        let listener = UnixListener::bind(&socket).expect("bind the gate socket");
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+            .expect("make the gate socket private");
+        let state = GateState::default();
+        let (shared, upstream) = (Arc::clone(&state), daemon.socket().to_path_buf());
+        let accepting = thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { break };
+                if shared.0.lock().expect("the gate state").stopped {
+                    break;
+                }
+                let server = UnixStream::connect(&upstream).expect("the gate reaches the daemon");
+                let shared = Arc::clone(&shared);
+                thread::spawn(move || relay(client, server, &shared));
+            }
+        });
         Self {
-            config,
-            real,
-            fifo,
-            content,
-            writer: None,
-            held: None,
+            socket,
+            state,
+            accepting: Some(accepting),
         }
     }
 
-    /// Block until a read of `config.yml` has opened the FIFO, so the call
-    /// performing it holds the daemon's state permit and every later call
-    /// queues behind it. A write end opened without blocking succeeds only
-    /// once a reader exists (ENXIO before); it is kept as the feeder.
-    pub fn await_reader(&mut self) {
-        use std::os::unix::fs::OpenOptionsExt;
-        let deadline = Instant::now() + TIMEOUT;
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(&self.fifo)
-            {
-                Ok(file) => {
-                    self.held = Some(file);
-                    return;
-                }
-                Err(err) if err.raw_os_error() == Some(nix::libc::ENXIO) => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "nothing read the stalled config.yml within {TIMEOUT:?}"
-                    );
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(err) => panic!("open the config fifo for writing: {err}"),
+    /// The value of `ORCH_SOCKET` for a client that goes through the gate.
+    pub fn socket(&self) -> String {
+        self.socket.display().to_string()
+    }
+
+    /// Keep every request that arrives from now on.
+    pub fn hold(&self) {
+        let mut gate = self.state.0.lock().expect("the gate state");
+        gate.held = true;
+        gate.received.clear();
+    }
+
+    /// Pass on the kept requests, and every later one at once.
+    pub fn release(&self) {
+        self.state.0.lock().expect("the gate state").held = false;
+        self.state.1.notify_all();
+    }
+
+    /// Wait until `count` requests have arrived since [`Self::hold`].
+    pub fn await_held(&self, count: usize) {
+        self.await_state("held requests", |gate| gate.received.len() >= count);
+    }
+
+    /// Wait until `count` requests for `op` have been passed on.
+    pub fn await_forwarded(&self, op: &str, count: usize) {
+        self.await_state(op, |gate| {
+            gate.forwarded.iter().filter(|seen| *seen == op).count() >= count
+        });
+    }
+
+    /// Wait until the clients of `count` passed-on `op` requests have closed
+    /// and the daemon's side has been told.
+    pub fn await_hung_up(&self, op: &str, count: usize) {
+        self.await_state(op, |gate| {
+            gate.hung_up.iter().filter(|seen| *seen == op).count() >= count
+        });
+    }
+
+    fn await_state(&self, what: &str, reached: impl Fn(&Gate) -> bool) {
+        let gate = self.state.0.lock().expect("the gate state");
+        let (gate, outcome) = self
+            .state
+            .1
+            .wait_timeout_while(gate, TIMEOUT, |gate| !reached(gate))
+            .expect("the gate state");
+        assert!(
+            !outcome.timed_out(),
+            "the gate waited {TIMEOUT:?} for {what}: {gate:?}"
+        );
+    }
+}
+
+/// One connection through the gate, until its client closes.
+#[cfg(unix)]
+fn relay(
+    client: std::os::unix::net::UnixStream,
+    mut server: std::os::unix::net::UnixStream,
+    state: &GateState,
+) {
+    use std::net::Shutdown;
+
+    let mut replies = server.try_clone().expect("clone the daemon side");
+    let mut answered = client.try_clone().expect("clone the client side");
+    thread::spawn(move || {
+        let _ = std::io::copy(&mut replies, &mut answered);
+        let _ = answered.shutdown(Shutdown::Write);
+    });
+    let (lock, changed) = &**state;
+    let mut requests = BufReader::new(client);
+    let mut passed = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match requests.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // The hello carries no operation and is never kept.
+        let op = serde_json::from_slice::<Value>(&line)
+            .ok()
+            .and_then(|frame| frame["req"]["op"].as_str().map(str::to_owned));
+        if let Some(op) = &op {
+            let mut gate = lock.lock().expect("the gate state");
+            gate.received.push(op.clone());
+            changed.notify_all();
+            let gate = changed
+                .wait_while(gate, |gate| gate.held && !gate.stopped)
+                .expect("the gate state");
+            if gate.stopped {
+                break;
             }
         }
-    }
-
-    /// Put the real config back for every later read, then feed the one read
-    /// that may already be blocked on the FIFO.
-    pub fn release(&mut self) {
-        std::fs::rename(&self.real, &self.config).expect("restore the real config");
-        if let Some(mut held) = self.held.take() {
-            held.write_all(&self.content)
-                .expect("feed the stalled reader");
-            return;
+        if server.write_all(&line).is_err() {
+            break;
         }
-        let (fifo, content) = (self.fifo.clone(), self.content.clone());
-        self.writer = Some(Worker::spawn(move || {
-            // Blocks until the stalled reader (if any) opens its end.
-            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(fifo) {
-                let _ = file.write_all(&content);
-            }
-        }));
-    }
-
-    /// Open (and immediately keep) a non-blocking read end, so a feeder whose
-    /// `open(write)` is still waiting for a reader returns.
-    fn open_read_end(&self) -> std::io::Result<std::fs::File> {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&self.fifo)
-    }
-
-    /// Join the feeder. If the stalled reader never reached the FIFO (it
-    /// opened the restored file instead), open a read end so the feeder's
-    /// `open` returns.
-    pub fn finish(mut self) {
-        if let Some(writer) = self.writer.take() {
-            let _unblock = self.open_read_end();
-            assert!(
-                writer.finish_within(TIMEOUT),
-                "the fifo feeder did not finish within {TIMEOUT:?}"
-            );
+        if let Some(op) = op {
+            lock.lock()
+                .expect("the gate state")
+                .forwarded
+                .push(op.clone());
+            changed.notify_all();
+            passed.push(op);
         }
+    }
+    let _ = server.shutdown(Shutdown::Write);
+    lock.lock().expect("the gate state").hung_up.extend(passed);
+    changed.notify_all();
+}
+
+#[cfg(unix)]
+impl Drop for RequestGate {
+    fn drop(&mut self) {
+        self.state.0.lock().expect("the gate state").stopped = true;
+        self.state.1.notify_all();
+        // Wakes the accept loop, which then sees `stopped`.
+        let woken = std::os::unix::net::UnixStream::connect(&self.socket).is_ok();
+        if let Some(accepting) = self.accepting.take()
+            && woken
+        {
+            let _ = accepting.join();
+        }
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// The database's write lock, held from outside the daemon: while it is held no
+/// write commits and the daemon's writer keeps retrying. Reads go on.
+#[cfg(unix)]
+pub struct WriteLock(Child);
+
+#[cfg(unix)]
+impl WriteLock {
+    pub fn hold(project: &Path) -> Self {
+        const HOLDER: &str = "import sqlite3,sys\n\
+            c=sqlite3.connect(sys.argv[1],isolation_level=None,timeout=30)\n\
+            c.execute('BEGIN IMMEDIATE')\n\
+            print('held',flush=True)\n\
+            sys.stdin.readline()\n\
+            c.execute('ROLLBACK')";
+        let mut holder = Command::new("/usr/bin/python3")
+            .env_clear()
+            .env("HOME", project.join(".test-home"))
+            .args(["-I", "-c", HOLDER])
+            .arg(daemon::native::data_dir(project).join("orch.db"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start the lock holder");
+        let stdout = holder.stdout.take().expect("piped stdout");
+        let lock = Self(holder);
+        let line = spawn_bounded("the lock holder", move || {
+            let mut line = String::new();
+            let _ = BufReader::new(stdout).read_line(&mut line);
+            line
+        })
+        .join(TIMEOUT);
+        assert_eq!(line, "held\n", "the write lock was not taken");
+        lock
+    }
+
+    pub fn release(mut self) {
+        let mut stdin = self.0.stdin.take().expect("piped stdin");
+        stdin.write_all(b"\n").expect("ask the holder to let go");
+        drop(stdin);
+        assert!(
+            wait_until(TIMEOUT, || matches!(self.0.try_wait(), Ok(Some(_)))),
+            "the lock holder did not exit"
+        );
+        let status = self.0.wait().expect("reap the lock holder");
+        assert!(status.success(), "the lock holder failed: {status}");
     }
 }
 
 #[cfg(unix)]
-impl Drop for ConfigStall {
-    /// A test that fails before [`Self::finish`] must not leave the feeder
-    /// blocked in `open` for the rest of the test binary's life.
+impl Drop for WriteLock {
     fn drop(&mut self) {
-        if self.writer.is_some() {
-            let _unblock = self.open_read_end();
-            if let Some(writer) = self.writer.take() {
-                let _ = writer.finish_within(TIMEOUT);
-            }
+        if matches!(self.0.try_wait(), Ok(None)) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
     }
 }

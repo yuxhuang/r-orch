@@ -11,6 +11,13 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use orch_core::store::{
+    Caller, Entity, EntityKind, Filter, Lane, PageRequest, Principal, Storage, StorageExt,
+};
+use orch_domain::RunStatus;
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+
 /// One `orch` binary under test.
 #[derive(Clone, Debug)]
 pub struct Reader {
@@ -121,19 +128,24 @@ impl Sandbox {
     /// `orch serve` / `orch run --watch` itself, which *is* a daemon start and
     /// must not also own this one.
     pub fn new(init_reader: &Reader) -> Sandbox {
-        let parent = tempfile::tempdir().unwrap();
+        Self::new_with_init_args(init_reader, &["init"])
+    }
+
+    pub fn new_with_init_args(init_reader: &Reader, args: &[&str]) -> Sandbox {
+        let parent = daemon::native::scratch(".tmp");
         let project = parent.path().canonicalize().unwrap().join("proj");
-        fs::create_dir(&project).unwrap();
+        let home = daemon::native::scratch(".tmp");
+        daemon::native::prepare(&project, home.path());
         let sb = Sandbox {
             daemon: None,
             _parent: parent,
             project,
-            home: tempfile::tempdir().unwrap(),
-            bin: tempfile::tempdir().unwrap(),
-            rec: tempfile::tempdir().unwrap(),
+            home,
+            bin: daemon::native::scratch(".tmp"),
+            rec: daemon::native::scratch(".tmp"),
         };
         sb.install_fakes();
-        let out = sb.run(init_reader, &["init"], None);
+        let out = sb.run(init_reader, args, None);
         assert!(out.ok(), "init failed: {}", out.all());
         sb
     }
@@ -166,7 +178,7 @@ impl Sandbox {
         sb
     }
 
-    fn start_daemon(&mut self, version: &str) {
+    pub fn start_daemon(&mut self, version: &str) {
         let path = std::ffi::OsString::from(format!("{}:/usr/bin:/bin", self.bin.path().display()));
         let path = PathBuf::from(path);
         self.daemon = Some(TestDaemon::start_with_env(
@@ -203,6 +215,21 @@ impl Sandbox {
         self.start_daemon("2.1.2");
     }
 
+    /// The inert `legacy.config` row the import keeps for the configuration
+    /// keys 1.1 does not name, read through the typed store while no daemon
+    /// holds the database. A fresh daemon is started again afterwards.
+    pub fn extension_keys(&mut self) -> serde_json::Value {
+        let project = self.project.clone();
+        let mut row = None;
+        self.with_daemon_stopped(|| {
+            row = Some(stored_entity(&project, EntityKind::Config, "legacy.config"));
+        });
+        let Some(Entity::Config(row)) = row else {
+            panic!("legacy.config is not a configuration row");
+        };
+        serde_json::from_str(&row.value).expect("unknown keys as JSON")
+    }
+
     fn install_fakes(&self) {
         let fx = fixtures();
         for (cli, script, capture) in FAKES {
@@ -211,8 +238,10 @@ impl Sandbox {
                 "#!/bin/sh\n\
                  rec=\"${{ORCH_T1_REC:?}}\"\n\
                  real='{real}'\n\
-                 for a in \"$@\"; do case \"$a\" in --version) exec \"$real\" \"$@\";; esac; done\n\
+                 for a in \"$@\"; do case \"$a\" in --version)\n\
+                   printf '%s\\n' --version >> \"$rec/{cli}.helpers\"; exec \"$real\" \"$@\";; esac; done\n\
                  if [ '{cli}' = opencode ] && [ \"$1\" = run ] && [ \"$2\" = --help ]; then\n\
+                   printf '%s\\n' 'run --help' >> \"$rec/{cli}.helpers\"\n\
                    printf '%s\\n' '  --model, -m string   Model in the format provider/model#variant'; exit 0; fi\n\
                  n=$(ls \"$rec\" | grep -c '^{cli}\\.[0-9]*\\.argv$')\n\
                  printf '%s\\0' \"$@\" > \"$rec/{cli}.$n.argv\"\n\
@@ -254,7 +283,6 @@ impl Sandbox {
         let mut c = Command::new(&reader.bin);
         c.current_dir(&self.project)
             .env_clear()
-            .env("HOME", self.home.path())
             .env(
                 "ORCHESTRY_GLOBAL_CONFIG_PATH",
                 self.home.path().join("global.yml"),
@@ -267,6 +295,7 @@ impl Sandbox {
             .env("NO_COLOR", "1")
             .env("EDITOR", "false")
             .env("ORCH_FAKE_VERSION", "2.1.2");
+        daemon::native::apply(&mut c, &self.project, self.home.path());
         if let Some(daemon) = &self.daemon {
             daemon.apply(&mut c);
         }
@@ -311,6 +340,122 @@ impl Sandbox {
         }
     }
 
+    pub fn read_json(&self, args: &[&str]) -> serde_json::Value {
+        let mut command = Vec::with_capacity(args.len() + 1);
+        command.push("--json");
+        command.extend_from_slice(args);
+        let out = self.run(&new_reader(), &command, None);
+        assert!(out.ok(), "{args:?}: {}", out.all());
+        serde_json::from_str(&out.stdout).expect("CLI JSON")
+    }
+
+    pub fn client<T>(
+        &self,
+        request: impl AsyncFnOnce(&mut orch_client::protocol3::ordinary::OrdinarySession) -> T,
+    ) -> T {
+        daemon::native::with_client(
+            &self.project,
+            self.daemon.as_ref().expect("project daemon").socket(),
+            request,
+        )
+    }
+
+    pub fn agent_snapshot(&self, id: &str) -> serde_json::Value {
+        use orch_proto::{bounded::Id, ops::args::AgentGetArgs};
+        let cli = self.read_json(&["agent", "show", id]);
+        assert_eq!(cli["id"], id);
+        let row = self.client(async |client| {
+            client
+                .agent_get(AgentGetArgs {
+                    id: Id::new(id).expect("agent id"),
+                    effective: false,
+                })
+                .await
+                .expect("versioned agent")
+        });
+        assert_eq!(
+            serde_json::to_value(&row.agent.entity).expect("agent JSON"),
+            cli
+        );
+        serde_json::json!(row.agent)
+    }
+
+    pub fn update_fields(
+        &self,
+        args: serde_json::Value,
+    ) -> Result<orch_client::protocol3::ordinary::AuthoredAgent3, orch_client::ClientError> {
+        use orch_client::protocol3::ordinary::KeyedReply;
+        use orch_proto::{ops::args::AgentUpdateFieldsArgs, v3::key::RequestKey};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let args: AgentUpdateFieldsArgs = serde_json::from_value(args).expect("typed agent update");
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key =
+            RequestKey::new(format!("seventh-agent-update-{serial}")).expect("valid request key");
+        match self.client(async |client| client.agent_update_fields(args, key, None).await)? {
+            KeyedReply::Applied(result) => Ok(result),
+            _ => panic!("fresh request key returned a replay"),
+        }
+    }
+
+    pub fn check_adapter_switch(
+        &self,
+        id: &str,
+        adapter: &str,
+        model: Option<&str>,
+        diagnostics: &[&str],
+    ) {
+        use orch_proto::error::Execution;
+        use serde_json::json;
+
+        let before = self.agent_snapshot(id);
+        assert_eq!(before["adapter"], "claude");
+        assert!(
+            before["config"]["effort"].is_string(),
+            "fixture requires stored effort"
+        );
+        let model_patch = model.map_or_else(|| json!("clear"), |model| json!({"set": model}));
+        let mut args = json!({"id": id, "adapter": adapter, "model": model_patch});
+        let refusal = self
+            .update_fields(args.clone())
+            .expect_err("incompatible effort");
+        let orch_client::ClientError::Remote(body) = refusal else {
+            panic!("expected adapter validator's refusal: {refusal}");
+        };
+        assert_eq!(body.execution, Execution::NotExecuted);
+        let text = body.message.as_str();
+        for needle in diagnostics {
+            assert!(text.contains(needle), "message lacks `{needle}`: {text}");
+        }
+        assert_eq!(self.agent_snapshot(id), before);
+
+        args["effort"] = json!("clear");
+        let applied = self
+            .update_fields(args)
+            .expect("atomic adapter switch and clear");
+        let after = self.agent_snapshot(id);
+        assert_eq!(after, json!(applied.agent));
+        assert_eq!(after["adapter"], adapter);
+        assert_eq!(after["config"]["model"], json!(model));
+        assert!(after["config"]["effort"].is_null());
+        assert!(
+            after["revision"].as_u64().expect("new revision")
+                > before["revision"].as_u64().expect("old revision")
+        );
+    }
+
+    pub fn add_agent(&self, name: &str, adapter: &str, flags: &[&str]) -> String {
+        let mut args = vec!["agent", "add", name, "--adapter", adapter, "--quiet"];
+        if adapter == "shell" {
+            args.extend(["--command", "printf shell-ok"]);
+        }
+        args.extend_from_slice(flags);
+        let out = self.run(&new_reader(), &args, None);
+        assert!(out.ok(), "{args:?}: {}", out.all());
+        out.stdout.trim().to_owned()
+    }
+
     /// Every file under `agents/`, sorted, as `(name, bytes)`.
     pub fn agent_bytes(&self) -> Vec<(String, Vec<u8>)> {
         let mut files: Vec<_> = fs::read_dir(self.agents_dir())
@@ -328,9 +473,10 @@ impl Sandbox {
         files
     }
 
-    /// Create an agent with `reader`, then inject `effort` structurally into
-    /// both the definition file and the index cache. This is how a legacy or
-    /// hand-edited store looks to a reader; it never goes through a validator.
+    /// Create an agent holding `effort`. This workspace's binary authors it
+    /// and the typed row is read back. The baseline reader keeps 1.0 files, so
+    /// there the value is injected into the definition and the index cache.
+    /// A stored value no validator accepts has to be imported instead.
     pub fn seed_agent(
         &self,
         reader: &Reader,
@@ -355,11 +501,20 @@ impl Sandbox {
         if let Some(m) = model {
             args.extend(["--model", m]);
         }
+        let authored = effort.filter(|_| reader.name == "new");
+        if let Some(effort) = authored {
+            args.extend(["--effort", effort]);
+        }
         let out = self.run(reader, &args, None);
         assert!(out.ok(), "agent add failed: {}", out.all());
         let id = out.stdout.trim().to_owned();
         if let Some(effort) = effort {
-            self.inject_effort(&id, effort);
+            if authored.is_some() {
+                let row = self.agent_snapshot(&id);
+                assert_eq!(row["config"]["effort"], effort, "{row}");
+            } else {
+                self.inject_effort(&id, effort);
+            }
         }
         id
     }
@@ -404,9 +559,163 @@ impl Sandbox {
         found.into_iter().map(|(_, args)| args).collect()
     }
 
+    /// The `--version` and `run --help` invocations of the fake `opencode`
+    /// since the last [`Sandbox::clear_helpers`]. `init` probes the version,
+    /// so a test clears the log right before the action it looks at.
+    pub fn helpers(&self) -> Vec<String> {
+        match fs::read_to_string(self.rec.path().join("opencode.helpers")) {
+            Ok(log) => log.lines().map(str::to_owned).collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("helper log: {error}"),
+        }
+    }
+
+    pub fn clear_helpers(&self) {
+        match fs::remove_file(self.rec.path().join("opencode.helpers")) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => panic!("helper log: {error}"),
+        }
+    }
+
+    /// No `opencode` helper process was started since the log was cleared. The
+    /// same wrapper is then run as a helper, to show that the log catches one.
+    pub fn assert_no_helper(&self) {
+        assert_eq!(
+            self.helpers(),
+            Vec::<String>::new(),
+            "an opencode helper process was started"
+        );
+        for args in [&["--version"][..], &["run", "--help"][..]] {
+            let status = Command::new(self.bin.path().join("opencode"))
+                .args(args)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("ORCH_T1_REC", self.rec.path())
+                .env("ORCH_FAKE_VERSION", "2.1.2")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .status()
+                .expect("run the fake opencode");
+            assert!(status.success(), "{args:?}: {status}");
+        }
+        assert_eq!(
+            self.helpers(),
+            ["--version", "run --help"],
+            "the helper log misses a helper"
+        );
+        self.clear_helpers();
+    }
+
     pub fn recorded_stdin(&self, cli: &str, n: usize) -> Option<String> {
         fs::read_to_string(self.rec.path().join(format!("{cli}.{n}.stdin"))).ok()
     }
+}
+
+/// `project`'s database, opened as its owner. The caller holds no daemon on
+/// the project.
+fn open_stored(project: &Path) -> (SqliteStorage, Caller) {
+    let holder = Holder {
+        kind: LockKind::Import,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "synthetic typed observer".into(),
+    };
+    let data = DataDir::acquire(&daemon::native::data_dir(project), &holder)
+        .expect("a database no daemon holds");
+    let caller = Caller {
+        project: fs::read_to_string(project.join(".orch-project"))
+            .expect("project pointer")
+            .trim_end_matches('\n')
+            .to_owned(),
+        principal: Principal::Owner {
+            identity: "local_owner".into(),
+        },
+    };
+    let storage = SqliteStorage::open(std::sync::Arc::new(data), StorageOptions::default())
+        .expect("typed storage");
+    (storage, caller)
+}
+
+fn typed_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("typed storage runtime")
+}
+
+/// The statuses of the stored runs of task `task`. The caller holds no daemon
+/// on the project.
+pub fn stored_run_statuses(project: &Path, task: &str) -> Vec<RunStatus> {
+    typed_runtime().block_on(async {
+        let (storage, caller) = open_stored(project);
+        let view = storage.read(caller).await.expect("typed read");
+        let filter = Filter::Runs {
+            task: Some(task.to_owned()),
+            agent: None,
+            finished_since: None,
+        };
+        let page = view
+            .list(&filter, &PageRequest::default())
+            .await
+            .expect("typed runs");
+        assert!(page.next_cursor.is_none(), "more runs than one page");
+        drop(view);
+        storage.close().await.expect("close storage");
+        page.items
+            .into_iter()
+            .map(|record| match record.entity {
+                Entity::Run(run) => run.status,
+                other => panic!("not a run row: {other:?}"),
+            })
+            .collect()
+    })
+}
+
+/// One row of `project`'s database, read through the typed store. The caller
+/// holds no daemon on the project: nothing may act on the row first.
+pub fn stored_entity(project: &Path, kind: EntityKind, id: &str) -> Entity {
+    typed_runtime().block_on(async {
+        let (storage, caller) = open_stored(project);
+        let view = storage.read(caller).await.expect("typed read");
+        let record = view
+            .get(kind, id)
+            .await
+            .expect("typed row")
+            .unwrap_or_else(|| panic!("no row `{id}`"));
+        drop(view);
+        storage.close().await.expect("close storage");
+        record.entity
+    })
+}
+
+/// Replace the stored model of agent `id` while no daemon holds the database.
+/// Authoring refuses an effort on a model the table does not know, so a test
+/// that needs that state writes the row.
+pub fn store_agent_model(project: &Path, id: &str, model: &str) {
+    typed_runtime().block_on(async {
+        let (storage, caller) = open_stored(project);
+        let view = storage.read(caller.clone()).await.expect("typed read");
+        let record = view
+            .get(EntityKind::Agent, id)
+            .await
+            .expect("typed row")
+            .unwrap_or_else(|| panic!("no agent `{id}`"));
+        drop(view);
+        let Entity::Agent(mut agent) = record.entity else {
+            panic!("`{id}` is not an agent row");
+        };
+        agent.config.model = Some(model.to_owned());
+        let revision = record.revision;
+        storage
+            .transaction(caller, Lane::Entities, move |unit| {
+                unit.update(Entity::Agent(agent), revision).map(drop)
+            })
+            .await
+            .expect("write the agent row");
+        storage.close().await.expect("close storage");
+    });
 }
 
 /// The CLI executable name an adapter spawns.

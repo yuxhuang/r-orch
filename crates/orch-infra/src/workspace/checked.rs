@@ -1779,109 +1779,121 @@ impl TaskWorkspaceManager for GitWorkspaceManager {
             .collect())
     }
     async fn merge_back_for_task(&self, id: &str, branch: &str) -> Result<MergeResult> {
-        check_branch(id, branch)?;
-        let project = self.project()?;
-        let _lock = project.hold().await?;
-        self.layout(project).await?;
-        let prefix = project.prefix(false)?;
-        let dir = checked("preflight", prefix.parent.open_dir_no_mount(id))?;
-        let checkout = self.verify(project, &prefix, id, &dir).await?;
-        if checkout.branch.as_deref() != Some(branch) {
-            return at("preflight", "recorded branch differs from checkout");
-        }
-        let oid = checkout
-            .oid
-            .as_deref()
-            .ok_or_else(|| refusal("workspace preflight: missing checkout ref"))?;
-        let name = self
-            .merge_identity(project, &prefix, (id, &dir), branch, "user.name")
-            .await?;
-        let email = self
-            .merge_identity(project, &prefix, (id, &dir), branch, "user.email")
-            .await?;
-        if self
-            .ref_oid(project, Some(&prefix), Some((id, &dir)), id, branch)
-            .await?
-            != oid
-        {
-            return at("preflight", "ref moved");
-        }
-        let result = self
-            .git(
-                project,
-                Some(&prefix),
-                Some((id, &dir)),
-                &[
-                    "-c",
-                    "user.useConfigOnly=true",
-                    // Pin both roles to the validated local values, even if
-                    // trusted Git config also declares role-specific identities.
-                    "-c",
-                    &format!("author.name={name}"),
-                    "-c",
-                    &format!("author.email={email}"),
-                    "-c",
-                    &format!("committer.name={name}"),
-                    "-c",
-                    &format!("committer.email={email}"),
+        // Trial 40 reports the failed stage without echoing Git or workspace details.
+        let mut stage = "preflight";
+        let result = async {
+            check_branch(id, branch)?;
+            let project = self.project()?;
+            let _lock = project.hold().await?;
+            self.layout(project).await?;
+            let prefix = project.prefix(false)?;
+            let dir = checked("preflight", prefix.parent.open_dir_no_mount(id))?;
+            let checkout = self.verify(project, &prefix, id, &dir).await?;
+            if checkout.branch.as_deref() != Some(branch) {
+                return at("preflight", "recorded branch differs from checkout");
+            }
+            let oid = checkout
+                .oid
+                .as_deref()
+                .ok_or_else(|| refusal("workspace preflight: missing checkout ref"))?;
+            let name = self
+                .merge_identity(project, &prefix, (id, &dir), branch, "user.name")
+                .await?;
+            let email = self
+                .merge_identity(project, &prefix, (id, &dir), branch, "user.email")
+                .await?;
+            if self
+                .ref_oid(project, Some(&prefix), Some((id, &dir)), id, branch)
+                .await?
+                != oid
+            {
+                return at("preflight", "ref moved");
+            }
+            stage = "merge code";
+            let result = self
+                .git(
+                    project,
+                    Some(&prefix),
+                    Some((id, &dir)),
+                    &[
+                        "-c",
+                        "user.useConfigOnly=true",
+                        // Pin both roles to the validated local values, even if
+                        // trusted Git config also declares role-specific identities.
+                        "-c",
+                        &format!("author.name={name}"),
+                        "-c",
+                        &format!("author.email={email}"),
+                        "-c",
+                        &format!("committer.name={name}"),
+                        "-c",
+                        &format!("committer.email={email}"),
+                        "merge",
+                        "--no-ff",
+                        oid,
+                        "-m",
+                        &format!("Merge {branch}"),
+                    ],
+                )
+                .await?;
+            if result.code == 0 {
+                return Ok(MergeResult::Success);
+            }
+            let info = crate::workspace::merge::truncate_utf16(result.combined.trim(), 1000);
+            if result.code != 1 {
+                return at(
                     "merge",
-                    "--no-ff",
-                    oid,
-                    "-m",
-                    &format!("Merge {branch}"),
-                ],
-            )
-            .await?;
-        if result.code == 0 {
-            return Ok(MergeResult::Success);
+                    format!("git exited with code {}: {info}", result.code),
+                );
+            }
+            stage = "not confirmed";
+            let head = self
+                .git(
+                    project,
+                    Some(&prefix),
+                    Some((id, &dir)),
+                    &["rev-parse", "--verify", "MERGE_HEAD"],
+                )
+                .await?;
+            let unmerged = self
+                .git(
+                    project,
+                    Some(&prefix),
+                    Some((id, &dir)),
+                    &["-c", "core.quotepath=true", "ls-files", "--unmerged"],
+                )
+                .await?;
+            if head.code != 0
+                || head.stdout.trim() != oid
+                || unmerged.code != 0
+                || unmerged.stdout.is_empty()
+            {
+                return at("merge", format!("git did not confirm a conflict: {info}"));
+            }
+            stage = "abort";
+            let abort = self
+                .git(
+                    project,
+                    Some(&prefix),
+                    Some((id, &dir)),
+                    &["merge", "--abort"],
+                )
+                .await?;
+            if abort.code != 0 {
+                let diagnostic =
+                    crate::workspace::merge::truncate_utf16(abort.combined.trim(), 1000);
+                return at(
+                    "merge abort",
+                    format!("git exited with code {}: {diagnostic}", abort.code),
+                );
+            }
+            Ok(MergeResult::Conflict {
+                conflict_info: info,
+            })
         }
-        let info = crate::workspace::merge::truncate_utf16(result.combined.trim(), 1000);
-        if result.code != 1 {
-            return at(
-                "merge",
-                format!("git exited with code {}: {info}", result.code),
-            );
-        }
-        let head = self
-            .git(
-                project,
-                Some(&prefix),
-                Some((id, &dir)),
-                &["rev-parse", "--verify", "MERGE_HEAD"],
-            )
-            .await?;
-        let unmerged = self
-            .git(
-                project,
-                Some(&prefix),
-                Some((id, &dir)),
-                &["-c", "core.quotepath=true", "ls-files", "--unmerged"],
-            )
-            .await?;
-        if head.code != 0
-            || head.stdout.trim() != oid
-            || unmerged.code != 0
-            || unmerged.stdout.is_empty()
-        {
-            return at("merge", format!("git did not confirm a conflict: {info}"));
-        }
-        let abort = self
-            .git(
-                project,
-                Some(&prefix),
-                Some((id, &dir)),
-                &["merge", "--abort"],
-            )
-            .await?;
-        if abort.code != 0 {
-            let diagnostic = crate::workspace::merge::truncate_utf16(abort.combined.trim(), 1000);
-            return at(
-                "merge abort",
-                format!("git exited with code {}: {diagnostic}", abort.code),
-            );
-        }
-        Ok(MergeResult::Conflict {
-            conflict_info: info,
+        .await;
+        result.inspect_err(|_| {
+            tracing::warn!(target: "trial40_s08b", "s08b merge stage: {stage}");
         })
     }
     async fn cleanup_for_task(&self, id: &str, branch: Option<&str>) -> Result<()> {

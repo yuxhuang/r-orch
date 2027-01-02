@@ -3,6 +3,10 @@
 //! unless the whole reply holds. The peers are scripted streams; no daemon takes
 //! part and no file is exported.
 
+#[path = "support/isolated_project.rs"]
+mod isolated_project;
+use isolated_project::isolated_project_case;
+
 use orch_client::protocol3::db_export::{ExportError, invoke, invoke_with_transport};
 use orch_client::{ClientConfig, ClientError, NoDaemon, Project};
 use orch_proto::bounded::{BoundedString, Id};
@@ -424,10 +428,20 @@ async fn a_connection_lost_before_the_welcome_gets_no_notice() {
     assert_eq!(around_notice(&harness.log).2, 0);
 }
 
+isolated_project_case!(
+    the_project_socket_reports_that_no_daemon_answers_without_a_notice,
+    isolated_the_project_socket_reports_that_no_daemon_answers_without_a_notice,
+    false
+);
+
 #[tokio::test]
-async fn the_project_socket_reports_that_no_daemon_answers_without_a_notice() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_the_project_socket_reports_that_no_daemon_answers_without_a_notice() {
+    isolated_project::create_discovery_run();
     let harness = Harness::new();
     let root = harness.root.path().to_path_buf();
+    std::fs::write(root.join(".orch-project"), "proj_db_export_fixture\n")
+        .expect("write the invented project pointer");
     let config = ClientConfig {
         cwd: root.clone(),
         project_root: Some(root.clone()),

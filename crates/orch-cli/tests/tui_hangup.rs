@@ -8,9 +8,14 @@
 //! `crates/orch-tui/src/tty.rs`.
 //!
 //! Since S2a-cli the dashboard is a socket client of the project's daemon: it
-//! owns neither the orchestrator lock nor any agent, so "leaves with its
+//! owns neither the daemon's data lock nor any agent, so "leaves with its
 //! terminal" also means "leaves the daemon alone" — the daemon (and the lock
 //! it holds) is still there afterwards.
+//!
+//! The holder contract (spec, "Data directory"): the data directory's
+//! `orch.lock` is never deleted, its exclusive advisory lock says whether a
+//! process holds the directory, and the holder record in it names that process.
+//! The file being there proves nothing.
 //!
 //! Only a real pty shows this: `TestBackend` never goes near crossterm's
 //! event source, and a pipe has no hangup semantics to get wrong. So this is
@@ -58,9 +63,11 @@ fn orch_binary() -> PathBuf {
 /// isolated socket, so nothing here reads or writes the real `~/.orchestry`
 /// or reaches a real project's daemon.
 fn initialized_project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
-    let status = Command::new(orch_binary())
+    let mut init = Command::new(orch_binary());
+    daemon::switch_fixture::apply_paths(&mut init, dir.path());
+    let status = init
         .args(["init", "--name", "proj", "--adapter", "claude"])
         .current_dir(dir.path())
         .env("HOME", dir.path().join("home"))
@@ -69,11 +76,20 @@ fn initialized_project() -> OwnedDir {
         .status()
         .expect("init runs");
     assert!(status.success(), "init failed");
-    OwnedDir::adopt(dir)
+    OwnedDir::adopt_switch(dir)
 }
 
-fn lock_path(dir: &Path) -> PathBuf {
-    dir.join(".orchestry").join("orchestry.lock")
+/// The process that holds the project's data lock, or `None` if nobody does.
+fn lock_holder(dir: &Path) -> Option<u32> {
+    if !daemon::native::lock_is_held(dir) {
+        return None;
+    }
+    let record = std::fs::read(daemon::native::data_dir(dir).join("orch.lock"))
+        .expect("read the holder record");
+    let record: serde_json::Value = serde_json::from_slice(&record).expect("holder record");
+    record["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
 }
 
 struct Dashboard {
@@ -184,16 +200,17 @@ impl Dashboard {
 }
 
 /// A client that goes away must not take the project's daemon with it: the
-/// daemon still answers and still holds the orchestrator lock.
+/// daemon still answers and still holds the data lock.
 fn assert_daemon_untouched(project: &OwnedDir, after: Duration) {
     let status = project.daemon().control(&["daemon", "status"]);
     assert!(
         status.status.success(),
         "the daemon stopped answering {after:?} after the dashboard left: {status:?}"
     );
-    assert!(
-        lock_path(project.path()).exists(),
-        "the daemon's lock vanished {after:?} after the dashboard left"
+    assert_eq!(
+        lock_holder(project.path()),
+        Some(project.daemon().pid()),
+        "the daemon lost its lock {after:?} after the dashboard left"
     );
 }
 
@@ -203,9 +220,10 @@ fn the_dashboard_exits_when_its_pty_master_closes() {
     let mut dashboard = launch(&dir, &["tui"]);
     let screen = dashboard.screen_once_drawn();
 
-    // The daemon, not the dashboard, holds the orchestrator lock.
-    assert!(
-        lock_path(dir.path()).exists(),
+    // The daemon, not the dashboard, holds the data lock.
+    assert_eq!(
+        lock_holder(dir.path()),
+        Some(dir.daemon().pid()),
         "the daemon should hold the lock while the dashboard runs; frame:\n{screen}"
     );
 

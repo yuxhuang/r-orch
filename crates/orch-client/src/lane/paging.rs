@@ -91,18 +91,42 @@ where
 }
 
 /// The session decodes its own pages, so that an unusable one poisons it.
-impl PageSource for OrdinarySession {
+struct SessionPages<'a> {
+    session: &'a mut OrdinarySession,
+    first_commit_seq: Option<u64>,
+}
+
+impl PageSource for SessionPages<'_> {
     async fn page<T: DeserializeOwned>(
         &mut self,
         request: Request,
         page: PageArgs,
     ) -> Result<Page<T>, ClientError> {
-        self.read_page(request, page).await
+        let first = page.cursor.is_none();
+        let rows = self.session.read_page(request, page).await?;
+        // A cursor refusal restarts the walk with a new first page.
+        if first {
+            self.first_commit_seq = self.session.last_commit_seq();
+        }
+        Ok(rows)
     }
 }
 
+pub(super) async fn list_on_session(
+    request: Request,
+    session: &mut OrdinarySession,
+    deadline: Instant,
+) -> Result<(Listed, Option<u64>), ClientError> {
+    let mut source = SessionPages {
+        session,
+        first_commit_seq: None,
+    };
+    let listed = list_from(request, &mut source, deadline).await?;
+    Ok((listed, source.first_commit_seq))
+}
+
 /// [`list_all`] over any [`PageSource`].
-pub(super) async fn list_from(
+async fn list_from(
     request: Request,
     source: &mut impl PageSource,
     deadline: Instant,

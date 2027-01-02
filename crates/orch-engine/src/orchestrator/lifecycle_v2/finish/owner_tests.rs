@@ -3887,14 +3887,41 @@ async fn native_reference_restore_and_reopen_preserve_both_readable_earlier_disp
 #[tokio::test]
 async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once_on_memory()
  {
-    check_native_adapter_start("memory").await;
+    check_native_lifecycle("memory").await;
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once_on_file()
  {
-    check_native_adapter_start("file").await;
+    check_native_lifecycle("file").await;
+}
+
+// SQLite runs the same scenario groups as separate tests, so that each has its
+// own time limit. A group added to `check_native_lifecycle` needs a test here.
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_owned_runtime_settles_every_dispatch_shape_once_on_sqlite() {
+    super::super::coordinator::tests::native_owned_runtime("sqlite").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_mailbox_faults_keep_the_original_prompt_and_replay_unchanged_on_sqlite() {
+    super::super::coordinator::tests::regressions::mailbox_cases("sqlite").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_completion_regressions_settle_failure_cancel_criteria_and_merge_on_sqlite() {
+    super::super::coordinator::tests::regressions::completion_cases("sqlite").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn native_restart_regressions_renew_or_fence_the_original_child_on_sqlite() {
+    super::super::coordinator::tests::regressions::restart_cases().await;
 }
 
 #[cfg(target_os = "linux")]
@@ -3902,6 +3929,16 @@ async fn native_adapter_start_records_the_real_child_before_release_and_finishes
 async fn native_adapter_start_records_the_real_child_before_release_and_finishes_or_replays_once_on_sqlite()
  {
     check_native_adapter_start("sqlite").await;
+}
+
+#[cfg(target_os = "linux")]
+async fn check_native_lifecycle(kind: &str) {
+    use super::super::coordinator::tests::{native_owned_runtime, regressions};
+
+    native_owned_runtime(kind).await;
+    regressions::mailbox_cases(kind).await;
+    regressions::completion_cases(kind).await;
+    check_native_adapter_start(kind).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -3915,8 +3952,6 @@ async fn check_native_adapter_start(kind: &str) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use tokio_util::sync::CancellationToken;
-
-    super::super::coordinator::tests::native_owned_runtime(kind).await;
 
     for replay in [false, true] {
         let f = Fixture::new(kind).await;

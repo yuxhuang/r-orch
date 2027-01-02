@@ -170,7 +170,7 @@ fn precheck_json(raw: &str) -> Result<&str, InvalidReply> {
     Ok(trimmed)
 }
 
-fn decode_object<T: DeserializeOwned>(raw: &str) -> Result<T, InvalidReply> {
+pub(crate) fn decode_object<T: DeserializeOwned>(raw: &str) -> Result<T, InvalidReply> {
     let trimmed = precheck_json(raw)?;
     if !trimmed.starts_with('{') {
         return Err(InvalidReply);

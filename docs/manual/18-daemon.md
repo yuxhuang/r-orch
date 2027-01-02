@@ -75,8 +75,8 @@ What the daemon does **not** promise:
 
 | Command | What it does | Exit codes |
 |---|---|---|
-| `orch daemon start [--detach] [--dispatch on\|off] [--from-agent]` | Starts the daemon for the project, in the foreground unless `--detach`. Dispatch is **off** unless `--dispatch on`. Peer-link listener options are start options too; `orch daemon start --help` lists them. | 0 after a clean stop (foreground) or after readiness (`--detach`); 2, 3, 4 on refusal |
-| `orch daemon status` | Asks the running daemon for its live status. | 0; 1 with `request cancelled before execution` when the daemon lost ownership of the project while the request was waiting ([Lost ownership](#status)); 7 when no compatible daemon answers |
+| `orch daemon start [--detach] [--dispatch on\|off] [--from-agent]` | Starts the daemon for the project, in the foreground unless `--detach`. Dispatch is **off** unless `--dispatch on`. Peer-link listener options are start options too; `orch daemon start --help` lists them. | 0 after a clean stop (foreground) or after readiness (`--detach`); 1 when a SQLite daemon ended because it lost its data lock, also when the loss was found during a stop ([Lost ownership](#status)); 2, 3, 4 on refusal |
+| `orch daemon status` | Asks the running daemon for its live status. | 0; 1 with `request cancelled before execution` when a 1.0 file daemon lost ownership of the project while the request was waiting ([Against 1.0](#status)); 7 when no compatible daemon answers, which is also what a SQLite daemon leaves behind when it stopped because it lost its data lock |
 | `orch daemon stop` | Asks the daemon to shut down cleanly and waits until it confirms its cleanup and has released the project (its process has exited or it has released its ownership lock), for at most 30 s. Works across a version mismatch. | 0 on a completed clean stop; 1 when the daemon reports incomplete cleanup (`daemon shutdown cleanup failed; recovery evidence was retained`); 7 when no daemon answers, the outcome is unknown or the wait times out (with a message of its own) |
 | `orch daemon dispatch on\|off` | Turns dispatching of future work on or off in the running daemon. | 0; 7 when no compatible daemon answers |
 
@@ -176,7 +176,8 @@ reaches `daemon.log`. Credentials therefore come from the shell you started the 
 `orch daemon status` asks the running daemon, never a file, so it cannot report a daemon that has died. The plain
 output shows the daemon's PID, whether dispatch is on or off, its socket path, its instance id, how many tasks it
 is running, whether it still owns the project, the executable it was started from and when, its orch and protocol
-versions, and the number of client sessions and the cap. Ownership is one line:
+versions, and the number of client sessions and the cap. Ownership is one line (the `LOST` line only on the 1.0
+file backend, see [Against 1.0](#status)):
 
 ```text
 ownership: held
@@ -242,10 +243,39 @@ $ orch --json daemon status
 | `instance` | This daemon's id; a restarted daemon has a new one |
 | `running_tasks` | Ids of the tasks whose agents the daemon is running |
 | `busy_rejections` | Connections refused with `busy` since start, because the handshake or session capacity was full |
-| `ownership` | `held`, or `lost` when the daemon no longer owns the orchestrator lock |
+| `ownership` | `held`, or `lost` when a 1.0 file daemon no longer owns the orchestrator lock; a SQLite daemon always answers `held`, because it ends instead of reporting a loss |
 | `removed_env` | Names, never values, removed from the agents' environment |
 
-**Lost ownership.** The daemon re-checks the orchestrator lock (`.orchestry/orchestry.lock`) every 10 seconds,
+**Lost ownership.** A SQLite daemon never reports a lost lock, because it does not stay up to be asked. Every
+second, whether dispatch is on or off and also while a stop is running, it compares the lock it holds with
+`orch.lock` in its data directory. If the name no longer leads to the file it locked, or cannot be checked
+(`orch.lock` deleted, replaced or no longer private to you; the data directory replaced, renamed, made public or
+not openable), the daemon stops by itself in its ordinary controlled stop, and a foreground start ends with
+**exit code 1**. An ordinary stop with a verified lock exits with 0. The daemon checks through transport and
+SQLite drain and makes one final check while it still holds the lock. A loss during shutdown or failure to
+confirm the final check within one second also produces exit 1. The daemon leaves the lock name untouched and
+keeps the file it locked through shutdown. Afterwards
+`orch daemon status` exits 7, as after any stop; start it again with `orch daemon start`. The procedure is
+[A daemon that stopped because it lost its data lock](../RUNBOOK.md#a-daemon-that-stopped-because-it-lost-its-data-lock)
+in the runbook.
+
+The daemon writes one fixed line to its standard error when it finds the lock lost (two spaces, then `⚠`):
+
+```text
+  ⚠ ownership lost: the data directory lock is missing or belongs to something else; dispatch is off and this daemon is stopping. Check the data folder, then start it again with `orch daemon start`
+```
+
+A foreground daemon writes it to its terminal; a detached daemon (`--detach`) writes it to the capped
+`.orchestry/daemon.log`. It is best effort: it is attempted once, from a separate thread whose destination is
+fixed before the stop is woken, and it is written once the stop has begun; a full standard-error pipe holds up
+neither the loss nor the stop, and the line arrives when the pipe is read, while the end waits for it for at most
+two seconds and a line nobody reads is lost with the process. With `RUST_LOG=error` one error line reaches the
+same output after the notice,
+`ownership_lost: the data directory lock is missing or belongs to something else`.
+
+**Against 1.0.** A 1.0 daemon, and on a build that still has the file backend a project without `.orch-project`,
+is fenced by `.orchestry/orchestry.lock` instead, and it did not stop: it stayed up and reported the loss, as
+follows. The daemon re-checks the orchestrator lock (`.orchestry/orchestry.lock`) every 10 seconds,
 whether dispatch is on or off. If the file is gone, names another PID or no longer holds a PID, the daemon sets `ownership` to `lost` and
 turns dispatch off. It does not recreate the lock. Plain `orch daemon status` then prints
 `ownership: LOST — stop and restart the daemon`; `--json` and `--yaml` show `ownership` as `lost`. To recover, stop
@@ -360,7 +390,7 @@ orch's exit codes, with the one this work adds:
 | Code | Meaning |
 |---|---|
 | 0 | Success |
-| 1 | General error; also a request that was accepted but had not started when the daemon lost ownership of the project (`request cancelled before execution`) |
+| 1 | General error; also a request that was accepted but had not started when a 1.0 file daemon lost ownership of the project (`request cancelled before execution`), and the end of a SQLite daemon that stopped because it lost its data lock |
 | 2 | Invalid arguments; for a daemon start (`orch daemon start`, `orch serve`, `orch run --watch`): agent context without `--from-agent`, a user who does not own the project, or a socket that the start cannot prove stale; a foreground `orch serve` or `orch run --watch` given `--tick-interval`, `--log-file`, `--verbose` or a non-`json` `--log-format`, and `--tick-interval` on any `serve` or `run`; also `orch serve --once` while dispatch is on |
 | 3 | Not initialized: no project found |
 | 4 | Lock conflict: another daemon or live orchestrator owns the project, including `orch serve` or `orch run --watch` while a daemon runs; a second `orch serve --once` batch |

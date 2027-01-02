@@ -144,6 +144,7 @@ fn orch(dir: &Path, args: &[&str]) {
         .env("PATH", "/usr/bin:/bin")
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", global_config(dir))
         .env("NO_COLOR", "1");
+    daemon::switch_fixture::apply_paths(&mut command, dir);
     daemon::apply_for(dir, &mut command);
     let output = command.output().expect("orch runs");
     assert!(
@@ -160,14 +161,14 @@ fn global_config(dir: &Path) -> PathBuf {
 /// Two local agents (the default one `init` creates, and `local-bot`) and a
 /// registered remote `w1` whose cached status lists `rover`.
 fn project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "claude"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let mut owned = OwnedDir::adopt(dir);
+    let mut owned = OwnedDir::adopt_switch(dir);
     orch(
         owned.path(),
         &[

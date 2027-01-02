@@ -1,33 +1,37 @@
 //! `orch daemon *` verbs need no opt-in env. Every child has explicit isolated routing;
 //! none of the client error fixtures starts a daemon or inherits an agent CLI.
+mod daemon_support;
+
+use daemon_support::frontends::{NATIVE_PROTOCOL, SKEW_PROTOCOL, pointed_harness};
+use daemon_support::{native, switch_fixture};
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Output};
 
 fn orch(root: &Path, socket: &Path, test_root: &Path) -> Command {
+    let socket_root = socket.parent().expect("fixture socket directory");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_orch"));
     cmd.env_clear()
         .current_dir(root)
-        .env("HOME", root)
         .env("PATH", "/usr/bin:/bin")
         .env("NO_COLOR", "1")
         .env("TERM", "xterm-256color")
-        .env("ORCHESTRY_GLOBAL_CONFIG_PATH", root.join("global.yml"))
+        .env(
+            "ORCHESTRY_GLOBAL_CONFIG_PATH",
+            test_root.join("home/global.yml"),
+        )
         .env("ORCH_PROJECT_ROOT", root)
         .env("ORCH_SOCKET", socket)
-        .env("ORCH_TEST_SOCKET_ROOT", test_root);
+        .env("ORCH_TEST_SOCKET_ROOT", socket_root);
+    native::apply(&mut cmd, root, &test_root.join("home"));
     cmd
 }
-fn project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(dir.path().join(".orchestry"))
-        .unwrap();
-    dir
+fn project(test_root: &Path) -> switch_fixture::ProjectDir {
+    let project = switch_fixture::ProjectDir::new();
+    native::init(project.path(), &test_root.join("home"), "controls");
+    project
 }
 fn short_dir() -> tempfile::TempDir {
     tempfile::Builder::new()
@@ -42,8 +46,8 @@ fn stderr(out: &Output) -> String {
 
 #[test]
 fn daemon_verbs_need_no_opt_in_env_and_never_mention_the_removed_gate() {
-    let root = project();
     let sock = short_dir();
+    let root = project(sock.path());
     for verb in [
         vec!["status"],
         vec!["stop"],
@@ -58,6 +62,7 @@ fn daemon_verbs_need_no_opt_in_env_and_never_mention_the_removed_gate() {
         let err = stderr(&out);
         // The verb runs and reaches the client path: a client verb with no
         // daemon reports the uniform no-daemon failure, never a gate refusal.
+        assert_eq!(out.status.code(), Some(7), "{verb:?}: {err}");
         assert!(err.contains("No orch daemon is running"), "{verb:?}: {err}");
         assert!(
             !err.to_lowercase().contains("developmental"),
@@ -67,7 +72,7 @@ fn daemon_verbs_need_no_opt_in_env_and_never_mention_the_removed_gate() {
             !err.contains("ORCH_DAEMON_DEVELOPMENTAL"),
             "{verb:?}: {err}"
         );
-        assert!(!root.path().join(".orchestry/daemon.json").exists());
+        assert!(!native::endpoint_record(root.path()).exists());
     }
 }
 
@@ -118,8 +123,8 @@ fn explicit_start_refuses_agent_context_before_project_or_socket_work() {
 
 #[test]
 fn absent_stale_file_and_refused_socket_share_nodaemon_exit_and_text() {
-    let root = project();
     let short = short_dir();
+    let root = project(short.path());
     let socket = short.path().join("s");
     for state in ["absent", "regular", "refused"] {
         if state == "regular" {
@@ -159,8 +164,8 @@ fn absent_stale_file_and_refused_socket_share_nodaemon_exit_and_text() {
 
 #[test]
 fn agent_nodaemon_text_instructs_report_and_stop() {
-    let root = project();
     let short = short_dir();
+    let root = project(short.path());
     let out = orch(root.path(), &short.path().join("s"), short.path())
         .env("ORCH_TASK_ID", "test-task")
         .args(["daemon", "status"])
@@ -194,15 +199,15 @@ fn daemon_help_is_offline_and_includes_existing_peer_flags() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn status_dispatch_and_stop_use_the_explicit_harness_socket() {
-    let daemon = orch_daemon::testing::DaemonHarness::builder()
-        .on_socket()
-        .start()
+    let scratch = short_dir();
+    let project = project(scratch.path());
+    let daemon = pointed_harness(project.path(), &scratch.path().join("home"))
+        .start_in(project.path())
         .await
-        .unwrap();
+        .expect("start the pointed control daemon");
     let root = daemon.project_root();
     let socket = daemon.socket().unwrap();
-    let parent = socket.parent().unwrap();
-    let out = orch(root, socket, parent)
+    let out = orch(root, socket, scratch.path())
         .args(["--json", "daemon", "status"])
         .output()
         .unwrap();
@@ -210,7 +215,8 @@ async fn status_dispatch_and_stop_use_the_explicit_harness_socket() {
     let status: orch_proto::ops::results::DaemonStatus =
         serde_json::from_slice(&out.stdout).unwrap();
     assert!(!status.dispatch.dispatch_on);
-    let out = orch(root, socket, parent)
+    assert_eq!(status.socket.as_path(), socket);
+    let out = orch(root, socket, scratch.path())
         .args(["daemon", "status"])
         .output()
         .unwrap();
@@ -227,7 +233,7 @@ async fn status_dispatch_and_stop_use_the_explicit_harness_socket() {
     // Keep automatic dispatch OFF: this binary fixture never admits an
     // agent launch. Both switches are covered with a private fake transport
     // in orch-client/tests/transport.rs.
-    let out = orch(root, socket, parent)
+    let out = orch(root, socket, scratch.path())
         .args(["--json", "daemon", "dispatch", "off"])
         .output()
         .unwrap();
@@ -236,7 +242,7 @@ async fn status_dispatch_and_stop_use_the_explicit_harness_socket() {
         serde_json::from_slice(&out.stdout).unwrap();
     assert!(!state.dispatch_on);
 
-    let out = orch(root, socket, parent)
+    let out = orch(root, socket, scratch.path())
         .args(["daemon", "stop"])
         .output()
         .unwrap();
@@ -247,16 +253,16 @@ async fn status_dispatch_and_stop_use_the_explicit_harness_socket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn protocol_skew_names_both_versions_and_frozen_stop_still_works() {
-    let daemon = orch_daemon::testing::DaemonHarness::builder()
-        .on_socket()
-        .versions(orch_proto::LOCAL_PROTOCOL + 1, orch_proto::BINARY_VERSION)
-        .start()
+    let scratch = short_dir();
+    let project = project(scratch.path());
+    let daemon = pointed_harness(project.path(), &scratch.path().join("home"))
+        .versions(SKEW_PROTOCOL, orch_proto::BINARY_VERSION)
+        .start_in(project.path())
         .await
-        .unwrap();
+        .expect("start the pointed skew daemon");
     let root = daemon.project_root();
     let socket = daemon.socket().unwrap();
-    let parent = socket.parent().unwrap();
-    let out = orch(root, socket, parent)
+    let out = orch(root, socket, scratch.path())
         .args(["daemon", "status"])
         .output()
         .unwrap();
@@ -264,14 +270,14 @@ async fn protocol_skew_names_both_versions_and_frozen_stop_still_works() {
     let expected = orch_proto::error::ConnectFailure::VersionSkew {
         project_root: root.canonicalize().unwrap().to_string_lossy().into(),
         skew: orch_proto::handshake::VersionSkew {
-            client_protocol: orch_proto::LOCAL_PROTOCOL,
+            client_protocol: NATIVE_PROTOCOL,
             client_binary: orch_proto::BINARY_VERSION.into(),
-            daemon_protocol: orch_proto::LOCAL_PROTOCOL + 1,
+            daemon_protocol: SKEW_PROTOCOL,
             daemon_binary: orch_proto::BINARY_VERSION.into(),
         },
     };
     assert_eq!(stderr(&out), format!("{}\n", expected.render(false)));
-    let out = orch(root, socket, parent)
+    let out = orch(root, socket, scratch.path())
         .args(["daemon", "stop"])
         .output()
         .unwrap();
@@ -281,8 +287,9 @@ async fn protocol_skew_names_both_versions_and_frozen_stop_still_works() {
 
 #[test]
 fn init_and_rerun_print_start_hint_without_creating_runtime_files() {
-    let root = tempfile::tempdir().unwrap();
     let short = short_dir();
+    let root = switch_fixture::ProjectDir::new();
+    native::prepare(root.path(), &short.path().join("home"));
     let socket = short.path().join("s");
     for _ in 0..2 {
         let out = orch(root.path(), &socket, short.path())
@@ -292,8 +299,12 @@ fn init_and_rerun_print_start_hint_without_creating_runtime_files() {
         assert!(out.status.success(), "{}", stderr(&out));
         assert!(String::from_utf8_lossy(&out.stdout).contains("Next: orch daemon start"));
         assert!(!socket.exists());
-        assert!(!root.path().join(".orchestry/daemon.json").exists());
+        assert!(!native::endpoint_record(root.path()).exists());
         assert!(!root.path().join(".orchestry/orchestry.lock").exists());
+        assert!(
+            !native::lock_is_held(root.path()),
+            "init left the native daemon lock held"
+        );
     }
 }
 
@@ -311,14 +322,15 @@ fn explicit_foreground_start_prints_no_banner_and_sanitizes_the_environment() {
     use std::io::BufRead;
     use std::time::Duration;
 
-    let root = project();
     let short = short_dir();
+    let root = project(short.path());
     let socket = short.path().join("s");
     let errors = short.path().join("stderr");
+    switch_fixture::require_hosted_ci();
     let mut daemon = ForegroundDaemon(
         orch(root.path(), &socket, short.path())
             .env("DEBUG", "private-debug-value")
-            .args(["daemon", "start", "--peer-name", "test-owner"])
+            .args(["daemon", "start"])
             .stdout(std::process::Stdio::piped())
             .stderr(fs::File::create(&errors).unwrap())
             .spawn()
@@ -362,5 +374,5 @@ fn explicit_foreground_start_prints_no_banner_and_sanitizes_the_environment() {
     assert!(!errors.to_lowercase().contains("developmental"), "{errors}");
     assert!(!errors.contains("private-debug-value"));
     assert!(!socket.exists());
-    assert!(!root.path().join(".orchestry/daemon.json").exists());
+    assert!(!native::endpoint_record(root.path()).exists());
 }

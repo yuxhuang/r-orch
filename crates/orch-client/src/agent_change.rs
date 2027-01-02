@@ -146,7 +146,13 @@ pub async fn invoke_with_transport<T: Transport + 'static>(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/isolated_project.rs"]
+pub(crate) mod isolated_project;
+
+#[cfg(test)]
 mod tests {
+    use super::isolated_project::{self, isolated_project_case};
+
     use super::*;
     use orch_proto::bounded::{BoundedString, BoundedVec, Id, MAX_TEXT_BYTES, Text};
     use orch_proto::error::{ErrorBody, ErrorCode, Execution};
@@ -613,10 +619,23 @@ mod tests {
         assert_eq!(message, "invalid protocol 3 request frame");
     }
 
+    isolated_project_case!(
+        over_the_project_socket_an_absent_daemon_is_reported,
+        isolated_over_the_project_socket_an_absent_daemon_is_reported,
+        false
+    );
+
     #[tokio::test]
-    async fn over_the_project_socket_an_absent_daemon_is_reported() {
+    #[ignore = "child entry, selected by the isolated fixture parent"]
+    async fn isolated_over_the_project_socket_an_absent_daemon_is_reported() {
+        isolated_project::create_discovery_run();
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".orchestry")).unwrap();
+        std::fs::write(
+            root.path().join(".orch-project"),
+            "proj_agent_change_fixture\n",
+        )
+        .expect("write the invented project pointer");
         let config = ClientConfig {
             cwd: root.path().to_path_buf(),
             project_root: Some(root.path().to_path_buf()),
@@ -633,5 +652,7 @@ mod tests {
         let (change, _) = cases().next().unwrap();
         let error = invoke(&config, keyed(change)).await.unwrap_err();
         assert!(matches!(error, ClientError::Connection(_)), "{error:?}");
+        // Exit 3, a directory that is no project, is a connection failure too.
+        assert_eq!(error.exit_code(), 7, "{error:?}");
     }
 }

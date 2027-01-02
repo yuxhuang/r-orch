@@ -2,11 +2,12 @@
 //! router, with `sh -c ...` standing in for `orch tui`.
 
 use std::net::SocketAddr;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[path = "common/switch_fixture.rs"]
+pub(crate) mod switch_fixture;
 #[path = "tui_support/mod.rs"]
 mod tui_support;
 
@@ -27,11 +28,8 @@ const ECHO: &str = "echo hello; cat";
 /// preflight (S2c): the daemon and the project live as long as the server
 /// task, so every session here sees a daemon.
 async fn start(auth: Auth, script: &str) -> (SocketAddr, Arc<WebState>) {
-    let project = tempfile::tempdir().expect("project");
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(project.path().join(".orchestry"))
-        .expect(".orchestry");
+    let project = switch_fixture::ProjectDir::new();
+    tui_support::init_project(project.path());
     let daemon = tui_support::TestDaemon::start_default(project.path()).await;
     let state = Arc::new(WebState::new(
         &auth,

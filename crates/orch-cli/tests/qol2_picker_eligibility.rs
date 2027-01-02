@@ -1,30 +1,29 @@
-//! R7 / D7 against the real engine: the wizard agent pickers show a snapshot of
+//! R7 / D7 against the real daemon: the wizard agent pickers show a snapshot of
 //! the roster taken when the wizard opened, so the final submission must
 //! re-check the agents it is about to write, before its first write.
 //!
 //! The dashboard here is the real `App` over a `DaemonBackend` dialled through
 //! the production connector to an in-process test daemon (dispatch OFF) over a
-//! real file-backed project in a temp directory with shell agents and a
-//! throwaway global config. The scheduler is never started (asserted). The unit-level contract, with a
+//! real pointed project in a temp directory with shell agents and a
+//! throwaway global config. Dispatch stays off (asserted). The unit-level contract, with a
 //! recording fake, is in `crates/orch-tui/tests/qol2_picker_eligibility.rs`.
 //!
-//! Every assertion reads the store through the engine services, not the
+//! Every assertion reads the store, not the
 //! wizard's own idea of what it wrote: a refused submission must leave the
 //! tasks, goals, teams and agents exactly as they were.
 
+#[path = "common/switch_fixture.rs"]
+pub(crate) mod switch_fixture;
 mod tui_support;
 
 use std::sync::Arc;
 
 use orch_cli::tui::DaemonBackend;
-use orch_core::storage::ConfigStore;
 use orch_domain::{
-    Agent, AgentStatus, CreateAgentInput, CreateGoalInput, CreateTaskInput, CreateTeamInput, Goal,
-    GoalStatus, NotificationPreferences, OrchestratorEvent, OrchestratorState, Task, Team,
-    TuiPaletteName, WorkspaceMode, default_config,
+    Agent, AgentStatus, CreateTeamInput, Goal, GoalStatus, NotificationPreferences,
+    OrchestratorEvent, OrchestratorState, Task, Team, TuiPaletteName,
 };
-use orch_engine::FullEngine;
-use orch_infra::storage::{FileConfigStore, Paths};
+use orch_infra::storage::Paths;
 use orch_tui::App;
 use orch_tui::backend::{
     AgentFields, AgentOpts, BackendResult, CreateTaskOpts, GoalFields, LaunchContext,
@@ -42,7 +41,7 @@ const DESC: &str = "retained draft text";
 struct Env {
     /// Dropped first: the daemon stops before its project directory goes.
     engine: Arc<TestDaemon>,
-    temp: tempfile::TempDir,
+    temp: switch_fixture::ProjectDir,
     zeta: Agent,
     alpha: Agent,
     mid: Agent,
@@ -51,42 +50,27 @@ struct Env {
 /// A temp project with three shell agents. `existing` also creates one task
 /// and one goal for the edit wizards to open on.
 async fn env(existing: bool) -> Env {
-    let temp = tempfile::tempdir().expect("temp project");
+    let temp = switch_fixture::ProjectDir::new();
     orch_infra::storage::fs_utils::clear_ensured_dirs();
-    let paths = Paths::new(temp.path());
-    tui_support::create_state_dir(temp.path());
-    let mut config = default_config();
-    config.defaults.agent.adapter = "shell".into();
-    config.defaults.agent.workspace_mode = WorkspaceMode::Shared;
-    // No watch loop is ever started here; this only documents the intent.
-    config.scheduling.poll_interval_ms = 100_000;
-    ConfigStore::write(&FileConfigStore::new(paths), &config)
-        .await
-        .expect("config");
+    tui_support::init_project(temp.path());
     let engine = Arc::new(
         TestDaemon::start_default(&temp.path().canonicalize().expect("canonical root")).await,
     );
+    engine
+        .configure(&[
+            ("defaults.agent.adapter", "shell"),
+            ("defaults.agent.workspace_mode", "shared"),
+            // No watch loop is ever started here; this only documents intent.
+            ("scheduling.poll_interval_ms", "100000"),
+        ])
+        .await;
     let mut made = Vec::new();
     for name in ["zeta-builder", "alpha-ops", "mid-reviewer"] {
-        made.push(shell_agent(&engine, name).await);
+        made.push(engine.create_shell_agent(name).await);
     }
     if existing {
-        engine
-            .task_service
-            .create(CreateTaskInput {
-                title: "Existing task".into(),
-                ..Default::default()
-            })
-            .await
-            .expect("existing task");
-        engine
-            .goal_service
-            .create(CreateGoalInput {
-                title: "Existing goal".into(),
-                ..Default::default()
-            })
-            .await
-            .expect("existing goal");
+        engine.create_task("Existing task").await;
+        engine.create_goal("Existing goal").await;
     }
     let mid = made.pop().unwrap();
     let alpha = made.pop().unwrap();
@@ -98,19 +82,6 @@ async fn env(existing: bool) -> Env {
         alpha,
         mid,
     }
-}
-
-async fn shell_agent(engine: &FullEngine, name: &str) -> Agent {
-    engine
-        .agent_service
-        .create(CreateAgentInput {
-            name: name.into(),
-            adapter: "shell".into(),
-            command: Some("true".into()),
-            ..Default::default()
-        })
-        .await
-        .expect("shell agent")
 }
 
 async fn backend(env: &Env) -> DaemonBackend {
@@ -317,16 +288,8 @@ impl<B: TuiBackend> Ui<B> {
 
     fn change(&mut self, agent: &Agent, what: Change) {
         match what {
-            Change::Disabled => {
-                self.handle
-                    .block_on(self.engine.agent_service.disable(&agent.id))
-                    .expect("disable");
-            }
-            Change::Removed => {
-                self.handle
-                    .block_on(self.engine.agent_service.remove(&agent.id))
-                    .expect("remove");
-            }
+            Change::Disabled => self.handle.block_on(self.engine.disable_agent(&agent.id)),
+            Change::Removed => self.handle.block_on(self.engine.remove_agent(&agent.id)),
         }
         // The app's own cache is current; the wizard's snapshot is not.
         self.app.refresh_all(true);
@@ -335,27 +298,19 @@ impl<B: TuiBackend> Ui<B> {
     // ── the store ────────────────────────────────────────────────────────
 
     fn tasks(&self) -> Vec<Task> {
-        self.handle
-            .block_on(self.engine.task_service.list(&Default::default()))
-            .expect("tasks")
+        self.handle.block_on(self.engine.tasks())
     }
 
     fn goals(&self) -> Vec<Goal> {
-        self.handle
-            .block_on(self.engine.goal_service.list(&Default::default()))
-            .expect("goals")
+        self.handle.block_on(self.engine.goals())
     }
 
     fn teams(&self) -> Vec<Team> {
-        self.handle
-            .block_on(self.engine.team_service.list())
-            .expect("teams")
+        self.handle.block_on(self.engine.teams())
     }
 
     fn agents(&self) -> Vec<Agent> {
-        self.handle
-            .block_on(self.engine.agent_service.list())
-            .expect("agents")
+        self.handle.block_on(self.engine.agents())
     }
 
     /// Everything a refused submission must leave alone.
@@ -477,7 +432,11 @@ async fn run_matrix(kind: Kind, what: Change, when: When) {
         let mut ui = Ui::new(backend, &env);
         let target = env.alpha.clone();
         let outcome = scenario(&mut ui, &env, kind, &target, what, when);
-        assert!(!env.engine.orchestrator.is_owner(), "scheduler stayed off");
+        let status = ui.handle.block_on(async {
+            let mut client = env.engine.client().await;
+            client.status().await.expect("daemon status")
+        });
+        assert!(!status.dispatch.dispatch_on, "dispatch stayed off");
         let _keep = &env.temp;
         outcome
     })
@@ -539,6 +498,20 @@ refused_before_any_write! {
 
 // ── Draft recovery and correction, against the persisted store ───────────────
 
+/// Invented image bytes. The daemon stages nothing without the PNG signature.
+const IMAGE: &[u8] = b"\x89PNG\r\n\x1a\ninvented image bytes";
+
+/// Attach [`IMAGE`] as a clipboard paste does: staged on the dashboard's own
+/// draw session. The daemon takes no ordinary path from the dashboard.
+fn paste_invented_image(ui: &mut Ui<DaemonBackend>) {
+    let path = ui
+        .app
+        .backend
+        .stage_image_for_test(IMAGE)
+        .expect("stage the invented image");
+    ui.app.state.pending_attachments.push(path);
+}
+
 /// Run `body` on the dashboard thread over a fresh project.
 async fn with_ui<T, F>(existing: bool, body: F) -> T
 where
@@ -558,15 +531,10 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_task_is_explained_and_keeps_the_draft_text_and_attachment() {
     let kept = with_ui(false, |mut ui, env| {
-        let file = env.temp.path().join("shot.png");
-        std::fs::write(&file, b"png").expect("attachment file");
         start(&mut ui, Kind::NewTask, &env);
         ui.pick(&env.alpha).unwrap();
         ui.draft_description();
-        ui.app
-            .state
-            .pending_attachments
-            .push(file.to_string_lossy().into_owned());
+        paste_invented_image(&mut ui);
         ui.change(&env.alpha, Change::Removed);
         ui.submit();
         (
@@ -595,15 +563,10 @@ async fn refused_task_is_explained_and_keeps_the_draft_text_and_attachment() {
 #[tokio::test(flavor = "multi_thread")]
 async fn refused_task_corrected_with_a_replacement_commits_one_task_with_the_draft() {
     let (tasks, open) = with_ui(false, |mut ui, env| {
-        let file = env.temp.path().join("shot.png");
-        std::fs::write(&file, b"png").expect("attachment file");
         start(&mut ui, Kind::NewTask, &env);
         ui.pick(&env.alpha).unwrap();
         ui.draft_description();
-        ui.app
-            .state
-            .pending_attachments
-            .push(file.to_string_lossy().into_owned());
+        paste_invented_image(&mut ui);
         ui.change(&env.alpha, Change::Disabled);
         ui.submit_refused();
         ui.go_back_to("assignee");
@@ -985,7 +948,7 @@ async fn removed_agent_is_not_replaced_by_a_look_alike_sibling_in_the_store() {
         // A second agent the three-letter filter cannot tell apart from alpha.
         let sibling = ui
             .handle
-            .block_on(shell_agent(&env.engine, "alpha-ops-two"));
+            .block_on(env.engine.create_shell_agent("alpha-ops-two"));
         ui.app.refresh_all(true);
         start(&mut ui, Kind::NewTask, &env);
         ui.pick(&env.alpha).unwrap();
@@ -1030,13 +993,10 @@ async fn enabled_agent_chosen_through_a_filter_is_persisted_as_the_assignee_once
 #[tokio::test(flavor = "multi_thread")]
 async fn busy_agent_is_still_an_eligible_assignee() {
     let assignee = with_ui(false, |mut ui, env| {
-        ui.handle
-            .block_on(
-                env.engine
-                    .agent_service
-                    .set_status(&env.alpha.id, AgentStatus::Running),
-            )
-            .expect("mark running");
+        ui.handle.block_on(
+            env.engine
+                .set_agent_status(&env.alpha.id, AgentStatus::Running),
+        );
         ui.app.refresh_all(true);
         start(&mut ui, Kind::NewTask, &env);
         ui.pick(&env.alpha).unwrap();
@@ -1093,9 +1053,7 @@ impl TuiBackend for RemoveAfterCreate {
     fn create_task(&mut self, title: &str, opts: CreateTaskOpts) -> BackendResult<Task> {
         let task = self.inner.create_task(title, opts)?;
         if let Some(id) = self.remove.take() {
-            self.handle
-                .block_on(self.engine.agent_service.remove(&id))
-                .expect("remove after create");
+            self.handle.block_on(self.engine.remove_agent(&id));
         }
         Ok(task)
     }

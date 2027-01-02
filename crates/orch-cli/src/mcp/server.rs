@@ -42,7 +42,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use orch_client::{Client, ClientError};
+use orch_client::ClientError;
+use orch_client::lane::Connection;
 use orch_core::error::{Error, Result};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::tool::ToolCallContext;
@@ -86,10 +87,10 @@ const MAX_PRE_INIT_MESSAGE: usize = 1024 * 1024;
 /// Healthy EOF still drains responses through the SDK's normal drain path.
 const OUTPUT_DEADLINE: Duration = Duration::from_secs(5);
 
-/// Opens one authenticated daemon session: `Client::connect` in production,
+/// Opens one authenticated daemon session: `Connection::connect` in production,
 /// an in-process harness daemon in the tests.
 pub(crate) type Connector =
-    Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<Client, ClientError>> + Send + Sync>;
+    Arc<dyn Fn() -> BoxFuture<'static, std::result::Result<Connection, ClientError>> + Send + Sync>;
 
 /// A future that completes after the duration: `tokio::time::sleep` in
 /// production, a test-controlled trigger in the unit tests.
@@ -110,21 +111,26 @@ pub(crate) struct Settings {
 #[derive(Clone)]
 pub(crate) struct Seams {
     pub(crate) connector: Connector,
-    /// Opens the one observation session behind resource subscriptions: the
-    /// same connector in production, a scripted daemon in the unit tests.
-    pub(crate) observer: Connector,
+    /// Opens the one observation session behind resource subscriptions.
+    pub(crate) observer: subscriptions::Observer,
     pub(crate) timer: Timer,
 }
 
 impl Seams {
     pub(crate) fn production(config: orch_client::ClientConfig) -> Seams {
         let config = Arc::new(config);
+        let observation_config = Arc::clone(&config);
         let connector: Connector = Arc::new(move || {
             let config = Arc::clone(&config);
-            Box::pin(async move { Client::connect(&config).await })
+            Box::pin(async move { Connection::connect(&config).await })
         });
         Seams {
-            observer: Arc::clone(&connector),
+            observer: Arc::new(move |args| {
+                let config = Arc::clone(&observation_config);
+                Box::pin(
+                    async move { orch_client::lane::subscriptions::subscribe(&config, args).await },
+                )
+            }),
             connector,
             timer: Arc::new(|duration| Box::pin(tokio::time::sleep(duration))),
         }
@@ -975,7 +981,7 @@ mod tests {
         };
         let seams = Seams {
             connector: switch.connector(),
-            observer: no_daemon(fixture.root()),
+            observer: subscriptions::from_connector(no_daemon(fixture.root())),
             timer: ManualClock::default().timer(),
         };
         let server = McpServer::new(settings, seams, registry);
@@ -1233,7 +1239,9 @@ mod tests {
         };
         let seams = Seams {
             connector: no_daemon(std::path::Path::new("/nonexistent")),
-            observer: no_daemon(std::path::Path::new("/nonexistent")),
+            observer: subscriptions::from_connector(no_daemon(std::path::Path::new(
+                "/nonexistent",
+            ))),
             timer: clock.timer(),
         };
         let server = McpServer::new(settings, seams, Registry::new(Mode::Default));

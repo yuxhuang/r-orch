@@ -36,8 +36,17 @@ pub(super) async fn timings(
     commit_seq: u64,
 ) -> Result<ReadReply, ErrorBody> {
     let sampled_at_ms = SystemClock::new().now_ms();
+    // A test may hold the sample.
+    #[cfg(feature = "testing")]
+    let sampled_at_ms = crate::testing::held_sample_ms().unwrap_or(sampled_at_ms);
     let result = timings_reply::timings(
-        |filter, page| async move { snapshot.list(&filter, &page).await },
+        |filter, page| async move {
+            #[cfg(feature = "testing")]
+            if let Some(fault) = crate::testing::held_read_fault(&filter) {
+                return Err(fault);
+            }
+            snapshot.list(&filter, &page).await
+        },
         sampled_at_ms,
         MAX_STREAMED_RESULT_BYTES,
     )

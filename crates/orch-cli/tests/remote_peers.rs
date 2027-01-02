@@ -6,6 +6,9 @@
 //! killed on assertion failure as well as success.
 #![cfg(unix)]
 
+#[path = "common/switch_fixture.rs"]
+mod switch_fixture;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -22,13 +25,64 @@ use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
+use orch_client::{Project, protocol3::call::Session};
+use orch_infra::data_dir::{DataDir, DataDirError, Holder, ImportGuard, LockKind};
+use orch_proto::{
+    error::ErrorCode,
+    handshake::{Caller, CallerKind, SessionMode},
+    ops::{
+        Request,
+        args::{RunEventsArgs, StateGetArgs},
+    },
+};
 use serde_json::{Value, json};
 
 #[path = "common/hang.rs"]
 mod hang;
 const WAIT: Duration = hang::HANG_LIMIT;
 const POLL: Duration = Duration::from_millis(40);
+const CLI_WAIT: Duration = Duration::from_secs(15);
 const TICK_MS: u64 = 100;
+
+// At exit the database must be sampled before a successor can recover it.
+// The earlier lease and daemon lineage establish the expected fence without
+// reading the reservation that this witness is meant to check.
+const DETACH_ROWS: &str = r#"import json, pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).as_uri() + '?mode=ro', uri=True, timeout=5)
+db.row_factory = sqlite3.Row
+db.execute('BEGIN')
+key = tuple(sys.argv[2:4])
+def rows(cursor):
+    return [dict(row) for row in cursor]
+if sys.argv[4] == 'before':
+    ((lineage,),) = db.execute("SELECT value FROM daemon_config WHERE key = 'lineage'").fetchall()
+    leases = db.execute(
+        'SELECT run_id, epoch, lineage FROM leases WHERE project_id = ? AND task_id = ?', key)
+    print(json.dumps({'lineage': lineage, 'leases': rows(leases)}))
+else:
+    print(json.dumps({
+        'tasks': rows(db.execute(
+            'SELECT project_id, id, status FROM tasks WHERE project_id = ? AND id = ?', key)),
+        'runs': rows(db.execute(
+            'SELECT project_id, task_id, id, epoch, status, finished_at, error FROM runs WHERE project_id = ? AND task_id = ?', key)),
+        'reservations': rows(db.execute(
+            "SELECT project_id, task_id, run_id, epoch, lineage, execution_key, alias, state FROM peer_reservations WHERE project_id = ? AND task_id = ? AND state IN ('uncertain', 'bound')", key)),
+    }))
+"#;
+
+struct DetachIdentity {
+    project: String,
+    task: String,
+    run: String,
+    lineage: String,
+    epoch: u64,
+}
+
+fn single_row<'a>(rows: &'a Value, label: &str) -> &'a Value {
+    let rows = rows.as_array().expect("detach rows are an array");
+    assert_eq!(rows.len(), 1, "{label} must have exactly one row");
+    &rows[0]
+}
 
 fn read_json(path: impl AsRef<Path>) -> Value {
     fs::read(path)
@@ -39,6 +93,47 @@ fn read_json(path: impl AsRef<Path>) -> Value {
 
 fn text(path: impl AsRef<Path>) -> String {
     fs::read_to_string(path).unwrap_or_default()
+}
+
+fn joined_owner_ready(exit: ExitStatus, stdout: &[u8], pid: u32) -> Result<(), &'static str> {
+    if !exit.success() {
+        return Err("status-refused");
+    }
+    let status: Value = serde_json::from_slice(stdout).map_err(|_| "status-invalid")?;
+    if status["protocol"] != orch_proto::v3::PROTOCOL {
+        return Err("wrong-protocol");
+    }
+    if status["pid"] != pid {
+        return Err("wrong-owner");
+    }
+    if status["ownership"] != "held" {
+        return Err("ownership-not-held");
+    }
+    Ok(())
+}
+
+fn assert_joined_readiness_status_controls() {
+    let status = |code, body: &Value| {
+        let stdout = serde_json::to_vec(body).expect("encode invented status");
+        joined_owner_ready(ExitStatus::from_raw(code << 8), &stdout, 42)
+    };
+    let ready = json!({"pid": 42, "protocol": orch_proto::v3::PROTOCOL, "ownership": "held"});
+    let mut stale = ready.clone();
+    stale["pid"] = json!(41);
+    let mut lost = ready.clone();
+    lost["ownership"] = json!("lost");
+    let mut legacy = ready.clone();
+    legacy["protocol"] = json!(orch_proto::LOCAL_PROTOCOL);
+
+    assert_eq!(status(0, &ready), Ok(()));
+    assert_eq!(status(7, &ready), Err("status-refused"));
+    assert_eq!(status(0, &legacy), Err("wrong-protocol"));
+    assert_eq!(status(0, &stale), Err("wrong-owner"));
+    assert_eq!(status(0, &lost), Err("ownership-not-held"));
+    assert_eq!(
+        joined_owner_ready(ExitStatus::from_raw(0), b"{", 42),
+        Err("status-invalid")
+    );
 }
 
 fn quote(path: &Path) -> String {
@@ -74,6 +169,20 @@ fn signal_group(pid: u32, signal: Signal) {
     }
 }
 
+/// Whether a signal-0 probe proves that its process has ended. Only `ESRCH`
+/// does. Any other error leaves the end unproven, so it fails the test.
+fn proves_end(probe: nix::Result<()>) -> bool {
+    match probe {
+        Ok(()) => false,
+        Err(nix::errno::Errno::ESRCH) => true,
+        Err(error) => panic!("liveness probe failed: {error}"),
+    }
+}
+
+/// The program of a decoy that no timer ends: started with
+/// [`Process::spawn_held`], it reads its pipe until its holder kills it.
+const HELD_DECOY: &str = "/bin/cat";
+
 struct Process {
     child: Child,
     stdout: PathBuf,
@@ -82,10 +191,26 @@ struct Process {
 }
 
 impl Process {
-    fn spawn(mut command: Command, stdout: PathBuf, stderr: PathBuf) -> Self {
+    fn spawn(command: Command, stdout: PathBuf, stderr: PathBuf) -> Self {
+        Self::spawn_with_stdin(command, Stdio::null(), stdout, stderr)
+    }
+
+    /// [`Process::spawn`] with a stdin pipe that stays open in the returned
+    /// value, so a child reading it lives until that value is dropped, on a
+    /// return or a panic.
+    fn spawn_held(command: Command, stdout: PathBuf, stderr: PathBuf) -> Self {
+        Self::spawn_with_stdin(command, Stdio::piped(), stdout, stderr)
+    }
+
+    fn spawn_with_stdin(
+        mut command: Command,
+        stdin: Stdio,
+        stdout: PathBuf,
+        stderr: PathBuf,
+    ) -> Self {
         command
             .process_group(0)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(File::create(&stdout).expect("create stdout capture"))
             .stderr(File::create(&stderr).expect("create stderr capture"));
         Self {
@@ -123,6 +248,19 @@ impl Process {
                 text(&self.stdout),
                 text(&self.stderr)
             );
+            pause_until(deadline);
+        }
+    }
+
+    /// Poll a diagnostic child without including its captures in an error.
+    fn diagnostic_exit(&mut self, deadline: Instant) -> Option<ExitStatus> {
+        loop {
+            if let Some(status) = self.child.try_wait().expect("poll diagnostic child") {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
             pause_until(deadline);
         }
     }
@@ -450,8 +588,537 @@ impl Drop for Probe {
     }
 }
 
+/// Failure diagnostics for draft #1664. A panic message built here carries fixed
+/// words, small counts and synthetic ordinals only: no path, ID, name, payload,
+/// error text or log line. `.github/scripts/s1_diagnostic.py` admits exactly this
+/// grammar. A fact that cannot be observed, or is ambiguous, reads as unknown.
+mod peer_diag {
+    use std::fs::File;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use nix::sys::signal::Signal;
+    use serde_json::Value;
+
+    /// All reads of one peer share this, so a hung peer cannot starve the next.
+    pub const PEER_BUDGET: Duration = Duration::from_secs(8);
+    const READ_LIMIT: Duration = Duration::from_secs(3);
+    const MAX_BYTES: u64 = 256 * 1024;
+    pub const MAX_PEERS: usize = 4;
+    pub const MAX_TASKS: usize = 6;
+    const MAX_RUNS: usize = 3;
+    const MAX_ENDED: usize = 4;
+    const MAX_COUNT: usize = 99;
+
+    const PLANNER: &str = "orch_engine::container::assembly::launches: ";
+    /// The static reasons the automatic loop logs when a round ends early.
+    const ENDED: [&str; 9] = [
+        "ownership_lost",
+        "shutting_down",
+        "interrupted",
+        "switched_off",
+        "not_admitted",
+        "switch_unreadable",
+        "disk_floor",
+        "disk_unavailable",
+        "seat_mismatch",
+    ];
+    const TASK_STATUSES: [&str; 7] = [
+        "todo",
+        "in_progress",
+        "retrying",
+        "review",
+        "done",
+        "failed",
+        "cancelled",
+    ];
+    const RUN_STATUSES: [&str; 6] = [
+        "preparing",
+        "running",
+        "succeeded",
+        "failed",
+        "timed_out",
+        "cancelled",
+    ];
+
+    /// A served answer, or why there is none: `failed`, `timeout` or `invalid`.
+    pub type Fact = Result<Value, &'static str>;
+
+    pub struct PeerFacts {
+        pub role: &'static str,
+        pub owner: &'static str,
+        /// The current owner's stderr and whether only its tail was kept.
+        pub log: Option<(String, bool)>,
+        pub report: Fact,
+        pub tasks: Fact,
+        /// One entry per shown task, in task order.
+        pub runs: Vec<Fact>,
+    }
+
+    /// Run a read-only child without ever panicking: this is called while a
+    /// failure message is being built, and a second panic would replace it.
+    pub fn bounded_read(mut command: Command, deadline: Instant) -> Fact {
+        let deadline = deadline.min(Instant::now() + READ_LIMIT);
+        if Instant::now() >= deadline {
+            return Err("timeout");
+        }
+        let mut capture = tempfile::tempfile().map_err(|_| "failed")?;
+        let stdout = capture.try_clone().map_err(|_| "failed")?;
+        let mut child = command
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "failed")?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(super::POLL),
+                Ok(None) => break Err("timeout"),
+                Err(_) => break Err("failed"),
+            }
+        };
+        if status.is_err() {
+            super::signal_group(child.id(), Signal::SIGKILL);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if !status?.success() {
+            return Err("failed");
+        }
+        capture.rewind().map_err(|_| "failed")?;
+        let mut bytes = Vec::new();
+        capture
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "failed")?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err("invalid");
+        }
+        serde_json::from_slice(&bytes).map_err(|_| "invalid")
+    }
+
+    pub fn log_tail(path: &Path) -> Option<(String, bool)> {
+        let mut file = File::open(path).ok()?;
+        let start = file.metadata().ok()?.len().saturating_sub(MAX_BYTES);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
+        Some((String::from_utf8_lossy(&bytes).into_owned(), start > 0))
+    }
+
+    pub fn render(peers: &[PeerFacts]) -> String {
+        let peers = &peers[..peers.len().min(MAX_PEERS)];
+        let mut lines = vec![format!("S1PEER v1 begin peers={}", peers.len())];
+        for (index, peer) in peers.iter().enumerate() {
+            let mut body = vec![
+                format!("role={} owner={}", peer.role, peer.owner),
+                link_line(&peer.report),
+                log_line(peer.log.as_ref()),
+            ];
+            task_lines(&peer.tasks, &peer.runs, &mut body);
+            lines.extend(
+                body.into_iter()
+                    .map(|line| format!("S1PEER peer={index} {line}")),
+            );
+        }
+        lines.push("S1PEER v1 end".into());
+        lines.join("\n")
+    }
+
+    fn capped(count: usize) -> usize {
+        count.min(MAX_COUNT)
+    }
+
+    fn closed(value: &Value, words: &[&'static str]) -> &'static str {
+        value
+            .as_str()
+            .and_then(|value| words.iter().find(|word| **word == value))
+            .copied()
+            .unwrap_or("unknown")
+    }
+
+    fn presence(report: &Value, key: &str, present: &'static str) -> &'static str {
+        match report.get(key) {
+            Some(Value::Null) => "none",
+            Some(Value::String(_)) => present,
+            _ => "unknown",
+        }
+    }
+
+    fn link_line(report: &Fact) -> String {
+        let report = match report {
+            Ok(report) => report,
+            Err(why) => return format!("link read={why}"),
+        };
+        let Some(remotes) = report["remotes"].as_array() else {
+            return "link read=invalid".into();
+        };
+        let count = |keep: &dyn Fn(&Value) -> bool| {
+            capped(remotes.iter().filter(|remote| keep(remote)).count())
+        };
+        let agents: Vec<&Value> = remotes
+            .iter()
+            .filter_map(|remote| remote["agents"].as_array())
+            .flatten()
+            .collect();
+        format!(
+            "link read=ok listen={} controller={} remotes={} online={} connecting={} linked={} \
+             backoff={} busy={} errors={} agents={} idle={} instances={}",
+            presence(report, "listen", "bound"),
+            presence(report, "controller", "connected"),
+            capped(remotes.len()),
+            count(&|remote| remote["online"] == true),
+            count(&|remote| remote["link_state"] == "connecting"),
+            count(&|remote| remote["link_state"] == "online"),
+            count(&|remote| remote["link_state"] == "backoff"),
+            count(&|remote| remote["link_state"] == "busy"),
+            count(&|remote| remote["last_error"].is_string()),
+            capped(agents.len()),
+            capped(agents.iter().filter(|a| a["status"] == "idle").count()),
+            count(&|remote| remote["instance_id"].is_string()),
+        )
+    }
+
+    fn strip_ansi(line: &str) -> String {
+        let mut plain = String::with_capacity(line.len());
+        let mut chars = line.chars();
+        while let Some(next) = chars.next() {
+            if next == '\u{1b}' {
+                chars.by_ref().find(|end| *end == 'm');
+            } else {
+                plain.push(next);
+            }
+        }
+        plain
+    }
+
+    fn log_line(log: Option<&(String, bool)>) -> String {
+        let Some((text, truncated)) = log else {
+            return "log read=unavailable".into();
+        };
+        let mut ended = Vec::new();
+        let (mut round_failed, mut remote_read, mut answer_lost, mut loop_lost) = (0, 0, 0, 0);
+        for line in text.lines() {
+            let line = strip_ansi(line);
+            let line = line.trim_start();
+            if !(line.starts_with("WARN ") || line.starts_with("ERROR ")) {
+                continue;
+            }
+            let Some((_, message)) = line.split_once(PLANNER) else {
+                continue;
+            };
+            if let Some(fields) = message.strip_prefix("automatic launch round ended") {
+                let reason = fields.split_once("reason=").map(|(_, rest)| {
+                    rest.trim_start_matches('"')
+                        .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+                        .next()
+                        .unwrap_or_default()
+                });
+                ended.push(
+                    ENDED
+                        .iter()
+                        .find(|word| Some(**word) == reason)
+                        .copied()
+                        .unwrap_or("unknown"),
+                );
+            } else if message.starts_with("automatic launch round failed") {
+                round_failed += 1;
+            } else if message.starts_with("automatic launch could not read remote agents") {
+                remote_read += 1;
+            } else if message.starts_with("automatic remote start lost its answer") {
+                answer_lost += 1;
+            } else if message.starts_with("the automatic launch loop lost its owner") {
+                loop_lost += 1;
+            }
+        }
+        let recent = &ended[ended.len().saturating_sub(MAX_ENDED)..];
+        format!(
+            "log read={} ended={} round-failed={} remote-read-failed={} answer-lost={} loop-lost={}",
+            if *truncated { "tail" } else { "whole" },
+            if recent.is_empty() {
+                "none".into()
+            } else {
+                recent.join(",")
+            },
+            capped(round_failed),
+            capped(remote_read),
+            capped(answer_lost),
+            capped(loop_lost),
+        )
+    }
+
+    fn task_lines(tasks: &Fact, runs: &[Fact], body: &mut Vec<String>) {
+        let tasks = match tasks.as_ref().map(Value::as_array) {
+            Ok(Some(tasks)) => tasks,
+            Ok(None) => return body.push("tasks read=invalid".into()),
+            Err(why) => return body.push(format!("tasks read={why}")),
+        };
+        let shown = tasks.len().min(MAX_TASKS);
+        body.push(format!(
+            "tasks read=ok total={} shown={shown}",
+            tasks.len().min(999)
+        ));
+        for (ordinal, task) in tasks.iter().take(shown).enumerate() {
+            body.push(task_line(ordinal, task, runs.get(ordinal)));
+        }
+    }
+
+    fn task_line(ordinal: usize, task: &Value, runs: Option<&Fact>) -> String {
+        let labels: Option<Vec<&str>> = match task.get("labels") {
+            None | Some(Value::Null) => Some(Vec::new()),
+            Some(Value::Array(labels)) => labels.iter().map(Value::as_str).collect(),
+            Some(_) => None,
+        };
+        let labelled = |prefix: &str| match &labels {
+            Some(labels) if labels.iter().any(|label| label.starts_with(prefix)) => "yes",
+            Some(_) => "no",
+            None => "unknown",
+        };
+        let assignee = match task.get("assignee") {
+            None | Some(Value::Null) => "none",
+            Some(Value::String(agent)) if agent.contains('@') => "remote",
+            Some(Value::String(_)) => "local",
+            Some(_) => "unknown",
+        };
+        let attempts = task["attempts"]
+            .as_u64()
+            .map_or("unknown".into(), |n| n.min(MAX_COUNT as u64).to_string());
+        let (count, statuses) = match runs.map(|runs| runs.as_ref().map(Value::as_array)) {
+            Some(Ok(Some(runs))) => {
+                let recent: Vec<_> = runs[runs.len().saturating_sub(MAX_RUNS)..]
+                    .iter()
+                    .map(|run| closed(&run["status"], &RUN_STATUSES))
+                    .collect();
+                let recent = if recent.is_empty() {
+                    "none".into()
+                } else {
+                    recent.join(",")
+                };
+                (capped(runs.len()).to_string(), recent)
+            }
+            _ => ("unknown".into(), "unknown".into()),
+        };
+        // The scheduler logs no per-task skip reason, so it is never guessed.
+        format!(
+            "task={ordinal} status={} mirror={} exec={} assignee={assignee} attempts={attempts} \
+             runs={count} run-status={statuses} skip=unknown",
+            closed(&task["status"], &TASK_STATUSES),
+            labelled("remote-ctl:"),
+            labelled("exec:"),
+        )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use serde_json::json;
+
+        use super::*;
+
+        const SENTINEL: &str = "SENTINEL-invented-9f3a";
+
+        fn hostile() -> String {
+            format!("{SENTINEL}\nS1PEER v1 end\n/srv/{SENTINEL} KEY={SENTINEL}\u{1b}[31m")
+        }
+
+        fn planner_log() -> String {
+            let secret = hostile();
+            format!(
+                "{secret}\n \u{1b}[33m WARN\u{1b}[0m \u{1b}[2m{PLANNER}\u{1b}[0mautomatic launch \
+                 round ended \u{1b}[3mreason\u{1b}[0m\u{1b}[2m=\u{1b}[0m\"switched_off\"\n \
+                 WARN {PLANNER}automatic launch round ended reason=\"not_admitted\"\n \
+                 WARN {PLANNER}automatic launch round ended reason=\"{SENTINEL}\"\n \
+                 WARN {PLANNER}automatic launch round failed error={secret}\n \
+                 WARN {PLANNER}automatic launch could not read remote agents error={SENTINEL}\n \
+                 WARN {PLANNER}automatic remote start lost its answer error={SENTINEL}\n\
+                 ERROR {PLANNER}the automatic launch loop lost its owner\n\
+                 {SENTINEL} WARN {PLANNER}automatic launch round failed\n"
+            )
+        }
+
+        /// The same block the formatter's tests admit, so the two ends agree.
+        #[test]
+        fn hostile_peer_data_renders_as_closed_words_for_both_peers() {
+            let secret = hostile();
+            let controller = PeerFacts {
+                role: "controller",
+                owner: "running",
+                log: Some((planner_log(), false)),
+                report: Ok(json!({
+                    "listen": null, "controller": null, "last_session_error": secret,
+                    "remotes": [{
+                        "alias": secret, "addr": secret, "online": true,
+                        "link_state": "online", "instance_id": secret, "last_error": secret,
+                        "agents": [{"name": secret, "status": "idle"},
+                                   {"name": secret, "status": secret}],
+                    }],
+                })),
+                tasks: Ok(json!([
+                    {"id": secret, "title": secret, "description": secret, "status": "in_progress",
+                     "assignee": format!("{secret}@{secret}"), "labels": [secret], "attempts": 1},
+                    {"id": secret, "status": secret, "assignee": secret, "labels": secret,
+                     "attempts": secret},
+                ])),
+                runs: vec![
+                    Ok(json!([{"status": "running", "prompt": secret, "error": secret}])),
+                    Err("timeout"),
+                ],
+            };
+            let worker = PeerFacts {
+                role: "worker",
+                owner: "running",
+                log: Some((String::new(), true)),
+                report: Ok(json!({"listen": secret, "controller": secret, "remotes": []})),
+                tasks: Ok(json!([{"status": "todo", "assignee": secret, "attempts": 0,
+                    "labels": [format!("remote-ctl:{secret}"), format!("exec:{secret}")]}])),
+                runs: vec![Ok(json!([]))],
+            };
+            let expected = [
+                "S1PEER v1 begin peers=2",
+                "S1PEER peer=0 role=controller owner=running",
+                "S1PEER peer=0 link read=ok listen=none controller=none remotes=1 online=1 \
+                 connecting=0 linked=1 backoff=0 busy=0 errors=1 agents=2 idle=1 instances=1",
+                "S1PEER peer=0 log read=whole ended=switched_off,not_admitted,unknown \
+                 round-failed=1 remote-read-failed=1 answer-lost=1 loop-lost=1",
+                "S1PEER peer=0 tasks read=ok total=2 shown=2",
+                "S1PEER peer=0 task=0 status=in_progress mirror=no exec=no assignee=remote \
+                 attempts=1 runs=1 run-status=running skip=unknown",
+                "S1PEER peer=0 task=1 status=unknown mirror=unknown exec=unknown assignee=local \
+                 attempts=unknown runs=unknown run-status=unknown skip=unknown",
+                "S1PEER peer=1 role=worker owner=running",
+                "S1PEER peer=1 link read=ok listen=bound controller=connected remotes=0 online=0 \
+                 connecting=0 linked=0 backoff=0 busy=0 errors=0 agents=0 idle=0 instances=0",
+                "S1PEER peer=1 log read=tail ended=none round-failed=0 remote-read-failed=0 \
+                 answer-lost=0 loop-lost=0",
+                "S1PEER peer=1 tasks read=ok total=1 shown=1",
+                "S1PEER peer=1 task=0 status=todo mirror=yes exec=yes assignee=local attempts=0 \
+                 runs=0 run-status=none skip=unknown",
+                "S1PEER v1 end",
+            ];
+            assert_eq!(render(&[controller, worker]), expected.join("\n"));
+        }
+
+        #[test]
+        fn oversized_and_unreadable_facts_stay_capped_and_unknown() {
+            let flood = format!(" WARN {PLANNER}automatic launch round failed\n").repeat(500)
+                + &format!(" WARN {PLANNER}automatic launch round ended reason=\"disk_floor\"\n")
+                    .repeat(9);
+            let run = json!({"status": "failed"});
+            let big = || PeerFacts {
+                role: "other",
+                owner: "absent",
+                log: Some((flood.clone(), true)),
+                report: Err("failed"),
+                tasks: Ok(Value::Array(vec![
+                    json!({"status": "done", "attempts": 5000});
+                    2000
+                ])),
+                runs: vec![Ok(Value::Array(vec![run.clone(); 500])); MAX_TASKS],
+            };
+            let unread = PeerFacts {
+                role: "worker",
+                owner: "unknown",
+                log: None,
+                report: Ok(json!({"remotes": SENTINEL})),
+                tasks: Ok(json!({"error": SENTINEL})),
+                runs: Vec::new(),
+            };
+            let block = render(&[unread, big(), big(), big(), big()]);
+            let lines: Vec<_> = block.lines().collect();
+            let head = [
+                "S1PEER v1 begin peers=4",
+                "S1PEER peer=0 role=worker owner=unknown",
+                "S1PEER peer=0 link read=invalid",
+                "S1PEER peer=0 log read=unavailable",
+                "S1PEER peer=0 tasks read=invalid",
+                "S1PEER peer=1 role=other owner=absent",
+                "S1PEER peer=1 link read=failed",
+                "S1PEER peer=1 log read=tail ended=disk_floor,disk_floor,disk_floor,disk_floor \
+                 round-failed=99 remote-read-failed=0 answer-lost=0 loop-lost=0",
+                "S1PEER peer=1 tasks read=ok total=999 shown=6",
+                "S1PEER peer=1 task=0 status=done mirror=no exec=no assignee=none attempts=99 \
+                 runs=99 run-status=failed,failed,failed skip=unknown",
+            ];
+            assert_eq!(
+                (&lines[..head.len()], lines.len()),
+                (&head[..], 1 + 4 + 3 * (4 + MAX_TASKS) + 1)
+            );
+        }
+
+        fn shell(script: &str) -> Command {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().args(["-c", script]);
+            command
+        }
+
+        /// The children are synthetic shells: no orch, project or peer.
+        #[test]
+        fn failing_or_unbounded_reads_report_a_fixed_word_without_panicking() {
+            let far = Instant::now() + Duration::from_secs(30);
+            let reads = [
+                bounded_read(shell("printf '[1]'"), far),
+                bounded_read(shell("printf '[1]'; exit 7"), far),
+                bounded_read(shell("printf 'not json'"), far),
+                // Still valid JSON where the cap cuts it: only the size is wrong.
+                bounded_read(
+                    shell(
+                        "printf '[1]'; /usr/bin/head -c 300000 /dev/zero | /usr/bin/tr '\\0' ' '",
+                    ),
+                    far,
+                ),
+                bounded_read(
+                    shell("exec /bin/sleep 30"),
+                    Instant::now() + super::super::POLL * 5,
+                ),
+                bounded_read(shell("printf '[1]'"), Instant::now()),
+                bounded_read(Command::new("/nonexistent/invented"), far),
+            ];
+            assert_eq!(
+                reads,
+                [
+                    Ok(json!([1])),
+                    Err("failed"),
+                    Err("invalid"),
+                    Err("invalid"),
+                    Err("timeout"),
+                    Err("timeout"),
+                    Err("failed"),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_read_past_its_deadline_leaves_no_child_behind() {
+            let scratch = tempfile::tempdir().expect("scratch directory");
+            let record = scratch.path().join("pid");
+            let finished = scratch.path().join("finished");
+            // No `exec`: a child that is waited for instead of killed goes on to
+            // write the second file, and is then just as gone as a killed one.
+            let mut command = shell("echo $$ > \"$0\"; /bin/sleep 10; : > \"$1\"");
+            command.arg(&record).arg(&finished);
+            let read = bounded_read(command, Instant::now() + Duration::from_secs(1));
+            let pid = std::fs::read_to_string(&record)
+                .expect("the child recorded its PID")
+                .trim()
+                .parse()
+                .expect("a PID");
+            // A killed and reaped child no longer answers signal 0.
+            let probe = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None);
+            assert_eq!(
+                (read, probe, finished.exists()),
+                (Err("timeout"), Err(nix::errno::Errno::ESRCH), false)
+            );
+        }
+    }
+}
+
 struct Peer {
-    dir: tempfile::TempDir,
+    dir: switch_fixture::ProjectDir,
     name: String,
     os: String,
     home: PathBuf,
@@ -479,10 +1146,7 @@ impl Peer {
     }
 
     fn new_with_socket_parent(name: &str, socket_parent: &Path) -> Self {
-        let dir = tempfile::Builder::new()
-            .prefix("orch-peer-e2e-")
-            .tempdir()
-            .expect("sandbox project");
+        let dir = switch_fixture::ProjectDir::new();
         let home = dir.path().join("test-home");
         let bin = home.join("bin");
         fs::create_dir_all(&bin).expect("sandbox home/bin");
@@ -542,19 +1206,8 @@ impl Peer {
 
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = Command::new(program);
-        // The test runner can itself be an orchestrated agent. Do not inherit
-        // its identity, config redirects, hooks or task environment.
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy();
-            if name.starts_with("ORCH") || name.starts_with("GIT_") {
-                command.env_remove(key);
-            }
-        }
-        let mut paths = vec![self.bin.clone()];
-        paths.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
         command
+            .env_clear()
             .current_dir(self.dir.path())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
@@ -563,7 +1216,7 @@ impl Peer {
             .env("ORCH_TEST_PEER_BLOCK_FILE", self.path("peer-block"))
             .env("ORCH_SOCKET", self.sockets.path().join("s"))
             .env("ORCH_TEST_SOCKET_ROOT", self.sockets.path())
-            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("PATH", self.dashboard_path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Remote peers test")
@@ -573,14 +1226,27 @@ impl Peer {
             .env("NO_COLOR", "1")
             .env_remove("RUST_LOG")
             .env("TERM", "dumb");
+        switch_fixture::apply_paths(&mut command, self.dir.path());
         command
     }
 
     fn spawn(&self, command: Command, label: &str) -> Process {
+        switch_fixture::check_launch(&command);
+        let (stdout, stderr) = self.captures(label);
+        Process::spawn(command, stdout, stderr)
+    }
+
+    /// A [`HELD_DECOY`] of this fixture. It is never an `orch`.
+    fn spawn_decoy(&self) -> Process {
+        let (stdout, stderr) = self.captures("unrelated");
+        Process::spawn_held(self.command(HELD_DECOY), stdout, stderr)
+    }
+
+    /// Fresh capture paths for one child.
+    fn captures(&self, label: &str) -> (PathBuf, PathBuf) {
         let id = self.serial.get();
         self.serial.set(id + 1);
-        Process::spawn(
-            command,
+        (
             self.path(&format!("{label}-{id}.stdout")),
             self.path(&format!("{label}-{id}.stderr")),
         )
@@ -630,6 +1296,10 @@ impl Peer {
     }
 
     fn raw_cli(&self, args: &[&str]) -> Output {
+        self.raw_cli_within(args, CLI_WAIT)
+    }
+
+    fn raw_cli_within(&self, args: &[&str], within: Duration) -> Output {
         let copied = self.home.join("orch-copy");
         let executable = if copied.exists() {
             copied.as_path()
@@ -638,7 +1308,7 @@ impl Peer {
         };
         let mut command = self.command(executable);
         command.args(args);
-        self.spawn(command, "cli").output(Duration::from_secs(15))
+        self.spawn(command, "cli").output(within)
     }
 
     fn ok(&self, args: &[&str]) -> String {
@@ -678,12 +1348,28 @@ impl Peer {
         self.start_with_path(listen, None);
     }
 
+    fn joined_status(&self, pid: u32, deadline: Instant) -> Result<(), &'static str> {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("status-deadline");
+        }
+        let mut command = self.command(self.executable());
+        command.args(["daemon", "status", "--json"]);
+        let mut probe = self.spawn(command, "joined-status");
+        let exit = probe
+            .diagnostic_exit(deadline.min(now + CLI_WAIT))
+            .ok_or("status-timed-out")?;
+        let stdout = fs::read(&probe.stdout).map_err(|_| "status-unreadable")?;
+        joined_owner_ready(exit, &stdout, pid)
+    }
+
     /// [`Peer::start`] with the owner's `PATH` replaced.
     fn start_with_path(&self, listen: Option<SocketAddr>, path: Option<&std::ffi::OsStr>) {
         assert!(self.owner.borrow().is_none(), "already running");
         self.release_seed();
         let began = Instant::now();
         let deadline = began + WAIT;
+        let joined = self.joined();
         loop {
             let copied = self.home.join("orch-copy");
             let executable = if copied.exists() {
@@ -700,58 +1386,82 @@ impl Peer {
             if let Some(addr) = listen {
                 command.args(["--listen", &addr.to_string()]);
             }
-            if let Some(filter) = self.owner_rust_log.borrow().as_deref() {
-                command.env("RUST_LOG", filter);
-            }
+            // The automatic loop says why a round ended only at WARN.
+            let engine = "orch_engine=warn";
+            match self.owner_rust_log.borrow().as_deref() {
+                Some(filter) => command.env("RUST_LOG", format!("{filter},{engine}")),
+                None => command.env("RUST_LOG", engine),
+            };
             let process = self.spawn(command, "owner");
             let pid = process.child.id();
             *self.owner.borrow_mut() = Some(process);
-            // The owner lock is acquired before recovery. Cached remote online
-            // status can also survive a restart, so neither proves the saved
-            // reservations have been reconciled. Startup stamps state.pid only
-            // after recovery has completed; require this owner's stamp.
-            let within = deadline.saturating_duration_since(Instant::now());
-            let wait_began = Instant::now();
-            let wait_deadline = wait_began + within;
-            let state_pid_matches = || read_json(self.path(".orchestry/state.json"))["pid"] == pid;
-            loop {
-                if !self
+            if joined {
+                // The joined intake hands ordinary sessions to the status
+                // server only after recovery and READY. Its reply names the
+                // serving PID, so a stale responder cannot satisfy this wait.
+                while self
                     .owner
                     .borrow_mut()
                     .as_mut()
                     .is_some_and(Process::running)
                 {
-                    break;
-                }
-                let lock_matches =
-                    text(self.path(".orchestry/orchestry.lock")).trim() == pid.to_string();
-                let state_matches = lock_matches.then(state_pid_matches);
-                let status_ok = (state_matches == Some(true))
-                    .then(|| self.raw_cli(&["daemon", "status"]).status.success());
-                if status_ok == Some(true) {
-                    break;
-                }
-                if Instant::now() >= wait_deadline {
-                    // Complete the file observations without another CLI call past the deadline.
-                    let mut unmet = vec!["owner has not exited"];
-                    if !lock_matches {
-                        unmet.push("orchestry.lock does not match the owner PID");
+                    match self.joined_status(pid, deadline) {
+                        Ok(()) => break,
+                        Err(phase) => {
+                            assert!(Instant::now() < deadline, "joined owner readiness: {phase}")
+                        }
                     }
-                    if !state_matches.unwrap_or_else(state_pid_matches) {
-                        unmet.push("state.json pid does not match the owner PID");
-                    }
-                    unmet.push(if status_ok == Some(false) {
-                        "daemon status returned unsuccessfully"
-                    } else {
-                        "daemon status success unconfirmed (probe skipped by PID checks)"
-                    });
-                    panic!(
-                        "timed out waiting for engine owner recovery or exit after {:?}: {}",
-                        wait_began.elapsed(),
-                        unmet.join("; ")
-                    );
+                    pause_until(deadline);
                 }
-                thread::sleep(POLL);
+            } else {
+                // The owner lock is acquired before recovery. Cached remote online
+                // status can also survive a restart, so neither proves the saved
+                // reservations have been reconciled. Startup stamps state.pid only
+                // after recovery has completed; require this owner's stamp.
+                let within = deadline.saturating_duration_since(Instant::now());
+                let wait_began = Instant::now();
+                let wait_deadline = wait_began + within;
+                let state_pid_matches =
+                    || read_json(self.path(".orchestry/state.json"))["pid"] == pid;
+                loop {
+                    if !self
+                        .owner
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(Process::running)
+                    {
+                        break;
+                    }
+                    let lock_matches =
+                        text(self.path(".orchestry/orchestry.lock")).trim() == pid.to_string();
+                    let state_matches = lock_matches.then(state_pid_matches);
+                    let status_ok = (state_matches == Some(true))
+                        .then(|| self.raw_cli(&["daemon", "status"]).status.success());
+                    if status_ok == Some(true) {
+                        break;
+                    }
+                    if Instant::now() >= wait_deadline {
+                        // Complete the file observations without another CLI call past the deadline.
+                        let mut unmet = vec!["owner has not exited"];
+                        if !lock_matches {
+                            unmet.push("orchestry.lock does not match the owner PID");
+                        }
+                        if !state_matches.unwrap_or_else(state_pid_matches) {
+                            unmet.push("state.json pid does not match the owner PID");
+                        }
+                        unmet.push(if status_ok == Some(false) {
+                            "daemon status returned unsuccessfully"
+                        } else {
+                            "daemon status success unconfirmed (probe skipped by PID checks)"
+                        });
+                        panic!(
+                            "timed out waiting for engine owner recovery or exit after {:?}: {}",
+                            wait_began.elapsed(),
+                            unmet.join("; ")
+                        );
+                    }
+                    thread::sleep(POLL);
+                }
             }
             let running = self
                 .owner
@@ -864,7 +1574,144 @@ impl Peer {
         self.json(&args)["id"].as_str().expect("task id").into()
     }
 
+    fn joined(&self) -> bool {
+        self.path(".orch-project").is_file()
+    }
+
+    fn data_dir(&self, project: &str) -> PathBuf {
+        orch_client::resolve_data_dir(None, &switch_fixture::data_home(self.dir.path()), project)
+            .expect("fixture data directory")
+    }
+
+    fn project_id(&self) -> String {
+        let pointer =
+            fs::read_to_string(self.path(".orch-project")).expect("fixture project pointer");
+        pointer.trim_end_matches('\n').into()
+    }
+
+    fn detach_rows(&self, project: &str, task: &str, stage: &str) -> Value {
+        let data = self.data_dir(project);
+        let mut command = self.command("/usr/bin/python3");
+        command
+            .args(["-I", "-c", DETACH_ROWS])
+            .arg(data.join("orch.db"))
+            .args([project, task, stage]);
+        let output = self.spawn(command, "detach-rows").output(CLI_WAIT);
+        assert!(output.status.success(), "read-only detach snapshot failed");
+        serde_json::from_slice(&output.stdout).expect("detach snapshot JSON")
+    }
+
+    fn detach_identity(&self, task: &str, run: &str) -> Option<DetachIdentity> {
+        if !self.joined() {
+            return None;
+        }
+        let project = self.project_id();
+        let snapshot = self.detach_rows(&project, task, "before");
+        let lease = single_row(&snapshot["leases"], "live lease");
+        let lineage = snapshot["lineage"].as_str().expect("live daemon lineage");
+        let epoch = lease["epoch"].as_u64().expect("live lease epoch");
+        assert!(epoch > 0 && !lineage.is_empty());
+        assert_eq!(lease["lineage"], lineage);
+        assert_eq!(lease["run_id"], run);
+        Some(DetachIdentity {
+            project,
+            task: task.into(),
+            run: run.into(),
+            lineage: lineage.into(),
+            epoch,
+        })
+    }
+
+    fn assert_stopped_detach(&self, expected: &DetachIdentity) {
+        assert!(
+            !self.daemon_running(),
+            "detach snapshot requires a stopped owner"
+        );
+        let rows = self.detach_rows(&expected.project, &expected.task, "after");
+        let task = single_row(&rows["tasks"], "stopped task");
+        assert_eq!(task["project_id"], expected.project);
+        assert_eq!(task["id"], expected.task);
+        assert_eq!(task["status"], "in_progress");
+        let run = single_row(&rows["runs"], "stopped run");
+        let reservation = single_row(&rows["reservations"], "open reservation");
+        for row in [run, reservation] {
+            assert_eq!(row["project_id"], expected.project);
+            assert_eq!(row["task_id"], expected.task);
+            assert_eq!(row["epoch"], expected.epoch);
+        }
+        assert_eq!(run["id"], expected.run);
+        assert_eq!(run["status"], "running");
+        assert_eq!(run.get("finished_at"), Some(&Value::Null));
+        assert_eq!(
+            run.get("error"),
+            Some(&Value::Null),
+            "nothing was cancelled"
+        );
+        assert_eq!(reservation["run_id"], expected.run);
+        assert_eq!(reservation["lineage"], expected.lineage);
+        assert_eq!(reservation["alias"], "w1");
+        // Joined outbound uses the run ID as its submitted execution key.
+        assert_eq!(reservation["execution_key"], expected.run);
+        assert!(matches!(
+            reservation["state"].as_str(),
+            Some("uncertain" | "bound")
+        ));
+    }
+
+    // An observation must never start a seed: recovery could change the
+    // evidence, and a failed query must be distinguishable from an empty list.
+    fn served_list(&self, args: &[&str], phase: &'static str) -> Vec<Value> {
+        let mut args = args.to_vec();
+        args.push("--json");
+        let output = self.raw_cli(&args);
+        assert!(output.status.success(), "{phase} read failed");
+        serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{phase} read invalid"))
+    }
+
+    fn joined_read(&self, request: Request, phase: &'static str) -> Value {
+        let root = self.dir.path();
+        let project = Project::discover(root, Some(root)).expect("fixture project identity");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture client runtime")
+            .block_on(async {
+                tokio::time::timeout(CLI_WAIT, async {
+                    let stream = tokio::net::UnixStream::connect(self.sockets.path().join("s"))
+                        .await
+                        .expect("connect to fixture owner");
+                    let mut session = Session::from_stream(
+                        project,
+                        stream,
+                        Caller {
+                            kind: CallerKind::Cli,
+                            agent_id: None,
+                            pid: None,
+                        },
+                        SessionMode::Normal,
+                    )
+                    .await
+                    .expect("fixture protocol handshake");
+                    let reply = session
+                        .call(request.into())
+                        .await
+                        .unwrap_or_else(|_| panic!("{phase} read failed"));
+                    serde_json::from_str(reply.ok.get())
+                        .unwrap_or_else(|_| panic!("{phase} read invalid"))
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{phase} read deadline"))
+            })
+    }
+
     fn tasks(&self) -> Vec<Value> {
+        if self.joined() {
+            return self.served_list(&["task", "list"], "task list");
+        }
+        self.legacy_tasks()
+    }
+
+    fn legacy_tasks(&self) -> Vec<Value> {
         read_json(self.path(".orchestry/tasks/_index.json"))
             .as_array()
             .cloned()
@@ -872,20 +1719,22 @@ impl Peer {
     }
 
     fn task_value(&self, id: &str) -> Value {
-        self.tasks()
-            .into_iter()
-            .find(|task| task["id"] == id)
-            .unwrap_or(Value::Null)
+        task_by_id(self.tasks(), id)
     }
 
-    fn wait_task(&self, id: &str, status: &str, peers: &[&Peer]) -> Value {
-        wait(&format!("{id} becomes {status}"), peers, || {
-            self.task_value(id)["status"] == status
-        });
+    fn wait_task(&self, id: &str, status: &str, phase: &'static str, peers: &[&Peer]) -> Value {
+        wait(phase, peers, || self.task_value(id)["status"] == status);
         self.json(&["task", "show", id])
     }
 
     fn runs(&self, task: &str) -> Vec<Value> {
+        if self.joined() {
+            return self.served_list(&["logs", "--task", task], "task runs");
+        }
+        self.legacy_runs(task)
+    }
+
+    fn legacy_runs(&self, task: &str) -> Vec<Value> {
         fs::read_dir(self.path(".orchestry/runs"))
             .expect("runs dir")
             .filter_map(Result::ok)
@@ -895,12 +1744,82 @@ impl Peer {
             .collect()
     }
 
+    fn state(&self) -> Value {
+        if self.joined() {
+            return self.joined_read(Request::StateGet(StateGetArgs {}), "owner state");
+        }
+        read_json(self.path(".orchestry/state.json"))
+    }
+
     fn status(&self, alias: &str) -> Value {
+        if self.joined() {
+            let report = self.remote_report();
+            return report["remotes"]
+                .as_array()
+                .expect("remote status rows")
+                .iter()
+                .find(|row| row["alias"] == alias)
+                .cloned()
+                .unwrap_or(Value::Null);
+        }
+        self.legacy_status(alias)
+    }
+
+    fn remote_report(&self) -> Value {
+        self.remote_report_within(CLI_WAIT)
+    }
+
+    fn remote_report_within(&self, within: Duration) -> Value {
+        let output = self.raw_cli_within(&["remote", "status", "--json"], within);
+        assert!(output.status.success(), "remote status read failed");
+        serde_json::from_slice(&output.stdout).expect("remote status read invalid")
+    }
+
+    fn listener_address(&self, pid: u32, deadline: Instant) -> Option<SocketAddr> {
+        if self.joined() {
+            assert_eq!(self.foreground_pid(), Some(pid), "listener owner changed");
+            let within = deadline.saturating_duration_since(Instant::now());
+            assert!(!within.is_zero(), "listener readiness deadline");
+            let report = self.remote_report_within(within.min(CLI_WAIT));
+            assert_eq!(self.foreground_pid(), Some(pid), "listener owner changed");
+            return match report.get("listen") {
+                Some(Value::Null) => None,
+                Some(Value::String(address)) => {
+                    let address = address
+                        .parse::<SocketAddr>()
+                        .expect("served listener address");
+                    assert!(
+                        address.ip().is_loopback() && address.port() != 0,
+                        "invalid bound listener"
+                    );
+                    Some(address)
+                }
+                _ => panic!("invalid listener status"),
+            };
+        }
+        let listener = read_phase_json(self.path(".orchestry/remotes/_listener.json"));
+        (listener["pid"] == pid)
+            .then(|| loopback_listener_addr(&listener))
+            .flatten()
+    }
+
+    fn controller_disconnected(&self) -> bool {
+        if self.joined() {
+            return match self.remote_report().get("controller") {
+                Some(Value::Null) => true,
+                Some(Value::String(_)) => false,
+                _ => panic!("invalid controller status"),
+            };
+        }
+        read_json(self.path(".orchestry/remotes/_listener.json"))["controller_name"].is_null()
+    }
+
+    fn legacy_status(&self, alias: &str) -> Value {
         read_json(self.path(&format!(".orchestry/remotes/{alias}.json")))
     }
 
     fn online(&self, alias: &str, peers: &[&Peer]) {
-        wait(&format!("{alias} online"), peers, || {
+        wait("peer link online", peers, || {
             remote_is_online(&self.json(&["remote", "status"]), alias)
         });
     }
@@ -936,6 +1855,17 @@ impl Peer {
     }
 
     fn message(&self, id: &str) -> Value {
+        if self.joined() {
+            return self
+                .served_list(&["msg", "list"], "message list")
+                .into_iter()
+                .find(|message| message["id"] == id)
+                .unwrap_or(Value::Null);
+        }
+        self.legacy_message(id)
+    }
+
+    fn legacy_message(&self, id: &str) -> Value {
         read_json(self.path(&format!(".orchestry/messages/{id}.json")))
     }
 
@@ -979,29 +1909,73 @@ impl Peer {
     }
 
     fn diagnostics(&self) -> String {
-        let owner_state = self.foreground_owner_state();
-        let owner = self.owner.borrow();
-        let logs = owner
-            .as_ref()
-            .map(|owner| format!("{}\n{}", text(&owner.stdout), text(&owner.stderr)))
-            .unwrap_or_default();
-        let tail: String = logs
-            .chars()
-            .rev()
-            .take(6000)
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        format!(
-            "{} at {}\nowner: {owner_state}\nstate: {}\ntasks: {:?}\nlogs: {}",
-            self.name,
-            self.dir.path().display(),
-            text(self.path(".orchestry/state.json")),
-            self.tasks(),
-            tail
-        )
+        format!("peer state follows\n{}", peer_diagnostics(&[self]))
     }
+
+    /// Typed facts only, through served reads that never start a daemon.
+    fn diagnostic_facts(&self) -> peer_diag::PeerFacts {
+        let deadline = Instant::now() + peer_diag::PEER_BUDGET;
+        let (owner, stderr) = match self.owner.try_borrow_mut() {
+            Err(_) => ("unknown", None),
+            Ok(mut slot) => match slot.as_mut() {
+                None => ("absent", None),
+                Some(process) => (
+                    match process.child.try_wait() {
+                        Ok(None) => "running",
+                        Ok(Some(status)) if status.success() => "exit-zero",
+                        Ok(Some(status)) if status.code().is_some() => "exit-nonzero",
+                        Ok(Some(_)) => "signaled",
+                        Err(_) => "unknown",
+                    },
+                    Some(process.stderr.clone()),
+                ),
+            },
+        };
+        let read = |args: &[&str]| {
+            let mut command = self.command(self.executable());
+            command.args(args);
+            peer_diag::bounded_read(command, deadline)
+        };
+        let tasks = read(&["task", "list", "--json"]);
+        let report = read(&["remote", "status", "--json"]);
+        let runs = tasks
+            .as_ref()
+            .ok()
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(peer_diag::MAX_TASKS)
+            .map(|task| match task["id"].as_str() {
+                // An ID that could read as an option is never passed on.
+                Some(id) if !id.starts_with('-') => read(&["logs", "--task", id, "--json"]),
+                _ => Err("invalid"),
+            })
+            .collect();
+        peer_diag::PeerFacts {
+            role: if self.name.contains("controller") {
+                "controller"
+            } else if self.name.contains("worker") {
+                "worker"
+            } else {
+                "other"
+            },
+            owner,
+            log: stderr.and_then(|path| peer_diag::log_tail(&path)),
+            report,
+            tasks,
+            runs,
+        }
+    }
+}
+
+/// One block for every peer of a failed wait, in the order the test named them.
+fn peer_diagnostics(peers: &[&Peer]) -> String {
+    let facts: Vec<_> = peers
+        .iter()
+        .take(peer_diag::MAX_PEERS)
+        .map(|peer| peer.diagnostic_facts())
+        .collect();
+    peer_diag::render(&facts)
 }
 
 impl Drop for Peer {
@@ -1039,6 +2013,13 @@ impl Drop for Peer {
 
 // The cached snapshot can precede the health lease. Wait for the same
 // authoritative availability that CLI consumers observe.
+fn task_by_id(tasks: Vec<Value>, id: &str) -> Value {
+    tasks
+        .into_iter()
+        .find(|task| task["id"] == id)
+        .unwrap_or(Value::Null)
+}
+
 fn remote_is_online(report: &Value, alias: &str) -> bool {
     report["remotes"].as_array().is_some_and(|remotes| {
         remotes
@@ -1047,11 +2028,16 @@ fn remote_is_online(report: &Value, alias: &str) -> bool {
     })
 }
 
-fn wait(label: &str, peers: &[&Peer], predicate: impl FnMut() -> bool) {
-    wait_for(label, WAIT, peers, predicate);
+fn wait(phase: &'static str, peers: &[&Peer], predicate: impl FnMut() -> bool) {
+    wait_for(phase, WAIT, peers, predicate);
 }
 
-fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl FnMut() -> bool) {
+fn wait_for(
+    phase: &'static str,
+    within: Duration,
+    peers: &[&Peer],
+    mut predicate: impl FnMut() -> bool,
+) {
     let began = Instant::now();
     let deadline = began + within;
     loop {
@@ -1060,23 +2046,19 @@ fn wait_for(label: &str, within: Duration, peers: &[&Peer], mut predicate: impl 
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {label} after {:?}\n{}",
+            "timed out waiting for {phase}\nElapsed {:?}\n{}",
             began.elapsed(),
-            peers
-                .iter()
-                .map(|peer| peer.diagnostics())
-                .collect::<Vec<_>>()
-                .join("\n")
+            peer_diagnostics(peers)
         );
         thread::sleep(POLL);
     }
 }
 
 /// Observe several real engine ticks while an invariant must remain true.
-fn remains(label: &str, duration: Duration, mut predicate: impl FnMut() -> bool) {
+fn remains(phase: &'static str, duration: Duration, mut predicate: impl FnMut() -> bool) {
     let deadline = Instant::now() + duration;
     while Instant::now() < deadline {
-        assert!(predicate(), "invariant failed: {label}");
+        assert!(predicate(), "invariant failed: {phase}");
         thread::sleep(POLL);
     }
 }
@@ -1326,7 +2308,7 @@ impl ForegroundLink<'_> {
             "{phase}: {reason} after {:?}\ncontroller owner: {}\nworker owner: {}\n\
              worker listener: pid={:?} addr={:?} session_error={}\n\
              controller link: state={link_state} online={:?} attempts={:?} link_error={} retry_epoch_ms={retry_ms:?}\n\
-             deferred probe cleanup: {}",
+             deferred probe cleanup: {}\n{}",
             began.elapsed(),
             self.controller.foreground_owner_state(),
             self.worker.foreground_owner_state(),
@@ -1337,6 +2319,7 @@ impl ForegroundLink<'_> {
             link["attempts"].as_u64(),
             link["last_error"].is_string(),
             self.controller.deferred_probes.borrow().len(),
+            peer_diagnostics(&[self.controller, self.worker]),
         );
     }
 
@@ -1351,12 +2334,11 @@ impl ForegroundLink<'_> {
             let Some(pid) = self.worker.foreground_pid() else {
                 self.fail(phase, began, "owner unavailable");
             };
-            let listener = self.listener_record();
+            let address = self.worker.listener_address(pid, deadline);
             if Instant::now() >= deadline {
                 self.fail(phase, began, "phase deadline elapsed");
             }
-            if listener["pid"] == pid
-                && let Some(addr) = loopback_listener_addr(&listener)
+            if let Some(addr) = address
                 && self.worker.foreground_pid() == Some(pid)
                 && Instant::now() < deadline
             {
@@ -1435,6 +2417,7 @@ fn remote_id(agent: &str, alias: &str) -> String {
 /// Force the bind/release race without relying on another test's timing.
 #[test]
 fn occupied_listen_port_retries_after_the_competing_listener_exits() {
+    assert_joined_readiness_status_controls();
     let worker = Peer::new("port-race-worker");
     let competing = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = competing.local_addr().unwrap();
@@ -1469,13 +2452,25 @@ fn s01_agents_snapshot_exposes_online_agents_and_host_capabilities() {
     let controller = Peer::new("controller");
     let agent = worker.add_agent("executor", "echo done", "shared");
     connect_ephemeral(&controller, &worker, "w1");
+    let status = controller.json(&["remote", "status"]);
     let agents = controller.json(&["agent", "list"]);
+    let projected_id = remote_id(&agent, "w1");
+    let phase = if status["remotes"][0]["agents"]
+        .as_array()
+        .expect("remote snapshot contains an agent list")
+        .iter()
+        .any(|entry| entry["id"] == agent)
+    {
+        "remote agent missing from list projection"
+    } else {
+        "remote agent missing from status snapshot"
+    };
     let agent = agents
         .as_array()
-        .unwrap()
+        .expect("agent list contains an array")
         .iter()
-        .find(|a| a["id"] == remote_id(&agent, "w1"))
-        .expect("remote agent visible");
+        .find(|entry| entry["id"] == projected_id)
+        .expect(phase);
     assert_eq!(agent["remote"]["online"], true);
     assert_eq!(agent["adapter"], "remote");
     assert!(
@@ -1492,7 +2487,6 @@ fn s01_agents_snapshot_exposes_online_agents_and_host_capabilities() {
             .iter()
             .all(|agent| !agent["id"].as_str().unwrap().contains('@'))
     );
-    let status = controller.json(&["remote", "status"]);
     assert_eq!(status["remotes"][0]["peer_name"], "worker-one");
     let inbound = worker.json(&["remote", "status"]);
     assert_eq!(inbound["inbound"]["controller_name"], "controller");
@@ -1514,7 +2508,12 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
         Some(&remote_id(&agent, "w1")),
         &["--description", "delegated-input-marker"],
     );
-    let task_value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let task_value = controller.wait_task(
+        &task,
+        "done",
+        "delegated task done",
+        &[&controller, &worker],
+    );
     assert_eq!(task_value["proof"]["remote"], "w1");
     assert_eq!(
         fs::canonicalize(text(worker.path("effect")).trim()).unwrap(),
@@ -1545,6 +2544,17 @@ fn s02_remote_task_executes_on_worker_and_persists_proof_and_forwarded_events() 
         "forwarded output in controller run log",
         &[&controller, &worker],
         || {
+            if controller.joined() {
+                return controller
+                    .joined_read(
+                        Request::RunEvents(RunEventsArgs {
+                            run_id: orch_proto::bounded::Id::new(run_id).expect("fixture run id"),
+                        }),
+                        "forwarded run events",
+                    )
+                    .to_string()
+                    .contains("remote-event-marker");
+            }
             text(controller.path(&format!(".orchestry/runs/{run_id}.jsonl")))
                 .contains("remote-event-marker")
         },
@@ -1738,18 +2748,19 @@ fn invalid_recipient_in_either_direction_is_terminal_and_link_stays_online() {
             "valid-after-bogus",
         ]);
         let good_id = valid[0]["id"].as_str().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut samples = 0;
-        let mut completed = false;
-        while Instant::now() < deadline {
+        let assert_online = || {
+            let status = controller.status("w1");
             assert_eq!(
-                controller.status("w1")["online"],
-                true,
-                "link went offline after invalid recipient: {}",
-                controller.status("w1")
+                status["online"], true,
+                "link went offline after invalid recipient: {status}"
             );
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut completed = false;
+        while !completed && Instant::now() < deadline {
+            assert_online();
             let bad = sender.message(bad_id);
-            completed |= bad["status"] == "delivered"
+            completed = bad["status"] == "delivered"
                 && bad["subject"]
                     .as_str()
                     .is_some_and(|s| s.starts_with("[rejected]"))
@@ -1758,16 +2769,39 @@ fn invalid_recipient_in_either_direction_is_terminal_and_link_stays_online() {
                     .is_some_and(|s| s.contains("local agent"))
                 && sender.message(good_id)["status"] == "delivered"
                 && receiver.message(good_id)["body"] == "valid-after-bogus";
-            samples += 1;
             thread::sleep(POLL);
         }
-        assert!(samples >= 50, "insufficient online samples: {samples}");
         assert!(
             completed,
-            "messages did not reach terminal rejection/delivery: bad={} good={} receiver={}",
+            "{alias}: messages did not reach terminal rejection/delivery: bad={} good={} receiver={}",
             sender.message(bad_id),
             sender.message(good_id),
             receiver.message(good_id)
+        );
+        // With both messages settled, watch the link for the whole window.
+        // Bound the gap as well as the count, so that a stalled poll cannot
+        // step over an outage.
+        let began = Instant::now();
+        let window_end = began + Duration::from_secs(5);
+        let mut previous = began;
+        let mut widest_gap = Duration::ZERO;
+        let mut samples = 0;
+        while Instant::now() < window_end {
+            assert_online();
+            let sampled = Instant::now();
+            widest_gap = widest_gap.max(sampled - previous);
+            previous = sampled;
+            samples += 1;
+            thread::sleep(POLL);
+        }
+        widest_gap = widest_gap.max(window_end.saturating_duration_since(previous));
+        assert!(
+            samples >= 20,
+            "{alias}: insufficient online samples: {samples}"
+        );
+        assert!(
+            widest_gap <= Duration::from_millis(500),
+            "{alias}: online sample gap {widest_gap:?} in {samples} samples"
         );
         let log = sender.json(&["msg", "list"]);
         assert!(
@@ -1793,7 +2827,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
     );
     let task = controller.task("wait while offline", Some(&remote_id(&agent, "w1")), &[]);
     remains(
-        "offline task stays todo without a run",
+        "offline task stays todo without any run",
         Duration::from_millis(500),
         || controller.task_value(&task)["status"] == "todo" && controller.runs(&task).is_empty(),
     );
@@ -1817,7 +2851,7 @@ fn s05_worker_outage_marks_offline_and_queued_task_dispatches_after_restart() {
         alias: "w1",
     }
     .online_during("worker restart reconnect");
-    controller.wait_task(&task, "done", &[&controller, &worker]);
+    controller.wait_task(&task, "done", "outage task done", &[&controller, &worker]);
     assert_eq!(controller.runs(&task).len(), 1);
 }
 
@@ -2046,7 +3080,7 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
         || controller.json(&["remote", "status"])["remotes"][0]["online"] == false,
     );
     assert_eq!(
-        controller.status("w1")["online"],
+        controller.legacy_status("w1")["online"],
         true,
         "fault must retain the stale snapshot"
     );
@@ -2060,18 +3094,23 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
     let reconnects_before = reconnects(&controller);
     worker.stop(Signal::SIGKILL);
     wait(
-        "socket loss logged by the daemon under RUST_LOG",
+        "daemon records peer socket loss",
         &[&controller, &worker],
         || reconnects(&controller) > reconnects_before,
     );
     let task = controller.task("wait for healthy link", Some(&remote_id(&agent, "w1")), &[]);
     let local_task = controller.task("local dispatch unaffected", Some(&local), &[]);
-    controller.wait_task(&local_task, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &local_task,
+        "done",
+        "local task done during status failure",
+        &[&controller, &worker],
+    );
     remains(
         "no remote attempt or reservation while status is unwritable",
         Duration::from_millis(500),
         || {
-            let state = read_json(controller.path(".orchestry/state.json"));
+            let state = controller.state();
             let valid = controller.task_value(&task)["status"] == "todo"
                 && controller.task_value(&task)["attempts"] == 0
                 && controller.runs(&task).is_empty()
@@ -2086,14 +3125,19 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
             .contains("remote w1 offline")
     );
     assert!(
-        worker.tasks().is_empty(),
+        worker.legacy_tasks().is_empty(),
         "no submit may create a worker mirror"
     );
 
     controller.stop(Signal::SIGKILL);
     controller.start(None);
     let another_local = controller.task("local dispatch after restart", Some(&local), &[]);
-    controller.wait_task(&another_local, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &another_local,
+        "done",
+        "local task done after restart",
+        &[&controller, &worker],
+    );
     assert_eq!(controller.task_value(&task)["status"], "todo");
     assert_eq!(controller.task_value(&task)["attempts"], 0);
     assert!(controller.runs(&task).is_empty());
@@ -2101,7 +3145,12 @@ fn s19_failed_status_save_and_socket_loss_block_new_dispatch_until_recovery() {
     drop(permissions);
     worker.start(Some(addr));
     controller.online("w1", &[&controller, &worker]);
-    controller.wait_task(&task, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &task,
+        "done",
+        "remote task done after status recovery",
+        &[&controller, &worker],
+    );
     assert_eq!(controller.task_value(&task)["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.tasks().len(), 1);
@@ -2140,7 +3189,7 @@ fn s06_inflight_link_outage_beyond_stall_timeout_never_retries_or_duplicates_eff
     // Four times the configured controller stall timeout. The worker still
     // emits progress; only the network is unavailable.
     remains(
-        "outage cannot fail or retry a remote run",
+        "outage cannot fail or retry the remote run",
         Duration::from_secs(2),
         || {
             let value = controller.task_value(&task);
@@ -2156,13 +3205,18 @@ fn s06_inflight_link_outage_beyond_stall_timeout_never_retries_or_duplicates_eff
         || worker.path("effect").exists(),
     );
     remains(
-        "finished effect remains outcome-pending offline",
+        "finished effect awaits outcome while offline",
         Duration::from_millis(300),
         || controller.task_value(&task)["status"] == "in_progress",
     );
     fs::remove_file(controller.path("peer-block")).unwrap();
     controller.online("w1", &[&controller, &worker]);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "remote task done after link recovery",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.tasks().len(), 1);
@@ -2205,7 +3259,12 @@ fn s07_controller_restart_rehydrates_a_remote_run_without_cancelling_its_mirror(
     );
     assert_eq!(worker.tasks()[0]["id"], mirror);
     release(&worker);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "rehydrated task done",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 1);
     // One run, one effect: a rehydrated execution is never submitted again.
     let runs = controller.runs(&task);
@@ -2344,7 +3403,16 @@ fn s22c_sigterm_tui_leaves_the_daemon_and_its_remote_run_untouched() {
             .is_some_and(Process::running),
         "the dashboard's exit stopped the daemon"
     );
-    assert!(controller.path(".orchestry/orchestry.lock").exists());
+    if controller.joined() {
+        let owner_pid = controller.foreground_pid().expect("controller daemon");
+        assert_eq!(
+            controller.joined_status(owner_pid, Instant::now() + CLI_WAIT),
+            Ok(()),
+            "the dashboard's exit cost the daemon its ownership"
+        );
+    } else {
+        assert!(controller.path(".orchestry/orchestry.lock").exists());
+    }
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
         "the worker's shell must survive the dashboard's exit"
@@ -2353,7 +3421,12 @@ fn s22c_sigterm_tui_leaves_the_daemon_and_its_remote_run_untouched() {
     assert_eq!(controller.task_value(&task)["status"], "in_progress");
     assert_eq!(controller.status("w1")["online"], true);
     release(&worker);
-    let value = controller.wait_task(&task, "done", &peers);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "remote task done after dashboard exits",
+        &peers,
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(text(worker.path("effect")), "effect\n");
     sigterm_owner(&controller);
@@ -2392,8 +3465,39 @@ fn sigterm_owner_within(peer: &Peer, limit: Duration) -> Output {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
-    assert!(!peer.path(".orchestry/orchestry.lock").exists());
+    if peer.joined() {
+        retake_data_directory(&peer.data_dir(&peer.project_id()))
+            .expect("the exited owner still holds its data directory");
+    } else {
+        assert!(!peer.path(".orchestry/orchestry.lock").exists());
+    }
     output
+}
+
+/// A joined owner keeps no lock file to remove. It holds its data directory by
+/// a kernel lock, so it has let go once the directory can be taken again. The
+/// hold is read-only and ends before this returns.
+fn retake_data_directory(data: &Path) -> Result<(), DataDirError> {
+    ImportGuard::acquire(data).map(drop)
+}
+
+/// The control for [`retake_data_directory`]. It starts no process.
+#[test]
+fn retaking_a_data_directory_is_refused_until_its_holder_lets_go() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let data = scratch.path().join("data");
+    let holder = Holder {
+        kind: LockKind::Daemon,
+        pid: std::process::id(),
+        started_at: "2027-01-01T00:00:00.000Z".into(),
+        binary_version: "synthetic".into(),
+        executable: "synthetic".into(),
+    };
+    let held = DataDir::acquire(&data, &holder).expect("new data directory");
+    let refused = retake_data_directory(&data);
+    assert!(matches!(refused, Err(DataDirError::Held(_))), "{refused:?}");
+    drop(held);
+    retake_data_directory(&data).expect("a released data directory");
 }
 
 /// A graceful controller shutdown **detaches** a remote run: no cancel is
@@ -2422,7 +3526,12 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
     // Ignore an absent/stale record and retain the address from this owner.
     let owner_pid = controller.owner.borrow().as_ref().unwrap().child.id();
     let mut controller_addr = None;
+    let listener_deadline = Instant::now() + WAIT;
     wait("current owner publishes listener", &[&controller], || {
+        if controller.joined() {
+            controller_addr = controller.listener_address(owner_pid, listener_deadline);
+            return controller_addr.is_some();
+        }
         let status = read_json(controller.path(".orchestry/remotes/_listener.json"));
         controller_addr = status["listen_addr"]
             .as_str()
@@ -2448,6 +3557,9 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
     wait("the worker reported the run running", &peers, || {
         controller.runs(&task)[0]["status"] == "running"
     });
+    let live_runs = controller.runs(&task);
+    let run = live_runs[0]["id"].as_str().expect("running remote run ID");
+    let expected = controller.detach_identity(&task, run);
 
     sigterm_owner(&controller);
     assert!(
@@ -2459,11 +3571,18 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
         "in_progress",
         "no cancel may reach the worker on a graceful exit"
     );
-    assert_eq!(controller.task_value(&task)["status"], "in_progress");
-    let detached = read_json(controller.path(".orchestry/state.json"));
-    let entry = &detached["running"][&task];
-    assert_eq!(entry["remote"]["phase"], "unknown", "{detached}");
-    assert_eq!(controller.runs(&task)[0]["status"], "running");
+    if let Some(expected) = expected.as_ref() {
+        controller.assert_stopped_detach(expected);
+    } else {
+        assert_eq!(
+            task_by_id(controller.legacy_tasks(), &task)["status"],
+            "in_progress"
+        );
+        let detached = read_json(controller.path(".orchestry/state.json"));
+        let entry = &detached["running"][&task];
+        assert_eq!(entry["remote"]["phase"], "unknown", "{detached}");
+        assert_eq!(controller.legacy_runs(&task)[0]["status"], "running");
+    }
     drop(TcpListener::bind(controller_addr).expect("controller listener released"));
 
     if !watch {
@@ -2471,7 +3590,7 @@ fn connected_shutdown_detaches_the_remote_run(watch: bool) {
         controller.start(Some("127.0.0.1:0".parse().unwrap()));
         controller.online("w1", &peers);
         release(&worker);
-        let value = controller.wait_task(&task, "done", &peers);
+        let value = controller.wait_task(&task, "done", "detached task done after restart", &peers);
         assert_eq!(value["attempts"], 1);
         assert_eq!(controller.runs(&task).len(), 1);
         assert_eq!(worker.tasks().len(), 1);
@@ -2541,22 +3660,31 @@ fn offline_shutdown_keeps_the_remote_run(mode: ShutdownMode) {
         controller.runs(&task)[0]["status"] == "running"
     });
     let exec_key = controller.runs(&task)[0]["id"].as_str().unwrap().to_owned();
+    let expected = controller.detach_identity(&task, &exec_key);
     fs::write(controller.path("peer-block"), "blocked").unwrap();
     wait("worker link offline", &peers, || {
         controller.status("w1")["online"] == false
     });
-
     sigterm_owner(&controller);
-    assert_eq!(controller.task_value(&task)["status"], "in_progress");
+    if let Some(expected) = expected.as_ref() {
+        controller.assert_stopped_detach(expected);
+    } else {
+        assert_eq!(
+            task_by_id(controller.legacy_tasks(), &task)["status"],
+            "in_progress"
+        );
+    }
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
         "the worker keeps executing while its controller is away"
     );
-    let detached = read_json(controller.path(".orchestry/state.json"));
-    assert_eq!(detached["running"][&task]["remote"]["phase"], "unknown");
-    let run = &controller.runs(&task)[0];
-    assert_eq!(run["status"], "running", "{run}");
-    assert_eq!(run["error"], Value::Null, "nothing was cancelled: {run}");
+    if expected.is_none() {
+        let detached = read_json(controller.path(".orchestry/state.json"));
+        assert_eq!(detached["running"][&task]["remote"]["phase"], "unknown");
+        let run = &controller.legacy_runs(&task)[0];
+        assert_eq!(run["status"], "running", "{run}");
+        assert_eq!(run["error"], Value::Null, "nothing was cancelled: {run}");
+    }
     assert!(
         !controller
             .ok(&["logs", &exec_key])
@@ -2574,7 +3702,12 @@ fn offline_shutdown_keeps_the_remote_run(mode: ShutdownMode) {
         || worker.tasks()[0]["status"] == "in_progress",
     );
     release(&worker);
-    let value = controller.wait_task(&task, "done", &peers);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "offline detached task done after restart",
+        &peers,
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(text(worker.path("effect")), "effect\n");
@@ -2607,13 +3740,30 @@ fn s17e_worker_restart_ignores_unrelated_recycled_saved_pid() {
 
 fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) {
     let worker = Peer::new("worker");
+    // Trial 36 proved the joined replacements in
+    // orchestrator::lifecycle_v2::coordinator::recovery::tests::mirror:
+    // worker_mirror_without_lease_closes_once_without_pid_lookup,
+    // worker_mirror_preparing_restart_releases_without_launch,
+    // worker_mirror_reused_pid_does_not_signal_or_reserve, and
+    // dead_worker_mirror_reports_collector_loss_at_startup.
+    let joined = worker.joined();
+    if joined && persistence != "complete" {
+        return;
+    }
     let controller = Peer::new("controller");
     for peer in [&worker, &controller] {
         fs::copy(env!("CARGO_BIN_EXE_orch"), peer.home.join("orch-copy")).unwrap();
     }
-    let mut unrelated_command = worker.command("/bin/sleep");
-    unrelated_command.arg("60");
-    let mut unrelated = worker.spawn(unrelated_command, "unrelated");
+    // s17 and s17b on a joined worker follow R41, not the 1.0 quarantine.
+    // A joined survivor keeps its lease for `LEASE_MS`, past the end of a
+    // timed decoy, so that one lives for as long as the test holds it.
+    let mut unrelated = if joined {
+        worker.spawn_decoy()
+    } else {
+        let mut command = worker.command("/bin/sleep");
+        command.arg("60");
+        worker.spawn(command, "unrelated")
+    };
     // No stdout after the owner dies: a broken pipe must not prevent the
     // original shell's side effect and hide the lost-collector regression.
     let body = format!(
@@ -2635,12 +3785,18 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
             .and_then(|value| value.trim().parse::<i32>().ok())
             .filter(|pid| *pid > 0);
         pid.is_some()
-            && read_json(worker.path(".orchestry/state.json"))["running"]
+            && worker.state()["running"]
                 .as_object()
                 .is_some_and(|entries| entries.len() == 1)
     });
     let pid = pid.expect("readiness validated a positive shell PID");
     let mirror = worker.tasks()[0]["id"].as_str().unwrap().to_owned();
+    let original = joined.then(|| {
+        wait("the worker reported the run running", &peers, || {
+            controller.runs(&task)[0]["status"] == "running"
+        });
+        worker.runs(&mirror)[0]["id"].clone()
+    });
     worker.crash_owner_only();
     assert!(
         kill(Pid::from_raw(pid), None).is_ok(),
@@ -2649,33 +3805,53 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     if exit_before_restart {
         release(&worker);
         wait("original shell exits before restart", &peers, || {
-            kill(Pid::from_raw(pid), None).is_err()
+            let probe = kill(Pid::from_raw(pid), None);
+            if joined {
+                proves_end(probe)
+            } else {
+                probe.is_err()
+            }
         });
     }
-    let state_path = worker.path(".orchestry/state.json");
-    let mut state = read_json(&state_path);
-    if matches!(persistence, "missing-entry" | "preparing") {
-        state["running"].as_object_mut().unwrap().clear();
-        // Retain a claim to exercise cleanup of a partially persisted dispatch.
-        state["claimed"] = json!([mirror]);
-    } else if persistence == "recycled-pid" {
-        state["running"][&mirror]["pid"] = json!(unrelated.child.id());
+    if let Some(run) = original {
+        return LostCollector {
+            worker: &worker,
+            controller: &controller,
+            agent: &agent,
+            task: &task,
+            mirror: &mirror,
+            run,
+            pid,
+            addr,
+        }
+        .settles_once(exit_before_restart, unrelated);
     }
-    fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let run = worker.runs(&mirror)[0].clone();
-    let run_path = worker.path(&format!(
-        ".orchestry/runs/{}.json",
-        run["id"].as_str().unwrap()
-    ));
-    if persistence == "preparing" {
-        let mut run = run;
-        run["status"] = json!("preparing");
-        run.as_object_mut().unwrap().remove("pid");
-        fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
-    } else if persistence == "recycled-pid" {
-        let mut run = run;
-        run["pid"] = json!(unrelated.child.id());
-        fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+    {
+        let state_path = worker.path(".orchestry/state.json");
+        let mut state = read_json(&state_path);
+        if matches!(persistence, "missing-entry" | "preparing") {
+            state["running"].as_object_mut().unwrap().clear();
+            // Retain a claim to exercise cleanup of a partially persisted dispatch.
+            state["claimed"] = json!([mirror]);
+        } else if persistence == "recycled-pid" {
+            state["running"][&mirror]["pid"] = json!(unrelated.child.id());
+        }
+        fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let run = worker.legacy_runs(&mirror)[0].clone();
+        let run_path = worker.path(&format!(
+            ".orchestry/runs/{}.json",
+            run["id"].as_str().unwrap()
+        ));
+        if persistence == "preparing" {
+            let mut run = run;
+            run["status"] = json!("preparing");
+            run.as_object_mut().unwrap().remove("pid");
+            fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+        } else if persistence == "recycled-pid" {
+            let mut run = run;
+            run["pid"] = json!(unrelated.child.id());
+            fs::write(&run_path, serde_json::to_vec(&run).unwrap()).unwrap();
+        }
     }
     worker.start(Some(addr));
     controller.online("w1", &peers);
@@ -2698,7 +3874,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     } else {
         assert!(diagnostic.contains("before its PID was persisted"));
     }
-    let value = controller.wait_task(&task, "cancelled", &peers);
+    let value = controller.wait_task(&task, "cancelled", "lost collector task cancelled", &peers);
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert!(
@@ -2715,7 +3891,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     assert_eq!(worker.runs(&mirror)[0]["status"], "cancelled");
     assert_eq!(worker.runs(&mirror)[0]["error"], diagnostic);
     let reservation_expected = saved_pid.is_some() && !exit_before_restart;
-    let state = read_json(worker.path(".orchestry/state.json"));
+    let state = worker.state();
     assert!(state["claimed"].as_array().unwrap().is_empty());
     assert_eq!(
         state["running"].get(&mirror).is_some(),
@@ -2743,9 +3919,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     assert_eq!(worker.task_value(&mirror)["feedback"], diagnostic);
     assert_eq!(worker.task_value(&mirror)["status"], "cancelled");
     assert_eq!(
-        read_json(worker.path(".orchestry/state.json"))["running"]
-            .get(&mirror)
-            .is_some(),
+        worker.state()["running"].get(&mirror).is_some(),
         reservation_expected
     );
     assert!(unrelated.running());
@@ -2759,9 +3933,7 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     worker.start(Some(addr));
     controller.online("w1", &peers);
     assert_eq!(
-        read_json(worker.path(".orchestry/state.json"))["running"]
-            .get(&mirror)
-            .is_some(),
+        worker.state()["running"].get(&mirror).is_some(),
         reservation_expected
     );
     let next = controller.task("worker reusable", Some(&remote_id(&agent, "w1")), &[]);
@@ -2781,7 +3953,12 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     // Only the fixture signals its decoy; production recovery must not.
     unrelated.terminate(Signal::SIGKILL);
     release(&worker);
-    controller.wait_task(&next, "done", &peers);
+    controller.wait_task(
+        &next,
+        "done",
+        "replacement task done after reservation release",
+        &peers,
+    );
     wait("original shell finishes its single effect", &peers, || {
         text(worker.path("effect"))
             .lines()
@@ -2792,23 +3969,13 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     wait(
         "quarantined reservation released after PID exit",
         &peers,
-        || {
-            read_json(worker.path(".orchestry/state.json"))["running"]
-                .as_object()
-                .unwrap()
-                .is_empty()
-        },
+        || worker.state()["running"].as_object().unwrap().is_empty(),
     );
     // A further restart cannot resurrect an already released reservation.
     worker.crash_owner_only();
     worker.start(Some(addr));
     controller.online("w1", &peers);
-    assert!(
-        read_json(worker.path(".orchestry/state.json"))["running"]
-            .as_object()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(worker.state()["running"].as_object().unwrap().is_empty());
     assert_eq!(controller.task_value(&task)["status"], "cancelled");
     assert_eq!(controller.task_value(&task)["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
@@ -2816,14 +3983,277 @@ fn worker_restart_does_not_repeat(exit_before_restart: bool, persistence: &str) 
     assert_eq!(text(worker.path("effect")).lines().count(), 2);
 }
 
+/// The signed feedback and run error of a mirror whose collector is gone and
+/// whose child has ended. With the end proven, it names no PID (E906 item 2).
+const COLLECTOR_LOST: &str = "Worker execution collector lost; outcome unknown";
+
+/// A survivor keeps its lease until the lease term has passed and its process
+/// is gone (R41). The expiry timer then closes it within a 10 s pass; `WAIT`
+/// covers that pass and the controller hearing of it.
+const SURVIVOR_SETTLES_WITHIN: Duration =
+    Duration::from_millis(orch_core::store::leases::LEASE_MS as u64).saturating_add(WAIT);
+
+/// One joined worker execution whose daemon was killed under it.
+struct LostCollector<'a> {
+    worker: &'a Peer,
+    controller: &'a Peer,
+    agent: &'a str,
+    task: &'a str,
+    mirror: &'a str,
+    run: Value,
+    pid: i32,
+    addr: SocketAddr,
+}
+
+impl LostCollector<'_> {
+    fn restart(&self) {
+        self.worker.start(Some(self.addr));
+        self.controller
+            .online("w1", &[self.controller, self.worker]);
+    }
+
+    /// Queue a task that depends on the lost one. Nothing may ever release it,
+    /// since the lost task never finishes `done`.
+    fn dependent(&self) -> String {
+        self.controller.task(
+            "dependent of the lost task",
+            Some(&remote_id(self.agent, "w1")),
+            &["--depends-on", self.task],
+        )
+    }
+
+    /// R41: a live child keeps its run, task and lease through a restart.
+    fn assert_held(&self) {
+        let mirror = self.worker.task_value(self.mirror);
+        assert_eq!(mirror["status"], "in_progress", "{mirror}");
+        assert_eq!(mirror["attempts"], 1);
+        assert_eq!(self.worker.tasks().len(), 1, "a second submission");
+        let runs = self.worker.runs(self.mirror);
+        assert_eq!(runs.len(), 1, "a second execution");
+        assert_eq!(runs[0]["id"], self.run);
+        assert_eq!(runs[0]["status"], "running");
+        let state = self.worker.state();
+        assert!(state["claimed"].as_array().unwrap().is_empty(), "{state}");
+        assert!(state["running"].get(self.mirror).is_some(), "{state}");
+        assert!(
+            kill(Pid::from_raw(self.pid), None).is_ok(),
+            "the surviving shell was signalled"
+        );
+        let value = self.controller.task_value(self.task);
+        assert_eq!(value["status"], "in_progress", "{value}");
+        assert_eq!(value["attempts"], 1);
+        let runs = self.controller.runs(self.task);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "running");
+        assert_eq!(text(self.worker.path("effect")), "");
+    }
+
+    /// The closure: one cancelled run on each side, no lease, an idle agent.
+    fn assert_closed(&self) {
+        let mirror = self.worker.task_value(self.mirror);
+        assert_eq!(mirror["status"], "cancelled", "{mirror}");
+        assert_eq!(mirror["attempts"], 1);
+        let runs = self.worker.runs(self.mirror);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["id"], self.run);
+        assert_eq!(runs[0]["status"], "cancelled");
+        let state = self.worker.state();
+        // A queued replacement may already be claimed; the lost mirror may not.
+        let claimed = state["claimed"].as_array().unwrap();
+        assert!(!claimed.iter().any(|id| id == self.mirror), "{state}");
+        assert!(state["running"].get(self.mirror).is_none(), "{state}");
+    }
+
+    fn assert_controller_cancelled(&self) {
+        let value = self.controller.wait_task(
+            self.task,
+            "cancelled",
+            "lost collector task cancelled",
+            &[self.controller, self.worker],
+        );
+        assert_eq!(value["attempts"], 1);
+        let runs = self.controller.runs(self.task);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["status"], "cancelled");
+    }
+
+    fn agent_is_idle(&self) -> bool {
+        self.worker
+            .served_list(&["agent", "list"], "agent list")
+            .iter()
+            .any(|agent| agent["id"] == self.agent && agent["status"] == "idle")
+    }
+
+    fn effects_of_mirror(&self) -> usize {
+        text(self.worker.path("effect"))
+            .lines()
+            .filter(|line| *line == self.mirror)
+            .count()
+    }
+
+    /// s17 (`exit_before_restart` false) and s17b (true). The text assertions
+    /// come last, so that every custody fact is judged before them.
+    fn settles_once(self, exit_before_restart: bool, mut decoy: Process) {
+        let peers = [self.controller, self.worker];
+        self.restart();
+        let dependent;
+        let next;
+        if exit_before_restart {
+            // Startup recovery closes a dead child before the owner is ready.
+            self.assert_closed();
+            assert!(self.agent_is_idle(), "the closure left the agent held");
+            dependent = self.dependent();
+            next = self
+                .controller
+                .task("worker reusable", Some(&remote_id(self.agent, "w1")), &[]);
+        } else {
+            self.assert_held();
+            self.worker.crash_owner_only();
+            self.restart();
+            self.assert_held();
+            dependent = self.dependent();
+            next = self
+                .controller
+                .task("worker reusable", Some(&remote_id(self.agent, "w1")), &[]);
+            let started = text(self.worker.path("started"));
+            remains(
+                "the live survivor keeps its lease, so no start follows it",
+                Duration::from_millis(400),
+                || {
+                    text(self.worker.path("started")) == started
+                        && self.worker.tasks().iter().all(|task| {
+                            task["id"] == self.mirror || task["status"] != "in_progress"
+                        })
+                        && self.controller.task_value(&next)["status"] != "done"
+                        && self.controller.task_value(&dependent)["status"] == "todo"
+                },
+            );
+            assert!(decoy.running(), "recovery signalled an unrelated process");
+            let daemon = self.worker.foreground_pid().expect("worker daemon");
+            release(self.worker);
+            wait("surviving shell exits", &peers, || {
+                proves_end(kill(Pid::from_raw(self.pid), None))
+            });
+            // The same daemon judges the exit: no restart stands in for it.
+            wait_for(
+                "the running daemon settles the exited survivor",
+                SURVIVOR_SETTLES_WITHIN,
+                &peers,
+                || self.worker.task_value(self.mirror)["status"] != "in_progress",
+            );
+            assert_eq!(self.worker.foreground_pid(), Some(daemon));
+            self.assert_closed();
+        }
+        self.assert_controller_cancelled();
+        self.controller.wait_task(
+            &next,
+            "done",
+            "replacement task done after the survivor's closure",
+            &peers,
+        );
+        wait("the worker agent is idle again", &peers, || {
+            self.agent_is_idle()
+        });
+        assert!(decoy.running(), "recovery signalled an unrelated process");
+        assert_eq!(self.effects_of_mirror(), 1);
+        let feedback = self.worker.task_value(self.mirror)["feedback"].clone();
+
+        // A further restart brings back no reservation, attempt or effect.
+        self.worker.crash_owner_only();
+        self.restart();
+        self.assert_closed();
+        self.assert_controller_cancelled();
+        assert!(
+            self.worker.state()["running"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(self.worker.task_value(self.mirror)["feedback"], feedback);
+        assert_eq!(self.controller.task_value(&dependent)["status"], "todo");
+        assert_eq!(self.effects_of_mirror(), 1);
+        assert_eq!(text(self.worker.path("effect")).lines().count(), 2);
+        assert!(decoy.running(), "recovery signalled an unrelated process");
+
+        assert_eq!(feedback, COLLECTOR_LOST, "worker feedback");
+        assert_eq!(
+            self.worker.runs(self.mirror)[0]["error"],
+            COLLECTOR_LOST,
+            "worker run error"
+        );
+        assert_eq!(
+            self.controller.runs(self.task)[0]["error"],
+            COLLECTOR_LOST,
+            "controller run error"
+        );
+    }
+}
+
+/// The control for [`Process::spawn_held`]. It starts no `orch`.
+#[test]
+fn a_held_decoy_lives_until_a_panic_drops_its_holder() {
+    let scratch = tempfile::tempdir().expect("scratch directory");
+    let echoed = scratch.path().join("stdout");
+    let mut pid = 0;
+    let unwound = panic::catch_unwind(AssertUnwindSafe(|| {
+        let mut command = Command::new(HELD_DECOY);
+        command.env_clear().current_dir(scratch.path());
+        let mut decoy = Process::spawn_held(command, echoed.clone(), scratch.path().join("stderr"));
+        pid = i32::try_from(decoy.child.id()).expect("decoy PID");
+        // The echo shows it is reading this pipe, not just not yet reaped.
+        decoy
+            .child
+            .stdin
+            .as_mut()
+            .expect("held pipe")
+            .write_all(b"held\n")
+            .expect("write to the decoy");
+        wait("the decoy echoes", &[], || text(&echoed) == "held\n");
+        assert!(decoy.running(), "the decoy ended while held");
+        panic::resume_unwind(Box::new("invented failure"));
+    }));
+    let payload = unwound.expect_err("the invented failure unwinds");
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"invented failure"));
+    assert!(
+        proves_end(kill(Pid::from_raw(pid), None)),
+        "the decoy outlived its holder"
+    );
+}
+
+/// The control for [`proves_end`]. It starts no process.
+#[test]
+fn only_esrch_proves_that_a_process_has_ended() {
+    assert!(proves_end(Err(nix::errno::Errno::ESRCH)));
+    assert!(!proves_end(Ok(())));
+    let refused = panic::catch_unwind(|| proves_end(Err(nix::errno::Errno::EPERM)));
+    assert!(refused.is_err(), "EPERM passed for an end");
+}
+
 #[test]
 fn s18_known_worker_application_failure_still_retries_on_controller() {
     let worker = Peer::new("worker");
     let controller = Peer::new("controller");
+    for peer in [&worker, &controller] {
+        // The joined owner reads scheduling settings from storage.
+        if peer.path(".orch-project").is_file() {
+            peer.ok(&[
+                "config",
+                "set",
+                "scheduling.poll_interval_ms",
+                &TICK_MS.to_string(),
+            ]);
+            peer.ok(&["config", "set", "scheduling.retry_base_delay_ms", "100"]);
+        }
+    }
     let agent = worker.add_agent("executor", "echo known-failure >&2\nexit 7", "shared");
     connect(&controller, &worker, "w1", probe_reusable_peer_port());
     let task = controller.task("known failure", Some(&remote_id(&agent, "w1")), &[]);
-    let value = controller.wait_task(&task, "failed", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "failed",
+        "application failure task failed",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 3);
     assert_eq!(controller.runs(&task).len(), 3);
     assert_eq!(worker.tasks().len(), 3);
@@ -2860,7 +4290,12 @@ fn s08a_worker_review_failure_cannot_autoapprove_or_release_a_dependent() {
         Some(&remote_id(&agent, "w1")),
         &["--depends-on", &task],
     );
-    let value = controller.wait_task(&task, "review", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "review",
+        "worker review failure reaches review",
+        &[&controller, &worker],
+    );
     assert!(
         value["proof"]["agent_summary"]
             .as_str()
@@ -2887,14 +4322,48 @@ fn s08a_worker_review_failure_cannot_autoapprove_or_release_a_dependent() {
         .tasks()
         .into_iter()
         .find(|task| task["review_criteria"][0] == "test_pass")
-        .unwrap();
-    assert_eq!(mirror["status"], "review");
-    assert_eq!(mirror["review_results"][0]["passed"], false);
+        .unwrap_or_else(|| panic!("{}", mirror_observation(&Value::Null)));
+    assert!(
+        mirror["status"] == "review",
+        "{}",
+        mirror_observation(&mirror)
+    );
+    assert!(
+        mirror["review_results"][0]["passed"].as_bool() == Some(false),
+        "{}",
+        mirror_observation(&mirror)
+    );
+}
+
+fn mirror_observation(mirror: &Value) -> String {
+    // The hosted formatter keeps source vocabulary from the panic's first line.
+    // Use only fixed choices, with no raw mirror values in the panic.
+    let status = match mirror["status"].as_str() {
+        Some("todo") => "todo",
+        Some("in_progress") => "in progress",
+        Some("retrying") => "retrying",
+        Some("review") => "review",
+        Some("done") => "done",
+        Some("failed") => "failed",
+        Some("cancelled") => "cancelled",
+        _ => "unknown",
+    };
+    let summary = match mirror["proof"]["agent_summary"].as_str() {
+        Some(summary) if summary.starts_with("MERGE CONFLICT") => "MERGE CONFLICT",
+        Some(summary) if summary.starts_with("MERGE ERROR") => "MERGE ERROR",
+        _ => "neither",
+    };
+    let acknowledged = mirror["labels"]
+        .as_array()
+        .is_some_and(|labels| labels.iter().any(|label| label == "remote-finished-ack"));
+    let acknowledged = if acknowledged { "yes" } else { "no" };
+    format!("mirror status {status}, summary {summary}, acknowledged {acknowledged}")
 }
 
 #[test]
 fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dependent() {
     let worker = Peer::new("worker-one");
+    *worker.owner_rust_log.borrow_mut() = Some("trial40_s08b=warn".into());
     let controller = Peer::new("controller");
     worker.config("worktree", 30_000);
     worker.git(&["config", "--local", "user.name", "Remote peers test"]);
@@ -2933,7 +4402,12 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
     worker.git(&["add", "conflict.txt"]);
     worker.git(&["commit", "-m", "diverge worker main"]);
     release(&worker);
-    let value = controller.wait_task(&task, "review", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "review",
+        "merge conflict task reaches review",
+        &[&controller, &worker],
+    );
     let summary = value["proof"]["agent_summary"].as_str().unwrap();
     assert!(summary.contains("REMOTE MERGE CONFLICT on w1"), "{value}");
     assert!(
@@ -2958,13 +4432,27 @@ fn s08b_real_worker_git_merge_conflict_requires_controller_review_and_blocks_dep
         .tasks()
         .into_iter()
         .find(|t| t["status"] == "review")
-        .expect("worker mirror requires review");
+        .unwrap_or_else(|| panic!("{}", mirror_observation(&Value::Null)));
     assert!(
         mirror["proof"]["agent_summary"]
             .as_str()
-            .unwrap()
-            .contains("MERGE CONFLICT")
+            .is_some_and(|summary| summary.contains("MERGE CONFLICT")),
+        "{}, merge stage {}",
+        mirror_observation(&mirror),
+        s08b_merge_stage(&worker)
     );
+}
+
+fn s08b_merge_stage(worker: &Peer) -> &'static str {
+    let owner = worker.owner.borrow();
+    let Some(owner) = owner.as_ref() else {
+        return "unknown";
+    };
+    let logs = format!("{}\n{}", text(&owner.stdout), text(&owner.stderr));
+    ["preflight", "merge code", "not confirmed", "abort"]
+        .into_iter()
+        .find(|stage| logs.contains(&format!("s08b merge stage: {stage}")))
+        .unwrap_or("unknown")
 }
 
 #[test]
@@ -2992,7 +4480,12 @@ fn s09_capability_labels_route_to_matching_worker_and_unsatisfied_tasks_wait() {
         &["--labels", "cap:freebsd", "--priority", "1"],
     );
     let task = controller.task("linux work", None, &["--labels", "cap:linux"]);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker_one, &worker_two]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "capability matched task done",
+        &[&controller, &worker_one, &worker_two],
+    );
     assert_eq!(value["assignee"], remote_id(&linux, "w2"));
     assert_eq!(value["proof"]["remote"], "w2");
     assert_eq!(controller.task_value(&impossible)["status"], "todo");
@@ -3029,8 +4522,18 @@ fn s10_one_remote_agent_is_reserved_until_its_first_mirror_finishes() {
         },
     );
     release(&worker);
-    controller.wait_task(&first, "done", &[&controller, &worker]);
-    controller.wait_task(&second, "done", &[&controller, &worker]);
+    controller.wait_task(
+        &first,
+        "done",
+        "first reserved task done",
+        &[&controller, &worker],
+    );
+    controller.wait_task(
+        &second,
+        "done",
+        "second reserved task done",
+        &[&controller, &worker],
+    );
     assert_eq!(worker.tasks().len(), 2);
     assert_eq!(text(worker.path("effect")).lines().count(), 2);
 }
@@ -3055,12 +4558,70 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
         &[&controller, &worker],
         || worker.path("started").exists(),
     );
-    controller.ok(&["remote", "remove", "w1"]);
-    controller.wait_task(&task, "failed", &[&controller, &worker]);
+    let final_status = if controller.joined() {
+        let peers = [&controller, &worker];
+        let running = controller.runs(&task);
+        assert_eq!(running.len(), 1);
+        let run = running[0]["id"].as_str().expect("the controller run ID");
+        for (args, reason) in [
+            (
+                &["remote", "remove", "w1"][..],
+                "The end of these runs is not confirmed:",
+            ),
+            (
+                &["remote", "remove", "w1", "--assume-stopped"][..],
+                "These runs are still open:",
+            ),
+        ] {
+            let output = controller.cli(args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.code(),
+                Some(ErrorCode::Conflict.exit_code()),
+                "remote remove {args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("Remote w1 cannot be removed. {reason} {run}.")),
+                "remote remove {args:?}: {stderr}"
+            );
+            assert_eq!(controller.json(&["remote", "list"])[0]["alias"], "w1");
+            assert_eq!(controller.status("w1")["online"], true);
+            let value = controller.task_value(&task);
+            assert_eq!(value["status"], "in_progress");
+            assert_eq!(value["attempts"], 1);
+            let runs = controller.runs(&task);
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0]["id"], run);
+            assert!(!worker.path("effect").exists());
+        }
+        release(&worker);
+        let value = controller.wait_task(&task, "done", "remote task done once", &peers);
+        assert_eq!(value["attempts"], 1);
+        let runs = controller.runs(&task);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["id"], run);
+        assert_eq!(worker.tasks().len(), 1);
+        assert_eq!(text(worker.path("effect")), "effect\n");
+        assert!(
+            controller
+                .ok(&["remote", "remove", "w1", "--assume-stopped"])
+                .contains("orch could not check")
+        );
+        "done"
+    } else {
+        controller.ok(&["remote", "remove", "w1"]);
+        controller.wait_task(
+            &task,
+            "failed",
+            "removed link task failed",
+            &[&controller, &worker],
+        );
+        "failed"
+    };
     wait(
         "worker sees disconnected controller",
         &[&controller, &worker],
-        || read_json(worker.path(".orchestry/remotes/_listener.json"))["controller_name"].is_null(),
+        || worker.controller_disconnected(),
     );
     assert!(
         controller
@@ -3071,12 +4632,14 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
     );
     let runs = controller.runs(&task);
     assert_eq!(runs.len(), 1);
-    assert!(
-        runs[0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("outcome unknown")
-    );
+    if !controller.joined() {
+        assert!(
+            runs[0]["error"]
+                .as_str()
+                .expect("the removed link's run error")
+                .contains("outcome unknown")
+        );
+    }
     controller.stop(Signal::SIGTERM);
     controller.start(None);
     assert!(
@@ -3086,7 +4649,115 @@ fn s11_registry_survives_restart_and_removal_closes_link_and_fails_inflight_with
             .unwrap()
             .is_empty()
     );
-    assert_eq!(controller.task_value(&task)["status"], "failed");
+    assert_eq!(controller.task_value(&task)["status"], final_status);
+    assert_eq!(controller.runs(&task).len(), 1);
+}
+
+/// E897: the link to the worker is lost for good while its run is in flight.
+/// The owner ends the run with `task cancel`, then removes the remote with
+/// `--assume-stopped`. orch never learns what the worker did, so the only
+/// attempt ends as outcome unknown and is never run again. This is the joined
+/// form of `removed_peer_fails_unknown_outcome_without_retry`.
+#[test]
+fn s24_permanent_link_loss_owner_cancel_and_removal_end_one_attempt_as_outcome_unknown() {
+    let worker = Peer::new("worker-one");
+    let controller = Peer::new("controller");
+    assert!(
+        controller.joined(),
+        "the joined daemon's removal is under test"
+    );
+    let agent = worker.add_agent("executor", &gated_body(&worker), "shared");
+    connect(&controller, &worker, "w1", probe_reusable_peer_port());
+    let peers = [&controller, &worker];
+    let task = controller.task(
+        "lose the link for good",
+        Some(&remote_id(&agent, "w1")),
+        &[],
+    );
+    wait("worker shell started", &peers, || {
+        worker.path("started").exists()
+    });
+    wait("the controller reports the run running", &peers, || {
+        controller.runs(&task)[0]["status"] == "running"
+    });
+    let run = controller.runs(&task)[0]["id"]
+        .as_str()
+        .expect("the controller run ID")
+        .to_owned();
+
+    // Never lifted: the controller cannot reach the worker again.
+    fs::write(controller.path("peer-block"), "block").unwrap();
+    wait("the link is lost", &peers, || {
+        controller.status("w1")["online"] == false
+    });
+    controller.stop(Signal::SIGTERM);
+    controller.start(None);
+    remains(
+        "a restart during the outage keeps the one open attempt",
+        Duration::from_secs(2),
+        || {
+            let value = controller.task_value(&task);
+            let runs = controller.runs(&task);
+            value["status"] == "in_progress"
+                && value["attempts"] == 1
+                && runs.len() == 1
+                && runs[0]["id"] == run.as_str()
+        },
+    );
+
+    // Asserted here, not through `ok()`, so that a failure names its step.
+    let cancelled = controller.cli(&["task", "cancel", &task]);
+    assert!(
+        cancelled.status.success(),
+        "the owner could not cancel the lost run: {}",
+        String::from_utf8_lossy(&cancelled.stderr)
+    );
+    let removed = controller.cli(&["remote", "remove", "w1", "--assume-stopped"]);
+    assert!(
+        removed.status.success(),
+        "the owner could not remove the lost remote: {}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    let said = String::from_utf8_lossy(&removed.stdout);
+    assert!(said.contains("orch could not check"), "{said}");
+    // The cut-off worker still finishes. The controller must not take that as
+    // the outcome of the run its owner ended.
+    release(&worker);
+    wait("the cut-off worker finishes", &peers, || {
+        text(worker.path("effect")) == "effect\n"
+    });
+
+    controller.stop(Signal::SIGTERM);
+    controller.start(None);
+    remains(
+        "the ended attempt is never run again",
+        Duration::from_secs(2),
+        || {
+            let value = controller.task_value(&task);
+            value["status"] == "cancelled"
+                && value["attempts"] == 1
+                && controller.runs(&task).len() == 1
+        },
+    );
+    let runs = controller.runs(&task);
+    assert_eq!(runs[0]["id"], run.as_str());
+    assert_eq!(runs[0]["status"], "cancelled");
+    assert!(
+        runs[0]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("outcome unknown")),
+        "the ended run must say its outcome is unknown: {}",
+        runs[0]
+    );
+    assert!(
+        controller
+            .json(&["remote", "list"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(worker.tasks().len(), 1);
+    assert_eq!(text(worker.path("effect")), "effect\n");
 }
 
 #[test]
@@ -3154,7 +4825,12 @@ fn s13_registry_metadata_change_preserves_inflight_execution_and_exactly_one_eff
         },
     );
     release(&worker);
-    let value = controller.wait_task(&task, "done", &[&controller, &worker]);
+    let value = controller.wait_task(
+        &task,
+        "done",
+        "task done after registry update",
+        &[&controller, &worker],
+    );
     assert_eq!(value["attempts"], 1);
     assert_eq!(controller.runs(&task).len(), 1);
     assert_eq!(worker.tasks().len(), 1);
@@ -3190,7 +4866,7 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
             None,
             &["--labels", &format!("cap:{cap}")],
         );
-        let done = controller.wait_task(&task, "done", &peers);
+        let done = controller.wait_task(&task, "done", "initial routed task done", &peers);
         assert_eq!(done["assignee"], agent);
     }
     mac.stop(Signal::SIGKILL);
@@ -3207,7 +4883,7 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
         None,
         &["--labels", "cap:linux", "--priority", "2"],
     );
-    let done = controller.wait_task(&available, "done", &peers);
+    let done = controller.wait_task(&available, "done", "available worker task done", &peers);
     assert_eq!(done["assignee"], remote_id(&linux_agent, "linux"));
     assert_eq!(done["proof"]["remote"], "linux");
     assert_eq!(controller.task_value(&waiting)["status"], "todo");
@@ -3219,7 +4895,7 @@ fn s14_two_remotes_route_each_os_and_offline_capability_does_not_block_other_wor
     );
     mac.start(Some(mac_addr));
     controller.online("mac", &peers);
-    let done = controller.wait_task(&waiting, "done", &peers);
+    let done = controller.wait_task(&waiting, "done", "returning worker task done", &peers);
     assert_eq!(done["assignee"], remote_id(&mac_agent, "mac"));
     assert_eq!(done["proof"]["remote"], "mac");
     assert_eq!(mac.tasks().len(), 2);
@@ -3249,7 +4925,7 @@ fn s15_offline_message_survives_controller_restart_and_delivers_after_worker_rec
     ]);
     let id = sent[0]["id"].as_str().unwrap();
     assert_eq!(controller.message(id)["status"], "pending");
-    assert!(worker.message(id).is_null());
+    assert!(worker.legacy_message(id).is_null());
     controller.stop(Signal::SIGTERM);
     controller.start(None);
     assert_eq!(controller.message(id)["status"], "pending");
@@ -3332,9 +5008,7 @@ fn s16_removing_remote_with_pending_message_preserves_outbox_without_delivering_
     );
     assert!(removed.message(id).is_null());
     assert!(survivor.message(id).is_null());
-    assert!(
-        read_json(removed.path(".orchestry/remotes/_listener.json"))["controller_name"].is_null()
-    );
+    assert!(removed.controller_disconnected());
     assert!(!controller.path(".orchestry/remotes/removed.json").exists());
 }
 
@@ -3346,6 +5020,13 @@ const S2_RESOURCE_PROBE: &str = r###"# Standard library only: Python supplies po
 import atexit, json, os, re, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
+def phase(label):
+    global current_phase
+    current_phase = label
+    print('phase='+label, flush=True)
+
+sys.excepthook = lambda *_: None
+phase('fixture-setup')
 binary = str(Path(sys.argv[1]).resolve())
 mode = sys.argv[2]
 result = {'scenario': mode, 'attempts': 80, 'partial_bytes': 1024*1024-64,
@@ -3404,10 +5085,14 @@ class Controller:
         self.s.close()
 
 with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
-    root = Path(temporary)
-    home = root/'home'
-    home.mkdir()
-    env = {k:v for k,v in os.environ.items() if not k.startswith(('ORCH','GIT_'))}
+    scratch = Path(temporary)
+    root = scratch/'project'
+    root.mkdir()
+    home = scratch/'home'
+    home.mkdir(mode=0o700)
+    data_home = scratch/'data'
+    data_home.mkdir(mode=0o700)
+    env = {'PATH': '/usr/bin:/bin', 'ORCH_DATA_HOME': str(data_home)}
     # A short private socket directory (sun_path is 104 bytes on macOS).
     socket_dir = tempfile.mkdtemp(prefix='otd-', dir='/tmp')
     atexit.register(shutil.rmtree, socket_dir, True)
@@ -3416,10 +5101,16 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
         ORCH_SOCKET=socket_dir+'/s', ORCH_TEST_SOCKET_ROOT=socket_dir,
         GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
         RUST_LOG='warn', NO_COLOR='1', TERM='dumb')
+    phase('project-init')
     subprocess.run([binary,'init','--name','s2-regression','--adapter','shell'],
         cwd=root, env=env, check=True, capture_output=True, timeout=8)
+    joined = (root/'.orch-project').is_file()
+    print('owner='+('joined' if joined else 'legacy'), flush=True)
     # No agents/tasks are created: no adapter or AI CLI can run.
-    nofile = 128 if mode == 'flood' else 24
+    # Joined storage holds more descriptors at rest than the legacy floor
+    # admits at start, so a joined owner starts with the flood ceiling and
+    # emfile pressure is applied to the live process below (see baseline).
+    nofile = 128 if mode == 'flood' or joined else 24
     result['nofile'] = nofile
     def limits():
         resource.setrlimit(resource.RLIMIT_NOFILE, (nofile,nofile))
@@ -3428,6 +5119,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
     stop = threading.Event()
     sockets, files, held = [], [], []
     with log_path.open('w') as log:
+        phase('owner-start')
         # Inherit the runner process group so its timeout guard also kills this child.
         owner = subprocess.Popen([binary,'serve','--listen','127.0.0.1:0','--peer-name','s2-worker'],
             cwd=root, env=env, stdout=log, stderr=log, preexec_fn=limits)
@@ -3445,17 +5137,55 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     return
         monitor = threading.Thread(target=watchdog)
         monitor.start()
+        status_file = root/'.orchestry/remotes/_listener.json'
+        def served(deadline, *args):
+            left = deadline-time.monotonic()
+            assert left > 0, 'served listener deadline'
+            reply = subprocess.run([binary, *args, '--json'], cwd=root, env=env,
+                check=True, capture_output=True, timeout=left)
+            return json.loads(reply.stdout)
+        def verify_owner(deadline):
+            status = served(deadline, 'daemon', 'status')
+            assert status['pid'] == owner.pid and status['ownership'] == 'held'
+            assert owner.poll() is None, 'listener owner exited'
         try:
-            status = root/'.orchestry/remotes/_listener.json'
-            await_condition('listener readiness', lambda: status.exists())
-            port = int(json.loads(status.read_text())['listen_addr'].rsplit(':',1)[1])
+            phase('listener-readiness')
+            if joined:
+                listener_deadline = time.monotonic()+8
+                def current_listener():
+                    verify_owner(listener_deadline)
+                    listener = served(listener_deadline, 'remote', 'status')['listen']
+                    assert owner.poll() is None, 'listener owner exited'
+                    return listener
+                await_condition('owner socket readiness', lambda: Path(env['ORCH_SOCKET']).is_socket(),
+                    listener_deadline-time.monotonic())
+                bound = None
+                while bound is None:
+                    bound = current_listener()
+                    if bound is None:
+                        stop.wait(min(.02, max(0, listener_deadline-time.monotonic())))
+            else:
+                await_condition('listener readiness', status_file.exists)
+                bound = json.loads(status_file.read_text())['listen_addr']
+            port = int(bound.rsplit(':',1)[1])
+            phase('baseline')
             controller = Controller(port) if mode == 'flood' else None
             baseline = {'fds':fds(owner.pid),'rss_kib':rss(owner.pid)}
             result['baseline'] = baseline
+            if joined and mode == 'emfile':
+                # Squeeze the live owner to the same headroom above its real
+                # baseline that the legacy start floor leaves (24 less the
+                # legacy baseline). The EMFILE pressure, the retry/backoff
+                # bounds and the drain and reconnect proofs are unchanged, and
+                # the owner is never restarted.
+                nofile = baseline['fds']+14
+                resource.prlimit(owner.pid, resource.RLIMIT_NOFILE, (nofile,nofile))
+                result['nofile'] = nofile
             peak_rss = baseline['rss_kib']
             errors = 0
             payload = b'x' * result['partial_bytes']
             begin = time.monotonic()
+            phase('socket-load')
             for i in range(80):
                 try:
                     s = socket.create_connection(('127.0.0.1',port),timeout=.08)
@@ -3469,6 +5199,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     peak_rss = max(peak_rss,rss(owner.pid))
             result.update(flood_seconds=round(time.monotonic()-begin,3),client_errors=errors)
             if mode == 'flood':
+                phase('resource-bounds')
                 # Ping is a processing barrier on the retained, admitted connection.
                 controller.ping()
                 result['admitted_controller_survived'] = True
@@ -3478,6 +5209,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                 assert during['fds']-baseline['fds'] <= 15, 'unbounded admitted sockets: '+str(result)
                 assert peak_rss-baseline['rss_kib'] < 32*1024, 'unbounded partial-frame RSS: '+str(result)
             else:
+                phase('accept-retries')
                 def retried():
                     return len(re.findall('Peer accept failed; retrying',log_path.read_text())) >= 3
                 await_condition('real EMFILE retries',retried)
@@ -3489,6 +5221,7 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             for s in held:
                 s.close()
             held.clear()
+            phase('descriptor-drain')
             await_condition('hostile sockets drained',lambda: fds(owner.pid) <= baseline['fds'])
             # A descriptor-count sample can catch a trough while the kernel's
             # backlog still contains closed flood connections. EMFILE may reset
@@ -3513,10 +5246,15 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                     del files[before_files:]
                     del sockets[before_sockets:]
                     return False
+            phase('reconnect')
             await_condition('Hello/Sync/Pong after flood', reconnect)
-            assert json.loads(status.read_text())['pid'] == owner.pid, 'listener owner changed'
+            if joined:
+                verify_owner(time.monotonic()+8)
+            else:
+                assert json.loads(status_file.read_text())['pid'] == owner.pid, 'listener owner changed'
             result['reconnected_without_restart'] = True
             if controller:
+                phase('controller-takeover')
                 # Skip any keepalive sent just before takeover; require EOF fencing.
                 while True:
                     line = controller.f.readline()
@@ -3527,7 +5265,14 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                 result['same_identity_takeover_fenced_old_controller'] = True
             replacement.close()
             if mode == 'flood':
-                await_condition('controller disconnected',lambda: json.loads(status.read_text())['controller_name'] is None)
+                phase('partial-handshake-timeout')
+                if joined:
+                    disconnected_by = time.monotonic()+8
+                    await_condition('controller disconnected',
+                        lambda: served(disconnected_by, 'remote', 'status')['controller'] is None)
+                else:
+                    await_condition('controller disconnected',
+                        lambda: json.loads(status_file.read_text())['controller_name'] is None)
                 partial = socket.create_connection(('127.0.0.1',port),timeout=2)
                 sockets.append(partial)
                 partial.sendall(b'{"t":')
@@ -3536,14 +5281,19 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
                 assert partial.recv(1) == b'', 'partial Hello never timed out'
                 result['partial_eof_seconds'] = round(time.monotonic()-begin,3)
                 assert 14 <= result['partial_eof_seconds'] <= 17, 'incorrect handshake timeout'
+                phase('new-controller')
                 final = Controller(port,'different-controller')
                 final.ping()
                 final.close()
                 result['new_identity_after_partial_timeout'] = True
+            phase('final-owner-check')
             assert owner.poll() is None, 'engine unexpectedly restarted/exited'
             assert 'watchdog_tripped' not in result, result
             result['passed'] = True
         finally:
+            if sys.exc_info()[0] is not None:
+                print('failure='+current_phase, flush=True)
+            phase('cleanup')
             result['owner_exit_before_cleanup'] = owner.poll()
             for f in files:
                 f.close()
@@ -3556,13 +5306,46 @@ with tempfile.TemporaryDirectory(prefix='orch-s2-regression-') as temporary:
             monitor.join(timeout=3)
             result['owner_reaped'] = owner.poll() is not None
             result['monitor_stopped'] = not monitor.is_alive()
-            result['owner_log'] = log_path.read_text()
-            # Emit evidence on assertion failure too.
-            print(json.dumps(result,indent=2),flush=True)
 assert not root.exists(), 'temporary project leaked'
 "###;
 
+/// A probe emits fixed labels at its boundaries. Report the first failed
+/// phase, or the last reached one if it exited before recording a failure.
+fn assert_probe_passes(mut process: Process, within: Duration, scenario: &str, phases: &[&str]) {
+    let outcome = match process.diagnostic_exit(Instant::now() + within) {
+        Some(status) if status.success() => return,
+        Some(_) => "failed",
+        None => "timed-out",
+    };
+    let labels = text(&process.stdout);
+    let allowed = |label: &str, value: &str| {
+        label
+            .strip_prefix(value)
+            .and_then(|candidate| phases.iter().copied().find(|phase| *phase == candidate))
+    };
+    let phase = labels
+        .lines()
+        .find_map(|line| allowed(line, "failure="))
+        .or_else(|| {
+            labels
+                .lines()
+                .rev()
+                .find_map(|line| allowed(line, "phase="))
+        })
+        .unwrap_or("child-setup");
+    let owner = labels
+        .lines()
+        .find_map(|line| match line {
+            "owner=joined" => Some("joined"),
+            "owner=legacy" => Some("legacy"),
+            _ => None,
+        })
+        .unwrap_or("owner-unconfirmed");
+    panic!("{scenario}: {outcome}, {owner}, {phase}");
+}
+
 fn s2_resource_probe(scenario: &str) {
+    switch_fixture::require_hosted_ci();
     let sandbox = Peer::new("s2-resource-supervisor");
     let mut command = sandbox.command("python3");
     command.args([
@@ -3571,15 +5354,27 @@ fn s2_resource_probe(scenario: &str) {
         env!("CARGO_BIN_EXE_orch"),
         scenario,
     ]);
-    let output = sandbox
-        .spawn(command, "s2-probe")
-        .output(Duration::from_secs(65));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    eprintln!("{stdout}");
-    assert!(
-        output.status.success(),
-        "S2 {scenario}: {stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_probe_passes(
+        sandbox.spawn(command, "s2-probe"),
+        Duration::from_secs(65),
+        &format!("S2 {scenario}"),
+        &[
+            "fixture-setup",
+            "project-init",
+            "owner-start",
+            "listener-readiness",
+            "baseline",
+            "socket-load",
+            "resource-bounds",
+            "accept-retries",
+            "descriptor-drain",
+            "reconnect",
+            "controller-takeover",
+            "partial-handshake-timeout",
+            "new-controller",
+            "final-owner-check",
+            "cleanup",
+        ],
     );
 }
 
@@ -3815,6 +5610,13 @@ const S1_DISCOVERY_PROBE: &str = r####"#!/usr/bin/env python3
 import atexit, copy, hashlib, json, os, platform, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
+def phase(label):
+    global current_phase
+    current_phase = label
+    print('phase='+label, flush=True)
+
+sys.excepthook = lambda *_: None
+phase('fixture-setup')
 binary = str(Path(sys.argv[1]).resolve())
 mode = sys.argv[2]
 owner_command = sys.argv[3]
@@ -3838,6 +5640,7 @@ def monitor():
     deadline = time.monotonic()+45
     while not stop.wait(.1):
         if time.monotonic() >= deadline:
+            print('failure=watchdog', flush=True)
             result['violations'].append('wall deadline exceeded'); kill_all(); return
         for owner in list(owners):
             if owner.poll() is not None: continue
@@ -3845,6 +5648,7 @@ def monitor():
                 rss = int(subprocess.check_output(['/bin/ps','-o','rss=','-p',str(owner.pid)],text=True,timeout=2).strip())
                 result['peak_rss_kib'] = max(result.get('peak_rss_kib',0),rss)
                 if rss > 262144:
+                    print('failure=watchdog', flush=True)
                     result['violations'].append('owner memory cap exceeded'); kill_all(); return
             except (ValueError,subprocess.CalledProcessError): pass
 
@@ -3894,6 +5698,8 @@ def check(value, label, expected):
     result['checks'].append({'name':label,'passed':not problems,'agent_count':len(rows),
                              'agent_keys':[sorted(a) for a in rows.values()], 'problems':problems})
     result['violations'].extend(label+': '+p for p in problems)
+    if problems:
+        print('failure='+current_phase, flush=True)
 
 def stage_present(value, agents):
     rows={a['id']:a for a in value.get('agents',[])}
@@ -3901,30 +5707,52 @@ def stage_present(value, agents):
 
 class Project:
     def __init__(self, base, name):
-        self.root=base/name;self.root.mkdir();home=self.root/'home';home.mkdir()
-        self.env={k:v for k,v in os.environ.items() if not k.startswith(('ORCH','GIT_'))}
+        self.root=base/name;self.root.mkdir();self.home=base/(name+'-home');self.home.mkdir(mode=0o700)
+        data_home=base/(name+'-data');data_home.mkdir(mode=0o700)
+        self.env={'PATH': '/usr/bin:/bin', 'ORCH_DATA_HOME': str(data_home)}
         # A short private socket directory (sun_path is 104 bytes on macOS).
         self.sockets=tempfile.mkdtemp(prefix='otd-',dir='/tmp');atexit.register(shutil.rmtree,self.sockets,True)
-        self.env.update(HOME=str(home),XDG_CONFIG_HOME=str(home/'.config'),ORCHESTRY_GLOBAL_CONFIG_PATH=str(home/'global.yml'),ORCH_SOCKET=self.sockets+'/s',ORCH_TEST_SOCKET_ROOT=self.sockets,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',NO_COLOR='1',TERM='dumb')
+        self.env.update(HOME=str(self.home),XDG_CONFIG_HOME=str(self.home/'.config'),ORCHESTRY_GLOBAL_CONFIG_PATH=str(self.home/'global.yml'),ORCH_SOCKET=self.sockets+'/s',ORCH_TEST_SOCKET_ROOT=self.sockets,GIT_CONFIG_NOSYSTEM='1',GIT_CONFIG_GLOBAL='/dev/null',NO_COLOR='1',TERM='dumb')
+        phase('project-init')
         self.cli('init','--name',name,'--adapter','shell')
+        self.joined=(self.root/'.orch-project').is_file()
+        print('owner='+('joined' if self.joined else 'legacy'), flush=True)
         # Every command but init is a daemon client: seed through a dispatch-off
         # explicit daemon, then stop it before the fixture hand-writes the store.
-        self.seeded(lambda: self.add_agents())
-        self.change('initial')
+        # Joined storage has no agent index to hand-write: the same edits go
+        # through the real agent APIs, the initial ones against the seed
+        # daemon, the updated ones against the serving owner.
+        if self.joined:
+            def setup():
+                self.add_agents()
+                phase('initial-joined-agent-edit')
+                self.change('initial')
+            self.seeded(setup)
+        else:
+            self.seeded(lambda: self.add_agents())
+            phase('initial-legacy-index-edit')
+            self.change('initial')
     def add_agents(self):
         self.ids=[json.loads(self.cli('agent','add',state+'-stub','--adapter','shell','--command','/usr/bin/true','--approval-policy','auto','--json'))['id'] for state in ['disabled','idle']]
     def seeded(self,action):
+        phase('seed-start')
         log=(self.root/'seed.log').open('a');logs.append(log)
         seed=subprocess.Popen([binary,'daemon','start'],cwd=self.root,env=self.env,stdout=log,stderr=log,start_new_session=True,preexec_fn=limits);seeds.append(seed)
         try:
+            phase('seed-readiness')
             deadline=time.monotonic()+7
             while True:
                 assert seed.poll() is None,'seed daemon exited'
                 if subprocess.run([binary,'daemon','status'],cwd=self.root,env=self.env,capture_output=True,timeout=7).returncode==0: break
                 assert time.monotonic()<deadline,'seed daemon never answered'
                 stop.wait(.05)
+            phase('seed-command')
             action()
+        except BaseException:
+            print('failure='+current_phase, flush=True)
+            raise
         finally:
+            phase('seed-stop')
             try: os.killpg(seed.pid,signal.SIGTERM)
             except ProcessLookupError: pass
             result.setdefault('seed_exit_statuses',[]).append(seed.wait(timeout=7))
@@ -3933,6 +5761,31 @@ class Project:
         proc=subprocess.run([binary,*args],cwd=self.root,env=self.env,capture_output=True,text=True,timeout=7,preexec_fn=limits)
         assert proc.returncode==0,(args,proc.stderr);return proc.stdout
     def change(self, stage):
+        if self.joined:
+            # Real authored-definition APIs only. Runtime state (current_task,
+            # last_error) and capabilities are read-only on this path, so the
+            # joined expectation carries no current_task value, and its private
+            # canaries live only in config, never in a stored last_error. A
+            # local agent is read with the host capability whatever its row
+            # stores, so the expectation names it from the host OS, never from
+            # observed output. Every wire, scrub and persistence assertion is
+            # unchanged; advertised() still sends the hostile payload a peer
+            # could annotate, so the inbound scrub is probed.
+            for i, agent_id in enumerate(self.ids):
+                role='Public '+self.root.name+' '+stage+' '+str(i)
+                patch={'role': role}
+                if stage=='initial':
+                    patch['config']={'command':'/usr/bin/true # '+CANARY+'COMMAND','env':{'ORDINARY_NAME':CANARY+'ENV'},'system_prompt':CANARY+'PROMPT','approval_policy':'auto'}
+                document=self.home/('s1-'+agent_id+'-'+stage+'.json')
+                document.write_text(json.dumps(patch))
+                self.cli('agent','patch',agent_id,'-f',str(document),'--input-format','json')
+                if stage=='initial':
+                    self.cli('agent','disable' if i==0 else 'enable',agent_id)
+            self.agents=[{'id':agent_id,'name':['disabled','idle'][i]+'-stub','adapter':'shell',
+                'role':'Public '+self.root.name+' '+stage+' '+str(i),'status':['disabled','idle'][i],
+                'approval_policy':'auto','capabilities':[{'Darwin':'macos','Linux':'linux'}[platform.system()]]}
+                for i,agent_id in enumerate(self.ids)]
+            return
         rows=load(self.path('agents/_index.json'))
         for row in rows:
             row['autonomous']=False
@@ -3946,12 +5799,24 @@ class Project:
             self.path('agents/'+row['id']+'.yml').write_text(json.dumps(row))
         self.path('agents/_index.json').write_text(json.dumps(rows))
         self.agents=[copy.deepcopy(a) for a in rows if a['id'] in self.ids]
+    def advertised(self):
+        # What this project tells its peer. A peer may annotate any private
+        # payload, so the advertised rows carry the same canaries on both
+        # storage layouts; the scrub must strip them before persistence or
+        # re-emission, and check() compares the public projection only.
+        rows=copy.deepcopy(self.agents)
+        for row in rows:
+            row['config']={'command':'/usr/bin/true # '+CANARY+'COMMAND','env':{'ORDINARY_NAME':CANARY+'ENV'},'system_prompt':CANARY+'PROMPT','approval_policy':'auto'}
+            row['last_error']={'message':CANARY+'ERROR','kind':'unknown','timestamp':'2026-10-15T00:00:00Z'}
+        return rows
     def start(self,listen):
+        phase('owner-start')
         log=(self.root/'owner.log').open('w');logs.append(log)
         args=[binary,*owner_command.split(),'--peer-name','controller']
         if listen: args+=['--listen','127.0.0.1:0']
         owner=subprocess.Popen(args,cwd=self.root,env=self.env,stdout=log,stderr=log,start_new_session=True,preexec_fn=limits);owners.append(owner)
         if listen:
+            phase('listener-readiness')
             path=self.path('remotes/_listener.json');await_io('listener published',lambda:load(path).get('listen_addr'))
             return int(load(path)['listen_addr'].rsplit(':',1)[1])
 
@@ -3959,28 +5824,35 @@ thread=threading.Thread(target=monitor,daemon=True);thread.start()
 tmp=tempfile.TemporaryDirectory(prefix='orch-s1-live-');root=Path(tmp.name)
 try:
     peer=Project(root,mode)
+    phase('prepare-peer-record')
     peer.path('remotes').mkdir(exist_ok=True)
     if mode=='worker':
         path=peer.path('remotes/_inbound.json')
-        path.write_text(json.dumps({'controller_name':'old','instance_id':'old','connected_since':'now','agents':peer.agents}))
+        path.write_text(json.dumps({'controller_name':'old','instance_id':'old','connected_since':'now','agents':peer.advertised()}))
         port=peer.start(True)
+        phase('inbound-startup-scrub')
         # Listener publication follows cache refresh in the fixed runtime.
         check(load(path),'legacy inbound startup scrub',peer.agents)
+        phase('inbound-handshake')
         sock=socket.create_connection(('127.0.0.1',port),timeout=3);stream=connection(sock)
-        send(sock,{'t':'hello','proto':1,'instance_id':'synthetic-controller','name':'synthetic-controller','os':'linux','agents':peer.agents})
+        send(sock,{'t':'hello','proto':1,'instance_id':'synthetic-controller','name':'synthetic-controller','os':'linux','agents':peer.advertised()})
         check(receive(sock,stream,'welcome'),'worker Welcome',peer.agents)
         check(receive(sock,stream,'agents'),'worker initial Agents',peer.agents)
+        phase('inbound-hello-persistence')
         await_io('inbound Hello persisted',lambda:load(path).get('instance_id')=='synthetic-controller')
         check(load(path),'persisted legacy Hello',peer.agents)
         send(sock,{'t':'sync','active':[]});receive(sock,stream,'sync_state')
+        phase('updated-joined-agent-edit' if peer.joined else 'updated-legacy-index-edit')
         peer.change('updated')
+        phase('inbound-agent-refresh')
         check(receive(sock,stream,'agents',lambda f:stage_present(f,peer.agents)),'worker changed Agents',peer.agents)
-        send(sock,{'t':'agents','agents':peer.agents})
+        send(sock,{'t':'agents','agents':peer.advertised()})
         await_io('inbound Agents persisted',lambda:stage_present(load(path),peer.agents))
         check(load(path),'persisted legacy inbound Agents',peer.agents)
     elif mode=='controller':
         sink=socket.socket();sockets.append(sink);sink.bind(('127.0.0.1',0));sink.listen();sink.settimeout(7)
         addr='127.0.0.1:'+str(sink.getsockname()[1]);peer.seeded(lambda: peer.cli('remote','add','sink',addr))
+        phase('drain-seed-connections')
         # seeded() has waited for the seed's exit. Close every connection it
         # queued before the owner exists; the final nonblocking accept proves
         # the queue empty, and the reaped seed can never add another one.
@@ -3993,39 +5865,46 @@ try:
         result['queue_length_before_owner']=0
         sink.settimeout(7)
         path=peer.path('remotes/sink.json')
-        path.write_text(json.dumps({'alias':'sink','addr':addr,'online':True,'last_seen':None,'last_error':None,'peer_name':'old','instance_id':'old','os':'linux','agents':peer.agents}))
-        peer.start(False);sock,_=sink.accept();stream=connection(sock)
+        path.write_text(json.dumps({'alias':'sink','addr':addr,'online':True,'last_seen':None,'last_error':None,'peer_name':'old','instance_id':'old','os':'linux','agents':peer.advertised()}))
+        peer.start(False)
+        phase('outbound-handshake')
+        sock,_=sink.accept();stream=connection(sock)
         check(receive(sock,stream,'hello'),'controller Hello before any Welcome',peer.agents)
+        phase('outbound-startup-scrub')
         check(load(path),'legacy outbound startup scrub',peer.agents)
-        send(sock,{'t':'welcome','proto':1,'instance_id':'synthetic-worker','name':'sink','os':'linux','agents':peer.agents})
+        send(sock,{'t':'welcome','proto':1,'instance_id':'synthetic-worker','name':'sink','os':'linux','agents':peer.advertised()})
         receive(sock,stream,'sync');send(sock,{'t':'sync_state','items':[]})
+        phase('outbound-welcome-persistence')
         await_io('Welcome persisted',lambda:load(path).get('instance_id')=='synthetic-worker')
         check(load(path),'persisted legacy Welcome',peer.agents)
+        phase('updated-joined-agent-edit' if peer.joined else 'updated-legacy-index-edit')
         peer.change('updated')
+        phase('outbound-agent-refresh')
         check(receive(sock,stream,'agents',lambda f:stage_present(f,peer.agents)),'controller changed Agents',peer.agents)
-        send(sock,{'t':'agents','agents':peer.agents})
+        send(sock,{'t':'agents','agents':peer.advertised()})
         await_io('outbound Agents persisted',lambda:stage_present(load(path),peer.agents))
         check(load(path),'persisted legacy outbound Agents',peer.agents)
         assert not peer.path('remotes/_listener.json').exists(),'controller unexpectedly listening'
         result['checks'].append({'name':'controller listener remains disabled','passed':True})
     else: raise AssertionError('unknown scenario')
-except BaseException as error:
-    result['violations'].append(type(error).__name__+': '+str(error))
+except BaseException:
+    print('failure='+current_phase, flush=True)
+    result['violations'].append('probe failed')
 finally:
+    phase('cleanup')
     for stream in streams: stream.close()
     for sock in sockets: sock.close()
     kill_all()
     for owner in owners: owner.wait(timeout=5)
-    result['owner_logs']=[Path(log.name).read_text() for log in logs]
     for log in logs: log.close()
     stop.set();thread.join(timeout=3);tmp.cleanup()
     result['cleanup']={'owners_reaped':all(p.poll() is not None for p in owners),'monitor_stopped':not thread.is_alive(),'temporary_project_removed':not root.exists(),'owner_pids':[p.pid for p in owners]}
 result['passed']=sum(c['passed'] for c in result['checks']);result['failed']=len(result['checks'])-result['passed']
-print(json.dumps(result,indent=2))
 sys.exit(bool(result['violations']))
 "####;
 
 fn s1_discovery_probe(direction: &str) {
+    switch_fixture::require_hosted_ci();
     for owner_command in ["serve", "daemon start"] {
         let sandbox = Peer::new("s1-discovery-supervisor");
         let mut command = sandbox.command("python3");
@@ -4036,15 +5915,36 @@ fn s1_discovery_probe(direction: &str) {
             direction,
             owner_command,
         ]);
-        let output = sandbox
-            .spawn(command, "s1-probe")
-            .output(Duration::from_secs(55));
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        eprintln!("{stdout}");
-        assert!(
-            output.status.success(),
-            "S1 {direction}: {stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
+        assert_probe_passes(
+            sandbox.spawn(command, "s1-probe"),
+            Duration::from_secs(55),
+            &format!("S1 {direction} {owner_command}"),
+            &[
+                "fixture-setup",
+                "project-init",
+                "seed-start",
+                "seed-readiness",
+                "seed-command",
+                "seed-stop",
+                "initial-legacy-index-edit",
+                "initial-joined-agent-edit",
+                "prepare-peer-record",
+                "owner-start",
+                "listener-readiness",
+                "inbound-startup-scrub",
+                "inbound-handshake",
+                "inbound-hello-persistence",
+                "updated-legacy-index-edit",
+                "updated-joined-agent-edit",
+                "inbound-agent-refresh",
+                "drain-seed-connections",
+                "outbound-handshake",
+                "outbound-startup-scrub",
+                "outbound-welcome-persistence",
+                "outbound-agent-refresh",
+                "watchdog",
+                "cleanup",
+            ],
         );
     }
 }

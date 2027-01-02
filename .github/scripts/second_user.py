@@ -18,6 +18,11 @@ import time
 
 OWNER_UID = 1001
 PEER_UID = 1002
+# The frames below are those of a SQLite daemon, which `orch init` sets up on
+# Linux and whose session front announces protocol 3:
+# crates/orch-daemon/src/session.rs (`Server::joined`) and
+# crates/orch-proto/src/v3/mod.rs (`PROTOCOL`).
+PROTOCOL = 3
 DEADLINE = 15
 SHUTDOWN_DEADLINE = 15
 REJECTION = "peer credential rejected"
@@ -98,19 +103,32 @@ def owner_control(endpoint, hello, title, expected):
         connection.connect(str(endpoint))
         with connection.makefile("rb") as responses:
             connection.sendall(frame(hello))
-            require(receive(responses)["welcome"]["compatible"], "owner welcome")
+            # crates/orch-proto/src/handshake.rs (`Welcome`).
+            welcome = receive(responses)["welcome"]
+            require(welcome["compatible"] and welcome["protocol"] == PROTOCOL, "owner welcome")
 
-            def call(request_id, op, args):
-                connection.sendall(frame({"id": request_id, "req": {"op": op, "args": args}}))
+            # Request: crates/orch-proto/src/v3/request.rs (`RequestFrame3`), where
+            # `key` is a frame member and never an argument. Terminal frame:
+            # crates/orch-proto/src/v3/response.rs (`OkFrame3`).
+            def call(request_id, op, args, **members):
+                request = {"id": request_id, **members, "req": {"op": op, "args": args}}
+                connection.sendall(frame(request))
                 response = receive(responses)
                 require(response.get("id") == request_id and "ok" in response, repr(response))
                 return response["ok"]
 
+            # crates/orch-proto/src/v3/daemon_status.rs (`DaemonStatus3`).
             status = call(1, "daemon.status", {})
             require(status["dispatch"]["dispatch_on"] is False, "dispatch must be off")
-            require(call(2, "task.create", {"title": title})["title"] == title, "owner create")
-            tasks = call(3, "task.list", {})
-            require(sorted(task["title"] for task in tasks) == expected, "owner task list")
+            # A change carries a request key, as the client sends it
+            # (crates/orch-client/src/protocol3/task_change.rs). Its form is in
+            # crates/orch-proto/src/v3/key.rs: at least 16 of A-Z a-z 0-9 _ -.
+            created = call(2, "task.create", {"title": title}, key=f"second-user-create-{title}")
+            require(created["title"] == title, "owner create")
+            # A list is one page: crates/orch-proto/src/v3/page.rs (`Page`).
+            page = call(3, "task.list", {})
+            require("next_cursor" not in page, "owner task list is one page")
+            require(sorted(task["title"] for task in page["items"]) == expected, "owner task list")
 
 
 def widen_disposable_socket_access(root, endpoint):
@@ -238,8 +256,10 @@ def owner(binary, peer_in, peer_out, signals):
         signals.check()
         version = subprocess.check_output([binary, "--version"], timeout=DEADLINE, **options)
         metadata = (project / ".orchestry").stat()
+        # crates/orch-proto/src/handshake.rs (`HelloFrame`, `Hello::session`). The
+        # owner and the second account send these same bytes.
         hello = {"hello": {
-            "protocol": 2, "binary": version.decode().strip(),
+            "protocol": PROTOCOL, "binary": version.decode().strip(),
             "project_root": {"utf8": str(project)},
             "project_id": {"dev": metadata.st_dev, "ino": metadata.st_ino},
             "intent": "session", "caller": {"kind": "cli"}, "mode": "normal",

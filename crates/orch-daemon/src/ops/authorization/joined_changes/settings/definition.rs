@@ -251,10 +251,10 @@ fn asked(
         };
     };
     if kind == MutationKind::Patch && value.is_null() {
-        if limit {
+        if limit && wish == Some(AgentLimitWish::Explicit) {
             return Err(refusal(&format!(
-                "{name}: a patch cannot hold null; set no limit with config.set, or send \
-                 agent_limit \"default\" to return to the default"
+                "{name}: patch null resets to the default and conflicts with agent_limit \
+                 \"explicit\"; set no limit with config.set or a whole definition"
             )));
         }
         return Ok(Asked::Reset);

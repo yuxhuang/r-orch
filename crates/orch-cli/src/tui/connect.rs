@@ -18,8 +18,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use orch_client::lane::Connection;
+use orch_client::lane::subscriptions::{self, LaneSubscription};
 use orch_client::{Client, ClientConfig, ClientError};
 use orch_proto::handshake::CallerKind;
+use orch_proto::ops::args::SubscribeArgs;
 
 /// A boxed connect future.
 pub type ConnectFuture = Pin<Box<dyn Future<Output = Result<Client, ClientError>> + Send>>;
@@ -29,6 +31,7 @@ type SelectedFuture = Pin<Box<dyn Future<Output = Result<Connection, ClientError
 #[derive(Clone)]
 pub struct Connector {
     open: Arc<dyn Fn() -> SelectedFuture + Send + Sync>,
+    observation_config: Option<Arc<ClientConfig>>,
     project_root: PathBuf,
     agent_context: bool,
 }
@@ -62,6 +65,7 @@ impl Connector {
                     .unwrap_or_else(|| config.cwd.clone())
             });
         Connector {
+            observation_config: Some(Arc::clone(&config)),
             open: Arc::new(move || {
                 let config = Arc::clone(&config);
                 Box::pin(async move { Connection::connect(&config).await })
@@ -79,6 +83,7 @@ impl Connector {
         open: impl Fn() -> ConnectFuture + Send + Sync + 'static,
     ) -> Connector {
         Connector {
+            observation_config: None,
             open: Arc::new(move || {
                 let future = open();
                 Box::pin(async move { future.await.map(Connection::from_v2) })
@@ -88,14 +93,14 @@ impl Connector {
         }
     }
 
-    /// Selected sessions from an in-process peer. Live discovery selects no
-    /// SQLite project yet, so [`Connector::from_config`] cannot reach one.
+    /// Selected sessions from an in-process peer, without socket discovery.
     #[cfg(test)]
     pub(crate) fn selected(
         project_root: PathBuf,
         open: impl Fn() -> SelectedFuture + Send + Sync + 'static,
     ) -> Connector {
         Connector {
+            observation_config: None,
             open: Arc::new(open),
             project_root,
             agent_context: false,
@@ -110,6 +115,22 @@ impl Connector {
     /// Open the ordinary session selected for the configured project.
     pub(crate) async fn connect_selected(&self) -> Result<Connection, ClientError> {
         (self.open)().await
+    }
+
+    /// Open the ordinary request lane for the web frontend.
+    pub(crate) async fn session(&self) -> Result<Connection, ClientError> {
+        self.connect_selected().await
+    }
+
+    /// Open an independent observation lane on the selected protocol.
+    pub(crate) async fn observe(
+        &self,
+        args: SubscribeArgs,
+    ) -> Result<LaneSubscription, ClientError> {
+        match &self.observation_config {
+            Some(config) => subscriptions::subscribe(config, args).await,
+            None => Ok(self.connect().await?.into_subscription(args).await?.into()),
+        }
     }
 
     /// Whether failures render in the agent variant (RT4/SE-1).
@@ -134,7 +155,14 @@ pub fn is_session_failure(error: &ClientError) -> bool {
 }
 
 #[cfg(test)]
+#[path = "connect/tests.rs"]
+mod diagnostic_tests;
+#[cfg(test)]
+#[path = "../../../orch-client/tests/support/isolated_project.rs"]
+mod isolated_project;
+#[cfg(test)]
 mod tests {
+    use super::isolated_project::{self, isolated_project_case};
     use super::*;
     use orch_proto::error::{ErrorBody, ErrorCode, Execution};
     use orch_proto::frame::MAX_FRAME_BYTES;
@@ -144,14 +172,24 @@ mod tests {
     use orch_proto::ndjson::{FrameReader, write_frame};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
+    isolated_project_case!(
+        selected_connector_keeps_configured_caller_project_and_socket_on_refusal,
+        isolated_selected_connector_refusal,
+        false
+    );
+
     #[tokio::test]
-    async fn selected_connector_keeps_configured_caller_project_and_socket_on_refusal() {
+    #[ignore = "child entry, selected by the isolated fixture parent"]
+    async fn isolated_selected_connector_refusal() {
+        isolated_project::create_discovery_run();
         let fixture = tempfile::tempdir().expect("invented project");
         let root = fixture.path().canonicalize().expect("project root");
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(root.join(".orchestry"))
             .expect("invented state directory");
+        std::fs::write(root.join(".orch-project"), "proj_tui_refusal\n")
+            .expect("invented project pointer");
         let endpoint = root.join("fixture.sock");
         let listener = tokio::net::UnixListener::bind(&endpoint).expect("fake transport listener");
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
@@ -170,7 +208,13 @@ mod tests {
             agent_context: true,
         };
         let project = config.project().expect("selected project");
-        let peer = tokio::spawn(async move {
+        async fn accept(
+            listener: &tokio::net::UnixListener,
+            project: &orch_client::Project,
+        ) -> (
+            FrameReader<tokio::io::BufReader<tokio::net::unix::OwnedReadHalf>>,
+            tokio::net::unix::OwnedWriteHalf,
+        ) {
             let (stream, _) = listener.accept().await.expect("open the explicit endpoint");
             let (read, mut write) = stream.into_split();
             let mut read = FrameReader::new(tokio::io::BufReader::new(read));
@@ -187,7 +231,7 @@ mod tests {
             );
             assert_eq!(hello.hello.project_id, project.id);
             assert_eq!(hello.hello.project_root.as_path(), project.root);
-            assert_eq!(hello.hello.protocol, orch_proto::LOCAL_PROTOCOL);
+            assert_eq!(hello.hello.protocol, orch_proto::v3::PROTOCOL);
             let instance = orch_proto::bounded::Id::new("fixture-tui").expect("instance");
             write_frame(
                 &mut write,
@@ -205,11 +249,17 @@ mod tests {
             )
             .await
             .expect("write welcome");
+            (read, write)
+        }
+        let peer = tokio::spawn(async move {
+            // Dispatch uses a second session bound to the same daemon.
+            let (mut ordinary, _ordinary_write) = accept(&listener, &project).await;
+            let (mut read, mut write) = accept(&listener, &project).await;
             let frame: serde_json::Value = read
                 .read(MAX_FRAME_BYTES)
                 .await
-                .expect("read ordinary request")
-                .expect("ordinary request");
+                .expect("read dispatch request")
+                .expect("dispatch request");
             assert_eq!(
                 frame,
                 serde_json::json!({"id":1,"req":{"op":"dispatch.set","args":{"dispatch":"off"}}})
@@ -226,7 +276,14 @@ mod tests {
             assert!(
                 read.read_line(MAX_FRAME_BYTES)
                     .await
-                    .expect("wait for EOF")
+                    .expect("wait for dispatch EOF")
+                    .is_none()
+            );
+            assert!(
+                ordinary
+                    .read_line(MAX_FRAME_BYTES)
+                    .await
+                    .expect("wait for ordinary EOF")
                     .is_none()
             );
         });
@@ -246,6 +303,7 @@ mod tests {
             && body.execution == Execution::NotExecuted)
         );
         drop(connection);
-        peer.await.expect("one selected socket and one request");
+        peer.await
+            .expect("one selected socket and one dispatch request");
     }
 }

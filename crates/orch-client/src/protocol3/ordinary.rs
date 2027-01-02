@@ -19,8 +19,8 @@
 //!   (owned by paged list adapters under R49; [`crate::lane`] reads their pages
 //!   through one crate-private method of this session, so that they share its
 //!   connection and poisoning).
-//! - **Subscriptions (2):** `subscribe`, `unsubscribe` (requires protocol-3
-//!   observation handle).
+//! - **Subscriptions (2):** `subscribe`, `unsubscribe` (an observation has a
+//!   connection of its own: [`crate::lane::subscriptions`]).
 //! - **Uploads and dependent applies (10):** `transfer.begin`,
 //!   `transfer.chunk`, `transfer.finish`, `attachment.stage_image`,
 //!   `task.definition.apply`, `agent.definition.apply`,
@@ -65,6 +65,8 @@
 
 mod decode;
 
+pub(crate) use decode::decode_object;
+
 pub use decode::{
     AgentView3, AuthoredAgent3, GoalView3, InvalidReply, KeyedReply, StatusSummary3, StrictReply,
 };
@@ -81,12 +83,13 @@ use orch_proto::v3::daemon_status::DaemonStatus3;
 use orch_proto::v3::key::{CREDENTIAL_OPERATIONS, KeyRule, RequestKey};
 use orch_proto::v3::page::{Page, PageArgs};
 use orch_proto::v3::response::OkFrame3;
-use orch_proto::v3::revision::{Revision, accepts_expected_revision};
+use orch_proto::v3::revision::{ConfigValue3, Revision, accepts_expected_revision};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
 
 const BUSY_BACKOFF_FIRST: Duration = Duration::from_millis(25);
 const BUSY_BACKOFF_CAP: Duration = Duration::from_millis(500);
+const RUN_CAP_KEY: &str = "scheduling.max_concurrent_agents";
 
 /// Why a catalogue operation is excluded from the ordinary unary adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,6 +359,28 @@ fn jittered(delay: Duration) -> Duration {
     half + Duration::from_nanos(random % span)
 }
 
+/// Run `attempt` again while it answers [`NoDaemon::Busy`], within
+/// [`BUSY_WAIT`]. For opening a connection, before any request is submitted.
+/// The first attempt always runs, and after a backoff sleep a retry starts only
+/// while budget remains.
+pub(crate) async fn retry_busy<T, F, Fut>(mut attempt: F) -> Result<T, ClientError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, ClientError>>,
+{
+    let mut budget = BusyBudget::start();
+    loop {
+        let busy = match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(busy @ ClientError::Connection(NoDaemon::Busy { .. })) => busy,
+            Err(other) => return Err(other),
+        };
+        if !budget.wait_before_retry().await {
+            return Err(busy);
+        }
+    }
+}
+
 /// Inactive typed protocol-3 session adapter for ordinary unary calls and
 /// bounded `daemon.status`.
 ///
@@ -406,22 +431,12 @@ impl OrdinarySession {
         .await
     }
 
-    async fn connect_with_busy_retry<F, Fut>(mut attempt: F) -> Result<Self, ClientError>
+    async fn connect_with_busy_retry<F, Fut>(attempt: F) -> Result<Self, ClientError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<Session, ClientError>>,
     {
-        let mut budget = BusyBudget::start();
-        loop {
-            let busy = match attempt().await {
-                Ok(session) => return Ok(Self::from_session(session)),
-                Err(busy @ ClientError::Connection(NoDaemon::Busy { .. })) => busy,
-                Err(other) => return Err(other),
-            };
-            if !budget.wait_before_retry().await {
-                return Err(busy);
-            }
-        }
+        retry_busy(attempt).await.map(Self::from_session)
     }
 
     /// Harness seam: wrap one caller-supplied stream with a single protocol-3
@@ -579,6 +594,39 @@ impl OrdinarySession {
         .await
     }
 
+    /// Use the ordinary lane for one upload step or consuming request, bounded
+    /// by [`handshake::STOP_COMPLETION_TIMEOUT`] so a silent peer cannot keep
+    /// the upload open indefinitely.
+    pub(crate) async fn upload_exchange<T>(
+        &mut self,
+        request: CallRequest,
+        decode: impl FnOnce(&str) -> Result<T, InvalidReply>,
+    ) -> Result<T, ClientError> {
+        if self.poisoned {
+            return Err(self.unknown());
+        }
+        if !matches!(
+            exclusion_reason(request.req.name()),
+            Some(ExclusionReason::Upload | ExclusionReason::DependentApply)
+        ) {
+            return Err(ClientError::InvalidArguments(
+                "this operation does not upload or consume a transfer".into(),
+            ));
+        }
+        self.exchange(request, Some(handshake::STOP_COMPLETION_TIMEOUT), |frame| {
+            if frame.replayed || frame.result_truncated {
+                return Err(InvalidReply);
+            }
+            decode(frame.ok.get())
+        })
+        .await
+    }
+
+    pub(crate) fn retire_upload(&mut self) {
+        self.poisoned = true;
+        self.session.retire_upload();
+    }
+
     async fn send_and_decode<T, F>(
         &mut self,
         req: Request,
@@ -593,6 +641,13 @@ impl OrdinarySession {
             return Err(self.unknown());
         }
         validate_request(&req, &options)?;
+        let requested_cap = match &req {
+            Request::ConfigSet(args) if args.key.as_str() == RUN_CAP_KEY => {
+                // A number is a cap, an explicit `null` is no cap.
+                Some(serde_json::from_str::<Option<u64>>(args.value.as_str()))
+            }
+            _ => None,
+        };
         let call_req = CallRequest {
             req,
             key: options.key,
@@ -600,7 +655,26 @@ impl OrdinarySession {
             page: None,
             agent_limit: AgentLimitArgs::default(),
         };
-        self.exchange(call_req, bounded_timeout, decode).await
+        self.exchange(call_req, bounded_timeout, |frame| {
+            let value = decode(frame)?;
+            if let Some(requested) = requested_cap
+                && !frame.replayed
+            {
+                // Keep the request-specific check inside the poison guard, before
+                // recording the commit or passing the reply to the frontend.
+                let requested = requested.map_err(|_| InvalidReply)?;
+                let ack = ConfigValue3::decode_strict(frame.ok.get())?;
+                if ack.key != RUN_CAP_KEY
+                    || ack.revision.is_none()
+                    // A present `null` is an acknowledged value, unlike an absent one.
+                    || ack.value != Some(serde_json::Value::from(requested))
+                {
+                    return Err(InvalidReply);
+                }
+            }
+            Ok(value)
+        })
+        .await
     }
 
     /// Send one already validated request and decode its reply, poisoning the
@@ -616,11 +690,25 @@ impl OrdinarySession {
     {
         let unknown = self.unknown();
         let guard = PoisonOnDrop::arm(&mut self.poisoned);
+        let is_transfer = matches!(
+            &call_req.req,
+            Request::TransferBegin(_) | Request::TransferChunk(_) | Request::TransferFinish(_)
+        );
         let outcome = match bounded_timeout {
-            Some(limit) => match tokio::time::timeout(limit, self.session.call(call_req)).await {
-                Ok(result) => result,
-                Err(_) => return Err(unknown),
-            },
+            Some(limit) => {
+                let call = async {
+                    if is_transfer {
+                        self.session.transfer(call_req).await
+                    } else {
+                        self.session.call(call_req).await
+                    }
+                };
+                match tokio::time::timeout(limit, call).await {
+                    Ok(result) => result,
+                    Err(_) => return Err(unknown),
+                }
+            }
+            None if is_transfer => self.session.transfer(call_req).await,
             None => self.session.call(call_req).await,
         };
         match outcome {

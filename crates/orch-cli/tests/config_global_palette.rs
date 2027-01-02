@@ -51,6 +51,7 @@ fn orch(root: &Path) -> Command {
         .env("PATH", "/usr/bin:/bin")
         .env_remove("RUST_LOG")
         .env_remove("ORCHESTRY_DEBUG");
+    daemon::switch_fixture::apply_paths(&mut command, &root.join("project"));
     daemon::apply_for(&root.join("project"), &mut command);
     command
 }
@@ -62,6 +63,7 @@ fn project() -> Project {
         .expect("tempdir");
     std::fs::create_dir_all(root.path().join("project")).expect("project dir");
     std::fs::create_dir_all(root.path().join("home")).expect("home dir");
+    daemon::switch_fixture::prepare_data_home(&root.path().join("project"));
     orch(root.path())
         .args(["init", "--name", "p", "--adapter", "shell"])
         .assert()

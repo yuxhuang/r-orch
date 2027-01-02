@@ -159,7 +159,14 @@ impl ClientConfig {
         })
     }
     pub fn project(&self) -> Result<Project, ClientError> {
-        Project::discover(&self.cwd, self.project_root.as_deref())
+        Project::from_pointer(self)
+    }
+
+    /// The project an explicit `daemon start` serves. As [`Self::project`],
+    /// except that `ORCH_SOCKET` may name a parent that does not exist yet:
+    /// the daemon creates it private before it binds (1.0's start contract).
+    pub fn project_for_start(&self) -> Result<Project, ClientError> {
+        Project::from_pointer_for_start(self)
     }
 
     /// R8: an explicit `--agent` wins over `ORCH_AGENT_ID`; `None` keeps the
@@ -446,6 +453,11 @@ impl Client {
 /// Frozen stop intent: versions are reported but never prevent shutdown.
 pub async fn stop(config: &ClientConfig) -> Result<results::StopOutcome, ClientError> {
     let (project, stream, pid) = dial(config).await?;
+    // The daemon's own record must name the listener that answered.
+    let socket = stream
+        .peer_addr()
+        .ok()
+        .and_then(|addr| addr.as_pathname().map(PathBuf::from));
     let mut client = Client::handshake(
         project,
         Box::new(stream),
@@ -481,12 +493,17 @@ pub async fn stop(config: &ClientConfig) -> Result<results::StopOutcome, ClientE
                 .into());
         }
     }
+    let owner = discovery::Owner {
+        pid: owner_pid,
+        instance: client.welcome.instance,
+        socket,
+    };
     let project = client.project;
     // Closing both halves lets the daemon drain this session before it drops
     // the owner guard. Waiting with the lane open would delay shutdown itself.
     drop(client.io);
     drop(client.writer);
-    wait_for_owner_release(project, owner_pid, deadline).await?;
+    wait_for_owner_release(project, owner, deadline).await?;
     Ok(results::StopOutcome { clean: true })
 }
 
@@ -518,22 +535,22 @@ fn stop_timeout(project: &Project, pid: u32) -> ClientError {
 
 async fn wait_for_owner_release(
     mut project: Project,
-    pid: u32,
+    mut owner: discovery::Owner,
     deadline: tokio::time::Instant,
 ) -> Result<(), ClientError> {
-    let timeout = stop_timeout(&project, pid);
+    let timeout = stop_timeout(&project, owner.pid);
     tokio::time::timeout_at(deadline, async {
         loop {
             // Nonblocking flock and PID inspection still use filesystem/syscall
             // APIs; keep them off Tokio's executor threads.
             let probe_error = project.failure(NoDaemonDetail::StopOutcomeUnknown);
             let (returned, released) = tokio::task::spawn_blocking(move || {
-                let released = project.owner_released(pid);
-                (project, released)
+                let released = project.owner_released(&owner);
+                ((project, owner), released)
             })
             .await
             .map_err(|_| probe_error)?;
-            project = returned;
+            (project, owner) = returned;
             if released {
                 return Ok(());
             }

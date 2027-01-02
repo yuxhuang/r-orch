@@ -82,6 +82,33 @@ pub(crate) trait PromptStaging: Send + Sync {
     ) -> orch_core::store::Result<(String, Box<dyn start::StagedPrompt>)>;
 }
 
+/// One armed hold: the sender reports the arrival, the receiver is the release.
+#[cfg(feature = "joined-cut-barrier")]
+pub(super) type JoinedCut = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// The three points of #1591 where a test of the joined daemon holds this
+/// runtime (E925). Each is taken once and changes no result, order or error.
+#[cfg(feature = "joined-cut-barrier")]
+#[derive(Default)]
+struct JoinedCuts {
+    before_merge_warning: std::sync::Mutex<Option<JoinedCut>>,
+    before_merge_git: std::sync::Mutex<Option<JoinedCut>>,
+    before_cancel_gate: std::sync::Mutex<Option<JoinedCut>>,
+}
+
+#[cfg(feature = "joined-cut-barrier")]
+async fn hold_at(cut: &std::sync::Mutex<Option<JoinedCut>>) {
+    let armed = cut
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some((arrived, release)) = armed {
+        // A test that has gone away holds nothing.
+        let _ = arrived.send(());
+        let _ = release.await;
+    }
+}
+
 pub(super) struct Dependencies {
     pub storage: Arc<dyn Storage>,
     pub caller: Caller,
@@ -581,6 +608,9 @@ pub(super) struct Control {
     /// The start controls of a gated dispatch; unset on every production path.
     gate: std::sync::OnceLock<Arc<start::Gate>>,
     registration: Option<StartRegistration>,
+    /// Set where this control's completion may reach a worktree merge.
+    #[cfg(feature = "joined-cut-barrier")]
+    joined_cuts: std::sync::OnceLock<Arc<JoinedCuts>>,
     #[cfg(test)]
     seams: Seams,
 }
@@ -723,6 +753,22 @@ enum AdvisoryStop {
     Stall,
 }
 
+#[cfg(feature = "joined-cut-barrier")]
+impl Control {
+    /// The completion is admitted and its merge warning is not yet written.
+    pub(super) async fn hold_before_merge_warning(&self) {
+        if let Some(cuts) = self.joined_cuts.get() {
+            hold_at(&cuts.before_merge_warning).await;
+        }
+    }
+    /// The merge warning is synced and Git has not yet started.
+    pub(super) async fn hold_before_merge_git(&self) {
+        if let Some(cuts) = self.joined_cuts.get() {
+            hold_at(&cuts.before_merge_git).await;
+        }
+    }
+}
+
 #[cfg(test)]
 impl Control {
     fn observe_advisory_stop(&self, stop: AdvisoryStop) {
@@ -799,6 +845,8 @@ impl Control {
             finish_submitted: AtomicBool::new(false),
             gate: std::sync::OnceLock::new(),
             registration: None,
+            #[cfg(feature = "joined-cut-barrier")]
+            joined_cuts: Default::default(),
             #[cfg(test)]
             seams: Seams::default(),
         }
@@ -1291,6 +1339,8 @@ struct Continuations {
     /// Read-held by each R37 release until its cut has its end, so `shutdown`
     /// can wait for one its caller stopped waiting for.
     releases: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(feature = "joined-cut-barrier")]
+    joined_cuts: Arc<JoinedCuts>,
 }
 /// One completion's place in `Continuations::completions_waiting`.
 struct AwaitingGate<'a>(&'a tokio::sync::watch::Sender<usize>);
@@ -2119,6 +2169,11 @@ impl Runtime {
         self.claim_gate
             .arrived
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Only a cancel passes `cancel`: it is admitted and does not yet wait.
+        #[cfg(feature = "joined-cut-barrier")]
+        if cancel.is_some() {
+            hold_at(&self.continuations.joined_cuts.before_cancel_gate).await;
+        }
         let gate = lock_serial(self.serial.clone()).await;
         #[cfg(test)]
         self.claim_gate
@@ -2305,6 +2360,25 @@ impl Runtime {
         assert!(installed, "one prompt stager per lifecycle");
     }
 
+    /// Arm the holds of #1591 on this runtime (E925).
+    #[cfg(feature = "joined-cut-barrier")]
+    pub(super) fn arm_joined_cuts(
+        &self,
+        before_merge_warning: Option<JoinedCut>,
+        before_merge_git: Option<JoinedCut>,
+        before_cancel_gate: Option<JoinedCut>,
+    ) {
+        let cuts = &self.continuations.joined_cuts;
+        for (slot, cut) in [
+            (&cuts.before_merge_warning, before_merge_warning),
+            (&cuts.before_merge_git, before_merge_git),
+            (&cuts.before_cancel_gate, before_cancel_gate),
+        ] {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = cut;
+        }
+    }
     /// Worktree merges record their warning through `markers`. The first call
     /// decides.
     pub(super) fn mark_merges(&self, markers: Arc<dyn super::completion::MergeMarkers>) {
@@ -4239,6 +4313,8 @@ async fn execute(
                     .get()
                     .map(Arc::as_ref)
                     .or(markers);
+                #[cfg(feature = "joined-cut-barrier")]
+                let _ = control.joined_cuts.set(continuations.joined_cuts.clone());
                 let custody = super::completion::MergeCustody {
                     control: &control,
                     markers,

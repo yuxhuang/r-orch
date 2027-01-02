@@ -63,6 +63,7 @@ fn orch(cwd: &Path) -> Command {
         .env_remove("ORCH_AGENT_NAME")
         .env_remove("ORCH_TASK_ID")
         .env_remove("ORCHESTRY_DEBUG");
+    daemon::switch_fixture::apply_paths(&mut command, cwd);
     daemon::apply_for(cwd, &mut command);
     command
 }
@@ -72,7 +73,7 @@ fn orch(cwd: &Path) -> Command {
 struct ProjectDir {
     // Dropped first: the daemon stops before its directory is removed.
     daemon: Option<TestDaemon>,
-    dir: tempfile::TempDir,
+    dir: daemon::switch_fixture::ProjectDir,
 }
 
 impl ProjectDir {
@@ -101,7 +102,7 @@ fn initialized_project() -> ProjectDir {
 /// Initialised, **no daemon**: `orch init` only. For the cases about what a
 /// client does when nobody answers (every other command is a daemon client).
 fn initialized_project_unowned() -> ProjectDir {
-    let dir = empty_project();
+    let dir = daemon::switch_fixture::ProjectDir::in_scratch(empty_project());
     orch(dir.path())
         .args(["init", "--name", "p", "--adapter", "shell"])
         .assert()
@@ -115,6 +116,27 @@ fn stdout_of(output: &std::process::Output) -> String {
 
 fn stderr_of(output: &std::process::Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// Every regular file under `root`, by path, with its inode and length. An
+/// exclusive-create replacement of any entry would show as a new inode.
+fn tree_identities(root: &Path) -> std::collections::BTreeMap<std::path::PathBuf, (u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let mut files = std::collections::BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            files.insert(path, (meta.ino(), meta.len()));
+        } else if meta.is_dir()
+            && let Ok(listing) = std::fs::read_dir(&path)
+        {
+            pending.extend(listing.map(|entry| entry.expect("dir entry").path()));
+        }
+    }
+    files
 }
 
 // ── Uninitialized: the container is built before parsing ───────────────────
@@ -520,10 +542,28 @@ fn init_with_an_unknown_adapter_exits_two_and_writes_nothing() {
 
 #[test]
 fn init_is_idempotent_and_exits_zero_the_second_time() {
-    let dir = initialized_project();
+    // A repeat verifies the existing project under the data lock, which a
+    // running daemon holds, so the repeat is proved with no daemon. It must
+    // succeed, say so, and replace nothing the first init or the owner wrote.
+    let dir = initialized_project_unowned();
+    let scratch = dir
+        .path()
+        .parent()
+        .expect("the fixture scratch holds the project and its data home")
+        .to_path_buf();
+    let before = tree_identities(&scratch);
+    assert!(
+        before.keys().any(|path| path.ends_with(".orch-project")),
+        "the first init published no pointer"
+    );
     let output = orch(dir.path()).arg("init").output().expect("run");
-    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_of(&output));
     assert!(stdout_of(&output).contains("Already initialized"));
+    assert_eq!(
+        tree_identities(&scratch),
+        before,
+        "the repeat replaced, added or removed a file"
+    );
 }
 
 #[test]
@@ -771,8 +811,9 @@ fn tui_no_longer_accepts_the_owner_only_flags() {
 fn the_three_binary_names_are_the_same_program() {
     let dir = empty_project();
     for binary in ["orch", "orchestry", "ao"] {
-        let output = Command::cargo_bin(binary)
-            .expect("binary")
+        let mut command = Command::cargo_bin(binary).expect("binary");
+        daemon::switch_fixture::apply_paths(&mut command, dir.path());
+        let output = command
             .current_dir(dir.path())
             .arg("--version")
             .output()

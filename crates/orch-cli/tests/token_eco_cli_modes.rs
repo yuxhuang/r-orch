@@ -5,10 +5,13 @@
 //! ordinary `status --json` shape) the *baseline* `d8c2319` binary is the
 //! oracle (`ORCH_T1_OLD_BIN`); those comparisons print `SKIPPED` without it.
 
+mod e747_import;
 mod token_eco_support;
 
 use std::fs;
 
+use orch_domain::Agent;
+use orch_proto::{bounded::Id, ops::args::TaskGetArgs};
 use serde_json::{Value, json};
 use token_eco_support::{Sandbox, new_reader, old_reader};
 
@@ -25,10 +28,6 @@ fn project_mode(sb: &Sandbox) -> String {
         .as_str()
         .unwrap()
         .to_owned()
-}
-
-fn config_bytes(sb: &Sandbox) -> Vec<u8> {
-    fs::read(sb.root().join("config.yml")).unwrap()
 }
 
 fn agent_file(sb: &Sandbox, id: &str) -> String {
@@ -54,75 +53,35 @@ fn dispatch(sb: &Sandbox, agent: &str, title: &str) -> String {
 
 #[test]
 fn an_omitted_project_mode_reads_as_normal_and_init_writes_it_explicitly() {
-    let new = new_reader();
-    let sb = Sandbox::new_owned(&new);
+    let sb = Sandbox::new_owned(&new_reader());
     assert_eq!(project_mode(&sb), "normal");
+    let setting = setting(&sb, "defaults.agent.prompt_mode");
+    assert_eq!(setting.value, Some(json!("normal")));
     assert!(
-        String::from_utf8(config_bytes(&sb))
-            .unwrap()
-            .contains("prompt_mode: normal"),
-        "init must write the default"
+        setting.revision.is_some(),
+        "init must write the default explicitly"
     );
-    // A pre-0.10 file without the key is read as normal, and reading never rewrites it.
-    let legacy = String::from_utf8(config_bytes(&sb))
-        .unwrap()
-        .replace("    prompt_mode: normal\n", "");
-    assert!(!legacy.contains("prompt_mode"));
-    fs::write(sb.root().join("config.yml"), &legacy).unwrap();
     assert_eq!(project_mode(&sb), "normal");
-    sb.run(&new, &["agent", "list"], None);
-    assert_eq!(
-        config_bytes(&sb),
-        legacy.as_bytes(),
-        "reads must not backfill"
-    );
 }
 
 #[test]
 fn init_with_a_mode_flag_stores_it_and_an_existing_project_keeps_its_mode() {
     let new = new_reader();
     for flag in ["--prompt-mode", "--mode"] {
-        let sb = Sandbox::new_owned(&new);
-        let fresh = tempfile::tempdir().unwrap();
-        let proj = fresh.path().canonicalize().unwrap().join("p");
-        fs::create_dir(&proj).unwrap();
-        let mut cmd = std::process::Command::new(&new.bin);
-        cmd.current_dir(&proj)
-            .env_clear()
-            .env("HOME", sb.home.path())
-            .env(
-                "ORCHESTRY_GLOBAL_CONFIG_PATH",
-                sb.home.path().join("global.yml"),
-            )
-            .env("PATH", "/usr/bin:/bin")
-            .args(["init", flag, "eco"]);
-        let out = cmd.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{flag}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let written = fs::read_to_string(proj.join(".orchestry/config.yml")).unwrap();
-        assert!(written.contains("prompt_mode: eco"), "{flag}: {written}");
-        // Re-init is a no-op for an initialised project (existing behaviour).
-        let again = std::process::Command::new(&new.bin)
-            .current_dir(&proj)
-            .env_clear()
-            .env("HOME", sb.home.path())
-            .env(
-                "ORCHESTRY_GLOBAL_CONFIG_PATH",
-                sb.home.path().join("global.yml"),
-            )
-            .env("PATH", "/usr/bin:/bin")
-            .args(["init", flag, "normal"])
-            .output()
-            .unwrap();
-        let after = fs::read_to_string(proj.join(".orchestry/config.yml")).unwrap();
+        let mut sb = Sandbox::new_with_init_args(&new, &["init", flag, "eco"]);
+        sb.start_daemon("2.1.2");
+        assert_eq!(project_mode(&sb), "eco", "{flag}");
+        let before = definition(&sb);
+        sb.stop_daemon();
+
+        let again = sb.run(&new, &["init", flag, "normal"], None);
+        assert!(again.ok(), "{flag}: {}", again.all());
+        sb.start_daemon("2.1.2");
+        assert_eq!(project_mode(&sb), "eco", "{flag}: re-init changed the mode");
         assert_eq!(
-            after,
-            written,
-            "re-init must not change the stored mode ({})",
-            String::from_utf8_lossy(&again.stderr)
+            definition(&sb),
+            before,
+            "{flag}: re-init changed the definition"
         );
     }
 }
@@ -131,44 +90,27 @@ fn init_with_a_mode_flag_stores_it_and_an_existing_project_keeps_its_mode() {
 fn agent_add_stores_only_an_explicit_override_never_a_copy_of_the_project_mode() {
     let new = new_reader();
     let sb = Sandbox::new_owned(&new);
-    sb.run(
+    let configured = sb.run(
         &new,
         &["config", "set", "defaults.agent.prompt_mode", "eco"],
         None,
     );
-    let mut files = Vec::new();
-    for (name, flag) in [
-        ("Plain", None),
-        ("Inherit", Some("inherit")),
-        ("Normal", Some("normal")),
-        ("Eco", Some("eco")),
+    assert!(configured.ok(), "{}", configured.all());
+    assert_eq!(project_mode(&sb), "eco");
+    for (name, flag, expected) in [
+        ("Plain", None, Value::Null),
+        ("Inherit", Some("inherit"), Value::Null),
+        ("Normal", Some("normal"), json!("normal")),
+        ("Eco", Some("eco"), json!("eco")),
     ] {
-        let mut args = vec![
-            "agent",
-            "add",
-            name,
-            "--adapter",
-            "codex",
-            "--model",
-            "gpt-6.1-sol",
-            "--quiet",
-        ];
-        if let Some(f) = flag {
-            args.extend(["--prompt-mode", f]);
+        let mut args = vec!["--model", "gpt-6.1-sol"];
+        if let Some(flag) = flag {
+            args.extend(["--prompt-mode", flag]);
         }
-        let out = sb.run(&new, &args, None);
-        assert!(out.ok(), "{}", out.all());
-        files.push((name, agent_file(&sb, out.stdout.trim())));
-    }
-    for (name, file) in &files {
-        match *name {
-            "Plain" | "Inherit" => assert!(
-                !file.contains("prompt_mode"),
-                "{name} must store no override:\n{file}"
-            ),
-            "Normal" => assert!(file.contains("prompt_mode: normal"), "{file}"),
-            _ => assert!(file.contains("prompt_mode: eco"), "{file}"),
-        }
+        let id = sb.add_agent(name, "codex", &args);
+        let agent = sb.read_json(&["agent", "show", &id]);
+        assert_eq!(agent["id"], id);
+        assert_eq!(agent["config"]["prompt_mode"], expected, "{name}");
     }
 }
 
@@ -198,7 +140,7 @@ fn flag_only_update_is_a_locked_merge_patch_that_touches_only_the_named_fields()
         .stdout
         .trim()
         .to_owned();
-    let before: serde_yaml_ng::Value = serde_yaml_ng::from_str(&agent_file(&sb, &id)).unwrap();
+    let before = sb.agent_snapshot(&id);
     let out = sb.run(
         &new,
         &[
@@ -215,7 +157,7 @@ fn flag_only_update_is_a_locked_merge_patch_that_touches_only_the_named_fields()
         None,
     );
     assert!(out.ok(), "{}", out.all());
-    let after: serde_yaml_ng::Value = serde_yaml_ng::from_str(&agent_file(&sb, &id)).unwrap();
+    let after = sb.agent_snapshot(&id);
     assert_eq!(after["config"]["prompt_mode"], "eco");
     assert_eq!(after["config"]["role_summary"], "Short hint.");
     assert_eq!(after["config"]["effort"], "high");
@@ -241,7 +183,7 @@ fn flag_only_update_is_a_locked_merge_patch_that_touches_only_the_named_fields()
         None,
     );
     assert!(clear.ok(), "{}", clear.all());
-    let cleared: serde_yaml_ng::Value = serde_yaml_ng::from_str(&agent_file(&sb, &id)).unwrap();
+    let cleared = sb.agent_snapshot(&id);
     assert!(cleared["config"]["prompt_mode"].is_null() && cleared["config"]["effort"].is_null());
     assert_eq!(cleared["config"]["role_summary"], "Second.");
 }
@@ -268,7 +210,7 @@ fn mixing_a_file_with_flags_fails_before_any_io_and_neither_form_fails_too() {
         .stdout
         .trim()
         .to_owned();
-    let before = sb.agent_bytes();
+    let before = sb.agent_snapshot(&id);
     let doc = r#"{"name":"Subject","adapter":"codex","config":{"model":"gpt-6.1-sol"}}"#.to_owned();
     for args in [
         vec!["agent", "update", &id, "-f", "-", "--prompt-mode", "eco"],
@@ -286,8 +228,15 @@ fn mixing_a_file_with_flags_fails_before_any_io_and_neither_form_fails_too() {
         vec!["agent", "update", &id],
     ] {
         let out = sb.run(&new, &args, Some(&doc));
-        assert!(!out.ok(), "{args:?} must fail: {}", out.all());
-        assert_eq!(sb.agent_bytes(), before, "{args:?} changed bytes");
+        // Every usage error exits 1: `routing::report_parse_error`.
+        assert_eq!(out.code, 1, "{args:?}: {}", out.all());
+        let diagnostic = if args.len() == 3 {
+            "the following required arguments were not provided"
+        } else {
+            "cannot be used with"
+        };
+        assert!(out.all().contains(diagnostic), "{args:?}: {}", out.all());
+        assert_eq!(sb.agent_snapshot(&id), before, "{args:?} changed the agent");
     }
 }
 
@@ -473,13 +422,32 @@ fn effective_json_reports_the_resolved_mode_and_its_source_without_touching_the_
 
 // ── D1-4 / D1-2 (project config) ───────────────────────────────────────────
 
-fn with_custom_template(sb: &Sandbox, field: &str) {
-    let path = sb.root().join("config.yml");
-    let mut config = fs::read_to_string(&path).unwrap();
-    config.push_str(&format!(
-        "prompt:\n  {field}: custom {{{{ task.title }}}}\n"
-    ));
-    fs::write(&path, config).unwrap();
+fn setting(sb: &Sandbox, key: &str) -> orch_proto::v3::revision::ConfigValue3 {
+    sb.client(async |client| {
+        client
+            .config_get(orch_proto::ops::args::ConfigGetArgs {
+                key: orch_proto::bounded::Id::new(key).expect("setting key"),
+            })
+            .await
+            .expect("versioned setting")
+    })
+}
+
+fn definition(sb: &Sandbox) -> orch_proto::v3::config_definition::DefinitionDocument3 {
+    sb.client(async |client| {
+        client
+            .config_definition_get(orch_proto::ops::args::ConfigDefinitionGetArgs {})
+            .await
+            .expect("config definition")
+    })
+}
+
+fn set_custom_template(sb: &Sandbox, field: &str) {
+    let key = format!("prompt.{field}");
+    let template = "custom {{ task.title }}";
+    let out = sb.run(&new_reader(), &["config", "set", &key, template], None);
+    assert!(out.ok(), "{}", out.all());
+    assert_eq!(sb.read_json(&["config", "get", &key])["value"], template);
 }
 
 #[test]
@@ -489,56 +457,56 @@ fn switching_the_project_to_eco_with_custom_templates_lists_every_offender_and_w
         let sb = Sandbox::new_owned(&new);
         let a = sb.seed_agent(&new, "Alpha", "codex", Some("gpt-6.1-sol"), None);
         let b = sb.seed_agent(&new, "Beta", "claude", Some("claude-sonnet-5-5"), None);
-        let c = sb.seed_agent(&new, "Gamma", "codex", Some("gpt-6.1-sol"), None);
-        sb.run(
-            &new,
-            &["agent", "update", &c, "--prompt-mode", "normal"],
-            None,
+        let c = sb.add_agent(
+            "Gamma",
+            "codex",
+            &["--model", "gpt-6.1-sol", "--prompt-mode", "normal"],
         );
-        with_custom_template(&sb, field);
-        let (cfg, agents) = (config_bytes(&sb), sb.agent_bytes());
-        for args in [vec!["config", "set", "defaults.agent.prompt_mode", "eco"]] {
-            let out = sb.run(&new, &args, None);
-            assert!(!out.ok(), "{field}: must refuse");
-            let text = out.all();
-            // The bootstrap agent inherits the project mode too, so it is an offender.
-            for needle in [
-                a.as_str(),
-                b.as_str(),
-                "agt_creator",
-                &format!("prompt.{field}"),
-                "--prompt-mode normal",
-            ] {
-                assert!(
-                    text.contains(needle),
-                    "{field}: message lacks `{needle}`: {text}"
-                );
-            }
+        assert_eq!(
+            sb.read_json(&["agent", "show", &c])["config"]["prompt_mode"],
+            "normal"
+        );
+        set_custom_template(&sb, field);
+        let ids = [a.as_str(), b.as_str(), c.as_str(), "agt_creator"];
+        let agents = || ids.map(|id| sb.agent_snapshot(id));
+        let mode = "defaults.agent.prompt_mode";
+        let prompt = format!("prompt.{field}");
+        let read_config = || (definition(&sb), setting(&sb, mode), setting(&sb, &prompt));
+        let (cfg, baseline) = (read_config(), agents());
+        let out = sb.run(&new, &["config", "set", mode, "eco"], None);
+        assert_eq!(out.code, 2, "{field}: {}", out.all());
+        let text = out.all();
+        // The bootstrap agent inherits the project mode too, so it is an offender.
+        for needle in [
+            a.as_str(),
+            b.as_str(),
+            "agt_creator",
+            &prompt,
+            "--prompt-mode normal",
+        ] {
             assert!(
-                !text.contains(&c),
-                "{field}: the normal-override agent is not an offender: {text}"
+                text.contains(needle),
+                "{field}: message lacks `{needle}`: {text}"
             );
         }
-        assert_eq!(config_bytes(&sb), cfg, "{field}: config.yml changed");
-        assert_eq!(sb.agent_bytes(), agents, "{field}: agent files changed");
+        assert!(
+            !text.contains(&c),
+            "{field}: the normal-override agent is not an offender: {text}"
+        );
+        assert_eq!(read_config(), cfg, "{field}: config or revision changed");
+        assert_eq!(agents(), baseline, "{field}: agents or revisions changed");
         // Remedy: per-agent normal overrides make the switch legal.
         for id in [a.as_str(), b.as_str(), "agt_creator"] {
-            assert!(
-                sb.run(
-                    &new,
-                    &["agent", "update", id, "--prompt-mode", "normal"],
-                    None
-                )
-                .ok(),
-                "remedy for {id}"
+            sb.update_fields(json!({"id": id, "prompt_mode": {"set": "normal"}}))
+                .expect("set normal override");
+            assert_eq!(
+                sb.read_json(&["agent", "show", id])["config"]["prompt_mode"],
+                "normal"
             );
         }
-        let ok = sb.run(
-            &new,
-            &["config", "set", "defaults.agent.prompt_mode", "eco"],
-            None,
-        );
+        let ok = sb.run(&new, &["config", "set", mode, "eco"], None);
         assert!(ok.ok(), "{field}: remedy should work: {}", ok.all());
+        assert_eq!(project_mode(&sb), "eco");
     }
 }
 
@@ -547,56 +515,114 @@ fn an_agent_edit_that_would_make_a_custom_template_agent_eco_is_refused_with_byt
     let new = new_reader();
     let sb = Sandbox::new_owned(&new);
     let a = sb.seed_agent(&new, "Alpha", "codex", Some("gpt-6.1-sol"), None);
-    with_custom_template(&sb, "template");
-    let before = sb.agent_bytes();
-    let out = sb.run(&new, &["agent", "update", &a, "--prompt-mode", "eco"], None);
-    assert!(!out.ok());
-    assert!(out.all().contains("custom templates"), "{}", out.all());
-    assert_eq!(sb.agent_bytes(), before);
+    set_custom_template(&sb, "template");
+    let before = sb.agent_snapshot(&a);
+    let refused = sb
+        .update_fields(json!({"id": a, "prompt_mode": {"set": "eco"}}))
+        .expect_err("typed update must reject eco with a custom template");
+    let orch_client::ClientError::Remote(body) = refused else {
+        panic!("expected the candidate validator's refusal: {refused}");
+    };
+    assert_eq!(body.execution, orch_proto::error::Execution::NotExecuted);
+    assert!(
+        body.message.as_str().contains("custom templates"),
+        "{body:?}"
+    );
+    assert_eq!(sb.agent_snapshot(&a), before);
+
+    // Keep the independent CLI surfaces pinned until client apply reaches them.
+    let flag = sb.run(&new, &["agent", "update", &a, "--prompt-mode", "eco"], None);
     let patch = sb.run(
         &new,
         &["agent", "patch", &a, "-f", "-"],
         Some(r#"{"config":{"prompt_mode":"eco"}}"#),
     );
-    assert!(
-        !patch.ok(),
-        "patch must apply the same final-candidate check"
+    for out in [flag, patch] {
+        assert!(!out.ok());
+        assert!(out.all().contains("custom templates"), "{}", out.all());
+        assert_eq!(sb.agent_snapshot(&a), before);
+    }
+}
+
+/// A 1.0 `config.yml` hand edited to eco beside a custom template, with what
+/// `init` wrote that the case depends on and the back-off `new_owned` set.
+const HAND_EDITED_ECO: &str = "project:\n  name: proj\ndefaults:\n  agent:\n    prompt_mode: eco\n\
+     scheduling:\n  retry_base_delay_ms: 1\nprompt:\n  template: custom {{ task.title }}\n";
+
+/// An owned sandbox whose project is imported from 1.0 files: no operation of
+/// 1.1 can set a project to eco beside a custom template.
+fn imported(config: &str, agents: &[Agent]) -> Sandbox {
+    let new = new_reader();
+    // Not `init`: the destination database has to be the import's own.
+    let mut sb = Sandbox::new_with_init_args(&new, &["--version"]);
+    let legacy = sb.root();
+    e747_import::write_config(&legacy, config);
+    for agent in agents {
+        e747_import::write_record(&legacy, "agents", &agent.id, agent);
+    }
+    let project = sb.project.to_str().expect("utf-8 project path");
+    let scratch = sb.project.parent().and_then(|dir| dir.to_str());
+    let out = sb.run_env(
+        &new,
+        // `--yes`: `agent add` stored an automatic approval policy.
+        &["--json", "import", "--from", project, "--yes"],
+        None,
+        &[("TMPDIR", scratch.expect("a scratch directory"))],
     );
-    assert_eq!(sb.agent_bytes(), before);
+    let completion = if agents.is_empty() {
+        e747_import::Completion::Plain
+    } else {
+        e747_import::Completion::Preapproved
+    };
+    e747_import::assert_import_complete(out.ok(), out.stdout.as_bytes(), completion, &out.all());
+    sb.start_daemon("2.1.2");
+    sb
 }
 
 #[test]
 fn a_hand_edited_eco_plus_custom_template_project_fails_dispatch_before_any_model_child() {
     let new = new_reader();
-    let mut sb = Sandbox::new_owned(&new);
-    let a = sb.seed_agent(&new, "Alpha", "codex", Some("gpt-6.1-sol"), None);
-    with_custom_template(&sb, "template");
-    // The hand edit goes in with the daemon stopped; the fresh daemon reads it.
-    let root = sb.root();
-    sb.with_daemon_stopped(|| {
-        let edited = String::from_utf8(fs::read(root.join("config.yml")).unwrap())
-            .unwrap()
-            .replace("prompt_mode: normal", "prompt_mode: eco");
-        fs::write(root.join("config.yml"), edited).unwrap();
+    let a = "agt_alpha".to_owned();
+    let alpha = e747_import::legacy_agent(&a, "Alpha", "codex", Some("gpt-6.1-sol"), None);
+    let sb = imported(HAND_EDITED_ECO, &[alpha]);
+    // Both halves of the incompatible state arrived, and the agent inherits.
+    let mode = setting(&sb, "defaults.agent.prompt_mode");
+    assert_eq!(mode.value, Some(json!("eco")));
+    let template = setting(&sb, "prompt.template");
+    assert_eq!(template.value, Some(json!("custom {{ task.title }}")));
+    let imported_agent = sb.agent_snapshot(&a);
+    assert_eq!(imported_agent["adapter"], "codex");
+    assert_eq!(imported_agent["config"]["model"], "gpt-6.1-sol");
+    assert_eq!(imported_agent["config"]["prompt_mode"], Value::Null);
+    let added = sb.run(
+        &new,
+        &["task", "add", "t", "--assignee", &a, "--quiet"],
+        None,
+    );
+    assert!(added.ok(), "{}", added.all());
+    let task = added.stdout.trim().to_owned();
+    let queued = sb.client(async |client| {
+        client
+            .task_get(TaskGetArgs {
+                id: Id::new(&task).expect("task id"),
+            })
+            .await
+            .expect("versioned task")
     });
-    let task = sb
-        .run(
-            &new,
-            &["task", "add", "t", "--assignee", &a, "--quiet"],
-            None,
-        )
-        .stdout
-        .trim()
-        .to_owned();
+    let queued = json!(queued.entity);
+    assert_eq!(queued["status"], "todo", "{queued}");
+    assert_eq!(queued["attempts"], 0, "{queued}");
+    assert_eq!(queued["assignee"], json!(a), "{queued}");
     let run = sb.run(&new, &["run", &task], None);
     assert!(
         sb.recorded("codex").is_empty(),
         "no model child may be spawned"
     );
     let text = run.all();
+    assert!(!run.ok(), "run must fail: {text}");
     assert!(
-        text.contains("custom templates") || text.contains("incompatible"),
-        "diagnostic must be visible: {text}"
+        text.contains("eco prompt mode is incompatible with custom templates"),
+        "Eco custom-template refusal must be visible: {text}"
     );
     let agent = sb.run(&new, &["--json", "agent", "status", &a], None);
     assert_eq!(
@@ -604,16 +630,34 @@ fn a_hand_edited_eco_plus_custom_template_project_fails_dispatch_before_any_mode
         "idle",
         "agent must be released"
     );
+    let released = sb.agent_snapshot(&a);
+    assert_eq!(released["config"], imported_agent["config"]);
+    assert_eq!(released["current_task"], Value::Null, "{released}");
+    for (key, before) in [
+        ("defaults.agent.prompt_mode", &mode),
+        ("prompt.template", &template),
+    ] {
+        assert_eq!(setting(&sb, key), *before, "{key} must not be rewritten");
+    }
+}
+
+/// What `init` wrote that the two cases below depend on, the back-off
+/// `new_owned` set, and a key 1.1 does not name. Only an import stores one.
+const EXTENDED: &str = "project:\n  name: proj\nscheduling:\n  retry_base_delay_ms: 1\n\
+     x_extension:\n  keep: me\n";
+
+/// An imported project holding the extension key, with what was stored for it.
+fn extended() -> (Sandbox, Value) {
+    let mut sb = imported(EXTENDED, &[]);
+    let kept = sb.extension_keys();
+    assert_eq!(kept["x_extension"], json!({"keep": "me"}), "{kept}");
+    (sb, kept)
 }
 
 #[test]
 fn config_set_and_patch_preserve_unknown_extension_keys_and_round_trip_through_get() {
     let new = new_reader();
-    let sb = Sandbox::new_owned(&new);
-    let path = sb.root().join("config.yml");
-    let mut config = fs::read_to_string(&path).unwrap();
-    config.push_str("x_extension:\n  keep: me\n");
-    fs::write(&path, &config).unwrap();
+    let (mut sb, kept) = extended();
     assert!(
         sb.run(
             &new,
@@ -630,31 +674,28 @@ fn config_set_and_patch_preserve_unknown_extension_keys_and_round_trip_through_g
     );
     assert!(patch.ok(), "{}", patch.all());
     assert_eq!(project_mode(&sb), "normal");
-    let text = fs::read_to_string(&path).unwrap();
-    assert!(
-        text.contains("x_extension") && text.contains("keep: me"),
-        "extension key lost:\n{text}"
-    );
+    assert_eq!(sb.extension_keys(), kept, "extension key lost");
+    let mode = "defaults.agent.prompt_mode";
     for bad in ["turbo", "ECO", ""] {
-        let before = config_bytes(&sb);
+        let before = (definition(&sb), setting(&sb, mode));
         let out = sb.run(
             &new,
             &["config", "set", "defaults.agent.prompt_mode", bad],
             None,
         );
         assert!(!out.ok(), "`{bad}` must be rejected");
-        assert_eq!(config_bytes(&sb), before, "`{bad}` changed config.yml");
+        assert_eq!(
+            (definition(&sb), setting(&sb, mode)),
+            before,
+            "`{bad}` changed the configuration"
+        );
     }
 }
 
 #[test]
 fn concurrent_mode_toggles_and_unrelated_patches_never_corrupt_or_lose_either_write() {
     let new = new_reader();
-    let sb = Sandbox::new_owned(&new);
-    let path = sb.root().join("config.yml");
-    let mut config = fs::read_to_string(&path).unwrap();
-    config.push_str("x_extension:\n  keep: me\n");
-    fs::write(&path, config).unwrap();
+    let (mut sb, kept) = extended();
     std::thread::scope(|scope| {
         for i in 0..4 {
             let sb = &sb;
@@ -680,16 +721,12 @@ fn concurrent_mode_toggles_and_unrelated_patches_never_corrupt_or_lose_either_wr
             });
         }
     });
-    let text = fs::read_to_string(&path).unwrap();
-    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&text).expect("config.yml is still valid YAML");
-    assert!(text.contains("keep: me"), "extension key lost:\n{text}");
+    // The typed definition must still decode as a whole.
+    let _ = definition(&sb);
     assert!(["eco", "normal"].contains(&project_mode(&sb).as_str()));
-    let cap = text
-        .lines()
-        .find(|l| l.trim().starts_with("max_concurrent_agents"))
-        .unwrap()
-        .to_owned();
-    assert!((3..=6).any(|n| cap.ends_with(&format!(": {n}"))), "{cap}");
+    let cap = setting(&sb, "scheduling.max_concurrent_agents").value;
+    assert!((3..=6).any(|n| cap == Some(json!(n))), "{cap:?}");
+    assert_eq!(sb.extension_keys(), kept, "extension key lost");
 }
 
 // ── D1-3: dispatch honours override / inheritance next dispatch ────────────
@@ -743,7 +780,7 @@ fn an_agent_override_wins_over_the_project_mode_and_an_inheriting_agent_follows_
         "next dispatch must follow the new project mode"
     );
     // Overrides are retained across the switch.
-    assert!(agent_file(&sb, &fixed).contains("prompt_mode: normal"));
+    assert_eq!(sb.agent_snapshot(&fixed)["config"]["prompt_mode"], "normal");
 }
 
 // ── D5-6 / D5-8 ────────────────────────────────────────────────────────────
@@ -789,18 +826,18 @@ fn clearing_the_generic_effort_keeps_a_native_model_suffix_and_never_resurrects_
     );
     let out = sb.run(&new, &["agent", "update", &id, "--effort", "default"], None);
     assert!(out.ok(), "{}", out.all());
-    let file = agent_file(&sb, &id);
-    assert!(
-        file.contains(&format!("model: {model}")),
-        "native suffix must survive:\n{file}"
+    let row = sb.agent_snapshot(&id);
+    assert_eq!(
+        row["config"]["model"], model,
+        "native suffix must survive: {row}"
     );
     assert!(
-        !file.contains("effort:"),
-        "generic effort must be gone:\n{file}"
+        row["config"]["effort"].is_null(),
+        "generic effort must be gone: {row}"
     );
-    assert!(
-        file.contains("prompt_mode: eco"),
-        "an unrelated override must not be resurrected or lost:\n{file}"
+    assert_eq!(
+        row["config"]["prompt_mode"], "eco",
+        "an unrelated override must not be resurrected or lost: {row}"
     );
     // A conflicting suffix + generic effort is refused at authoring.
     let conflict = sb.run(&new, &["agent", "update", &id, "--effort", "low"], None);
@@ -816,27 +853,19 @@ fn changing_adapter_while_keeping_an_incompatible_effort_is_refused_and_clearing
  {
     let new = new_reader();
     let sb = Sandbox::new_owned(&new);
-    let id = sb
-        .run(
-            &new,
-            &[
-                "agent",
-                "add",
-                "Mover",
-                "--adapter",
-                "claude",
-                "--model",
-                "claude-sonnet-5-5",
-                "--effort",
-                "xhigh",
-                "--quiet",
-            ],
-            None,
-        )
-        .stdout
-        .trim()
-        .to_owned();
-    let before = sb.agent_bytes();
+    let flags = ["--model", "claude-sonnet-5-5", "--effort", "xhigh"];
+    let id = sb.add_agent("Mover", "claude", &flags);
+    let typed_id = sb.add_agent("TypedMover", "claude", &flags);
+    let needles = [
+        "xhigh",
+        "antigravity",
+        "low, medium, high",
+        "--effort default",
+    ];
+    sb.check_adapter_switch(&typed_id, "antigravity", Some("gemini-4-argon"), &needles);
+
+    let before = sb.agent_snapshot(&id);
+    assert_eq!(before["config"]["effort"], "xhigh");
     let refused = sb.run(
         &new,
         &["agent", "patch", &id, "-f", "-"],
@@ -844,19 +873,18 @@ fn changing_adapter_while_keeping_an_incompatible_effort_is_refused_and_clearing
     );
     assert!(!refused.ok());
     let text = refused.all();
-    for needle in [
-        "xhigh",
-        "antigravity",
-        "low, medium, high",
-        "--effort default",
-    ] {
+    for needle in needles {
         assert!(text.contains(needle), "message lacks `{needle}`: {text}");
     }
-    assert_eq!(sb.agent_bytes(), before);
+    assert_eq!(sb.agent_snapshot(&id), before);
     let ok = sb.run(
         &new,
         &["agent", "patch", &id, "-f", "-"],
         Some(r#"{"adapter":"antigravity","config":{"model":"gemini-4-argon","effort":null}}"#),
     );
     assert!(ok.ok(), "{}", ok.all());
+    let after = sb.agent_snapshot(&id);
+    assert_eq!(after["adapter"], "antigravity");
+    assert_eq!(after["config"]["model"], "gemini-4-argon");
+    assert!(after["config"]["effort"].is_null());
 }

@@ -4,8 +4,8 @@
 //! `--detach` removed. The child calls `setsid` itself, has stdin
 //! `/dev/null`, writes stderr to the private `.orchestry/daemon.log`, and
 //! reports readiness on its stdout pipe; after READY it points stdout at the
-//! log too. The parent succeeds only after the child's `listening <socket>`
-//! line; a child that exits or misses the deadline is the parent's failure.
+//! log too. Native starts confirm the applied dispatch setting after startup.
+//! A child that exits or misses the deadline is the parent's failure.
 //!
 //! The child's stderr (and stdout after READY) is a pipe into one writer
 //! thread, [`DetachedLog`], which rotates before a write would take the log
@@ -28,13 +28,15 @@ use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, BufReader};
 
-/// Set (to `1`) only in the environment of the re-executed child. Removed
-/// from the agent environment snapshot.
+/// Set only in the environment of the re-executed child. Removed from the
+/// agent environment snapshot.
 pub(crate) const DETACHED_CHILD_ENV: &str = "ORCH_DAEMON_DETACHED_CHILD";
+pub(crate) const NATIVE_CHILD_PREFIX: &str = "native:";
 pub(crate) const LOG_FILE: &str = "daemon.log";
 pub(crate) const LOG_BACKUP: &str = "daemon.log.1";
 /// Neither the log nor its one backup grows past this (20 MiB total).
@@ -47,6 +49,36 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Bounded wait for the child's READY: recovery and index rebuild included.
 const READY_TIMEOUT: Duration = Duration::from_secs(120);
 const FAILURE_TAIL: u64 = 4 * 1024;
+const NATIVE_READY_LIMIT: u64 = 16 * 1024;
+const REAP_GRACE: Duration = Duration::from_secs(5);
+// A NUL cannot appear in the announced filesystem path.
+const NATIVE_READY_ON: &str = "\0orch-native-ready on\n";
+const NATIVE_READY_OFF: &str = "\0orch-native-ready off\n";
+
+/// The frame fits in PIPE_BUF. With O_NONBLOCK the owned readiness pipe
+/// accepts the whole frame in one syscall or rejects it without writing.
+#[cfg(target_os = "linux")]
+pub(crate) fn confirm_native(out: impl AsFd, enabled: bool) -> orch_core::Result<()> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    let frame = if enabled {
+        NATIVE_READY_ON
+    } else {
+        NATIVE_READY_OFF
+    };
+    let write = || -> std::io::Result<()> {
+        let flags = OFlag::from_bits_retain(fcntl(&out, FcntlArg::F_GETFL)?);
+        fcntl(&out, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        let written = nix::unistd::write(&out, frame.as_bytes())?;
+        if written != frame.len() {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    };
+    write().map_err(|error| {
+        orch_core::Error::other(format!("write native dispatch confirmation: {error}"))
+    })
+}
 
 pub(crate) fn log_path(root: &Path) -> PathBuf {
     root.join(".orchestry").join(LOG_FILE)
@@ -131,6 +163,8 @@ fn rotate(root: &Path) -> Result<(), DaemonError> {
 pub(crate) async fn spawn_detached(
     options: &StartOptions,
     root: &Path,
+    dispatch: Option<DispatchMode>,
+    native_project: Option<&str>,
 ) -> Result<DaemonExit, DaemonError> {
     let mut log = open_log(root)?;
     let offset = log.seek(SeekFrom::End(0)).unwrap_or(0);
@@ -139,44 +173,66 @@ pub(crate) async fn spawn_detached(
         .map_err(|source| io_error("duplicate the daemon log", source))?;
     let exe = std::env::current_exe()
         .map_err(|source| io_error("resolve the orch executable", source))?;
-    let mut command = tokio::process::Command::new(exe);
-    command.args(child_args(options));
+    let mut command = detached_command(exe);
+    command.args(child_args(options, dispatch));
+    let child_mode = native_project.map_or_else(
+        || "1".to_owned(),
+        |project| format!("{NATIVE_CHILD_PREFIX}{project}"),
+    );
     command
-        .env(DETACHED_CHILD_ENV, "1")
+        .env(DETACHED_CHILD_ENV, child_mode)
         .env(orch_proto::discovery::ENV_PROJECT_ROOT, root)
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr))
         .kill_on_drop(false);
+    // The native child repeats discovery in the caller's directory, with
+    // the same environment and the already selected project root.
+    if native_project.is_none() {
+        command.current_dir(root);
+    }
     match &options.socket {
         Some(socket) => command.env(orch_proto::discovery::ENV_SOCKET, socket),
         None => command.env_remove(orch_proto::discovery::ENV_SOCKET),
     };
-    let mut child = command
+    let child = command
         .spawn()
         .map_err(|source| io_error("start the detached daemon", source))?;
+    wait_detached(child, log, offset, root, native_project.is_some()).await
+}
+
+pub(crate) fn detached_command(exe: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(exe);
+    command.stdin(Stdio::null()).stdout(Stdio::piped());
+    command
+}
+
+pub(crate) async fn wait_detached(
+    mut child: tokio::process::Child,
+    mut log: File,
+    offset: u64,
+    root: &Path,
+    native: bool,
+) -> Result<DaemonExit, DaemonError> {
     let Some(stdout) = child.stdout.take() else {
         return Err(DaemonError::InvalidArguments(
             "the detached daemon has no readiness pipe".into(),
         ));
     };
-    let mut lines = BufReader::new(stdout).lines();
+    let mut announced = false;
     let ready = tokio::time::timeout(READY_TIMEOUT, async {
-        let mut seen = Vec::new();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let done = line.starts_with("dispatch ");
-            seen.push(line);
-            if done {
-                return Some(seen);
-            }
+        if native {
+            native_ready(
+                BufReader::new(stdout.take(NATIVE_READY_LIMIT)),
+                &mut announced,
+            )
+            .await
+        } else {
+            legacy_ready(BufReader::new(stdout)).await
         }
-        None
     })
     .await;
-    let mut out = std::io::stdout().lock();
     match ready {
-        Ok(Some(seen)) if seen.iter().any(|line| line.starts_with("listening ")) => {
+        Ok(Some(seen)) => {
+            let mut out = std::io::stdout().lock();
             for line in seen {
                 let _ = writeln!(out, "{line}");
             }
@@ -185,12 +241,8 @@ pub(crate) async fn spawn_detached(
             Ok(DaemonExit::CLEAN)
         }
         outcome => {
-            if outcome.is_err() {
-                // No success before READY: our own child, started a moment
-                // ago, must not become ready after we reported failure.
-                let _ = child.start_kill();
-            }
-            let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            let timed_out = outcome.is_err();
+            let status = reap_failed_child(&mut child, native, timed_out, REAP_GRACE).await;
             let code = match status {
                 Ok(Ok(status)) => status.code().unwrap_or(orch_proto::error::exit::GENERAL),
                 _ => orch_proto::error::exit::GENERAL,
@@ -200,11 +252,17 @@ pub(crate) async fn spawn_detached(
             } else {
                 code
             };
+            let reason = match (native, announced, timed_out) {
+                (true, true, true) => ": timed out waiting for native dispatch confirmation",
+                (true, true, false) => ": missing or invalid native dispatch confirmation",
+                (true, false, true) => ": timed out waiting for native startup",
+                _ => "",
+            };
             let mut err = std::io::stderr().lock();
             let _ = err.write_all(&log_tail(&mut log, offset));
             let _ = writeln!(
                 err,
-                "orch daemon did not become ready (exit {code}); see {}",
+                "orch daemon did not become ready (exit {code}){reason}; see {}",
                 log_path(root).display()
             );
             Ok(DaemonExit { code, clean: false })
@@ -212,19 +270,74 @@ pub(crate) async fn spawn_detached(
     }
 }
 
+/// Preserve the normal exit of a child that closes its pipe during shutdown.
+async fn reap_failed_child(
+    child: &mut tokio::process::Child,
+    native: bool,
+    timed_out: bool,
+    grace: Duration,
+) -> Result<std::io::Result<std::process::ExitStatus>, tokio::time::error::Elapsed> {
+    if !timed_out {
+        let status = tokio::time::timeout(grace, child.wait()).await;
+        if status.is_ok() || !native {
+            return status;
+        }
+    }
+    let _ = child.start_kill();
+    tokio::time::timeout(grace, child.wait()).await
+}
+
+async fn legacy_ready(reader: impl AsyncBufRead + Unpin) -> Option<Vec<String>> {
+    let mut lines = reader.lines();
+    let mut seen = Vec::new();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let done = line.starts_with("dispatch ");
+        seen.push(line);
+        if done {
+            return seen
+                .iter()
+                .any(|line| line.starts_with("listening "))
+                .then_some(seen);
+        }
+    }
+    None
+}
+
+pub(crate) async fn native_ready(
+    mut reader: impl AsyncBufRead + Unpin,
+    announced: &mut bool,
+) -> Option<Vec<String>> {
+    let mut line = String::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut listening = false;
+    while reader.read_line(&mut line).await.ok()? != 0 {
+        let complete = line.strip_suffix('\n')?;
+        let expected_dispatch = match line.as_str() {
+            NATIVE_READY_ON => "dispatch on (",
+            NATIVE_READY_OFF => "dispatch off (",
+            _ => {
+                listening |= complete.starts_with("listening ");
+                *announced |= listening
+                    && (complete.starts_with("dispatch on (")
+                        || complete.starts_with("dispatch off ("));
+                seen.push(complete.to_owned());
+                line.clear();
+                continue;
+            }
+        };
+        let matched = seen
+            .last()
+            .is_some_and(|line| line.starts_with(expected_dispatch));
+        return (matched && listening).then_some(seen);
+    }
+    None
+}
+
 /// The foreground start the child runs. The flags are the spec's `orch daemon
 /// start` syntax (R5); project and socket travel in the environment.
-fn child_args(options: &StartOptions) -> Vec<String> {
-    let mut args = vec![
-        "daemon".to_owned(),
-        "start".to_owned(),
-        "--dispatch".to_owned(),
-        match options.dispatch {
-            DispatchMode::On => "on",
-            DispatchMode::Off => "off",
-        }
-        .to_owned(),
-    ];
+fn child_args(options: &StartOptions, dispatch: Option<DispatchMode>) -> Vec<String> {
+    let mut args = vec!["daemon".to_owned(), "start".to_owned()];
+    append_dispatch_arg(&mut args, dispatch);
     if options.from_agent {
         args.push("--from-agent".to_owned());
     }
@@ -239,6 +352,18 @@ fn child_args(options: &StartOptions) -> Vec<String> {
     args
 }
 
+/// The file start always supplies a mode. The SQLite draft will leave the
+/// option absent in both processes when it is using the saved state.
+fn append_dispatch_arg(args: &mut Vec<String>, dispatch: Option<DispatchMode>) {
+    if let Some(dispatch) = dispatch {
+        let mode = match dispatch {
+            DispatchMode::On => "on",
+            DispatchMode::Off => "off",
+        };
+        args.extend(["--dispatch".to_owned(), mode.to_owned()]);
+    }
+}
+
 fn log_tail(log: &mut File, offset: u64) -> Vec<u8> {
     let end = log.seek(SeekFrom::End(0)).unwrap_or(offset);
     let start = end.saturating_sub(FAILURE_TAIL).max(offset);
@@ -250,10 +375,10 @@ fn log_tail(log: &mut File, offset: u64) -> Vec<u8> {
 }
 
 /// In the detached child, before anything else: leave the starter's session.
-pub(crate) fn enter_own_session() {
-    if let Err(errno) = nix::unistd::setsid() {
-        tracing::warn!(%errno, "setsid failed; the daemon stays in the starter's session");
-    }
+pub(crate) fn enter_own_session() -> Result<(), DaemonError> {
+    nix::unistd::setsid()
+        .map(|_| ())
+        .map_err(|errno| io_error("start the daemon's own session", errno.into()))
 }
 
 /// The detached child's capped log (R20/R35). Created before the banner; its
@@ -262,7 +387,7 @@ pub(crate) fn enter_own_session() {
 #[derive(Debug)]
 pub(crate) struct DetachedLog {
     drained: mpsc::Receiver<Option<File>>,
-    stdout_captured: bool,
+    stdout_captured: Arc<AtomicBool>,
 }
 
 impl DetachedLog {
@@ -291,24 +416,25 @@ impl DetachedLog {
             .map_err(|errno| io_error("redirect stderr to the daemon log", errno.into()))?;
         Ok(DetachedLog {
             drained,
-            stdout_captured: false,
+            stdout_captured: Arc::new(AtomicBool::new(false)),
         })
     }
 
-    /// After READY: stdout leaves the readiness pipe for the log (stderr).
-    pub(crate) fn release_readiness_pipe(&mut self) {
-        match nix::unistd::dup2_stdout(std::io::stderr()) {
-            Ok(()) => self.stdout_captured = true,
-            Err(errno) => {
-                tracing::warn!(%errno, "could not redirect stdout to the daemon log");
-            }
+    /// The READY callback can redirect stdout without taking custody of the
+    /// log, which must stay alive until startup fails or shutdown finishes.
+    pub(crate) fn release_readiness_pipe(&self) -> impl FnOnce() -> nix::Result<()> + Send + use<> {
+        let captured = Arc::clone(&self.stdout_captured);
+        move || {
+            nix::unistd::dup2_stdout(std::io::stderr())?;
+            captured.store(true, Ordering::Release);
+            Ok(())
         }
     }
 
     /// Point the captured descriptors at `to`, closing the pipe's write ends.
     fn redirect(&self, to: impl AsFd) {
         let _ = nix::unistd::dup2_stderr(&to);
-        if self.stdout_captured {
+        if self.stdout_captured.load(Ordering::Acquire) {
             let _ = nix::unistd::dup2_stdout(&to);
         }
     }
@@ -461,6 +587,127 @@ fn fits(file: &File, extra: u64, limit: u64) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn native_readiness_requires_a_complete_matching_confirmation() {
+        let announced = "listening /invented/socket\ndispatch off (override)\n";
+        for token in ["", NATIVE_READY_OFF.trim_end_matches('\n'), NATIVE_READY_ON] {
+            let input = format!("{announced}{token}");
+            assert!(
+                native_ready(input.as_bytes(), &mut false).await.is_none(),
+                "{input:?}"
+            );
+        }
+        let input = format!("{announced}{NATIVE_READY_OFF}");
+        assert_eq!(
+            native_ready(input.as_bytes(), &mut false)
+                .await
+                .expect("confirmed native startup"),
+            ["listening /invented/socket", "dispatch off (override)"]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_confirmation_refuses_a_full_pipe() {
+        use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+        let (_reader, writer) = std::io::pipe().expect("invented readiness pipe");
+        fcntl(&writer, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).expect("nonblocking fixture");
+        let capacity = fcntl(&writer, FcntlArg::F_GETPIPE_SZ).expect("read capacity");
+        let padding = vec![b'x'; usize::try_from(capacity).expect("pipe capacity")];
+        assert_eq!(
+            nix::unistd::write(&writer, &padding).expect("fill pipe"),
+            padding.len()
+        );
+        let error = confirm_native(writer, false).expect_err("the frame cannot fit");
+        assert!(
+            error
+                .to_string()
+                .contains("write native dispatch confirmation")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_native_readiness_reaps_a_live_child() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let (_temp, mut child) = synthetic_child(
+            "printf 'listening /invented/socket\\ndispatch off (override)\\n\\000orch-native-ready on\\n'; exec /bin/sleep 60",
+        );
+        let stdout = child.stdout.take().expect("readiness pipe");
+        let mut announced = false;
+        let ready = tokio::time::timeout(
+            Duration::from_secs(2),
+            native_ready(
+                BufReader::new(stdout.take(NATIVE_READY_LIMIT)),
+                &mut announced,
+            ),
+        )
+        .await
+        .expect("the mismatched frame is rejected before EOF");
+        assert!(ready.is_none());
+        assert!(announced);
+        assert!(child.try_wait().expect("sample child").is_none());
+        let status = reap_failed_child(&mut child, true, false, Duration::from_millis(250))
+            .await
+            .expect("the killed child was reaped")
+            .expect("child status");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(child.id().is_none());
+    }
+
+    #[tokio::test]
+    async fn native_readiness_timeout_reaps_a_live_child() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        let (_temp, mut child) = synthetic_child("exec /bin/sleep 60");
+        let stdout = child.stdout.take().expect("readiness pipe");
+        let read = tokio::time::timeout(
+            Duration::from_millis(100),
+            native_ready(BufReader::new(stdout.take(NATIVE_READY_LIMIT)), &mut false),
+        )
+        .await;
+        assert!(read.is_err());
+        let status = reap_failed_child(&mut child, true, true, Duration::from_secs(2))
+            .await
+            .expect("the killed child was reaped")
+            .expect("child status");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(child.id().is_none());
+    }
+
+    #[tokio::test]
+    async fn rejected_native_readiness_preserves_a_normal_exit() {
+        let (_temp, mut child) = synthetic_child("exec 1>&-; exit 4");
+        let stdout = child.stdout.take().expect("readiness pipe");
+        let ready = tokio::time::timeout(
+            Duration::from_secs(2),
+            native_ready(BufReader::new(stdout.take(NATIVE_READY_LIMIT)), &mut false),
+        )
+        .await
+        .expect("the child closed stdout");
+        assert!(ready.is_none());
+        let status = reap_failed_child(&mut child, true, false, Duration::from_secs(2))
+            .await
+            .expect("the child exited within grace")
+            .expect("child status");
+        assert_eq!(status.code(), Some(4));
+        assert!(child.id().is_none());
+    }
+
+    fn synthetic_child(script: &str) -> (tempfile::TempDir, tokio::process::Child) {
+        let temp = tempfile::tempdir().expect("private child work directory");
+        let child = detached_command("/bin/sh")
+            .args(["-c", script])
+            .env_clear()
+            .env("HOME", temp.path())
+            .current_dir(temp.path())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn inert readiness fixture");
+        (temp, child)
+    }
 
     #[test]
     fn log_is_private_and_rotates_once_past_the_cap() {
@@ -650,7 +897,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            child_args(&options),
+            child_args(&options, Some(options.dispatch)),
             [
                 "daemon",
                 "start",
@@ -661,6 +908,14 @@ mod tests {
                 "127.0.0.1:7000",
                 "--peer-name=-worker one"
             ]
+        );
+        assert_eq!(
+            child_args(&StartOptions::default(), None),
+            ["daemon", "start"]
+        );
+        assert_eq!(
+            child_args(&StartOptions::default(), Some(DispatchMode::Off)),
+            ["daemon", "start", "--dispatch", "off"]
         );
     }
 }

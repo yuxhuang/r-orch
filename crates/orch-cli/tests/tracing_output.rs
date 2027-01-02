@@ -24,28 +24,26 @@ fn orch(dir: &Path) -> Command {
     command
         .current_dir(dir)
         .env("NO_COLOR", "1")
+        .env("HOME", dir.join("home"))
         // No agent CLI on `PATH`: nothing here needs one, and the gate forbids
         // a test exec'ing the real thing.
         .env("PATH", "/usr/bin:/bin")
         .env_remove("RUST_LOG")
         .env_remove("ORCHESTRY_DEBUG");
+    daemon::switch_fixture::apply_paths(&mut command, dir);
     daemon::apply_for(dir, &mut command);
     command
 }
 
 fn project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
-    // No daemon yet: `init` is the one command that still runs bare.
-    let status = Command::cargo_bin("orch")
-        .expect("the orch binary")
-        .current_dir(dir.path())
-        .env("NO_COLOR", "1")
-        .env("PATH", "/usr/bin:/bin")
+    let dir = daemon::switch_fixture::ProjectDir::new();
+    // No daemon yet: `init` is the one command that runs without one.
+    let status = orch(dir.path())
         .args(["init", "--name", "p", "--adapter", "claude"])
         .status()
         .expect("init");
     assert!(status.success(), "init failed");
-    let owned = OwnedDir::adopt(dir);
+    let owned = OwnedDir::adopt_switch(dir);
     let added = orch(owned.path())
         .args(["task", "add", "a task", "--quiet"])
         .output()
@@ -105,14 +103,9 @@ fn stdout_is_byte_identical_whether_or_not_tracing_is_on() {
 /// unreadable file is one of the deliberate degradations:
 /// `FileGlobalConfigStore::read` warns and returns the defaults.
 fn daemon_stderr_with_an_unreadable_global_config(extra: &[(&str, &str)]) -> (String, String) {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     let root = dir.path().canonicalize().expect("canonical root");
-    let status = Command::cargo_bin("orch")
-        .expect("the orch binary")
-        .current_dir(&root)
-        .env("NO_COLOR", "1")
-        .env("PATH", "/usr/bin:/bin")
-        .env("HOME", root.join("home"))
+    let status = orch(&root)
         .args(["init", "--name", "p", "--adapter", "claude"])
         .status()
         .expect("init");

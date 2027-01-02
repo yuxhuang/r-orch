@@ -1,24 +1,13 @@
-//! gate-resilience F1 / lead ruling 19 — a signal to a standalone `orch run`
-//! must not orphan the OpenCode effort probe's process group.
+//! SIGINT coverage for standalone clients and foreground daemons.
 //!
-//! The probe runs in its own process group, its deadline and kill guard live
-//! in orch's runtime, and its pid is deliberately not in the model-pid slot
-//! startup recovery reads. Before the fix `orch run <task>` and `run --all`
-//! had no termination handler: SIGINT killed orch at once and the probe and
-//! its descendant kept running, also after a restart.
+//! A standalone client detaches while the daemon keeps the model running.
+//! An explicit cancellation stops the model and its descendant, and settles
+//! the records. The `wire` cases also check the native OpenCode invocation
+//! for both `run <task>` and `run --all`.
 //!
-//! Each scenario drives the real `orch` binary in a throwaway project, home
-//! and `PATH` whose `opencode` is a fake that records its pid, forks a
-//! sleeping descendant and waits (so the probe never answers). SIGINT is sent
-//! once that descendant exists. The contract:
-//!
-//! * standalone `run <task>` and `run --all` exit `130` within the probe
-//!   deadline plus the kill grace, with **zero** live probe or descendant
-//!   processes, and leave the task recoverable (not `in_progress`), and a
-//!   following `serve --once` leaves nothing alive either;
-//! * a signal during the model run of a standalone `run <task>` stops that
-//!   run and settles its records;
-//! * `run --watch` and `serve` keep their behaviour: exit 0, nothing alive.
+//! Foreground `run --watch` and `serve` exit cleanly on SIGINT, kill the
+//! process group and settle the stored records before a restart can recover
+//! them.
 
 mod token_eco_support;
 use token_eco_support::daemon;
@@ -28,8 +17,10 @@ use std::path::Path;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
+use orch_core::store::{Entity, EntityKind};
+use orch_domain::{RunStatus, TaskStatus};
 use serde_json::Value;
-use token_eco_support::{Sandbox, new_reader};
+use token_eco_support::{Sandbox, new_reader, stored_entity, stored_run_statuses};
 
 const MODEL: &str = "openrouter/anthropic/claude-opus-5.5";
 /// The probe deadline (2 s) plus `DEFAULT_KILL_GRACE` (10 s).
@@ -336,23 +327,6 @@ impl Drop for Running {
     }
 }
 
-/// SIGINT during the probe of a standalone command; returns the probe pids.
-///
-/// Since S2a-cli `orch run` is an observer of a run the daemon owns, so the
-/// signal ends the *client* (`✕ observation interrupted; runs continue in the
-/// daemon`, exit 1, not 128 + SIGINT) and the daemon's own probe deadline and
-/// kill guard are what must leave no process behind.
-fn interrupt_during_probe(rig: &Rig, args: &[&str]) -> (Vec<i32>, String) {
-    let mut orch = rig.spawn(args);
-    let (probe, desc) = rig.wait_for("probe", &mut orch);
-    sigint(&orch.child);
-    let (code, took) = orch.wait(EXIT_BOUND);
-    let output = orch.output();
-    assert_ne!(code, 0, "{args:?} must not report success: {output}");
-    assert!(took < EXIT_BOUND, "{args:?} took {took:?}");
-    (vec![probe, desc], output)
-}
-
 /// Poll until the task is recoverable (not `in_progress`) and no run is in
 /// flight: the daemon settles the records after the client has gone.
 fn assert_recoverable(rig: &Rig) {
@@ -371,34 +345,6 @@ fn assert_recoverable(rig: &Rig) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-}
-
-fn assert_daemon_still_serving(rig: &Rig) {
-    let out = rig.sb.run(&new_reader(), &["daemon", "status"], None);
-    assert!(
-        out.ok(),
-        "the daemon must outlive its client: {}",
-        out.all()
-    );
-}
-
-#[test]
-fn sigint_during_the_probe_of_a_standalone_run_leaves_no_probe_process_alive() {
-    let rig = Rig::opencode();
-    let (pids, output) = interrupt_during_probe(&rig, &["run", &rig.task]);
-    // The daemon's probe deadline (2 s) plus the kill grace bound the probe.
-    assert_all_dead(&pids, EXIT_BOUND, &format!("run <task>: {output}"));
-    assert_recoverable(&rig);
-    assert_daemon_still_serving(&rig);
-}
-
-#[test]
-fn sigint_during_the_probe_of_run_all_leaves_no_probe_process_alive() {
-    let rig = Rig::opencode();
-    let (pids, output) = interrupt_during_probe(&rig, &["run", "--all"]);
-    assert_all_dead(&pids, EXIT_BOUND, &format!("run --all: {output}"));
-    assert_recoverable(&rig);
-    assert_daemon_still_serving(&rig);
 }
 
 #[test]
@@ -455,17 +401,22 @@ fn watch_mode_regression(args: &[&str]) {
     let output = orch.output();
     assert_eq!(code, 0, "{args:?}: {output}");
     assert_all_dead(&[probe, desc], Duration::from_secs(2), &output);
-    let task_file = std::fs::read_to_string(
-        rig.sb
-            .root()
-            .join("tasks")
-            .join(format!("{}.yml", rig.task)),
-    )
-    .expect("task file");
-    assert!(
-        !task_file.contains("status: in_progress"),
-        "{args:?}: the task was left in progress\n{task_file}"
+    // Inspect the closed native store before any daemon can recover it.
+    let Entity::Task(task) = stored_entity(&rig.sb.project, EntityKind::Task, &rig.task) else {
+        panic!("{args:?}: the stored row is not a task");
+    };
+    assert_ne!(
+        task.status,
+        TaskStatus::InProgress,
+        "{args:?}: the task was left in progress"
     );
+    let runs = stored_run_statuses(&rig.sb.project, &rig.task);
+    assert!(
+        runs.iter()
+            .all(|status| !matches!(status, RunStatus::Preparing | RunStatus::Running)),
+        "{args:?}: a run was left active: {runs:?}"
+    );
+    assert_all_dead(&rig.recorded_pids(), Duration::from_secs(2), &output);
 }
 
 #[test]
@@ -477,3 +428,6 @@ fn run_watch_and_serve_still_stop_cleanly_on_sigint_during_the_probe() {
         serve.join().expect("serve regression");
     });
 }
+
+#[path = "token_eco_standalone_signal/wire.rs"]
+mod wire;

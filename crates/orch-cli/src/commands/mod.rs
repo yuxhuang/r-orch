@@ -4,6 +4,8 @@
 //! fills in the rest.
 
 pub mod agent;
+#[cfg(test)]
+pub(crate) mod apply_transfer_tests;
 pub mod attention;
 pub mod config;
 pub mod context;
