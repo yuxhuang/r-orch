@@ -31,7 +31,7 @@ const FOLD_INDEX: &str = "SELECT EXISTS(
         SELECT 1 FROM pragma_index_list('tasks', 'main')
             WHERE name = 'tasks_id_ascii_case' AND \"unique\" AND NOT partial)
     AND (SELECT group_concat(key, ',') FROM (
-        SELECT name || ' ' || upper(coll) AS key
+        SELECT coalesce(name, '') || ' ' || upper(coll) AS key
             FROM pragma_index_xinfo('tasks_id_ascii_case', 'main')
             WHERE \"key\" ORDER BY seqno)) IS 'project_id BINARY,id NOCASE'";
 

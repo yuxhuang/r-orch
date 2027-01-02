@@ -336,7 +336,20 @@ fn scan(
     request.bounds.check()?;
     let project = request.admitted_project;
     let rows = request.bounds.rows_per_walk;
+    // Every fault that proves a Run corrupt also ends this walk incomplete, so
+    // no record reader follows: it is observed here, once (R140).
+    let mut observed = false;
     match leases::verify(tx, project, rows, usize::MAX, |finding| {
+        if let Some(check) = finding.corrupt_run().filter(|_| !observed) {
+            observed = true;
+            let error = SqliteError::EntityCorrupt {
+                family: "run",
+                form: 0,
+                check,
+                locator: "id".into(),
+            };
+            request.failure.observe(FailureSource::Tool, &error);
+        }
         report.findings.emit(finding.into(), &request.bounds)
     }) {
         leases::Outcome::Incomplete(stop) => {
