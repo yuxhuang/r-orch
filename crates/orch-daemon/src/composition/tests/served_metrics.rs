@@ -11,7 +11,7 @@ async fn metrics(client: &mut Client, id: u64) -> Option<TickSample> {
     let sample = reply
         .get("ok")
         .unwrap_or_else(|| panic!("metrics.get must return the owner's tick sample: {reply}"));
-    serde_json::from_value::<MetricsGetResult>(sample.clone())
+    serde_json::from_str::<MetricsGetResult>(&sample.to_string())
         .expect("a metrics result with the required last_tick field")
         .last_tick
 }
