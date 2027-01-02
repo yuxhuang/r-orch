@@ -18,6 +18,8 @@ mod events;
 
 mod attachments;
 
+mod authority;
+
 mod source_safety;
 
 mod resources;
