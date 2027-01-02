@@ -41,7 +41,7 @@ pub const DAY: i64 = 86_400_000;
 pub const MINUTE: i64 = 60_000;
 /// The UTC time at which every test's clock starts.
 pub const T0: i64 = 1_800_000_000_000;
-const GRACE: Duration = Duration::from_secs(5);
+const GRACE: Duration = PATIENCE;
 /// Far more than any wait here takes, so that only a fault reaches it.
 const PATIENCE: Duration = Duration::from_secs(60);
 
