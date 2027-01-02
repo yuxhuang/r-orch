@@ -1190,6 +1190,8 @@ const SITES: &[(&str, &[&str])] = &[
             CONTAINER,
             ASSEMBLY,
             REQUEST_HANDLE,
+            // DRAFT, NOT TO BE MERGED: the served #1591 tests (E926).
+            "orch-daemon/src/composition/tests/served_1591.rs",
             "orch-daemon/src/ops/authorization/joined_router/runtime.rs",
             GUARD,
         ],

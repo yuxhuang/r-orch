@@ -10,6 +10,9 @@ repository.workspace = true
 
 [features]
 r39-test-barrier = []
+# Three holds of #1591 for the joined daemon's tests (E925). Only
+# orch-daemon's dev-dependencies enable it.
+joined-cut-barrier = []
 
 [dependencies]
 orch-domain.workspace = true

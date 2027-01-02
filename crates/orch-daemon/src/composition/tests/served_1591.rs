@@ -4,7 +4,11 @@
 //! [`a_lost_merge_refusal_replays_after_a_joined_restart`] gives work out, so
 //! it belongs to hosted CI alone. Its child is a script of this test and its
 //! Git is parked by a hook of the invented repository. The pre-gate Stop case
-//! also gives out work and is hosted only. The dispatch-off control uses no agent.
+//! and the two Stop cases at a completion cut also give out work and are hosted
+//! only. The dispatch-off control uses no agent.
+//!
+//! The cuts are the three holds of `orch-engine/joined-cut-barrier` (E925),
+//! handed to the runtime before its automatic loop starts.
 
 use super::*;
 
@@ -12,7 +16,7 @@ use crate::ops::authorization::{Composed, fixture_facts, joined_front};
 use orch_core::process::{EnvInheritance, ProcessManager, SpawnOptions, StdioMode};
 use orch_core::store::{Entity, Filter, Lane, PageRequest, ReadSnapshot, Record, StorageExt};
 use orch_domain::{Agent, ApprovalPolicy, Run, RunStatus, Task, TaskStatus, WorkspaceMode};
-use orch_engine::container::JoinedRequestHandle;
+use orch_engine::container::{JoinedRequestHandle, NativeReadError};
 use orch_proto::{
     error::{ErrorCode, Execution},
     v3::{
@@ -66,9 +70,55 @@ async fn build_served(project: PathBuf, data: Arc<DataDir>) -> Result<NativeRunt
     .await
 }
 
+/// The engine's end of one cut: it reports the arrival and waits.
+type Cut = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+/// This test's end of the same cut.
+struct Held {
+    arrived: oneshot::Receiver<()>,
+    release: oneshot::Sender<()>,
+}
+
+impl Held {
+    async fn arrived(&mut self) {
+        timeout(HANG, &mut self.arrived)
+            .await
+            .expect("the runtime reaches the cut in time")
+            .expect("the runtime holds at the cut");
+    }
+
+    fn release(self) {
+        self.release
+            .send(())
+            .expect("the runtime still waits at the cut");
+    }
+}
+
+fn cut() -> (Cut, Held) {
+    let (arrive, arrived) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    ((arrive, released), Held { arrived, release })
+}
+
+/// The cuts one start arms. The default arms none.
+#[derive(Default)]
+struct Cuts {
+    before_merge_warning: Option<Cut>,
+    before_merge_git: Option<Cut>,
+    before_cancel_gate: Option<Cut>,
+}
+
 /// One start of the whole daemon over the fixture, serving the joined front on
 /// its socket. With `dispatch` true the automatic loop is the daemon's own.
 async fn serve(fixture: &Fixture, dispatch: Option<bool>) -> (Startup, JoinedRequestHandle) {
+    serve_armed(fixture, dispatch, Cuts::default()).await
+}
+
+async fn serve_armed(
+    fixture: &Fixture,
+    dispatch: Option<bool>,
+    cuts: Cuts,
+) -> (Startup, JoinedRequestHandle) {
     let control = Arc::new(StopControl {
         automatic: true,
         ..StopControl::new()
@@ -79,6 +129,11 @@ async fn serve(fixture: &Fixture, dispatch: Option<bool>) -> (Startup, JoinedReq
     front.dispatch = dispatch;
     let (observe, observer) = oneshot::channel();
     front.serve = Box::new(move |runtime: &NativeRuntime, stop: &Arc<StopControl>| {
+        runtime.arm_joined_cuts(
+            cuts.before_merge_warning,
+            cuts.before_merge_git,
+            cuts.before_cancel_gate,
+        );
         assert!(observe.send(runtime.joined_request_handle()).is_ok());
         Some(Server::joined(
             config,
@@ -600,6 +655,78 @@ async fn shutdown_before_the_completion_gate_settles_the_run_without_git() {
     assert_eq!(lines(&fixture.project.join("child.starts")), 1);
 }
 
+/// Stop is admitted while an admitted completion is held at one of its two
+/// cuts. It withdraws nothing: the warning is written, Git runs once and the
+/// run settles as it would with no Stop.
+async fn stop_at_a_completion_cut(warning_written: bool) {
+    let fixture = Fixture::new();
+    let project = fixture.project.clone();
+    seed_worker(&fixture, false).await;
+    // The hook refuses at once: the cut holds the completion, not Git.
+    std::fs::write(project.join("merge.release"), b"release").expect("let the merge fail");
+    let (armed, mut held) = cut();
+    let mut cuts = Cuts::default();
+    if warning_written {
+        cuts.before_merge_git = Some(armed);
+    } else {
+        cuts.before_merge_warning = Some(armed);
+    }
+    let (startup, observer) = serve_armed(&fixture, Some(true), cuts).await;
+    held.arrived().await;
+    let live = live_rows(&observer).await;
+    assert_eq!(live.task().status, TaskStatus::InProgress);
+    assert_eq!(live.run().status, RunStatus::Running);
+    assert_eq!(
+        live.run().pending_workspace_merge().is_some(),
+        warning_written,
+        "the warning at this cut"
+    );
+    assert_eq!(live.run().error.is_some(), warning_written);
+    assert_eq!((live.leases, live.intents), (1, 0));
+    assert!(!project.join("merge.calls").exists(), "Git has not started");
+
+    // The seal runs before the request returns, and from then on the handle
+    // refuses: the completion is released into an admitted Stop.
+    startup.request_stop(Instant::now());
+    let refused = observer
+        .read(caller(), |view| Box::pin(snapshot_rows(view)))
+        .await;
+    assert!(
+        matches!(refused, Err(NativeReadError::Stopping)),
+        "{refused:?}"
+    );
+    held.release();
+    stop(&fixture, startup, 0, 1).await;
+
+    let stopped = rows(&fixture).await;
+    assert_eq!(stopped.task().status, TaskStatus::Review);
+    assert_eq!(stopped.task().attempts, 1);
+    assert_eq!(stopped.run().id, live.run().id);
+    assert_eq!(stopped.run().status, RunStatus::Succeeded);
+    assert!(stopped.run().finished_at.is_some());
+    let error = stopped.run().error.as_deref().expect("the warning stays");
+    let warning = error.lines().next().expect("a warning line");
+    assert!(warning.starts_with(Run::MERGE_STARTED_PREFIX), "{warning}");
+    if warning_written {
+        assert_eq!(Some(warning), live.run().pending_workspace_merge());
+    }
+    assert_eq!((stopped.leases, stopped.intents), (0, 0));
+    assert_eq!(lines(&project.join("merge.calls")), 1);
+    assert_eq!(lines(&project.join("child.starts")), 1);
+}
+
+/// Hosted only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_before_the_merge_warning_leaves_the_admitted_completion() {
+    stop_at_a_completion_cut(false).await;
+}
+
+/// Hosted only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_between_the_merge_warning_and_git_leaves_the_admitted_completion() {
+    stop_at_a_completion_cut(true).await;
+}
+
 /// The refusal of a cancel that waited out a failing merge is committed, its
 /// reply is lost, and the daemon stops. The next daemon gives the same refusal
 /// to the same key and writes nothing more: no cancel, no second run, no second
@@ -610,7 +737,12 @@ async fn a_lost_merge_refusal_replays_after_a_joined_restart() {
     let fixture = Fixture::new();
     let project = fixture.project.clone();
     seed_worker(&fixture, false).await;
-    let (first, observer) = serve(&fixture, Some(true)).await;
+    let (armed, mut admitted) = cut();
+    let cuts = Cuts {
+        before_cancel_gate: Some(armed),
+        ..Cuts::default()
+    };
+    let (first, observer) = serve_armed(&fixture, Some(true), cuts).await;
     wait_for_file(&project.join("merge.entered")).await;
     let live = live_rows(&observer).await;
     assert_eq!(live.task().status, TaskStatus::InProgress);
@@ -622,6 +754,11 @@ async fn a_lost_merge_refusal_replays_after_a_joined_restart() {
     drop(reader);
     let mut lost = owner_session(&fixture).await;
     send(&mut lost, CANCEL).await;
+    // Admitted while Git is parked, so its refusal is one met after the wait.
+    admitted.arrived().await;
+    assert_eq!(live_rows(&observer).await, live, "nothing moved before it");
+    admitted.release();
+    // Pacing only: the admission above is what the cut proves.
     assert!(
         timeout(PARKED, lost.fill_buf()).await.is_err(),
         "the cancel waits behind the parked merge"
