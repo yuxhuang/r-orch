@@ -1112,6 +1112,81 @@ async fn an_allowed_read_reads_the_entity_its_operation_names() {
     assert_eq!(storage.touches(), touched);
 }
 
+#[tokio::test]
+async fn no_other_operation_sets_preapproval() {
+    use orch_core::store::{ConfigEntry, Entity, EntityKind, Lane, Storage, StorageExt};
+    use orch_infra::{
+        data_dir::{DataDir, Holder, LockKind},
+        sqlite::{SqliteStorage, StorageOptions},
+    };
+    use orch_proto::v3::request::RequestError;
+    use serde_json::{Value, json};
+
+    let root = tempfile::tempdir().expect("an invented project");
+    let data = DataDir::acquire(
+        &root.path().join("data"),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .expect("acquire the project's private data directory");
+    let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+        .expect("open the invented SQLite store");
+    let owner = owner("fixture-owner", "p");
+    let make_policy = |on: bool| {
+        Entity::Config(ConfigEntry {
+            key: "preapproval".into(),
+            value: on.to_string(),
+        })
+    };
+    let seeded = storage
+        .transaction(owner.clone(), Lane::Entities, move |unit| {
+            let initial = unit.create(make_policy(true))?;
+            unit.update(make_policy(false), initial.revision)
+        })
+        .await
+        .expect("seed a policy at a noninitial revision");
+
+    assert!(
+        OPERATIONS
+            .iter()
+            .map(|(name, ..)| *name)
+            .eq(CATALOGUE.iter().map(|(name, _)| *name)),
+        "exercise every catalogue entry in order"
+    );
+    for (name, args, _) in OPERATIONS {
+        let mut args: Value = serde_json::from_str(args).expect("valid fixture arguments");
+        let mut wire = json!({"id": 1, "req": {"op": name, "args": args}});
+        let clean = RequestFrame3::parse(&wire.to_string())
+            .unwrap_or_else(|error| panic!("{name}: clean fixture did not decode: {error}"));
+        assert_eq!(clean.req.name(), *name);
+
+        // The ordinary catalogue has no policy.set. Its closed argument
+        // types must refuse this member before routing any operation.
+        args["preapproval"] = json!(true);
+        wire["req"]["args"] = args;
+        assert_eq!(
+            RequestFrame3::parse(&wire.to_string()),
+            Err(RequestError::Arguments),
+            "{name}"
+        );
+        let snapshot = storage
+            .read(owner.clone())
+            .await
+            .expect("open a fresh snapshot");
+        let policy = snapshot
+            .get(EntityKind::Config, "preapproval")
+            .await
+            .expect("read the policy row");
+        assert_eq!(policy.as_ref(), Some(&seeded), "{name}");
+    }
+    storage.close().await.expect("close the invented store");
+}
+
 mod sqlite {
     use super::*;
     use orch_daemon::ops::protocol3::dispatch_change;

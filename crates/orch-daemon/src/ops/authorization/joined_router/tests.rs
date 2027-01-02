@@ -2465,6 +2465,331 @@ pub(super) fn with_database(root: &std::path::Path) -> Refusing {
     host
 }
 
+enum PolicyWriteTarget<'a> {
+    Row(orch_core::store::EntityKind, &'static str),
+    Global(&'static str),
+    TemplateText(&'a std::path::Path, &'static str),
+}
+
+impl PolicyWriteTarget<'_> {
+    async fn read(
+        &self,
+        snapshot: &dyn orch_core::store::ReadSnapshot,
+        global: &FileGlobalConfigStore,
+    ) -> Value {
+        use orch_core::storage::GlobalConfigStore;
+        use serde_json::json;
+
+        match *self {
+            Self::Row(kind, key) => {
+                let row = snapshot.get(kind, key).await.expect("read the target row");
+                match row.map(|row| row.entity) {
+                    Some(Entity::Config(entry)) => {
+                        serde_json::from_str(&entry.value).expect("stored setting is JSON")
+                    }
+                    Some(Entity::Task(task)) => json!(task.title),
+                    Some(Entity::Agent(agent)) => json!(agent.name),
+                    Some(Entity::Context(entry)) => json!(entry.value),
+                    None => Value::Null,
+                    Some(other) => panic!("unexpected target row: {other:?}"),
+                }
+            }
+            Self::Global(pointer) => {
+                let config = global.read().await.expect("read private global settings");
+                serde_json::to_value(config)
+                    .expect("encode global settings")
+                    .pointer(pointer)
+                    .expect("global setting exists")
+                    .clone()
+            }
+            Self::TemplateText(path, text) => match tokio::fs::read_to_string(path).await {
+                Ok(document) => json!(document.contains(text)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!(false),
+                Err(error) => panic!("read invented template: {error}"),
+            },
+        }
+    }
+}
+
+#[tokio::test]
+async fn unrelated_settings_and_definitions_preserve_preapproval() {
+    use PolicyWriteTarget::{Global, Row, TemplateText};
+    use orch_core::store::EntityKind::{Agent, Config, Context, Task};
+    use orch_core::test_support::{make_agent, make_task};
+    use serde_json::json;
+
+    const TASK: &str = "tsk_policy_fixture";
+    const AGENT: &str = "agt_policy_fixture";
+    const MODE: &str = "defaults.agent.prompt_mode";
+    let definition = |kind: &str, document: Value| json!({"kind": kind, "input": inline(document)});
+
+    for on in [false, true] {
+        let root = tempfile::tempdir().expect("an invented project");
+        let project = root.path().to_str().expect("the fixture path is UTF-8");
+        let global = FileGlobalConfigStore::at(root.path().join("host/global.yml"));
+        let mut fixture = with_database(root.path());
+        fixture.global_config_file = Some(global.clone());
+        let host = Arc::new(fixture);
+        let storage = host.storage.as_ref().expect("the fixture has a database");
+        let caller = owner_of(project);
+        let before = storage
+            .transaction(caller.clone(), Lane::Entities, move |unit| {
+                let mut task = make_task();
+                task.id = TASK.into();
+                unit.create(Entity::Task(Box::new(task)))?;
+                let mut agent = make_agent();
+                agent.id = AGENT.into();
+                agent.config.command = Some("unused-fixture-command".into());
+                unit.create(Entity::Agent(Box::new(agent)))?;
+                unit.create(Entity::Config(ConfigEntry {
+                    key: "preapproval".into(),
+                    value: on.to_string(),
+                }))
+            })
+            .await
+            .expect("seed definitions and policy independently of the router");
+
+        let daemon = daemon_over(project, caller.clone(), &host);
+        let (base, _channel) = joined_session();
+        let mut requests = requests::bind(&base, &daemon).expect("bind the invented owner");
+
+        for (name, args, message) in [
+            (
+                "config.set",
+                json!({"key": "preapproval", "value": (!on).to_string()}),
+                "preapproval",
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("patch", json!({"preapproval": !on}))}),
+                "preapproval",
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("update", json!({"preapproval": !on}))}),
+                "preapproval",
+            ),
+            (
+                "config.global.set",
+                json!({"key": "preapproval", "value": (!on).to_string()}),
+                "unknown global config key",
+            ),
+        ] {
+            let reply = upload_call(&mut requests, name, args).await;
+            let snapshot = storage.read(caller.clone()).await.expect("fresh snapshot");
+            let after = snapshot
+                .get(Config, "preapproval")
+                .await
+                .expect("policy row");
+            assert_eq!(after.as_ref(), Some(&before), "{name}, preapproval={on}");
+            assert_eq!(reply["err"]["code"], "invalid_arguments", "{name}: {reply}");
+            assert_eq!(reply["err"]["execution"], "not_executed", "{name}: {reply}");
+            assert!(
+                reply["err"]["message"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(message)),
+                "{name}: {reply}"
+            );
+        }
+
+        let template = invented_template();
+        let selector = json!({"template_dir": WirePath::new(template.path()).expect("a path")});
+        let org_file = template.path().join("org.yml");
+        let lead_file = template.path().join("agents/lead.yml");
+        let helper_file = template.path().join("agents/helper.yml");
+
+        for (name, mut args, upload, targets) in [
+            (
+                "config.set",
+                json!({"key": "project.name", "value": "preapproval"}),
+                None,
+                vec![(Row(Config, "project.name"), json!("preapproval"))],
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("patch", json!({
+                    "project": {"name": "preapproval in a patch"}
+                }))}),
+                None,
+                vec![(Row(Config, "project.name"), json!("preapproval in a patch"))],
+            ),
+            (
+                "config.definition.apply",
+                json!({"definition": definition("update", json!({
+                    "project": {"name": "preapproval in an update"},
+                    "scheduling": {"max_concurrent_agents": 7}
+                }))}),
+                None,
+                vec![
+                    (
+                        Row(Config, "project.name"),
+                        json!("preapproval in an update"),
+                    ),
+                    (Row(Config, "run_cap"), json!(7)),
+                ],
+            ),
+            (
+                "config.prompt_mode.set",
+                json!({"mode": "eco"}),
+                None,
+                vec![(Row(Config, MODE), json!("eco"))],
+            ),
+            (
+                "config.prompt_mode.toggle",
+                json!({}),
+                None,
+                vec![(Row(Config, MODE), json!("normal"))],
+            ),
+            (
+                "config.global.set",
+                json!({"key": "palette", "value": "ocean"}),
+                None,
+                vec![(Global("/tui/palette"), json!("ocean"))],
+            ),
+            (
+                "ui.preferences.patch",
+                json!({"activity_filter": "errors"}),
+                None,
+                vec![(Global("/tui/activity_filter"), json!("errors"))],
+            ),
+            (
+                "state.complete_onboarding",
+                json!({}),
+                None,
+                vec![(Row(Config, "onboarding_completed"), json!(true))],
+            ),
+            (
+                "remote.listen",
+                json!({"enabled": true}),
+                None,
+                vec![(Row(Config, "peer.listen"), json!("127.0.0.1:7690"))],
+            ),
+            (
+                "task.definition.apply",
+                json!({"id": TASK, "definition": definition("patch", json!({
+                    "title": "Task mentions preapproval"
+                }))}),
+                None,
+                vec![(Row(Task, TASK), json!("Task mentions preapproval"))],
+            ),
+            (
+                "agent.definition.apply",
+                json!({"id": AGENT, "definition": definition("patch", json!({
+                    "name": "Agent mentions preapproval"
+                }))}),
+                None,
+                vec![(Row(Agent, AGENT), json!("Agent mentions preapproval"))],
+            ),
+            (
+                "config.definition.apply",
+                config_transfer(&Value::Null),
+                Some(json!({"project": {"name": "preapproval in an upload"}})),
+                vec![(
+                    Row(Config, "project.name"),
+                    json!("preapproval in an upload"),
+                )],
+            ),
+            (
+                "task.definition.apply",
+                json!({"id": TASK, "definition": config_transfer(&Value::Null)["definition"]}),
+                Some(json!({"title": "Task upload mentions preapproval"})),
+                vec![(Row(Task, TASK), json!("Task upload mentions preapproval"))],
+            ),
+            (
+                "agent.definition.apply",
+                json!({"id": AGENT, "definition": config_transfer(&Value::Null)["definition"]}),
+                Some(json!({"name": "Agent upload mentions preapproval"})),
+                vec![(
+                    Row(Agent, AGENT),
+                    json!("Agent upload mentions preapproval"),
+                )],
+            ),
+            (
+                "org.template.definition.apply",
+                json!({"selector": selector, "definition": definition("patch", json!({
+                    "description": "Template mentions preapproval"
+                }))}),
+                None,
+                vec![(
+                    TemplateText(&org_file, "Template mentions preapproval"),
+                    json!(true),
+                )],
+            ),
+            (
+                "org.template.agent.definition.apply",
+                json!({"selector": selector, "agent": "lead", "definition": definition("patch", json!({
+                    "role": "Template agent mentions preapproval"
+                }))}),
+                None,
+                vec![(
+                    TemplateText(&lead_file, "Template agent mentions preapproval"),
+                    json!(true),
+                )],
+            ),
+            (
+                "org.template.agent.add",
+                json!({"selector": selector, "input": inline(json!({
+                    "name": "helper", "role": "New member mentions preapproval"
+                }))}),
+                None,
+                vec![(
+                    TemplateText(&helper_file, "New member mentions preapproval"),
+                    json!(true),
+                )],
+            ),
+            (
+                "context.set",
+                json!({"key": "preapproval", "value": (!on).to_string()}),
+                None,
+                vec![(Row(Context, "preapproval"), json!((!on).to_string()))],
+            ),
+            (
+                "context.delete",
+                json!({"key": "preapproval"}),
+                None,
+                vec![(Row(Context, "preapproval"), Value::Null)],
+            ),
+        ] {
+            if let Some(document) = upload {
+                args["definition"]["input"]["input_transfer"] =
+                    upload_bytes(&mut requests, document.to_string().as_bytes()).await;
+            }
+            // Check that a successful no-op would fail this row even on the second policy pass.
+            let snapshot = storage.read(caller.clone()).await.expect("fresh snapshot");
+            for (target, expected) in &targets {
+                assert_ne!(
+                    &target.read(snapshot.as_ref(), &global).await,
+                    expected,
+                    "{name}: {args}"
+                );
+            }
+            drop(snapshot);
+
+            let reply = upload_call(&mut requests, name, args.clone()).await;
+            let snapshot = storage.read(caller.clone()).await.expect("fresh snapshot");
+            let after = snapshot
+                .get(Config, "preapproval")
+                .await
+                .expect("policy row");
+            assert_eq!(
+                after.as_ref(),
+                Some(&before),
+                "{name}, preapproval={on}: {args}"
+            );
+            assert!(reply.get("ok").is_some(), "{name}: {reply}");
+            for (target, expected) in targets {
+                assert_eq!(
+                    target.read(snapshot.as_ref(), &global).await,
+                    expected,
+                    "{name}: {args}"
+                );
+            }
+        }
+        drop(requests);
+        storage.close().await.expect("close the invented store");
+    }
+}
+
 #[test]
 fn document_and_clipboard_staging_are_routed() {
     for (operation, args) in [
