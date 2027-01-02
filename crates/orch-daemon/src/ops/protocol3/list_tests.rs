@@ -288,15 +288,17 @@ fn inbox(agent: &str, sort: Sort, cursor: Option<&Cursor>) -> RequestFrame3 {
     frame
 }
 
-/// Every id from `cursor` on, with the count each page reported.
+/// Every id from `cursor` on, with the count each page reported. The walk is
+/// held to the `pages` it should take, so that a page served again ends it.
 async fn inbox_walk<S: Storage>(
     storage: &S,
     sort: Sort,
     mut cursor: Option<Cursor>,
     now_ms: i64,
+    pages: usize,
 ) -> (Vec<String>, Vec<u64>) {
     let (mut ids, mut totals) = (Vec::new(), Vec::new());
-    loop {
+    for _ in 0..pages {
         let frame = inbox("agt_1", sort, cursor.as_ref());
         let found = list_page_at(storage, owner(), &frame, now_ms)
             .await
@@ -309,6 +311,7 @@ async fn inbox_walk<S: Storage>(
             return (ids, totals);
         }
     }
+    panic!("the walk did not end within {pages} pages: {ids:?}");
 }
 
 /// Rows that are not in the inbox of `agt_1` come first in both orders. The
@@ -334,7 +337,7 @@ async fn inbox_walk_holds_its_instant<S: Storage>(storage: &S) {
         (Sort::Id, ["msg_b", "msg_c", "msg_d"]),
     ] {
         // An expiry equal to the instant of the first page is still pending.
-        let (ids, totals) = inbox_walk(storage, sort, None, NOW).await;
+        let (ids, totals) = inbox_walk(storage, sort, None, NOW, 3).await;
         assert_eq!(ids, expected, "{sort:?}");
         assert_eq!(totals, [3, 3, 3], "{sort:?}");
 
@@ -344,13 +347,13 @@ async fn inbox_walk_holds_its_instant<S: Storage>(storage: &S) {
             .unwrap();
         let cursor = first.next_cursor.unwrap();
         assert_eq!(time::open(&cursor).unwrap().0, NOW);
-        let (ids, totals) = inbox_walk(storage, sort, Some(cursor), later).await;
+        let (ids, totals) = inbox_walk(storage, sort, Some(cursor), later, 2).await;
         assert_eq!(ids, expected[1..], "{sort:?}");
         assert_eq!(totals, [3, 3], "{sort:?}");
     }
-    let (ids, _) = inbox_walk(storage, Sort::Default, None, NOW + 1).await;
+    let (ids, _) = inbox_walk(storage, Sort::Default, None, NOW + 1, 2).await;
     assert_eq!(ids, ["msg_c", "msg_b"]);
-    let (ids, totals) = inbox_walk(storage, Sort::Default, None, later).await;
+    let (ids, totals) = inbox_walk(storage, Sort::Default, None, later, 1).await;
     assert_eq!((ids, totals), (vec!["msg_b".to_owned()], vec![1]));
 
     let first = list_page_at(storage, owner(), &inbox("agt_1", Sort::Id, None), NOW)
@@ -381,6 +384,40 @@ async fn an_inbox_walk_filters_before_it_counts_and_keeps_the_instant_of_its_fir
     inbox_walk_holds_its_instant(&storage).await;
     let (storage, _root) = file(rows).await;
     inbox_walk_holds_its_instant(&storage).await;
+}
+
+/// Two messages in the inbox of `agt_1`. The first by id, whose id of `bytes`
+/// bytes anchors the cursor of the first page, and one after it.
+fn anchored_rows(bytes: usize) -> (String, Vec<Entity>) {
+    let anchor = format!("msg_{}", "a".repeat(bytes - 4));
+    let rows = vec![
+        mail(&anchor, Some("agt_1"), -50_000, None),
+        mail("msg_z", Some("agt_1"), -40_000, None),
+    ];
+    (anchor, rows)
+}
+
+/// A SQLite cursor carries its anchor's id, and an inbox adds the instant to
+/// it: 221 bytes of id are the most that leave the wire limit room for both.
+#[tokio::test]
+async fn an_inbox_walk_continues_after_the_longest_anchor_its_cursor_can_carry() {
+    let (anchor, rows) = anchored_rows(221);
+    let (storage, _root) = sqlite(rows).await;
+    let (ids, totals) = inbox_walk(&storage, Sort::Id, None, NOW, 2).await;
+    assert_eq!(
+        (ids, totals),
+        (vec![anchor, "msg_z".to_owned()], vec![2, 2])
+    );
+}
+
+#[tokio::test]
+async fn an_inbox_page_whose_anchor_is_one_byte_longer_is_refused_whole() {
+    let (_, rows) = anchored_rows(222);
+    let (storage, _root) = sqlite(rows).await;
+    let refused = list_page_at(&storage, owner(), &inbox("agt_1", Sort::Id, None), NOW)
+        .await
+        .expect_err("the next cursor does not fit");
+    assert_eq!(refused, refuse("the next cursor would exceed 512 bytes"));
 }
 
 async fn inbox_reply_resumes<S: Storage>(storage: &S, rows: &[Entity], expires_at: i64) {

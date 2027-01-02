@@ -7,15 +7,17 @@ use super::{
         tests::{BOOT, Import, PRIOR_BOOT, directory, file, identity, renumbered},
         writer::Step as Publication,
     },
-    ResumeError, Resumed, Step, resume_at, resume_held,
+    AT_MARKER_READ, ResumeError, Resumed, Step, resume_at, resume_held,
 };
 use crate::{
     data_dir::{DataDir, DataDirError, Holder, LockKind, stopped::tests::snapshot},
     sqlite::restore::marker::NAME,
 };
 use std::{
+    cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 fn holder(pid: u32) -> Holder {
@@ -271,7 +273,18 @@ fn without_a_marker_the_scratch_and_the_temporaries_are_left_alone() {
 fn the_holder_is_published_before_the_marker_is_read() {
     let import = stopped();
     file(&import.root().join(NAME), b"not a marker", 0o600);
+    let lock = import.root().join("orch.lock");
+    let seen = Rc::new(RefCell::new(None));
+    let at_read = Rc::clone(&seen);
+    AT_MARKER_READ.set(Some(Box::new(move || {
+        *at_read.borrow_mut() = Some(fs::read(lock).unwrap());
+    })));
     refuses(&import, Ok(BOOT.to_owned()), "refused");
+    assert_eq!(
+        seen.take(),
+        Some(serde_json::to_vec(&holder(77)).unwrap()),
+        "the holder when the marker is read"
+    );
 }
 
 #[test]
@@ -283,6 +296,16 @@ fn a_contender_is_told_the_holder_and_nothing_changes() {
         matches!(found, ResumeError::Custody(DataDirError::Held(_))),
         "{found}"
     );
+    let ResumeError::Custody(DataDirError::Held(told)) = found else {
+        unreachable!("asserted above");
+    };
+    // The fixture's holder, which keeps the lock, and not the contender.
+    let standing = Holder {
+        started_at: "2026-01-01T00:00:00Z".into(),
+        ..holder(1)
+    };
+    let record = serde_json::to_string(&standing).unwrap();
+    assert_eq!(told, format!("{record:?}"));
     assert_eq!(snapshot(&import.base), before);
 }
 

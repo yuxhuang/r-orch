@@ -63,6 +63,42 @@ fn raw_path_hex_accepts_all_cases_and_round_trips_as_lowercase() {
     }
 }
 
+/// `hex` decodes to exactly `bytes`, is written back as `canonical`, and that
+/// spelling goes round once more unchanged.
+fn check_hex_spelling(hex: &str, bytes: &[u8], canonical: &str) {
+    let line = FRAME.replace("\"/a/b\"", &json!({"hex": hex}).to_string());
+    let frame = decode(&line).unwrap_or_else(|error| panic!("{hex}: {error}"));
+    let DbExportRequest::Export(args) = &frame.req;
+    assert_eq!(args.to.as_path().as_os_str().as_bytes(), bytes, "{hex}");
+
+    let encoded = serde_json::to_string(&frame).unwrap();
+    let expected = FRAME.replace("\"/a/b\"", &json!({"hex": canonical}).to_string());
+    assert_eq!(encoded, expected, "{hex}");
+    let decoded_again = decode(&encoded).unwrap();
+    assert_eq!(decoded_again, frame, "{hex}");
+    assert_eq!(
+        serde_json::to_string(&decoded_again).unwrap(),
+        encoded,
+        "{hex}"
+    );
+}
+
+#[test]
+fn raw_path_hex_accepts_every_hex_letter_in_either_case() {
+    for hex in ["2f612fabcdef", "2F612FABCDEF", "2f612fAbCdEf"] {
+        check_hex_spelling(hex, b"/a/\xab\xcd\xef", "2f612fabcdef");
+    }
+}
+
+#[test]
+fn raw_path_hex_reads_a_plus_sign_and_one_digit_as_a_pair() {
+    check_hex_spelling(
+        "2f612fff+a+b+c+d+e+f+A+B+C+D+E+F",
+        b"/a/\xff\x0a\x0b\x0c\x0d\x0e\x0f\x0a\x0b\x0c\x0d\x0e\x0f",
+        "2f612fff0a0b0c0d0e0f0a0b0c0d0e0f",
+    );
+}
+
 #[test]
 fn invalid_raw_paths_are_refused() {
     for path in [

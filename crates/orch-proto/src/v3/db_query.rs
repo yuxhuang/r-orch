@@ -230,6 +230,9 @@ pub struct QueryResultEncoder {
     rows: usize,
     deadline: Instant,
     refusal: Option<QueryRefusal>,
+    /// Takes the deadline's place once the finished result has been validated.
+    #[cfg(test)]
+    deadline_after_validation: Option<Instant>,
 }
 
 impl QueryResultEncoder {
@@ -243,6 +246,8 @@ impl QueryResultEncoder {
             rows: 0,
             deadline,
             refusal: None,
+            #[cfg(test)]
+            deadline_after_validation: None,
         };
         encoder.check_deadline()?;
         encoder.output.append(b"{\"columns\":[")?;
@@ -307,6 +312,10 @@ impl QueryResultEncoder {
         let bytes = std::mem::take(&mut self.output.bytes);
         let json = String::from_utf8(bytes).map_err(|_| QueryRefusal::EncodingFailed)?;
         let result = RawValue::from_string(json).map_err(|_| QueryRefusal::EncodingFailed)?;
+        #[cfg(test)]
+        if let Some(deadline) = self.deadline_after_validation {
+            self.deadline = deadline;
+        }
         self.check_deadline()?;
         Ok(result)
     }
@@ -616,6 +625,16 @@ mod tests {
             }
             assert_eq!(encoder.finish().unwrap_err().to_string(), "timeout");
         }
+    }
+
+    #[test]
+    fn a_deadline_that_passes_during_final_validation_delivers_no_result() {
+        let expired = Instant::now();
+        let deadline = expired + Duration::from_secs(60);
+        let mut encoder = QueryResultEncoder::new(&[b"x"], deadline).unwrap();
+        encoder.push_row(&[QueryValue::Null]).unwrap();
+        encoder.deadline_after_validation = Some(expired);
+        assert_eq!(encoder.finish().err(), Some(QueryRefusal::Timeout));
     }
 
     #[test]
