@@ -59,6 +59,12 @@ struct Project {
 
 impl Project {
     async fn new() -> Self {
+        Self::with(false).await
+    }
+
+    /// As [`Self::new`], with the preapproval policy on or off in what is
+    /// backed up.
+    async fn with(preapproved: bool) -> Self {
         let temp = tempfile::tempdir().expect("a temporary directory");
         let base = temp.path().canonicalize().expect("its canonical path");
         set_mode(&base, 0o700);
@@ -82,6 +88,14 @@ impl Project {
             [project.to_str().expect("a text path")],
         )
         .expect("the recorded directory");
+        if preapproved {
+            conn.execute(
+                "INSERT INTO project_config(project_id,key,value,position,revision)
+                 VALUES('p','preapproval','true',1,1)",
+                [],
+            )
+            .expect("the policy on");
+        }
         drop(conn);
 
         let storage = Arc::new(
@@ -147,6 +161,19 @@ impl Project {
                 |row| row.get::<_, bool>(0),
             )
             .expect("the later row")
+        })
+    }
+
+    /// Whether the live database has the preapproval policy on.
+    fn preapproval_on(&self) -> bool {
+        self.live(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM project_config
+                 WHERE project_id='p' AND key='preapproval' AND value='true')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .expect("the policy")
         })
     }
 
@@ -411,4 +438,42 @@ async fn a_recovery_with_nothing_unfinished_changes_nothing() {
         assert!(shown.is_empty());
     }
     assert!(project.has_later_row());
+}
+
+/// R133: a restore that would turn preapproval on names it in what the owner
+/// confirms, ahead of the typed question or ahead of going on under `--yes`.
+#[tokio::test]
+async fn restore_names_preapproval_in_its_confirmation() {
+    // (`--yes`, the typed answer, the exit status)
+    for (yes, answer, exit) in [(false, true, 0), (true, false, 0), (false, false, 1)] {
+        let project = Project::with(true).await;
+        project.live(|conn| {
+            conn.execute("DELETE FROM project_config WHERE key='preapproval'", [])
+                .expect("the policy off since the backup");
+        });
+        assert!(!project.preapproval_on());
+        let mut named = Vec::new();
+
+        let (outcome, shown) = run(
+            project.place(None),
+            project.restore(yes),
+            answer,
+            &mut |preview| {
+                if let RestorePreview::Preapproval { restored, replaced } = preview {
+                    named.push((*restored, *replaced));
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(outcome.exit_code, exit, "{}", outcome.detail);
+        assert_eq!(named, [(true, false)], "on after the restore, off now");
+        let confirmation: &[&str] = if yes {
+            &["preapproval", "no held finish", "shown"]
+        } else {
+            &["preapproval", "no held finish", "shown", "question"]
+        };
+        assert_eq!(shown[shown.len() - confirmation.len()..], *confirmation);
+        assert_eq!(project.preapproval_on(), exit == 0);
+    }
 }
