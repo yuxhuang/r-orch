@@ -1,5 +1,6 @@
 //! Switched-off T23 restore: the removal R138 leaves to the next command or
-//! start after a stop before the marker. Nothing calls this.
+//! start after a stop before the marker. The restore command and the joined
+//! start call this, and neither is reachable yet.
 //!
 //! Three kinds of leftover go, each recognised by the exact name a restore
 //! gives it and the kind of entry it makes: a staging directory, removed with
@@ -26,7 +27,7 @@ use std::{
 
 /// What one sweep removed (R138 has them counted).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Swept {
+pub struct Swept {
     pub staging: usize,
     pub temporaries: usize,
     pub pre_restore: usize,
@@ -50,7 +51,7 @@ type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 /// between staging and its marker, and nothing else changes the tree. The first error stops the sweep, and the
 /// next one finishes it. A return without error means the removals are synced,
 /// those of an earlier stopped sweep included.
-pub(crate) fn sweep(data: &DataDir) -> Result<Swept> {
+pub fn sweep(data: &DataDir) -> Result<Swept> {
     sweep_at(data, &mut |_| Ok(()))
 }
 

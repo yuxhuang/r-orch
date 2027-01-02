@@ -37,6 +37,8 @@ pub use restore::facade::{
 };
 /// The offline forms of `orch db restore`. No command is registered.
 pub use restore::held::{HeldEffect, HeldFinish, HeldFinishes};
+/// The removal of abandoned restore scratch that a start makes (R138).
+pub use restore::{Swept as RestoreSwept, sweep as sweep_restore_scratch};
 pub(crate) mod statement_cache;
 mod vacuum;
 pub use memory::SqliteMemory;
