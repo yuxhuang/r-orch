@@ -106,7 +106,7 @@ const DEV_ALLOWED: &[(&str, &[&str])] = &[
     // The verified-facts hook is used only by the daemon's SQLite tests.
     // E723 P2/P3: the daemon's joined tests observe peer boundaries through
     // the test-only peer feature; never a normal dependency.
-    ("orch-daemon", &["orch-infra", "orch-peer"]),
+    ("orch-daemon", &["orch-engine", "orch-infra", "orch-peer"]),
     (
         "orch-cli",
         &["orch-core", "orch-daemon", "orch-engine", "orch-infra"],
@@ -2556,6 +2556,7 @@ mod tests {
                         }
                         ("orch-daemon", "orch-peer") => vec!["test-support".into()],
                         ("orch-peer", "orch-engine") => vec!["r39-test-barrier".into()],
+                        ("orch-daemon", "orch-engine") => vec!["joined-cut-barrier".into()],
                         (_, "orch-core") => vec!["test-support".into()],
                         (_, "orch-daemon") => vec!["testing".into()],
                         _ => vec![],
