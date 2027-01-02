@@ -382,7 +382,6 @@ impl PendingBlobPages for Fenced<SqliteStorage> {
 
 struct StopPages {
     sample: Fenced<SqliteStorage>,
-    storage: Arc<dyn Storage>,
     caller: Caller,
     lifecycle: Arc<Lifecycle>,
 }
@@ -393,24 +392,30 @@ impl PendingStopPages for StopPages {
         self.sample.highest_pending(self.caller.clone()).await
     }
 
-    async fn retry_page(&self, after: u64, through: u64) -> store::Result<Option<u64>> {
-        let storage = self.storage.clone();
-        let lifecycle = self.lifecycle.clone();
+    async fn read_page(&self, after: u64, through: u64) -> store::Result<process_stop::StopPage> {
+        let storage = self.sample.port.clone();
         let caller = self.caller.clone();
-        // Once admitted, the page keeps any shared stop it joined alive even
-        // if the driver drops its waiter. Stop closes both admissions.
+        let handover = self.sample.handover.clone();
         self.sample
             .handover
             .retain(async move {
-                process_stop::retry_page(
-                    storage.as_ref(),
-                    &caller,
-                    &lifecycle,
-                    after,
-                    through,
-                    STOP_PAGE_ROWS,
-                )
-                .await
+                let rows = storage
+                    .read_pending_intents_through(caller, after, through, STOP_PAGE_ROWS, handover)
+                    .await?;
+                process_stop::StopPage::new(rows, after, through, STOP_PAGE_ROWS)
+            })
+            .await
+    }
+
+    async fn retry_stop(&self, key: process_stop::StopKey) -> store::Result<()> {
+        let lifecycle = self.lifecycle.clone();
+        // Keep custody of an admitted attempt even if the driver drops its
+        // waiter. Stop closes both admissions.
+        self.sample
+            .handover
+            .retain(async move {
+                process_stop::retry_stop(&lifecycle, key).await;
+                Ok(())
             })
             .await
     }
@@ -708,7 +713,6 @@ impl Inactive {
         handlers.storage = storage.clone();
         let stop_pages = StopPages {
             sample: Fenced::new(self.storage.clone(), &handover),
-            storage,
             caller: self.caller.clone(),
             lifecycle: self.lifecycle.clone(),
         };
@@ -777,7 +781,7 @@ impl Inactive {
                 caller: caller.clone(),
             };
             let sweep = WithSweep::new(&jobs, &sweeper, clock.as_ref(), caller.clone());
-            let stops = WithPendingStops::new(&sweep, &handlers, &stop_pages);
+            let stops = WithPendingStops::new(&sweep, &handlers, &stop_pages, stop.clone());
             // Every admitted operation is kept by the handover, so the driver
             // need not wait for a checkpoint of its own.
             let mut driver = Driver::with_defaults(loaded, first)
@@ -2795,6 +2799,15 @@ mod tests {
         }
 
         async fn seed(storage: &SqliteStorage, before_stop: usize) -> (u64, u64) {
+            let (launch, stop, _) = seed_stops(storage, before_stop, None).await;
+            (launch, stop)
+        }
+
+        async fn seed_stops(
+            storage: &SqliteStorage,
+            before_stop: usize,
+            between_stops: Option<usize>,
+        ) -> (u64, u64, Option<u64>) {
             storage
                 .transaction(caller(), Lane::Entities, move |unit| {
                     for n in 0..before_stop {
@@ -2825,12 +2838,19 @@ mod tests {
                     };
                     let launch =
                         unit.add_intent(&IntentPayload::ProcessStart { run: RUN.into() }, T0)?;
-                    let stop =
-                        unit.add_intent(&IntentPayload::ProcessStop { run: RUN.into() }, T0)?;
+                    let stop = unit.add_intent(&stop_payload(), T0)?;
+                    let later = if let Some(padding) = between_stops {
+                        for _ in 0..padding {
+                            unit.add_intent(&workspace(), T0)?;
+                        }
+                        Some(unit.add_intent(&stop_payload(), T0)?.id)
+                    } else {
+                        None
+                    };
                     run.status = RunStatus::Cancelled;
                     unit.update(Entity::Run(Box::new(run)), record.revision)?;
                     unit.release_lease(&lease.task, &lease.lineage, lease.epoch)?;
-                    Ok((launch.id, stop.id))
+                    Ok((launch.id, stop.id, later))
                 })
                 .await
                 .expect("seed committed intents")
@@ -2858,6 +2878,301 @@ mod tests {
             assert_eq!(identity.pid, PID);
             assert_eq!(identity.start.as_str(), START);
             answer
+        }
+
+        async fn add_pending(storage: &SqliteStorage, payload: IntentPayload) -> u64 {
+            storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    Ok(unit.add_intent(&payload, T0)?.id)
+                })
+                .await
+                .expect("seed a pending intent")
+        }
+
+        fn workspace() -> IntentPayload {
+            IntentPayload::WorkspaceRemove {
+                task: "tsk_timer_workspace".into(),
+            }
+        }
+
+        // Only the invented fixture database is made unreadable. Using valid
+        // JSON of the wrong shape exercises the typed intent decoder.
+        fn write_workspace_payload(engine: &Inactive, id: u64, payload: &str) {
+            use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
+
+            let data = engine
+                .directory
+                .upgrade()
+                .expect("invented fixture directory");
+            let conn = open_connection(&data, ConnectionRole::Writer, Synchronous::Normal)
+                .expect("open a fixture connection");
+            assert_eq!(
+                conn.execute(
+                    "UPDATE intents SET payload=?1 WHERE project_id=?2 AND id=?3",
+                    (
+                        payload,
+                        caller().project,
+                        i64::try_from(id).expect("fixture ID fits")
+                    ),
+                )
+                .expect("update the invented workspace intent"),
+                1
+            );
+        }
+
+        async fn seed_finished(storage: &SqliteStorage, count: usize) -> u64 {
+            storage
+                .transaction(caller(), Lane::Entities, move |unit| {
+                    let old = T0 - 8 * 86_400_000;
+                    let mut last = 0;
+                    for _ in 0..count {
+                        last = unit.add_intent(&workspace(), old)?.id;
+                        unit.finish_intent(last, old)?;
+                    }
+                    Ok(last)
+                })
+                .await
+                .expect("seed completed intents past retention")
+        }
+
+        async fn exists(storage: &SqliteStorage, id: u64) -> bool {
+            storage
+                .read(caller())
+                .await
+                .expect("open a fixture snapshot")
+                .read_intent(id)
+                .await
+                .expect("read a fixture intent")
+                .is_some()
+        }
+
+        fn stop_payload() -> IntentPayload {
+            IntentPayload::ProcessStop { run: RUN.into() }
+        }
+
+        #[test]
+        fn unreadable_pending_row_does_not_starve_retention_and_is_retried_next_round() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let (send, mut calls) = mpsc::unbounded_channel();
+                let runtime = scripted(root.path(), time.clone(), send).await;
+                let engine = &runtime.inner;
+                // Put the unreadable workspace on the second page. A retry
+                // from the failed page alone would never revisit the first stop.
+                let (_, first, last) = seed_stops(&engine.storage, 0, Some(15)).await;
+                let id = last.expect("the sampled stop on the second page");
+                let poison = id - 1;
+                let expired = seed_finished(&engine.storage, 1).await;
+                write_workspace_payload(engine, poison, "{}");
+
+                engine
+                    .start_timers(Arc::new(Disk::default()))
+                    .await
+                    .expect("start timer");
+                drop(entered(&mut calls).await);
+                engine
+                    .timers
+                    .observed
+                    .wait_for_due("retention despite the failed page", |due| {
+                        due.get(&Job::PerformIntents) == Some(&(T0 + 30_000))
+                    })
+                    .await;
+                assert!(!exists(&engine.storage, expired).await);
+                assert_eq!(completion(&engine.storage, first).await, None);
+                assert_eq!(completion(&engine.storage, id).await, None);
+                assert!(calls.try_recv().is_err());
+
+                let repaired = serde_json::to_string(&workspace()).expect("encode fixture intent");
+                write_workspace_payload(engine, poison, &repaired);
+                time.advance_to(29_999);
+                two_ticks().await;
+                assert!(
+                    calls.try_recv().is_err(),
+                    "failed page was retried before its deadline"
+                );
+                time.advance_to(30_000);
+                entered(&mut calls)
+                    .await
+                    .send(IdentifiedStop::Replaced)
+                    .expect("report reuse");
+                entered(&mut calls)
+                    .await
+                    .send(IdentifiedStop::Replaced)
+                    .expect("report reuse of the later stop");
+                engine
+                    .timers
+                    .observed
+                    .wait_for_due("the next round settled the stop", |due| {
+                        due.get(&Job::PerformIntents) == Some(&(T0 + 60_000))
+                    })
+                    .await;
+                assert!(completion(&engine.storage, first).await.is_some());
+                assert!(completion(&engine.storage, id).await.is_some());
+                assert_eq!(completion(&engine.storage, poison).await, None);
+                stop(runtime).await;
+            });
+        }
+
+        #[test]
+        fn unreadable_intent_appended_above_the_sample_does_not_block_the_later_sampled_stop() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let (send, mut calls) = mpsc::unbounded_channel();
+                let runtime = scripted(root.path(), Arc::default(), send).await;
+                let engine = &runtime.inner;
+                let (_, first, last) = seed_stops(&engine.storage, 0, Some(14)).await;
+                let last = last.expect("the stop on the next page");
+
+                engine
+                    .start_timers(Arc::new(Disk::default()))
+                    .await
+                    .expect("start timer");
+                let first_answer = entered(&mut calls).await;
+                let outside = add_pending(&engine.storage, workspace()).await;
+                assert!(outside > last);
+                write_workspace_payload(engine, outside, "{}");
+                first_answer
+                    .send(IdentifiedStop::Replaced)
+                    .expect("report first reuse");
+                entered(&mut calls)
+                    .await
+                    .send(IdentifiedStop::Replaced)
+                    .expect("report later reuse");
+                engine
+                    .timers
+                    .observed
+                    .wait_for_due("the sample finished", |due| {
+                        due.get(&Job::PerformIntents) == Some(&(T0 + 30_000))
+                    })
+                    .await;
+                assert!(completion(&engine.storage, first).await.is_some());
+                assert!(completion(&engine.storage, last).await.is_some());
+                stop(runtime).await;
+            });
+        }
+
+        #[test]
+        fn attention_gets_a_turn_between_stalled_stops_on_the_same_page() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let (send, mut calls) = mpsc::unbounded_channel();
+                let runtime = scripted(root.path(), time.clone(), send).await;
+                let engine = &runtime.inner;
+                seed_stops(&engine.storage, 0, Some(0)).await;
+                let due = engine.storage.due_times(caller()).expect("owner due times");
+                only_due(&due, DueJob::PerformIntents).await;
+                due.save(DueJob::EvaluateAttention, T0 + 1)
+                    .await
+                    .expect("attention becomes due during the first stop");
+                engine
+                    .start_timers(Arc::new(Disk::default()))
+                    .await
+                    .expect("start timer");
+                let first = entered(&mut calls).await;
+                time.advance_to(1);
+                assert!(calls.try_recv().is_err());
+                assert_eq!(due_of(&due, DueJob::EvaluateAttention).await, T0 + 1);
+                drop(first); // leave the first stop unresolved
+                let second = entered(&mut calls).await;
+                assert_eq!(due_of(&due, DueJob::EvaluateAttention).await, T0 + 30_001);
+                drop(second);
+                drop(due);
+                stop(runtime).await;
+            });
+        }
+
+        struct TimedSaves {
+            real: Arc<dyn DueTimes>,
+            finished: mpsc::UnboundedSender<(i64, tokio::time::Instant)>,
+        }
+
+        #[async_trait]
+        impl DueTimes for TimedSaves {
+            async fn save(&self, job: Job, due_at: i64) -> store::Result<()> {
+                self.real.save(job, due_at).await?;
+                if job == Job::PerformIntents {
+                    self.finished
+                        .send((due_at, tokio::time::Instant::now()))
+                        .expect("observe each committed retention deadline");
+                }
+                Ok(())
+            }
+        }
+
+        #[test]
+        fn capped_full_retention_batch_persists_across_restart_and_paces_the_next_batch() {
+            with_stop_test_runtime(|| async {
+                let root = fixture_root();
+                let time = Arc::new(Manual::default());
+                let (send, mut calls) = mpsc::unbounded_channel();
+                let runtime = scripted(root.path(), time.clone(), send.clone()).await;
+                let engine = &runtime.inner;
+                let last = seed_finished(&engine.storage, 2_001).await;
+                let cap = T0 + 30_000;
+                let (_, due, _) = real_ports(engine).await;
+                only_due(&due, DueJob::PerformIntents).await;
+                due.save(DueJob::PerformIntents, cap + 60_000)
+                    .await
+                    .expect("save a deadline beyond the rollback cap");
+                due.save(DueJob::EvaluateAttention, T0)
+                    .await
+                    .expect("a due job to observe driver startup");
+                let (saved, _, mut ports) = real_ports(engine).await;
+                let gate = Arc::new(Gate::default());
+                ports.due = Arc::new(HeldAnswer {
+                    real: ports.due,
+                    held: (Job::PerformIntents, cap),
+                    gate: gate.clone(),
+                });
+                engine
+                    .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                    .await
+                    .expect("start before the capped deadline");
+                engine
+                    .timers
+                    .observed
+                    .wait_for_due("the driver started before the cap", |due| {
+                        due.get(&Job::EvaluateAttention) == Some(&cap)
+                    })
+                    .await;
+                time.advance_to(30_000);
+                gate.entered.notified().await;
+                assert_eq!(due_of(&due, DueJob::PerformIntents).await, cap);
+                assert!(!exists(&engine.storage, last - 1_001).await);
+                assert!(exists(&engine.storage, last - 1_000).await);
+
+                engine.timers.close();
+                gate.open();
+                drop(due);
+                stop(runtime).await;
+
+                time.advance_to(30_001);
+                let runtime = scripted(root.path(), time.clone(), send).await;
+                let engine = &runtime.inner;
+                let (saved, due, mut ports) = real_ports(engine).await;
+                assert_eq!(saved[&DueJob::PerformIntents], cap);
+                let (finished, mut deadlines) = mpsc::unbounded_channel();
+                ports.due = Arc::new(TimedSaves {
+                    real: ports.due,
+                    finished,
+                });
+                engine
+                    .start_timers_over(saved, ports, senses(Arc::default(), time.clone()))
+                    .await
+                    .expect("restart after the persisted deadline");
+                let (full, at_full) = deadlines.recv().await.expect("the next full batch saved");
+                let (short, at_short) = deadlines.recv().await.expect("the short batch saved");
+                assert_eq!(full, cap + 1);
+                assert!(at_short.duration_since(at_full) >= Duration::from_secs(1));
+                assert_eq!(short, cap + 30_001);
+                assert_eq!(due_of(&due, DueJob::PerformIntents).await, short);
+                assert!(!exists(&engine.storage, last).await);
+                assert!(calls.try_recv().is_err());
+                drop(due);
+                stop(runtime).await;
+            });
         }
 
         #[test]
@@ -2929,14 +3244,10 @@ mod tests {
                 let (send, mut calls) = mpsc::unbounded_channel();
                 let runtime = scripted(root.path(), Arc::default(), send).await;
                 let engine = &runtime.inner;
-                let (launch, id) = seed(&engine.storage, STOP_PAGE_ROWS - 1).await;
+                let (launch, id) = seed(&engine.storage, 15).await;
                 let handover = &engine.timers.handover;
                 let pages = StopPages {
                     sample: Fenced::new(engine.storage.clone(), handover),
-                    storage: Arc::new(Fenced::new(
-                        engine.storage.clone() as Arc<dyn Storage>,
-                        handover,
-                    )),
                     caller: caller(),
                     lifecycle: engine.lifecycle.clone(),
                 };
@@ -2945,13 +3256,14 @@ mod tests {
                     Some(id)
                 );
                 let next = tokio::select! {
-                    next = pages.retry_page(0, id) => next.expect("a bounded page"),
+                    next = pages.read_page(0, id) => next.expect("a bounded page"),
                     call = calls.recv() => panic!("the first page reached the later stop: {call:?}"),
                 };
-                assert_eq!(next, Some(launch));
+                assert_eq!(next.next, Some(launch));
+                assert!(next.stops.is_empty());
                 assert_eq!(completion(&engine.storage, id).await, None);
                 engine.timers.close();
-                assert!(pages.retry_page(launch, id).await.is_err());
+                assert!(pages.read_page(launch, id).await.is_err());
                 assert_eq!(completion(&engine.storage, id).await, None);
                 assert!(matches!(
                     calls.try_recv(),
