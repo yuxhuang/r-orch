@@ -2423,7 +2423,8 @@ async fn stop_with_parked_verification(
         verified.verification.stop(),
         Some(orch_infra::sqlite::VerifyStop::Cancelled)
     );
-    assert!(!verified.verification.pending().is_empty());
+    // The facts hook parks after the walk has finished.
+    assert!(verified.verification.pending().is_empty());
     drop(storage);
     let report = stop.wait().await.as_ref().unwrap().clone();
     DataDir::acquire(&root.join("data"), &tests::holder()).unwrap();
