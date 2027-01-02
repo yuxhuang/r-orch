@@ -380,6 +380,69 @@ async fn an_empty_project_has_empty_maps() {
     storage.close().await.unwrap();
 }
 
+/// The dashboard case's two rows SQLite refuses to store: a run start and a
+/// task's last update that are not times.
+#[tokio::test]
+async fn an_unreadable_time_gives_no_start_and_no_end() {
+    let mut unended = task("task-unended", "cancelled", 0);
+    let Entity::Task(held) = &mut unended else {
+        panic!("a task row");
+    };
+    held.updated_at = "whenever".into();
+    let mut script = VecDeque::from([
+        page(vec![task("task-bad", "in_progress", 3), unended], None),
+        page(vec![], None),
+        page(
+            vec![
+                run_from("run-bad", "task-bad", 1, "not-a-timestamp", "p"),
+                run("run-unended", "task-unended", 1, 2),
+            ],
+            None,
+        ),
+    ]);
+    let result = timings(
+        |_, _| {
+            let listed = script.pop_front().expect("no page past the script");
+            async move { listed }
+        },
+        ms(9),
+        MAX_STREAMED_RESULT_BYTES,
+    )
+    .await
+    .expect("timings");
+    assert_eq!(
+        result.tasks,
+        map(&[
+            ("task-bad", entry(None, None)),
+            ("task-unended", entry(Some(ms(2)), None)),
+        ])
+    );
+}
+
+/// A run list that cannot be read refuses the whole reply, as not executed.
+#[tokio::test]
+async fn an_unreadable_run_list_fails_the_reply_as_not_executed() {
+    let mut script = VecDeque::from([
+        page(vec![task("task-a", "todo", 1)], None),
+        page(vec![], None),
+        Err(StoreError::Backend(orch_core::Error::other(
+            "storage_unavailable: invented",
+        ))),
+    ]);
+    let error = timings(
+        |_, _| {
+            let listed = script.pop_front().expect("no page past the script");
+            async move { listed }
+        },
+        ms(9),
+        MAX_STREAMED_RESULT_BYTES,
+    )
+    .await
+    .expect_err("an unreadable run list");
+    assert_eq!(error.code, ErrorCode::StorageUnavailable);
+    assert_eq!(error.execution, Execution::NotExecuted);
+}
+
 #[test]
 fn a_span_never_invents_a_start_or_an_end() {
     assert_eq!(

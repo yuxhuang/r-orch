@@ -1,8 +1,10 @@
 //! D3-9 / D3-10 — retry-evidence recovery through the *real* `orch` binary.
 //!
 //! A failed run's stored event log is the only place the decisive clue lives
-//! once eco mode clips the previous output. These tests prove, end to end and
-//! with no real AI CLI, that:
+//! once eco mode clips the previous output. The failed runs and their event
+//! logs are invented 1.0 records, imported into the database the daemon is
+//! then given, since no operation of 1.1 stores a chosen event. These tests
+//! check, end to end and with no real AI CLI, that:
 //!
 //! * `orch --json logs FAILED_RUN_ID` returns exactly the last 50 stored
 //!   events, in stored order, whatever the file size or chunk boundaries;
@@ -15,10 +17,12 @@
 //! The oracle (`expected_previous_output`) is written from design-v3 D3, not
 //! taken from the implementation.
 
+mod e747_import;
 mod token_eco_support;
 
-use std::fs;
-
+use orch_core::test_support::make_task;
+use orch_domain::{Run, RunStatus, Task, TaskStatus};
+use orch_proto::{bounded::Id, ops::args::TaskGetArgs};
 use serde_json::{Value, json};
 use token_eco_support::{Reader, Sandbox, new_reader};
 
@@ -81,9 +85,9 @@ fn expected_previous_output(window: &[Value]) -> String {
         .join("\n")
 }
 
-fn write_events(sb: &Sandbox, run_id: &str, events: &[Value]) {
-    let body: String = events.iter().map(|e| format!("{e}\n")).collect();
-    fs::write(sb.root().join("runs").join(format!("{run_id}.jsonl")), body).unwrap();
+/// One event per line, as 1.0 appended them to `runs/<run>.jsonl`.
+fn jsonl(events: &[Value]) -> String {
+    events.iter().map(|e| format!("{e}\n")).collect()
 }
 
 struct Scenario {
@@ -102,69 +106,135 @@ fn runs_of(sb: &Sandbox, reader: &Reader, task: &str) -> Vec<Value> {
     runs
 }
 
-/// `failures` real failing runs of one task, each given crafted events by
-/// `events_for(index)`, then the task is reassigned to a recording codex agent
-/// ready for its retry.
-fn scenario(mode: &str, failures: usize, events_for: impl Fn(usize) -> Vec<Value>) -> Scenario {
+/// What `init` wrote that these cases depend on, with the back-off `new_owned`
+/// set.
+const CONFIG: &str = "project:\n  name: proj\nscheduling:\n  retry_base_delay_ms: 1\n";
+const FAILING: &str = "agt_failing";
+const RETRIER: &str = "agt_retrier";
+const TASK: &str = "tsk_flaky";
+const RUN_ERROR: &str = "Process exited with code 3";
+
+/// `failures` failed runs of one task waiting for its retry, each with the
+/// event log `body_for(index)` gives (none leaves the run without one). Then
+/// the task is reassigned to a recording codex agent ready for that retry.
+fn scenario_with(
+    mode: &str,
+    failures: u32,
+    body_for: impl Fn(usize) -> Option<String>,
+) -> Scenario {
     let new = new_reader();
-    // `orch run` below is a daemon RPC since S2a-cli.
-    let sb = Sandbox::new_owned(&new);
+    // Not `init`: the destination database has to be the import's own.
+    let mut sb = Sandbox::new_with_init_args(&new, &["--version"]);
+    let legacy = sb.root();
+    let mut config = CONFIG.to_owned();
     if mode != "normal" {
-        let out = sb.run(
-            &new,
-            &["config", "set", "defaults.agent.prompt_mode", mode],
-            None,
-        );
-        assert!(out.ok(), "set mode: {}", out.all());
+        config.push_str(&format!("defaults:\n  agent:\n    prompt_mode: {mode}\n"));
     }
-    let failing = sb.seed_agent(&new, "Failing", "shell", None, None);
-    let retry_agent = sb.seed_agent(&new, "Retrier", "codex", Some("gpt-6.1-sol"), None);
-    let task = sb.run(
-        &new,
-        &[
-            "task",
-            "add",
-            "flaky job",
-            "--assignee",
-            &failing,
-            "--quiet",
-        ],
-        None,
-    );
-    assert!(task.ok(), "{}", task.all());
-    let task = task.stdout.trim().to_owned();
+    e747_import::write_config(&legacy, &config);
+    for agent in [
+        e747_import::legacy_agent(FAILING, "Failing", "shell", None, None),
+        e747_import::legacy_agent(RETRIER, "Retrier", "codex", Some("gpt-6.1-sol"), None),
+    ] {
+        e747_import::write_record(&legacy, "agents", &agent.id, &agent);
+    }
+    let task = Task {
+        id: TASK.into(),
+        title: "flaky job".into(),
+        status: TaskStatus::Retrying,
+        attempts: failures,
+        max_attempts: failures + 2,
+        assignee: Some(FAILING.into()),
+        ..make_task()
+    };
+    e747_import::write_record(&legacy, "tasks", TASK, &task);
+    let workspace = sb.project.to_str().expect("utf-8 project path").to_owned();
     let mut failed = Vec::new();
     for n in 0..failures {
-        // The shell command is the agent's `command`: make it fail.
-        sb.run(
-            &new,
-            &["agent", "patch", &failing, "-f", "-"],
-            Some(r#"{"config":{"command":"echo placeholder; exit 3"}}"#),
+        let id = format!("run_failed_{n:02}");
+        let run = Run {
+            id: id.clone(),
+            task_id: TASK.into(),
+            agent_id: FAILING.into(),
+            attempt: n + 1,
+            status: RunStatus::Failed,
+            started_at: format!("2026-10-23T00:{n:02}:00.000Z"),
+            finished_at: Some(format!("2026-10-23T00:{n:02}:30.000Z")),
+            workspace_path: workspace.clone(),
+            prompt: "invented".into(),
+            pid: None,
+            process_start: None,
+            error: Some(RUN_ERROR.into()),
+            error_kind: None,
+            tokens: None,
+        };
+        e747_import::write_file(
+            &legacy,
+            &format!("runs/{id}.json"),
+            serde_json::to_vec(&run).expect("an invented 1.0 run"),
         );
-        let run = sb.run(&new, &["run", &task], None);
-        assert!(
-            !run.stdout.is_empty() || !run.stderr.is_empty(),
-            "run printed nothing"
-        );
-        let runs = runs_of(&sb, &new, &task);
-        let run_id = runs.last().unwrap()["id"].as_str().unwrap().to_owned();
-        assert_eq!(
-            runs.last().unwrap()["status"],
-            "failed",
-            "run did not fail: {}",
-            run.all()
-        );
-        write_events(&sb, &run_id, &events_for(n));
-        failed.push(run_id);
+        if let Some(body) = body_for(n as usize) {
+            e747_import::write_file(&legacy, &format!("runs/{id}.jsonl"), body);
+        }
+        failed.push(id);
     }
-    let assign = sb.run(&new, &["task", "assign", &task, &retry_agent], None);
+    let waiting = json!({
+        "version": 1, "onboardingCompleted": true, "running": {}, "claimed": [],
+        "retry_queue": [{
+            "task_id": TASK, "attempt": failures,
+            "due_at": "2025-01-01T00:00:00.000Z", "error": RUN_ERROR,
+        }],
+    });
+    e747_import::write_file(&legacy, "state.json", waiting.to_string());
+    let scratch = sb.project.parent().and_then(|dir| dir.to_str());
+    let out = sb.run_env(
+        &new,
+        // `--yes`: the agents hold an automatic approval policy.
+        &["--json", "import", "--from", &workspace, "--yes"],
+        None,
+        &[("TMPDIR", scratch.expect("a scratch directory"))],
+    );
+    e747_import::assert_import_complete(
+        out.ok(),
+        out.stdout.as_bytes(),
+        e747_import::Completion::Preapproved,
+        &out.all(),
+    );
+    sb.start_daemon("2.1.2");
+
+    // The imported state, read back before anything acts on it.
+    let waiting = sb.client(async |client| {
+        client
+            .task_get(TaskGetArgs {
+                id: Id::new(TASK).expect("task id"),
+            })
+            .await
+            .expect("versioned task")
+    });
+    assert_eq!(waiting.entity.status, TaskStatus::Retrying);
+    assert_eq!(waiting.entity.attempts, failures);
+    assert_eq!(waiting.entity.assignee.as_deref(), Some(FAILING));
+    let stored: Vec<_> = runs_of(&sb, &new, TASK)
+        .iter()
+        .map(|run| (run["id"].clone(), run["status"].clone()))
+        .collect();
+    let written: Vec<_> = failed
+        .iter()
+        .map(|id| (json!(id), json!("failed")))
+        .collect();
+    assert_eq!(stored, written, "imported runs");
+
+    let assign = sb.run(&new, &["task", "assign", TASK, RETRIER], None);
     assert!(assign.ok(), "assign: {}", assign.all());
     Scenario {
         sb,
-        task,
+        task: TASK.to_owned(),
         failed,
-        retry_agent,
+        retry_agent: RETRIER.to_owned(),
     }
+}
+
+fn scenario(mode: &str, failures: u32, events_for: impl Fn(usize) -> Vec<Value>) -> Scenario {
+    scenario_with(mode, failures, |n| Some(jsonl(&events_for(n))))
 }
 
 fn dispatch_retry(s: &Scenario) -> String {
@@ -327,13 +397,7 @@ fn eco_mode_names_the_most_recent_failed_run_not_an_earlier_one() {
 
 #[test]
 fn a_failed_run_with_missing_events_is_visible_to_the_agent_and_to_the_logs_command() {
-    let s = scenario("eco", 1, |_| stored_events());
-    fs::remove_file(
-        s.sb.root()
-            .join("runs")
-            .join(format!("{}.jsonl", s.failed[0])),
-    )
-    .unwrap();
+    let s = scenario_with("eco", 1, |_| None);
     let logs =
         s.sb.run(&new_reader(), &["--json", "logs", &s.failed[0]], None);
     let window: Value = serde_json::from_str(&logs.stdout).unwrap_or(Value::Null);
@@ -373,39 +437,47 @@ fn task_and_list_json_views_do_not_carry_the_decisive_clue() {
 /// chunk was short, returning duplicated and missing events for particular
 /// file sizes. Sweep file sizes around every 64 KiB multiple, with and
 /// without a trailing newline, and require exact ordered equality each time.
+/// Every size is one imported run, so each file passes the importer's reader.
 #[test]
 fn logs_window_is_exact_for_file_sizes_across_chunk_boundaries_with_and_without_trailing_newline() {
     let new = new_reader();
-    let s = scenario("normal", 1, |_| stored_events());
-    let run_id = &s.failed[0];
-    let path = s.sb.root().join("runs").join(format!("{run_id}.jsonl"));
-    let mut checked = 0;
     // 60 events; vary the per-event payload so sizes land on both sides of
     // 64 KiB, 128 KiB and 192 KiB.
-    for payload in (200..5000).step_by(331) {
-        for trailing_newline in [true, false] {
-            let events: Vec<Value> = (0..60)
-                .map(|i| {
-                    json!({"timestamp": format!("2026-10-23T02:00:{i:02}.000Z"), "type": "agent_output",
-                           "data": format!("event-{i:03}-{}", "é".repeat(payload / 2))})
-                })
-                .collect();
-            let mut body: String = events.iter().map(|e| format!("{e}\n")).collect();
-            if !trailing_newline {
-                body.pop();
-            }
-            fs::write(&path, &body).unwrap();
-            let out = s.sb.run(&new, &["--json", "logs", run_id], None);
-            assert!(out.ok(), "{}", out.all());
-            let got: Vec<Value> = serde_json::from_str(&out.stdout).unwrap();
-            assert_eq!(
-                got,
-                events[10..].to_vec(),
-                "window differs at payload {payload} bytes/event, file {} bytes, trailing newline {trailing_newline}",
-                body.len()
-            );
-            checked += 1;
+    let sizes: Vec<(usize, bool)> = (200..5000)
+        .step_by(331)
+        .flat_map(|payload| [(payload, true), (payload, false)])
+        .collect();
+    let events_of = |payload: usize| -> Vec<Value> {
+        (0..60)
+            .map(|i| {
+                json!({"timestamp": format!("2026-10-23T02:00:{i:02}.000Z"), "type": "agent_output",
+                       "data": format!("event-{i:03}-{}", "é".repeat(payload / 2))})
+            })
+            .collect()
+    };
+    let body_of = |n: usize| {
+        let (payload, trailing_newline) = sizes[n];
+        let mut body = jsonl(&events_of(payload));
+        if !trailing_newline {
+            body.pop();
         }
+        body
+    };
+    let count = u32::try_from(sizes.len()).expect("run count");
+    let s = scenario_with("normal", count, |n| Some(body_of(n)));
+    let mut checked = 0;
+    for (n, run_id) in s.failed.iter().enumerate() {
+        let (payload, trailing_newline) = sizes[n];
+        let out = s.sb.run(&new, &["--json", "logs", run_id], None);
+        assert!(out.ok(), "{}", out.all());
+        let got: Vec<Value> = serde_json::from_str(&out.stdout).expect("events as JSON");
+        assert_eq!(
+            got,
+            events_of(payload)[10..].to_vec(),
+            "window differs at payload {payload} bytes/event, file {} bytes, trailing newline {trailing_newline}",
+            body_of(n).len()
+        );
+        checked += 1;
     }
     assert!(checked >= 24, "swept only {checked} sizes");
 }

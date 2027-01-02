@@ -308,6 +308,37 @@ impl Session {
             return Err(self.unknown());
         }
         refuse_non_call_op(&request.req)?;
+        self.begin_validated(request).await
+    }
+
+    /// A transfer step already admitted by the ordinary upload lane.
+    pub(super) async fn transfer(&mut self, request: CallRequest) -> Result<OkFrame3, ClientError> {
+        debug_assert!(matches!(
+            &request.req,
+            Request::TransferBegin(_) | Request::TransferChunk(_) | Request::TransferFinish(_)
+        ));
+        if self.failed || self.request_may_have_been_sent {
+            return Err(self.unknown());
+        }
+        self.begin_validated(request).await?.finish().await
+    }
+
+    /// Drop both transport halves to release session-owned staging.
+    pub(super) fn retire_upload(&mut self) {
+        self.failed = true;
+        let closed: Box<dyn Transport> =
+            Box::new(tokio::io::join(tokio::io::empty(), tokio::io::sink()));
+        let (read, write) = tokio::io::split(closed);
+        self.io = Reader::new(tokio::io::BufReader::new(read));
+        self.writer = write;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed || self.request_may_have_been_sent
+    }
+
+    async fn begin_validated(&mut self, request: CallRequest) -> Result<Call<'_>, ClientError> {
         let id = self.peek_request_id()?;
         let mut frame = RequestFrame3 {
             id,

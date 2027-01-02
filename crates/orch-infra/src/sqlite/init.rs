@@ -1,9 +1,10 @@
 //! The database half of `orch init`: who owns a destination, and its seed.
 use super::cctg::NativeSql;
 use super::{ConnectionRole, Result, SqliteError, Synchronous, migrations, open_connection};
+use super::{agent_team_run, entity_router};
 use crate::blob::DiskBlobStore;
-use crate::data_dir::DataDir;
 use crate::data_dir::confined::{ConfinedDir, ConfinedError, FileAccess};
+use crate::data_dir::{DataDir, InitSettings};
 use crate::template::default_prompt_template;
 use nix::fcntl::AtFlags;
 use nix::sys::stat::{SFlag, fstatat};
@@ -74,6 +75,15 @@ pub(crate) fn inspect(root: &ConfinedDir, database: &Path, claim: &Claim<'_>) ->
 /// Seed an admitted fresh destination. The project, its directory, the
 /// default template and the policy are one transaction.
 pub(crate) fn seed(data: &DataDir, claim: &Claim<'_>, preapproval: bool) -> Result<()> {
+    seed_with_settings(data, claim, preapproval, None)
+}
+
+pub(crate) fn seed_with_settings(
+    data: &DataDir,
+    claim: &Claim<'_>,
+    preapproval: bool,
+    settings: Option<(&InitSettings<'_>, orch_domain::WorkspaceMode)>,
+) -> Result<()> {
     for name in ["orch.db-wal", "orch.db-shm", "orch.db-journal"] {
         if data.root().has_entry(name.as_ref())? {
             return Err(std::io::Error::new(
@@ -113,6 +123,35 @@ pub(crate) fn seed(data: &DataDir, claim: &Claim<'_>, preapproval: bool) -> Resu
         key: PREAPPROVAL.into(),
         value: preapproval.to_string(),
     }))?;
+    if let Some((settings, workspace_mode)) = settings {
+        for (key, value) in [
+            ("project.name", serde_json::json!(claim.name)),
+            (
+                "defaults.agent.adapter",
+                serde_json::json!(settings.adapter),
+            ),
+            (
+                "defaults.agent.prompt_mode",
+                serde_json::json!(settings.prompt_mode),
+            ),
+            (
+                "defaults.agent.workspace_mode",
+                serde_json::json!(workspace_mode),
+            ),
+        ] {
+            rows.create(Entity::Config(ConfigEntry {
+                key: key.into(),
+                value: value.to_string(),
+            }))?;
+        }
+        let mut agents = agent_team_run::NativeSql::new(&transaction, &disk, claim.project_id, now);
+        for agent in orch_domain::default_agents(settings.adapter) {
+            agents
+                .create(Entity::Agent(Box::new(agent)))
+                .map_err(entity_router::native)?;
+        }
+        agents.ensure_committable().map_err(entity_router::native)?;
+    }
     rows.ensure_committable()?;
     transaction.commit()?;
     Ok(())

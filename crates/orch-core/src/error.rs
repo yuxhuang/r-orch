@@ -13,6 +13,9 @@ use orch_domain::DomainError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Prefix carried in the settled task proof and recognized by the peer facade.
+pub const WORKSPACE_MERGE_IDENTITY_PREFIX: &str = "MERGE IDENTITY REQUIRED:";
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A domain error, with its exit code and hint intact.
@@ -43,6 +46,15 @@ pub enum Error {
         status: String,
         output: String,
     },
+
+    #[error(
+        "{WORKSPACE_MERGE_IDENTITY_PREFIX} In the project repository, set both values:\n\
+         git config --local user.name \"Your Name\"\n\
+         git config --local user.email \"you@example.com\"\n\
+         The task branch and work folder were kept. From the project root, check out the intended target branch and run:\n\
+         git merge --no-ff refs/heads/{branch} -m \"Merge {branch}\""
+    )]
+    WorkspaceMergeIdentity { branch: String },
 
     #[error(transparent)]
     Adapter(#[from] crate::adapter::AdapterError),

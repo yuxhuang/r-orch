@@ -8,7 +8,7 @@ use std::fmt;
 
 type Checked<T> = Result<T, &'static str>;
 
-pub(super) fn raw_limit(source: &str) -> Checked<usize> {
+pub(in crate::sqlite::storage) fn raw_limit(source: &str) -> Checked<usize> {
     // Source is the already checked canonical UTF-8 path. The Task id equals
     // its ext4 filename stem (ASCII); 255 is conservative on this pinned host.
     source
@@ -142,7 +142,7 @@ impl<'de> Visitor<'de> for Pins {
     }
 }
 
-pub(super) fn validate(value: &str, source: &str) -> Checked<()> {
+pub(in crate::sqlite::storage) fn validate(value: &str, source: &str) -> Checked<()> {
     if value.len() > raw_limit(source)? {
         return Err("progress raw bound");
     }

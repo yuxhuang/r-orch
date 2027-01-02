@@ -9,6 +9,10 @@
 //! Unix listener at a short path for the transport, credential and lifecycle
 //! tests that need one. Seams map to existing engine injections.
 //!
+//! A pointed project (`.orch-project`) is served by the SQLite daemon on a
+//! bound socket (Linux only), with dispatch off and no file engine: seed it
+//! through a client or [`DaemonHarness::access`].
+//!
 //! Hermetic by construction: the project is a fresh temp dir (or the
 //! caller's). Children and discovery get an immutable private HOME, TMPDIR,
 //! global config path and empty executable directory on PATH. Tests may replace
@@ -30,11 +34,19 @@ use crate::DaemonError;
 use crate::lifecycle::{BringUp, DaemonExit, DispatchMode, Running, internal_context};
 use crate::ops::ServiceHandler;
 use crate::session::{Peer, Server};
+use orch_core::store::{Filter, StoreError};
+#[cfg(target_os = "linux")]
+use orch_core::store::{ReadSnapshot, UnitOfWork, WriteWork};
 use orch_core::{Clock, IdGenerator, ProcessManager};
+#[cfg(target_os = "linux")]
+use orch_engine::{NativeReadError, SnapshotWork};
 use orch_proto::ops::Request;
 use orch_proto::ops::args::DispatchTickArgs;
 use orch_proto::ops::results::TickResult;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
@@ -63,16 +75,233 @@ impl ClientEndpoint {
     }
 }
 
+/// What an access to a SQLite harness daemon answers with.
+#[cfg(target_os = "linux")]
+pub(crate) type Accessed<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// One snapshot read whose value leaves through the caller's own channel.
+#[cfg(target_os = "linux")]
+pub(crate) type AccessRead =
+    Box<dyn for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, ()> + Send>;
+
+/// What composition gives the harness of a SQLite daemon's storage.
+#[cfg(target_os = "linux")]
+pub(crate) trait OwnerAccess: Send + Sync {
+    fn read(&self, work: AccessRead) -> Accessed<Result<(), NativeReadError>>;
+    fn write(&self, work: WriteWork) -> Accessed<Result<(), NativeReadError>>;
+}
+
+/// Snapshot reads and units of work on a SQLite harness daemon's project, as
+/// its owner, for **test code only**. Each is refused once a stop began.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+pub struct ProjectAccess<'a>(&'a dyn OwnerAccess);
+
+#[cfg(target_os = "linux")]
+impl ProjectAccess<'_> {
+    /// Run `work` on one committed snapshot.
+    pub async fn read<T, W>(&self, work: W) -> Result<T, NativeReadError>
+    where
+        T: Send + 'static,
+        W: for<'s> FnOnce(&'s dyn ReadSnapshot) -> SnapshotWork<'s, T> + Send + 'static,
+    {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.0
+            .read(Box::new(move |snapshot| {
+                let pending = work(snapshot);
+                Box::pin(async move {
+                    let _ = send.send(pending.await);
+                })
+            }))
+            .await?;
+        receive.await.map_err(|_| NativeReadError::Stopping)
+    }
+
+    /// Commit `work` as one transaction; an error from it commits nothing.
+    pub async fn write<T, W>(&self, work: W) -> Result<T, NativeReadError>
+    where
+        T: Send + 'static,
+        W: FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<T> + Send + 'static,
+    {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.0
+            .write(Box::new(move |unit| {
+                let _ = send.send(work(unit)?);
+                Ok(())
+            }))
+            .await?;
+        receive.await.map_err(|_| NativeReadError::Stopping)
+    }
+}
+
+/// What a pointed harness asks of its daemon. A test stands in one whose stop
+/// does not complete.
+#[cfg(target_os = "linux")]
+trait DraftStop: Send + Sync {
+    /// Storage access, where there is a daemon behind it.
+    fn access(&self) -> Option<&dyn OwnerAccess>;
+    /// Ask for the stop without waiting for it.
+    fn request_stop(&self);
+    /// Stop and wait; `true` only when the stop answered clean.
+    fn stop(&mut self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>>;
+}
+
+#[cfg(target_os = "linux")]
+impl DraftStop for crate::composition::TestDraft {
+    fn access(&self) -> Option<&dyn OwnerAccess> {
+        Some(&*self.access)
+    }
+
+    fn request_stop(&self) {
+        Self::request_stop(self);
+    }
+
+    fn stop(&mut self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async move { Self::stop(self).await.is_ok() })
+    }
+}
+
+/// What a joined read of this process takes in place of the system's, for
+/// **test code only**. Process-wide: one test per process may set them, which
+/// is how nextest runs them.
+static HELD_SAMPLE_MS: AtomicI64 = AtomicI64::new(NO_SAMPLE);
+static RUN_READ_FAULT: AtomicBool = AtomicBool::new(false);
+const NO_SAMPLE: i64 = i64::MIN;
+
+/// `run.timings`' sample time, while a test holds one.
+pub(crate) fn held_sample_ms() -> Option<i64> {
+    let held = HELD_SAMPLE_MS.load(Ordering::SeqCst);
+    (held != NO_SAMPLE).then_some(held)
+}
+
+/// The held `run.timings` sample. Released when dropped.
+pub struct TimingSample(());
+
+/// Hold this process's `run.timings` sample at `now_ms`, for **test code only**.
+pub fn hold_timing_sample(now_ms: i64) -> TimingSample {
+    let sample = TimingSample(());
+    sample.set_ms(now_ms);
+    sample
+}
+
+impl TimingSample {
+    pub fn set_ms(&self, now_ms: i64) {
+        HELD_SAMPLE_MS.store(now_ms, Ordering::SeqCst);
+    }
+}
+
+impl Drop for TimingSample {
+    fn drop(&mut self) {
+        HELD_SAMPLE_MS.store(NO_SAMPLE, Ordering::SeqCst);
+    }
+}
+
+/// The error a list of runs answers with, while [`fail_run_reads`] is held.
+pub(crate) fn held_read_fault(filter: &Filter) -> Option<StoreError> {
+    (matches!(filter, Filter::Runs { .. }) && RUN_READ_FAULT.load(Ordering::SeqCst)).then(|| {
+        StoreError::Backend(orch_core::Error::other(
+            "storage_unavailable: injected run read fault",
+        ))
+    })
+}
+
+/// Makes every run list of `run.timings` fail until dropped.
+pub struct RunReadFault(());
+
+/// Fail this process's run lists, for **test code only**.
+pub fn fail_run_reads() -> RunReadFault {
+    RUN_READ_FAULT.store(true, Ordering::SeqCst);
+    RunReadFault(())
+}
+
+impl Drop for RunReadFault {
+    fn drop(&mut self) {
+        RUN_READ_FAULT.store(false, Ordering::SeqCst);
+    }
+}
+
+/// The SQLite daemon of a pointed harness project.
+#[cfg(target_os = "linux")]
+struct Pointed {
+    /// `None` once stopped.
+    draft: Option<Box<dyn DraftStop>>,
+    /// The stand-in program image writes this if anything ever runs it.
+    image_launched: PathBuf,
+    /// The directories the harness made: its scratch, and its project when it
+    /// made that too. A stop that does not answer clean leaves them on disk,
+    /// since the daemon's work may still use them. A drop with no runtime to
+    /// drain on, or whose runtime ends before the drain does, removes them
+    /// without having seen the stop complete.
+    directories: Vec<Arc<tempfile::TempDir>>,
+}
+
+/// Never remove these: their daemon was not seen to stop.
+#[cfg(target_os = "linux")]
+fn keep_on_disk(directories: Vec<Arc<tempfile::TempDir>>) {
+    std::mem::forget(directories);
+}
+
+#[cfg(target_os = "linux")]
+impl Pointed {
+    /// Stop and wait. A repeated call answers from the first stop.
+    async fn stop(&mut self) -> Result<(), DaemonError> {
+        let Some(draft) = self.draft.as_mut() else {
+            return Ok(());
+        };
+        if !draft.stop().await {
+            keep_on_disk(std::mem::take(&mut self.directories));
+            return Err(DaemonError::StopIncomplete);
+        }
+        if self.image_launched.exists() {
+            return Err(DaemonError::InvalidArguments(
+                "the test daemon's stand-in image was launched".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A dropped harness asks for the stop at once and drains in the background.
+#[cfg(target_os = "linux")]
+impl Drop for Pointed {
+    fn drop(&mut self) {
+        let Some(mut draft) = self.draft.take() else {
+            return;
+        };
+        draft.request_stop();
+        let directories = std::mem::take(&mut self.directories);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if draft.stop().await {
+                    drop(directories);
+                } else {
+                    keep_on_disk(directories);
+                }
+            });
+        }
+    }
+}
+
+/// A file of mode 0700 that records that it was run, and does nothing else.
+#[cfg(target_os = "linux")]
+fn write_stand_in_image(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, "#!/bin/sh\n: > \"$0.launched\"\nexit 97\n")?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
 /// Seams for a harness daemon.
 #[derive(Default)]
 pub struct HarnessBuilder {
     clock: Option<Arc<dyn Clock>>,
     maintenance_timer: Option<bool>,
+    automatic_scheduling: bool,
     ids: Option<Arc<dyn IdGenerator>>,
     processes: Option<Arc<dyn ProcessManager>>,
     isolated_fake_spawns: bool,
     global_config_path: Option<PathBuf>,
     environment: Option<crate::env::Snapshot>,
+    agent_image: Option<PathBuf>,
     dispatch: DispatchMode,
     versions: Option<(u32, String)>,
     on_socket: bool,
@@ -97,6 +326,13 @@ impl HarnessBuilder {
     /// [`DaemonHarness::step_expiry`] or `maintenance.expire_context`.
     pub fn maintenance_timer(mut self, enabled: bool) -> Self {
         self.maintenance_timer = Some(enabled);
+        self
+    }
+
+    /// Enable the SQLite scheduler loop for a fixture that drives the
+    /// dispatch switch. The loop is off by default.
+    pub fn with_automatic_scheduling(mut self) -> Self {
+        self.automatic_scheduling = true;
         self
     }
 
@@ -127,6 +363,14 @@ impl HarnessBuilder {
     /// merge, discovery and hostname stay process-wide. Linux admission is unchanged.
     pub fn isolated_fake_spawns(mut self) -> Self {
         self.isolated_fake_spawns = true;
+        self
+    }
+
+    /// The `orch` binary a SQLite daemon launches agents through, in place of
+    /// the stand-in that only records that it ran. A case that uses it starts
+    /// real child processes: give it only test-owned agent commands.
+    pub fn agent_image(mut self, image: impl Into<PathBuf>) -> Self {
+        self.agent_image = Some(image.into());
         self
     }
 
@@ -212,6 +456,82 @@ impl HarnessBuilder {
         self.launch(root, None, &std::env::temp_dir()).await
     }
 
+    /// The SQLite start of a pointed project. A failed one is the answer: it
+    /// never falls back to the file daemon.
+    #[cfg(target_os = "linux")]
+    async fn launch_pointed(
+        self,
+        root: PathBuf,
+        project: Option<tempfile::TempDir>,
+        tmp: &Path,
+    ) -> Result<DaemonHarness, DaemonError> {
+        let refused = |why: &str| Err(DaemonError::InvalidArguments(why.into()));
+        if self.dispatch == DispatchMode::On {
+            return refused("a SQLite test daemon cannot start with dispatch on");
+        }
+        if self.listen.is_some() || self.peer_name.is_some() {
+            return refused("a SQLite test daemon has no peer listener");
+        }
+        if self.processes.is_some() {
+            return refused("a SQLite test daemon takes no process manager");
+        }
+        // The front is served on a socket, so one is always bound.
+        let scratch = harness_scratch(tmp, true).map_err(|source| {
+            crate::discovery::io_error("create the harness scratch dir", source)
+        })?;
+        let socket = scratch.path().join("s");
+        let mut snapshot = match self.environment {
+            Some(environment) => environment,
+            None => default_environment(scratch.path(), &scratch.path().join("global.yml"))?,
+        };
+        if let Some(path) = self.global_config_path {
+            let name = orch_infra::storage::global_config::GLOBAL_CONFIG_PATH_ENV;
+            snapshot.base.retain(|(known, _)| known != name);
+            snapshot.base.push((name.into(), path.into_os_string()));
+        }
+        let image = match self.agent_image {
+            Some(image) => image,
+            None => {
+                let image = scratch.path().join("image");
+                write_stand_in_image(&image).map_err(|source| {
+                    crate::discovery::io_error("write the stand-in image", source)
+                })?;
+                image
+            }
+        };
+        let image_launched = scratch.path().join("image.launched");
+        let defaults = orch_engine::container::EngineSeams::default();
+        let seams = crate::composition::TestSeams {
+            clock: self.clock.unwrap_or(defaults.clock),
+            ids: self.ids.unwrap_or(defaults.ids),
+            claude_prompt_directory: scratch.path().join("claude-prompts"),
+            versions: self.versions,
+            automatic_scheduling: self.automatic_scheduling,
+        };
+        let start =
+            crate::lifecycle::prepare_for_tests(root.clone(), socket.clone(), snapshot, image)?;
+        let draft = crate::composition::start_for_tests(*start, seams).await?;
+        let scratch = Arc::new(scratch);
+        let project = project.map(Arc::new);
+        let mut directories = vec![Arc::clone(&scratch)];
+        directories.extend(project.clone());
+        Ok(DaemonHarness {
+            project_root: root,
+            socket: self.on_socket.then_some(socket),
+            engine: None,
+            handler: None,
+            server: Arc::clone(&draft.server),
+            lifecycle: None,
+            pointed: Some(Pointed {
+                draft: Some(Box::new(draft)),
+                image_launched,
+                directories,
+            }),
+            _scratch: scratch,
+            project,
+        })
+    }
+
     async fn launch(
         self,
         root: PathBuf,
@@ -228,6 +548,10 @@ impl HarnessBuilder {
                 "isolated fake spawns require a supplied process manager".into(),
             ));
         }
+        #[cfg(target_os = "linux")]
+        if crate::discovery::is_pointed(&root)? {
+            return self.launch_pointed(root, project, tmp).await;
+        }
         let spawn_domain = self
             .isolated_fake_spawns
             .then(orch_infra::process::gate::SpawnDomain::for_synthetic_processes);
@@ -242,27 +566,7 @@ impl HarnessBuilder {
             .unwrap_or_else(|| scratch.path().join("global.yml"));
         let snapshot = match self.environment {
             Some(environment) => environment,
-            None => {
-                let home = scratch.path().join("home");
-                let tmp = scratch.path().join("tmp");
-                let bin = scratch.path().join("bin");
-                for directory in [&home, &tmp, &bin] {
-                    std::fs::create_dir(directory).map_err(|source| {
-                        crate::discovery::io_error("create a harness environment directory", source)
-                    })?;
-                }
-                crate::env::capture([
-                    ("HOME".into(), home.into_os_string()),
-                    ("TMPDIR".into(), tmp.into_os_string()),
-                    // An existing empty directory prevents both ambient lookup
-                    // and the OS fallback search used when PATH is absent.
-                    ("PATH".into(), bin.into_os_string()),
-                    (
-                        "ORCHESTRY_GLOBAL_CONFIG_PATH".into(),
-                        global_config_path.clone().into_os_string(),
-                    ),
-                ])
-            }
+            None => default_environment(scratch.path(), &global_config_path)?,
         };
         let defaults = orch_engine::container::EngineSeams::default();
         let seams = orch_engine::container::EngineSeams {
@@ -299,14 +603,42 @@ impl HarnessBuilder {
         Ok(DaemonHarness {
             project_root: root,
             socket,
-            engine: Arc::clone(&running.engine),
-            handler: running.handler.clone(),
+            engine: Some(Arc::clone(&running.engine)),
+            handler: Some(running.handler.clone()),
             server: Arc::clone(&running.server),
             lifecycle: Some(Lifecycle::spawn(running)),
+            #[cfg(target_os = "linux")]
+            pointed: None,
             _scratch: scratch,
             project,
         })
     }
+}
+
+/// The private child environment of a harness that was given none.
+fn default_environment(
+    scratch: &Path,
+    global_config_path: &Path,
+) -> Result<crate::env::Snapshot, DaemonError> {
+    let home = scratch.join("home");
+    let tmp = scratch.join("tmp");
+    let bin = scratch.join("bin");
+    for directory in [&home, &tmp, &bin] {
+        std::fs::create_dir(directory).map_err(|source| {
+            crate::discovery::io_error("create a harness environment directory", source)
+        })?;
+    }
+    Ok(crate::env::capture([
+        ("HOME".into(), home.into_os_string()),
+        ("TMPDIR".into(), tmp.into_os_string()),
+        // An existing empty directory prevents both ambient lookup
+        // and the OS fallback search used when PATH is absent.
+        ("PATH".into(), bin.into_os_string()),
+        (
+            "ORCHESTRY_GLOBAL_CONFIG_PATH".into(),
+            global_config_path.as_os_str().to_owned(),
+        ),
+    ]))
 }
 
 #[allow(
@@ -414,11 +746,14 @@ impl Drop for Lifecycle {
 pub struct DaemonHarness {
     project_root: PathBuf,
     socket: Option<PathBuf>,
-    engine: Arc<orch_engine::FullEngine>,
-    handler: ServiceHandler,
+    /// The file daemon's engine and handler; a SQLite daemon has neither.
+    engine: Option<Arc<orch_engine::FullEngine>>,
+    handler: Option<ServiceHandler>,
     server: Arc<Server>,
     /// `None` once [`DaemonHarness::shutdown`] consumed it.
     lifecycle: Option<Lifecycle>,
+    #[cfg(target_os = "linux")]
+    pointed: Option<Pointed>,
     _scratch: Arc<tempfile::TempDir>,
     project: Option<Arc<tempfile::TempDir>>,
 }
@@ -464,18 +799,52 @@ impl DaemonHarness {
 
     /// The daemon's handler while it serves; an error once a stop began.
     fn running(&self) -> Result<&ServiceHandler, DaemonError> {
+        let refused = |why: &str| Err(DaemonError::InvalidArguments(why.into()));
         match &self.lifecycle {
-            Some(lifecycle) if !lifecycle.stopping() => Ok(&self.handler),
-            _ => Err(DaemonError::InvalidArguments(
-                "the harness daemon has stopped".into(),
+            Some(lifecycle) if !lifecycle.stopping() => match &self.handler {
+                Some(handler) => Ok(handler),
+                None => refused("the harness daemon has no file handler"),
+            },
+            #[cfg(target_os = "linux")]
+            _ if self.pointed.is_some() => refused("a SQLite test daemon cannot be stepped"),
+            _ => refused("the harness daemon has stopped"),
+        }
+    }
+
+    /// Whether this harness may still be dialed.
+    fn serving(&self) -> Result<(), DaemonError> {
+        #[cfg(target_os = "linux")]
+        if self.pointed.is_some() {
+            // A stopped SQLite front refuses the session itself.
+            return Ok(());
+        }
+        self.running().map(drop)
+    }
+
+    /// Stop a SQLite daemon and keep the harness, whose [`Self::access`] is
+    /// refused from then on.
+    #[cfg(target_os = "linux")]
+    pub async fn stop_in_place(&mut self) -> Result<(), DaemonError> {
+        match self.pointed.as_mut() {
+            Some(pointed) => pointed.stop().await,
+            None => Err(DaemonError::InvalidArguments(
+                "only a SQLite test daemon stops in place".into(),
             )),
         }
+    }
+
+    /// Direct storage access of a SQLite harness daemon; `None` for a file
+    /// daemon.
+    #[cfg(target_os = "linux")]
+    pub fn access(&self) -> Option<ProjectAccess<'_>> {
+        let draft = self.pointed.as_ref()?.draft.as_ref()?;
+        draft.access().map(ProjectAccess)
     }
 
     /// A new client connection (duplex, or the real socket when bound). The
     /// duplex peer is this process, as the kernel would report it.
     pub async fn connect(&self) -> Result<ClientEndpoint, DaemonError> {
-        self.running()?;
+        self.serving()?;
         if let Some(socket) = &self.socket {
             let stream = tokio::net::UnixStream::connect(socket)
                 .await
@@ -501,18 +870,28 @@ impl DaemonHarness {
 
     /// Observe real diagnostic admission/entry from an isolated test only.
     pub fn observe_spawns(&self, observer: Arc<dyn orch_infra::process::gate::SpawnObserver>) {
-        self.handler.observe_spawns(observer);
+        self.file_handler().observe_spawns(observer);
     }
 
     /// Close request and spawn admission the way daemon shutdown does, without
     /// stopping execution, for isolated tests only.
     pub fn seal_admission(&self) {
-        self.handler.seal_requests();
+        self.file_handler().seal_requests();
     }
 
-    /// The engine, for seeding and peeking from **test code only**.
+    fn file_handler(&self) -> &ServiceHandler {
+        self.handler
+            .as_ref()
+            .expect("a SQLite test daemon has no file handler")
+    }
+
+    /// The engine, for seeding and peeking from **test code only**. A SQLite
+    /// daemon has none: this panics, and [`DaemonHarness::access`] or a client
+    /// is the way in.
     pub fn engine(&self) -> &orch_engine::FullEngine {
-        &self.engine
+        self.engine
+            .as_ref()
+            .expect("a SQLite project has no file engine: use access() or a client")
     }
 
     /// Run one coordinated context-expiry step against the injected clock;
@@ -549,6 +928,13 @@ impl DaemonHarness {
     /// After a stop intent or `daemon.stop` already ran that path, this
     /// reports its outcome instead of stopping twice.
     pub async fn shutdown(mut self) -> Result<(), DaemonError> {
+        #[cfg(target_os = "linux")]
+        if let Some(mut pointed) = self.pointed.take() {
+            let stopped = pointed.stop().await;
+            // Stopped already: nothing is left for its drop to ask.
+            pointed.draft = None;
+            return stopped;
+        }
         let Some(lifecycle) = self.lifecycle.take() else {
             return Ok(());
         };
@@ -587,6 +973,71 @@ mod tests {
     };
     use orch_proto::path::WirePath;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    /// A daemon whose stop answers as told, and says when it was asked.
+    #[cfg(target_os = "linux")]
+    struct StandIn {
+        completes: bool,
+        asked: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl DraftStop for StandIn {
+        fn access(&self) -> Option<&dyn OwnerAccess> {
+            None
+        }
+
+        fn request_stop(&self) {}
+
+        fn stop(&mut self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+            Box::pin(async move {
+                if let Some(asked) = self.asked.take() {
+                    let _ = asked.send(());
+                }
+                self.completes
+            })
+        }
+    }
+
+    /// Waited for or only dropped, an unfinished stop keeps what the harness
+    /// made. No daemon is started.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_incomplete_stop_keeps_the_harness_directories() {
+        // Removes what the harness is meant to leave behind.
+        let outer = tempfile::tempdir().expect("an outer directory");
+        for (completes, waited) in [(true, true), (true, false), (false, true), (false, false)] {
+            let directory = tempfile::tempdir_in(outer.path()).expect("a harness directory");
+            let path = directory.path().to_path_buf();
+            let (asked, answered) = tokio::sync::oneshot::channel();
+            let mut pointed = Pointed {
+                draft: Some(Box::new(StandIn {
+                    completes,
+                    asked: Some(asked),
+                })),
+                image_launched: path.join("image.launched"),
+                directories: vec![Arc::new(directory)],
+            };
+            if waited {
+                let stopped = pointed.stop().await;
+                assert_eq!(stopped.is_ok(), completes, "{stopped:?}");
+                assert!(completes || matches!(stopped, Err(DaemonError::StopIncomplete)));
+                // As `shutdown` leaves it.
+                pointed.draft = None;
+                drop(pointed);
+            } else {
+                drop(pointed);
+                // On this one-thread runtime the drain has ended by the time
+                // its answer is received.
+                answered.await.expect("the drain asked for the stop");
+            }
+            assert_eq!(
+                path.exists(),
+                !completes,
+                "completes: {completes}, waited: {waited}"
+            );
+        }
+    }
 
     async fn roundtrip(harness: &DaemonHarness) -> serde_json::Value {
         let stream = harness.connect().await.unwrap().into_stream();

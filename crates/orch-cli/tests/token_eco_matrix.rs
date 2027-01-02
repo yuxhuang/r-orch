@@ -15,8 +15,12 @@
 //! The expectations below are written from design-v3 D5 / §4 (vectors D5-1,
 //! D5-2, D5-7), not derived from the implementation's own tables.
 
+mod e747_import;
 mod token_eco_support;
 
+use orch_domain::Agent;
+use orch_proto::{bounded::Id, ops::args::TaskGetArgs};
+use serde_json::json;
 use token_eco_support::{Out, Reader, Sandbox, cli_of, new_reader, old_reader};
 
 struct Row {
@@ -119,6 +123,139 @@ fn seeded_in(sb: Sandbox, reader: &Reader, row: &Row, effort: Option<&str>) -> (
     (sb, id)
 }
 
+/// The agent of every imported cell.
+const SUBJECT: &str = "agt_subject";
+
+/// What `init` wrote that a case depends on, with the back-off `new_owned` set.
+const LEGACY_CONFIG: &str = "project:\n  name: proj\nscheduling:\n  retry_base_delay_ms: 1\n";
+
+/// An owned sandbox whose project is imported from 1.0 files holding `agents`.
+/// The authoring checks of 1.1 refuse most of these cells, so no operation can
+/// seed them.
+fn imported(agents: &[Agent]) -> Sandbox {
+    let new = new_reader();
+    // Not `init`: the destination database has to be the import's own.
+    let mut sb = Sandbox::new_with_init_args(&new, &["--version"]);
+    let legacy = sb.root();
+    e747_import::write_config(&legacy, LEGACY_CONFIG);
+    for agent in agents {
+        e747_import::write_record(&legacy, "agents", &agent.id, agent);
+    }
+    let project = sb.project.to_str().expect("utf-8 project path");
+    let scratch = sb.project.parent().and_then(|dir| dir.to_str());
+    let out = sb.run_env(
+        &new,
+        // `--yes`: `agent add` stored an automatic approval policy.
+        &["--json", "import", "--from", project, "--yes"],
+        None,
+        &[("TMPDIR", scratch.expect("a scratch directory"))],
+    );
+    e747_import::assert_import_complete(
+        out.ok(),
+        out.stdout.as_bytes(),
+        e747_import::Completion::Preapproved,
+        &out.all(),
+    );
+    sb.start_daemon("2.1.2");
+    sb
+}
+
+/// The typed row of one imported cell, checked before the case acts.
+fn imported_row(
+    sb: &Sandbox,
+    id: &str,
+    name: &str,
+    row: &Row,
+    effort: Option<&str>,
+) -> serde_json::Value {
+    let stored = sb.agent_snapshot(id);
+    let c = cell(row, effort);
+    assert_eq!(stored["name"], name, "{c}");
+    assert_eq!(stored["adapter"], row.adapter, "{c}");
+    assert_eq!(stored["config"]["model"], json!(row.model), "{c}");
+    assert_eq!(stored["config"]["effort"], json!(effort), "{c}");
+    assert_eq!(stored["config"]["approval_policy"], "auto", "{c}");
+    assert_eq!(stored["config"]["workspace_mode"], "shared", "{c}");
+    stored
+}
+
+/// One imported cell and its typed row.
+fn seeded_imported(row: &Row, effort: Option<&str>) -> (Sandbox, String, serde_json::Value) {
+    let agent = e747_import::legacy_agent(SUBJECT, "Subject", row.adapter, row.model, effort);
+    let sb = imported(&[agent]);
+    let stored = imported_row(&sb, SUBJECT, "Subject", row, effort);
+    (sb, SUBJECT.to_owned(), stored)
+}
+
+/// One cell of a row's project: its effort, its own agent and that agent's
+/// typed row as imported.
+struct Cell {
+    effort: Option<&'static str>,
+    id: String,
+    imported: serde_json::Value,
+}
+
+/// One imported project holding an agent of `row` for each of `efforts`. A
+/// project per row rather than per cell: an import and a daemon for each of
+/// some ninety cells does not fit a test's time, and a cell still has an agent
+/// and a row of its own.
+fn seeded_row(row: &Row, efforts: &[Option<&'static str>]) -> (Sandbox, Vec<Cell>) {
+    let named: Vec<(Option<&'static str>, String, String)> = efforts
+        .iter()
+        .map(|effort| {
+            let key = effort.unwrap_or("unset");
+            (
+                *effort,
+                format!("{SUBJECT}_{key}"),
+                format!("Subject-{key}"),
+            )
+        })
+        .collect();
+    let agents: Vec<Agent> = named
+        .iter()
+        .map(|(effort, id, name)| {
+            e747_import::legacy_agent(id, name, row.adapter, row.model, *effort)
+        })
+        .collect();
+    let sb = imported(&agents);
+    let cells = named
+        .into_iter()
+        .map(|(effort, id, name)| Cell {
+            imported: imported_row(&sb, &id, &name, row, effort),
+            effort,
+            id,
+        })
+        .collect();
+    (sb, cells)
+}
+
+/// Run every row's cells at once, each row on its own project. `cells` returns
+/// how many cells it checked and what failed; both come back summed, the
+/// failures in table order.
+fn per_row(cells: impl Fn(&Row) -> (usize, Vec<String>) + Sync) -> (usize, Vec<String>) {
+    std::thread::scope(|scope| {
+        let cells = &cells;
+        let mut running = Vec::new();
+        for row in &ROWS {
+            running.push(scope.spawn(move || cells(row)));
+        }
+        running
+            .into_iter()
+            .map(|row| {
+                row.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .fold((0, Vec::new()), |(total, mut failures), (count, more)| {
+                failures.extend(more);
+                (total + count, failures)
+            })
+    })
+}
+
+fn revision(row: &serde_json::Value) -> u64 {
+    row["revision"].as_u64().expect("agent revision")
+}
+
 fn agent_json(out: &Out, id: &str) -> Option<serde_json::Value> {
     let value: serde_json::Value = serde_json::from_str(&out.stdout).ok()?;
     match value {
@@ -128,14 +265,17 @@ fn agent_json(out: &Out, id: &str) -> Option<serde_json::Value> {
 }
 
 fn finish(column: &str, reader: &str, total: usize, failures: Vec<String>) {
-    println!(
-        "MATRIX column={column} reader={reader} cells={total} pass={} fail={}",
-        total - failures.len(),
-        failures.len()
-    );
+    if failures.is_empty() {
+        println!("MATRIX column={column} reader={reader} cells={total} pass={total} fail=0");
+    } else {
+        println!(
+            "MATRIX column={column} reader={reader} cells={total} diagnostics={}",
+            failures.len()
+        );
+    }
     assert!(
         failures.is_empty(),
-        "{} of {total} {column}/{reader} cells failed:\n{}",
+        "{} diagnostics across {total} {column}/{reader} cells:\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -148,18 +288,22 @@ fn finish(column: &str, reader: &str, total: usize, failures: Vec<String>) {
 #[test]
 fn new_reader_lists_every_spelling_on_every_adapter_without_rewriting_bytes() {
     let new = new_reader();
-    let mut failures = Vec::new();
-    let mut total = 0;
-    for row in &ROWS {
-        for effort in efforts() {
-            total += 1;
-            let (sb, id) = seeded(&new, row, effort);
+    let (total, failures) = per_row(|row| {
+        let mut failures = Vec::new();
+        let (sb, cells) = seeded_row(row, &efforts());
+        for Cell {
+            effort,
+            id,
+            imported,
+        } in &cells
+        {
+            let effort = *effort;
             let before = sb.agent_bytes();
             let list = sb.run(&new, &["--json", "agent", "list"], None);
-            let status = sb.run(&new, &["--json", "agent", "status", &id], None);
+            let status = sb.run(&new, &["--json", "agent", "status", id], None);
             let c = cell(row, effort);
-            let listed = agent_json(&list, &id);
-            let shown = agent_json(&status, &id);
+            let listed = agent_json(&list, id);
+            let shown = agent_json(&status, id);
             let stored = |v: &Option<serde_json::Value>| {
                 v.as_ref()
                     .and_then(|a| a["config"]["effort"].as_str().map(str::to_owned))
@@ -177,9 +321,12 @@ fn new_reader_lists_every_spelling_on_every_adapter_without_rewriting_bytes() {
                 ));
             } else if sb.agent_bytes() != before {
                 failures.push(format!("{c}: reading rewrote agent bytes"));
+            } else if sb.agent_snapshot(id) != *imported {
+                failures.push(format!("{c}: reading changed the stored row"));
             }
         }
-    }
+        (cells.len(), failures)
+    });
     finish("parse-list", "new", total, failures);
 }
 
@@ -257,19 +404,37 @@ fn byte_preserved_rejection(
 #[test]
 fn new_reader_unrelated_update_accepts_valid_and_rejects_incompatible_with_bytes_preserved() {
     let new = new_reader();
-    let mut failures = Vec::new();
-    let mut total = 0;
-    for row in &ROWS {
-        for effort in efforts() {
-            total += 1;
-            let (sb, id) = seeded(&new, row, effort);
+    let (total, failures) = per_row(|row| {
+        let mut failures = Vec::new();
+        let (sb, cells) = seeded_row(row, &efforts());
+        for Cell {
+            effort,
+            id,
+            imported,
+        } in &cells
+        {
+            let effort = *effort;
             let before = sb.agent_bytes();
             let out = sb.run(
                 &new,
-                &["agent", "patch", &id, "-f", "-"],
+                &["agent", "patch", id, "-f", "-"],
                 Some(r#"{"role":"Unrelated edit."}"#),
             );
             let c = cell(row, effort);
+            let stored = sb.agent_snapshot(id);
+            let accepted = effort.is_none_or(|e| authoring_ok(row, e));
+            // The row, not the 1.0 files, is what an edit writes: an accepted
+            // one moves the role and revision only, a refused one nothing.
+            if accepted
+                && (stored["role"] != "Unrelated edit."
+                    || stored["config"]["effort"] != imported["config"]["effort"]
+                    || stored["config"]["model"] != imported["config"]["model"]
+                    || revision(&stored) <= revision(imported))
+            {
+                failures.push(format!("{c}: stored row after the edit: {stored}"));
+            } else if !accepted && stored != *imported {
+                failures.push(format!("{c}: a refused edit changed the stored row"));
+            }
             match effort {
                 None => {
                     if !out.ok() {
@@ -286,7 +451,7 @@ fn new_reader_unrelated_update_accepts_valid_and_rejects_incompatible_with_bytes
                         &sb.agent_bytes()
                             .iter()
                             .find(|(n, _)| n == &format!("{id}.yml"))
-                            .unwrap()
+                            .expect("the cell's 1.0 definition")
                             .1,
                     )
                     .contains(&format!("effort: {e}"))
@@ -294,10 +459,11 @@ fn new_reader_unrelated_update_accepts_valid_and_rejects_incompatible_with_bytes
                         failures.push(format!("{c}: edit lost or rewrote the stored effort"));
                     }
                 }
-                Some(e) => byte_preserved_rejection(&sb, &before, &out, &id, e, &c, &mut failures),
+                Some(e) => byte_preserved_rejection(&sb, &before, &out, id, e, &c, &mut failures),
             }
         }
-    }
+        (cells.len(), failures)
+    });
     finish("unrelated-update", "new", total, failures);
 }
 
@@ -314,7 +480,7 @@ fn new_reader_full_replacement_of_an_incompatible_legacy_agent_is_rejected_and_p
                 continue;
             }
             total += 1;
-            let (sb, id) = seeded(&new, row, Some(effort));
+            let (sb, id, imported_row) = seeded_imported(row, Some(effort));
             let before = sb.agent_bytes();
             let doc = format!(
                 r#"{{"name":"Subject","adapter":"{}","role":"Replaced.","config":{{{}"effort":"{effort}"}}}}"#,
@@ -333,6 +499,12 @@ fn new_reader_full_replacement_of_an_incompatible_legacy_agent_is_rejected_and_p
                 &cell(row, Some(effort)),
                 &mut failures,
             );
+            if sb.agent_snapshot(&id) != imported_row {
+                failures.push(format!(
+                    "{}: a refused replacement changed the stored row",
+                    cell(row, Some(effort))
+                ));
+            }
         }
     }
     finish("unrelated-update-full-replace", "new", total, failures);
@@ -375,20 +547,34 @@ fn old_reader_unrelated_update_of_legacy_stores_succeeds_for_every_combination()
 #[test]
 fn effort_default_repairs_every_stored_combination_and_keeps_the_model() {
     let new = new_reader();
-    let mut failures = Vec::new();
-    let mut total = 0;
-    for row in &ROWS {
-        for effort in efforts().into_iter().flatten() {
-            total += 1;
-            let (sb, id) = seeded(&new, row, Some(effort));
-            let c = cell(row, Some(effort));
-            let out = sb.run(&new, &["agent", "update", &id, "--effort", "default"], None);
+    let (total, failures) = per_row(|row| {
+        let mut failures = Vec::new();
+        let stored: Vec<_> = efforts()
+            .into_iter()
+            .filter(|effort| effort.is_some())
+            .collect();
+        let (sb, cells) = seeded_row(row, &stored);
+        for Cell {
+            effort,
+            id,
+            imported,
+        } in &cells
+        {
+            let c = cell(row, *effort);
+            let out = sb.run(&new, &["agent", "update", id, "--effort", "default"], None);
             if !out.ok() {
                 failures.push(format!("{c}: repair failed: {}", out.all()));
                 continue;
             }
-            let show = sb.run(&new, &["--json", "agent", "status", &id], None);
-            let json = agent_json(&show, &id).unwrap_or_default();
+            let repaired = sb.agent_snapshot(id);
+            if !repaired["config"]["effort"].is_null()
+                || repaired["config"]["model"] != imported["config"]["model"]
+                || revision(&repaired) <= revision(imported)
+            {
+                failures.push(format!("{c}: stored row after repair: {repaired}"));
+            }
+            let show = sb.run(&new, &["--json", "agent", "status", id], None);
+            let json = agent_json(&show, id).unwrap_or_default();
             if !json["config"]["effort"].is_null() {
                 failures.push(format!("{c}: effort not cleared: {}", json["config"]));
             }
@@ -400,7 +586,7 @@ fn effort_default_repairs_every_stored_combination_and_keeps_the_model() {
             }
             let edit = sb.run(
                 &new,
-                &["agent", "patch", &id, "-f", "-"],
+                &["agent", "patch", id, "-f", "-"],
                 Some(r#"{"role":"After repair."}"#),
             );
             if !edit.ok() {
@@ -410,7 +596,8 @@ fn effort_default_repairs_every_stored_combination_and_keeps_the_model() {
                 ));
             }
         }
-    }
+        (cells.len(), failures)
+    });
     finish("repair", "new", total, failures);
 }
 
@@ -420,15 +607,30 @@ fn effort_default_repairs_every_stored_combination_and_keeps_the_model() {
 fn switching_adapter_with_the_effort_cleared_in_one_patch_succeeds_and_without_it_fails_atomically()
 {
     let new = new_reader();
-    let (sb, id) = seeded(&new, &ROWS[0], Some("max")); // claude max
-    let before = sb.agent_bytes();
+    let sb = Sandbox::new_owned(&new);
+    let flags = ["--model", "claude-sonnet-5-5", "--effort", "max"];
+    let id = sb.add_agent("Subject", "claude", &flags);
+    let typed_id = sb.add_agent("TypedSubject", "claude", &flags);
+    sb.check_adapter_switch(
+        &typed_id,
+        "grok",
+        None,
+        &["max", "grok", "--effort default"],
+    );
+    let before = sb.agent_snapshot(&id);
+    assert_eq!(before["config"]["effort"], "max");
     let keep = sb.run(
         &new,
         &["agent", "patch", &id, "-f", "-"],
         Some(r#"{"adapter":"grok","config":{"model":null}}"#),
     );
     assert!(!keep.ok(), "grok must not retain `max`: {}", keep.all());
-    assert_eq!(sb.agent_bytes(), before, "rejected switch changed bytes");
+    assert!(keep.all().contains("--effort default"), "{}", keep.all());
+    assert_eq!(
+        sb.agent_snapshot(&id),
+        before,
+        "rejected switch changed agent"
+    );
     let clear = sb.run(
         &new,
         &["agent", "patch", &id, "-f", "-"],
@@ -549,10 +751,13 @@ fn incompatible_legacy_combinations_show_a_warning_while_json_stdout_stays_clean
                 continue;
             }
             total += 1;
-            let (sb, id) = seeded(&new, row, Some(effort));
+            let (sb, id, imported_row) = seeded_imported(row, Some(effort));
             let c = cell(row, Some(effort));
             let human = sb.run(&new, &["agent", "status", &id], None);
             let json = sb.run(&new, &["--json", "agent", "status", &id], None);
+            if sb.agent_snapshot(&id) != imported_row {
+                failures.push(format!("{c}: inspecting changed the stored row"));
+            }
             if !human.ok() || !json.ok() {
                 failures.push(format!("{c}: status refused to inspect: {}", json.all()));
                 continue;
@@ -688,6 +893,67 @@ fn dispatch(reader: &Reader, row: &Row, effort: Option<&str>) -> (Sandbox, Dispa
     )
 }
 
+/// [`dispatch`] by the new reader on an imported cell, with the task's row
+/// checked before the run.
+fn dispatch_imported(row: &Row, effort: Option<&str>) -> (Sandbox, Dispatched) {
+    let (sb, id, _) = seeded_imported(row, effort);
+    let dispatched = run_imported(&sb, row, effort, &id);
+    (sb, dispatched)
+}
+
+/// One task for the imported agent `id`, run by the new reader, with the
+/// task's row checked before the run. `argv` is the child this run recorded.
+fn run_imported(sb: &Sandbox, row: &Row, effort: Option<&str>, id: &str) -> Dispatched {
+    let new = new_reader();
+    let earlier = sb.recorded(cli_of(row.adapter)).len();
+    let task = sb.run(
+        &new,
+        &["task", "add", "matrix task", "--assignee", id, "--quiet"],
+        None,
+    );
+    // Without the task no child could run, and a refusal cell would pass on it.
+    assert!(task.ok(), "{}: task add: {}", cell(row, effort), task.all());
+    let task_id = task.stdout.trim().to_owned();
+    let queued = sb.client(async |client| {
+        client
+            .task_get(TaskGetArgs {
+                id: Id::new(&task_id).expect("task id"),
+            })
+            .await
+            .expect("versioned task")
+    });
+    let queued = json!(queued.entity);
+    assert_eq!(queued["status"], "todo", "{queued}");
+    assert_eq!(queued["attempts"], 0, "{queued}");
+    assert_eq!(queued["assignee"], json!(id), "{queued}");
+    let out = sb.run(&new, &["run", &task_id], None);
+    let argv = if row.adapter == "shell" {
+        None
+    } else {
+        sb.recorded(cli_of(row.adapter))
+            .into_iter()
+            .skip(earlier)
+            .last()
+    };
+    Dispatched {
+        out,
+        argv,
+        agent: id.to_owned(),
+        task: task_id,
+    }
+}
+
+/// A run may move the agent's counters, never the definition it was given.
+fn definition_fault(sb: &Sandbox, agent: &str, row: &Row, effort: &str) -> Option<String> {
+    let config = sb.agent_snapshot(agent)["config"].clone();
+    (config["effort"] != effort || config["model"] != json!(row.model)).then(|| {
+        format!(
+            "{}: dispatch rewrote the stored definition: {config}",
+            cell(row, Some(effort))
+        )
+    })
+}
+
 /// Unset effort and legacy spellings: new and old binaries produce the same
 /// child argv, except the three named exceptions (Codex explicit effort
 /// config, Antigravity `--effort`, recognised-model OpenCode `#level`).
@@ -754,19 +1020,36 @@ fn dispatch_argv_of_unset_and_legacy_effort_matches_the_old_binary_except_the_na
     finish("dispatch-legacy", "old-vs-new", total, failures);
 }
 
+/// What a refused dispatch said: the command's output, then the error of each
+/// run the task recorded.
+fn refusal_text(sb: &Sandbox, d: &Dispatched) -> String {
+    let runs = sb.read_json(&["logs", "--task", &d.task]);
+    let mut text = d.out.all();
+    for run in runs.as_array().expect("the task's runs") {
+        text.push('\n');
+        text.push_str(run["error"].as_str().unwrap_or_default());
+    }
+    text
+}
+
 /// New spellings: valid combinations forward the native selector exactly
 /// once; invalid ones fail before any model child is spawned; an old binary
 /// cannot even load the store.
 #[test]
 fn dispatch_of_new_spellings_forwards_valid_requests_once_and_spawns_no_child_for_invalid_ones() {
-    let new = new_reader();
-    let mut failures = Vec::new();
-    let mut total = 0;
-    for row in ROWS.iter().filter(|r| r.adapter != "shell") {
-        for effort in NEW_ONLY {
-            total += 1;
+    let (total, failures) = per_row(|row| {
+        let mut failures = Vec::new();
+        if row.adapter == "shell" {
+            return (0, failures);
+        }
+        let new_only: Vec<_> = NEW_ONLY.iter().map(|effort| Some(*effort)).collect();
+        let (sb, cells) = seeded_row(row, &new_only);
+        for Cell { effort, id, .. } in &cells {
+            let effort = effort.expect("a new spelling");
             let c = cell(row, Some(effort));
-            let (sb, d) = dispatch(&new, row, Some(effort));
+            let children = sb.recorded(cli_of(row.adapter)).len();
+            let d = run_imported(&sb, row, Some(effort), id);
+            failures.extend(definition_fault(&sb, &d.agent, row, effort));
             if authoring_ok(row, effort) {
                 let Some(argv) = d.argv else {
                     failures.push(format!(
@@ -780,9 +1063,14 @@ fn dispatch_of_new_spellings_forwards_valid_requests_once_and_spawns_no_child_fo
                     .filter(|a| a.as_str() == effort || a.contains("model_reasoning_effort="))
                     .collect();
                 let ok = match row.key {
-                    "opencode-recognized" => argv
-                        .iter()
-                        .any(|a| a == &format!("{}#{effort}", row.model.unwrap())),
+                    "opencode-recognized" => {
+                        let model = row.model.expect("a recognised model");
+                        let variants: Vec<_> = argv
+                            .iter()
+                            .filter(|a| a.starts_with(&format!("{model}#")))
+                            .collect();
+                        variants == [&format!("{model}#{effort}")]
+                    }
                     _ => {
                         selector_of(row, &argv).as_deref() == Some(&expected_selector(row, effort))
                             && hits.len() == 1
@@ -793,17 +1081,25 @@ fn dispatch_of_new_spellings_forwards_valid_requests_once_and_spawns_no_child_fo
                         "{c}: selector not forwarded exactly once (exit {}): {argv:?}",
                         d.out.code
                     ));
+                } else if sb.recorded(cli_of(row.adapter)).len() != children + 1 {
+                    failures.push(format!("{c}: not exactly one model child"));
                 }
             } else if d.argv.is_some() || d.out.ok() {
                 failures.push(format!(
                     "{c}: invalid new request must fail before any model child: exit={} child={:?}",
                     d.out.code, d.argv
                 ));
-            } else if !sb.recorded(cli_of(row.adapter)).is_empty() {
+            } else if sb.recorded(cli_of(row.adapter)).len() != children {
                 failures.push(format!("{c}: a model child was recorded"));
+            } else {
+                let reported = refusal_text(&sb, &d);
+                if !reported.contains(&format!("does not accept effort `{effort}`")) {
+                    failures.push(format!("{c}: not refused by effort validation: {reported}"));
+                }
             }
         }
-    }
+        (cells.len(), failures)
+    });
     finish("dispatch-new", "new", total, failures);
 }
 
@@ -813,7 +1109,6 @@ fn dispatch_of_new_spellings_forwards_valid_requests_once_and_spawns_no_child_fo
 #[test]
 fn legacy_effort_on_an_adapter_that_cannot_carry_it_is_ignored_with_a_visible_warning_not_rejected()
 {
-    let new = new_reader();
     let mut failures = Vec::new();
     let mut total = 0;
     for row in ROWS
@@ -823,7 +1118,8 @@ fn legacy_effort_on_an_adapter_that_cannot_carry_it_is_ignored_with_a_visible_wa
         for effort in LEGACY {
             total += 1;
             let c = cell(row, Some(effort));
-            let (_sb, d) = dispatch(&new, row, Some(effort));
+            let (sb, d) = dispatch_imported(row, Some(effort));
+            failures.extend(definition_fault(&sb, &d.agent, row, effort));
             if !d.out.ok() {
                 failures.push(format!(
                     "{c}: legacy dispatch newly rejected: {}",
@@ -868,13 +1164,14 @@ fn old_binary_dispatch_of_a_new_spelling_fails_before_any_child() {
 #[test]
 fn shell_agent_effort_is_rejected_on_authoring_and_on_unrelated_edit_with_bytes_preserved() {
     let new = new_reader();
-    let (sb, id) = seeded(&new, &ROWS[8], Some("high"));
+    let (sb, id, imported_row) = seeded_imported(&ROWS[8], Some("high"));
     let before = sb.agent_bytes();
     let edit = sb.run(
         &new,
         &["agent", "patch", &id, "-f", "-"],
         Some(r#"{"role":"Unrelated edit."}"#),
     );
+    let mut failures = Vec::new();
     byte_preserved_rejection(
         &sb,
         &before,
@@ -882,11 +1179,17 @@ fn shell_agent_effort_is_rejected_on_authoring_and_on_unrelated_edit_with_bytes_
         &id,
         "high",
         "shell/high",
-        &mut Vec::new(),
+        &mut failures,
     );
     assert!(
         !edit.ok(),
         "unrelated edit of a shell agent holding effort must be rejected"
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(
+        sb.agent_snapshot(&id),
+        imported_row,
+        "the refused role edit may not move the stored row or its revision"
     );
     let set = sb.run(
         &new,
@@ -896,6 +1199,11 @@ fn shell_agent_effort_is_rejected_on_authoring_and_on_unrelated_edit_with_bytes_
     assert!(
         !set.ok(),
         "setting effort on a shell agent must be an error, not a silent no-op"
+    );
+    assert_eq!(
+        sb.agent_snapshot(&id),
+        imported_row,
+        "neither refused edit may move the stored row or its revision"
     );
 }
 
@@ -915,9 +1223,29 @@ fn shell_replacement(effort: &str) -> String {
 fn shell_new_effort_is_refused_on_add_patch_update_and_replacement_with_bytes_preserved() {
     let new = new_reader();
     let (sb, id) = seeded(&new, &ROWS[8], None);
-    let before = sb.agent_bytes();
+    let before = sb.agent_snapshot(&id);
     let mut failures = Vec::new();
-    for effort in NEW_ONLY {
+    for (index, effort) in NEW_ONLY.into_iter().enumerate() {
+        let name = format!("Other{index}");
+        let refusal = sb
+            .update_fields(serde_json::json!({"id": id, "effort": {"set": effort}}))
+            .expect_err("typed update must refuse effort on shell");
+        let orch_client::ClientError::Remote(body) = refusal else {
+            panic!("expected shell validator's refusal: {refusal}");
+        };
+        assert_eq!(body.execution, orch_proto::error::Execution::NotExecuted);
+        assert!(
+            body.message.as_str().contains(&format!(
+                "does not accept effort `{effort}` for adapter `shell`"
+            )),
+            "{body:?}"
+        );
+        assert!(
+            body.message.as_str().contains("--effort default"),
+            "{body:?}"
+        );
+        assert_eq!(sb.agent_snapshot(&id), before);
+
         let patch = format!(r#"{{"config":{{"effort":"{effort}"}}}}"#);
         let replacement = shell_replacement(effort);
         let surfaces: [(&str, Vec<&str>, Option<&str>); 4] = [
@@ -926,7 +1254,7 @@ fn shell_new_effort_is_refused_on_add_patch_update_and_replacement_with_bytes_pr
                 vec![
                     "agent",
                     "add",
-                    "Other",
+                    &name,
                     "--adapter",
                     "shell",
                     "--command",
@@ -968,12 +1296,15 @@ fn shell_new_effort_is_refused_on_add_patch_update_and_replacement_with_bytes_pr
                     failures.push(format!("{c}: refusal lacks `{needle}`: {text}"));
                 }
             }
-            if sb.agent_bytes() != before {
+            if sb.agent_snapshot(&id) != before {
                 failures.push(format!(
-                    "{c}: refused mutation changed definition/index bytes"
+                    "{c}: refused mutation changed the agent or revision"
                 ));
             }
         }
+        // Agent names are unique. A refused add cannot have claimed this name.
+        let control = sb.add_agent(&name, "shell", &[]);
+        assert_eq!(sb.read_json(&["agent", "show", &control])["name"], name);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
@@ -988,6 +1319,18 @@ fn shell_legacy_effort_request_is_ignored_with_a_warning_and_stored_without_effo
     let mut failures = Vec::new();
     for (n, effort) in LEGACY.into_iter().enumerate() {
         let name = format!("Other{n}");
+        let typed = sb
+            .update_fields(serde_json::json!({"id": id, "effort": {"set": effort}}))
+            .expect("legacy effort is accepted by typed update");
+        assert!(
+            typed
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("legacy-ignored")),
+            "{typed:?}"
+        );
+        assert!(sb.read_json(&["agent", "show", &id])["config"]["effort"].is_null());
+
         let patch = format!(r#"{{"config":{{"effort":"{effort}"}}}}"#);
         let replacement = shell_replacement(effort);
         let surfaces: [(&str, Vec<&str>, Option<&str>); 4] = [
@@ -1032,32 +1375,298 @@ fn shell_legacy_effort_request_is_ignored_with_a_warning_and_stored_without_effo
             if !out.all().contains("legacy-ignored") {
                 failures.push(format!("{c}: no legacy-ignored warning: {}", out.all()));
             }
-            if let Some((file, bytes)) = sb.agent_bytes().into_iter().find(|(file, bytes)| {
-                file.ends_with(".yml") && String::from_utf8_lossy(bytes).contains("effort:")
-            }) {
-                failures.push(format!(
-                    "{c}: {file} stores an effort: {}",
-                    String::from_utf8_lossy(&bytes)
-                ));
+            let affected = if surface == "add" {
+                let state = sb.read_json(&["status"]);
+                state["agents"]
+                    .as_array()
+                    .expect("agents in status")
+                    .iter()
+                    .find(|a| a["name"] == name)
+                    .expect("successful add created the named shell agent")["id"]
+                    .as_str()
+                    .expect("new agent id")
+                    .to_owned()
+            } else {
+                id.clone()
+            };
+            if !sb.read_json(&["agent", "show", &affected])["config"]["effort"].is_null() {
+                failures.push(format!("{c}: {affected} stores an effort"));
             }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-// ── fresh project config under the definition lock (C1 / F2) ──────────────
+// ── fresh project config inside the write transaction (C1 / F2) ───────────
 
-/// The SRE lock-window reproduction (gate-resilience F2, review-b4 F1): an
-/// `agent update --prompt-mode inherit` that started while the project was
-/// normal and waited on `.definition.lock` must validate against the project
-/// config as it is once it holds the lock. A project switch to eco (legal:
-/// every agent overrides normal) landed while it waited, and a custom
-/// template is set, so the inherit edit must be refused and the agent bytes
-/// left as they were.
-#[test]
-fn an_inherit_update_waiting_on_the_definition_lock_is_refused_after_a_concurrent_switch_to_eco() {
+/// Holds the store's write transaction until `release`, and writes nothing. A
+/// row changed by hand would not match its stored detail, and the daemon latches
+/// that as corruption.
+const WRITE_HOLDER: &str = r#"
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+print("held", flush=True)
+if sys.stdin.readline() != "release\n":
+    raise SystemExit("no release")
+db.execute("ROLLBACK")
+print("released", flush=True)
+"#;
+
+/// The concurrent writer. 1.1 has no definition lock file: what a creation or
+/// an update waits on is the store's write transaction, held here by a second
+/// process.
+struct WriteHolder {
+    child: std::process::Child,
+    /// The lines it says, read on their own thread so that a wait is bounded.
+    said: std::sync::mpsc::Receiver<String>,
+}
+
+impl WriteHolder {
+    fn hold(sb: &Sandbox) -> WriteHolder {
+        use std::process::Stdio;
+
+        // The project is in normal mode by its own row while the write is held.
+        let set = sb.run(
+            &new_reader(),
+            &["config", "set", "defaults.agent.prompt_mode", "normal"],
+            None,
+        );
+        assert!(set.ok(), "{}", set.all());
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .env_clear()
+            .env("HOME", sb.home.path())
+            .args(["-I", "-u", "-c", WRITE_HOLDER])
+            .arg(token_eco_support::daemon::native::data_dir(&sb.project).join("orch.db"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the write holder");
+        let output = child.stdout.take().expect("write holder output");
+        let (says, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+
+            for line in std::io::BufReader::new(output).lines() {
+                let Ok(line) = line else { break };
+                if says.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut writer = WriteHolder { child, said };
+        writer.hear("held");
+        writer
+    }
+
+    fn hear(&mut self, expected: &str) {
+        use std::io::Read;
+
+        match self.said.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(line) if line == expected => {}
+            said => {
+                // Ended first, so that its error output is complete.
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                let mut errors = String::new();
+                if let Some(mut pipe) = self.child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut errors);
+                }
+                panic!("write holder: wanted {expected:?}, got {said:?}: {errors}");
+            }
+        }
+    }
+
+    /// Releases the transaction, then switches the project to eco through the
+    /// product, which writes the row and its detail together.
+    fn switch_to_eco(mut self, sb: &Sandbox) {
+        use std::io::Write;
+
+        let mut control = self.child.stdin.take().expect("write holder control");
+        control.write_all(b"release\n").expect("release the writer");
+        drop(control);
+        self.hear("released");
+        let status = self.child.wait().expect("wait for the write holder");
+        assert!(status.success(), "write holder: {status}");
+        let set = sb.run(
+            &new_reader(),
+            &["config", "set", "defaults.agent.prompt_mode", "eco"],
+            None,
+        );
+        assert!(set.ok(), "{}", set.all());
+    }
+}
+
+impl Drop for WriteHolder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What a failing resend assertion reports first, as one line that the hosted
+/// failure report prints whole: fixed words and small numbers, no output, id or
+/// path. The daemon's health names the first fatal storage failure it latched.
+/// It is read only on the way to a panic.
+fn storage_report(
+    sb: &Sandbox,
+    daemon: &str,
+    stage: &str,
+    code: Option<i32>,
+    text: &str,
+    tenths: u128,
+) -> String {
+    let said = [
+        "storage overloaded",
+        "storage unavailable",
+        "storage operation failed",
+        "inherits project eco",
+    ]
+    .into_iter()
+    .find(|known| text.contains(known))
+    .unwrap_or("something else");
+    let code = code.map_or_else(|| "none".to_owned(), |code| code.to_string());
+    let health = sb.client(async |client| {
+        let Ok(status) = client.daemon_status().await else {
+            return "status refused".to_owned();
+        };
+        let same = if status.instance == daemon {
+            "same daemon"
+        } else {
+            "other daemon"
+        };
+        let Some(health) = status.health else {
+            return format!("{same}, health withheld");
+        };
+        // The first cause only: a line past the report's limit is withheld whole.
+        let latched = health.writer.map_or_else(
+            || "nothing".to_owned(),
+            |failure| {
+                let seen = failure.causes.as_slice()[0];
+                let cause = serde_json::to_value(seen.cause).expect("cause name");
+                // The report withholds a one-letter word such as "a".
+                let cause = cause.as_str().expect("cause word").replace("_a_", "_");
+                let cause = cause.replace('_', " ");
+                let more = if failure.causes.as_slice().len() > 1 {
+                    " and more"
+                } else {
+                    ""
+                };
+                format!("{:?} {cause} in {:?}{more}", failure.connection, seen.side)
+            },
+        );
+        let reads = health.pooled_read_failures.unwrap_or(0).min(999);
+        format!("{same}, latched {latched}, failed reads {reads}")
+    });
+    format!("{stage} exit {code} said {said}, took {tenths} tenths, {health}")
+}
+
+/// The daemon that took both sends, and how long each took.
+struct Sent {
+    daemon: String,
+    held: u128,
+    again: u128,
+}
+
+impl Sent {
+    fn report(&self, sb: &Sandbox, again: &Out) -> String {
+        let stage = format!("held {} tenths, second send", self.held);
+        let code = Some(again.code);
+        storage_report(sb, &self.daemon, &stage, code, &again.all(), self.again)
+    }
+}
+
+/// R26 and R128: an ordinary write that is still waiting for the write
+/// transaction at its deadline is answered `overloaded`; it never runs and
+/// can't commit later. So `orch <args>` is sent while a second process holds
+/// the transaction and is refused that way, with exit code `refused_exit`. The
+/// holder then releases, `config set` switches the project to eco, `stored` must
+/// read as before, and the same command is sent again. Returns that second
+/// answer, and what a failing assertion about it reports.
+///
+/// The switch has committed before the second command starts, so this does not
+/// show that the eco check reads the config inside the write transaction.
+fn send_again_after_a_switch_to_eco<T: PartialEq + std::fmt::Debug>(
+    sb: &Sandbox,
+    new: &Reader,
+    args: &[&str],
+    refused_exit: i32,
+    stored: impl Fn() -> T,
+) -> (Out, Sent) {
     use std::process::Stdio;
 
+    let before = stored();
+    let daemon = sb.client(async |client| {
+        let status = client.daemon_status().await.expect("daemon status");
+        status.instance
+    });
+    let writer = WriteHolder::hold(sb);
+
+    let started = std::time::Instant::now();
+    let child = sb
+        .command(new)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn orch");
+    // Bounded: a command that waited for the release would hang here.
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
+    });
+    let held = answer
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("an answer while the write transaction is held")
+        .expect("wait orch");
+    let held_tenths = started.elapsed().as_millis() / 100;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&held.stdout),
+        String::from_utf8_lossy(&held.stderr)
+    );
+    let held_report = || {
+        let code = held.status.code();
+        storage_report(sb, &daemon, "held send", code, &text, held_tenths)
+    };
+    assert_eq!(
+        held.status.code(),
+        Some(refused_exit),
+        "{}\n{text}",
+        held_report()
+    );
+    assert!(
+        text.contains("storage overloaded"),
+        "{}\n{text}",
+        held_report()
+    );
+
+    writer.switch_to_eco(sb);
+    assert_eq!(stored(), before, "the refused command stored something");
+
+    let started = std::time::Instant::now();
+    let again = sb.run(new, args, None);
+    let sent = Sent {
+        daemon,
+        held: held_tenths,
+        again: started.elapsed().as_millis() / 100,
+    };
+    (again, sent)
+}
+
+/// The SRE lock-window reproduction (gate-resilience F2, review-b4 F1): an
+/// `agent update --prompt-mode inherit` sent while the project is normal and
+/// the write transaction is held is refused as overloaded. A project switch to
+/// eco (legal: every agent overrides normal) then commits, and a custom
+/// template is set, so the same command sent again must be refused and the
+/// agent's row left as it was.
+#[test]
+fn an_inherit_update_waiting_on_the_write_transaction_is_refused_after_a_concurrent_switch_to_eco()
+{
     let new = new_reader();
     let sb = Sandbox::new_owned(&new);
     let list = sb.run(&new, &["--json", "agent", "list"], None);
@@ -1097,56 +1706,30 @@ fn an_inherit_update_waiting_on_the_definition_lock_is_refused_after_a_concurren
         None,
     );
     assert!(template.ok(), "{}", template.all());
-    let before = sb.agent_bytes();
+    let before = sb.agent_snapshot(&id);
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let lock_path = sb.root().join(".definition.lock");
-    let held = runtime
-        .block_on(orch_infra::storage::fs_utils::mutation_lock(&lock_path))
-        .expect("hold the definition lock");
-
-    let mut child = sb
-        .command(&new)
-        .args(["agent", "update", &id, "--prompt-mode", "inherit"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn orch agent update");
-    // The update builds its engine (project normal) and then waits on the
-    // lock, which it polls for up to 5 s; still running after 1 s means it
-    // is waiting there.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let waiting = child.try_wait().unwrap().is_none();
-
-    // The concurrent mode writer, modelled as the file edit it makes while it
-    // holds the lock (we hold it, so the real command cannot run here).
-    let config_path = sb.root().join("config.yml");
-    let mut config: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    config["defaults"]["agent"]["prompt_mode"] = serde_yaml_ng::Value::String("eco".into());
-    std::fs::write(&config_path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
-    drop(held);
-
-    let out = child.wait_with_output().expect("wait orch agent update");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    let (again, sent) = send_again_after_a_switch_to_eco(
+        &sb,
+        &new,
+        &["agent", "update", &id, "--prompt-mode", "inherit"],
+        7,
+        || sb.agent_snapshot(&id),
     );
-    assert!(waiting, "the update must wait for the held lock: {text}");
+
+    let text = again.all();
     assert!(
-        !out.status.success(),
+        !again.ok(),
         "inherit after a concurrent switch to eco must be refused: {text}"
     );
-    assert!(text.contains("inherits project eco"), "{text}");
+    assert!(
+        text.contains("inherits project eco"),
+        "{}\n{text}",
+        sent.report(&sb, &again)
+    );
     assert_eq!(
-        sb.agent_bytes(),
+        sb.agent_snapshot(&id),
         before,
-        "refused update changed agent bytes"
+        "refused update changed the stored agent"
     );
 }
 
@@ -1177,63 +1760,6 @@ fn empty_project_with_custom_template(new: &Reader) -> Sandbox {
     sb
 }
 
-/// The concurrent mode writer, modelled as the file edit it makes while it
-/// holds the lock (the test holds it, so the real command cannot run here).
-fn switch_project_to_eco_on_disk(sb: &Sandbox) {
-    let config_path = sb.root().join("config.yml");
-    let mut config: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
-    config["defaults"]["agent"]["prompt_mode"] = serde_yaml_ng::Value::String("eco".into());
-    std::fs::write(&config_path, serde_yaml_ng::to_string(&config).unwrap()).unwrap();
-}
-
-/// Hold `.definition.lock`, start `orch <args>`, check after 1 s that it is
-/// still waiting on the lock, switch the project to eco and release. Returns
-/// whether it waited, its exit status and its combined output.
-fn deploy_while_a_mode_writer_holds_the_lock(
-    sb: &Sandbox,
-    new: &Reader,
-    args: &[&str],
-) -> (bool, std::process::ExitStatus, String) {
-    use std::process::Stdio;
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .unwrap();
-    let held = runtime
-        .block_on(orch_infra::storage::fs_utils::mutation_lock(
-            &sb.root().join(".definition.lock"),
-        ))
-        .expect("hold the definition lock");
-
-    let mut child = sb
-        .command(new)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn orch");
-    // The command builds its engine (project normal) and then waits on the
-    // lock, which it polls for up to 5 s; still running after 1 s means it is
-    // waiting there. Before ruling 31 it finished at once against the
-    // engine's snapshot.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    let waiting = child.try_wait().unwrap().is_none();
-
-    switch_project_to_eco_on_disk(sb);
-    drop(held);
-
-    let out = child.wait_with_output().expect("wait orch");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (waiting, out.status, text)
-}
-
 fn agent_count(sb: &Sandbox, new: &Reader) -> usize {
     let list = sb.run(new, &["--json", "agent", "list"], None);
     let listed: serde_json::Value = serde_json::from_str(&list.stdout).expect("agent list json");
@@ -1241,61 +1767,72 @@ fn agent_count(sb: &Sandbox, new: &Reader) -> usize {
 }
 
 /// Built-in legacy roster (`orch org deploy data-lab`, `commands/org.rs`):
-/// it waits on the definition lock like `agent add`, and its inheriting
-/// agents are checked against the project config read inside the lock, so a
-/// switch to eco that landed while it waited refuses the deploy and creates
-/// no agent.
+/// its first creation is refused as overloaded while the write transaction is
+/// held, and the command reports that itself with exit code 1. Sent again after
+/// a switch to eco, its inheriting agents are refused and none is created.
 #[test]
-fn a_builtin_org_deploy_waits_on_the_definition_lock_and_is_refused_after_a_concurrent_switch_to_eco()
+fn a_builtin_org_deploy_waits_on_the_write_transaction_and_is_refused_after_a_concurrent_switch_to_eco()
  {
     let new = new_reader();
     let sb = empty_project_with_custom_template(&new);
 
-    let (waiting, status, text) =
-        deploy_while_a_mode_writer_holds_the_lock(&sb, &new, &["org", "deploy", "data-lab"]);
+    let (again, sent) =
+        send_again_after_a_switch_to_eco(&sb, &new, &["org", "deploy", "data-lab"], 1, || {
+            agent_count(&sb, &new)
+        });
 
-    assert!(waiting, "org deploy must wait for the held lock: {text}");
+    let text = again.all();
     assert!(
-        !status.success(),
+        !again.ok(),
         "an inheriting agent after a concurrent switch to eco must be refused: {text}"
     );
-    assert!(text.contains("inherits project eco"), "{text}");
+    assert!(
+        text.contains("inherits project eco"),
+        "{}\n{text}",
+        sent.report(&sb, &again)
+    );
     assert_eq!(agent_count(&sb, &new), 0, "the refused deploy left agents");
 }
 
 /// Bundle deploy (`orch org deploy a-team`, `org_templates::deploy_bundle`):
-/// same contract; preflight and creation run under the lock.
+/// same contract; preflight and creation run in the write transaction.
 #[test]
-fn a_bundle_org_deploy_waits_on_the_definition_lock_and_is_refused_after_a_concurrent_switch_to_eco()
+fn a_bundle_org_deploy_waits_on_the_write_transaction_and_is_refused_after_a_concurrent_switch_to_eco()
  {
     let new = new_reader();
     let sb = empty_project_with_custom_template(&new);
 
-    let (waiting, status, text) =
-        deploy_while_a_mode_writer_holds_the_lock(&sb, &new, &["org", "deploy", "a-team"]);
+    let (again, sent) =
+        send_again_after_a_switch_to_eco(&sb, &new, &["org", "deploy", "a-team"], 7, || {
+            agent_count(&sb, &new)
+        });
 
-    assert!(waiting, "bundle deploy must wait for the held lock: {text}");
+    let text = again.all();
     assert!(
-        !status.success(),
+        !again.ok(),
         "an inheriting agent after a concurrent switch to eco must be refused: {text}"
     );
-    assert!(text.contains("inherits project eco"), "{text}");
+    assert!(
+        text.contains("inherits project eco"),
+        "{}\n{text}",
+        sent.report(&sb, &again)
+    );
     assert_eq!(agent_count(&sb, &new), 0, "the refused deploy left agents");
 }
 
 /// `agent shop --template/--template-dir` (`template_shop.rs`): the picker
 /// needs a terminal, and its post-pick step sends exactly one `AgentCreate`
 /// request to the daemon, the same request `orch agent add` sends. So this
-/// drives that request through the binary: it waits on the daemon's
-/// definition lock and is refused against the eco config the daemon reads
-/// inside it.
+/// drives that request through the binary: refused as overloaded while the
+/// write transaction is held, and refused against the eco config when sent
+/// again after the switch.
 #[test]
-fn an_agent_create_from_the_shop_waits_on_the_definition_lock_and_is_refused_after_a_concurrent_switch_to_eco()
+fn an_agent_create_from_the_shop_waits_on_the_write_transaction_and_is_refused_after_a_concurrent_switch_to_eco()
  {
     let new = new_reader();
     let sb = empty_project_with_custom_template(&new);
 
-    let (waiting, status, text) = deploy_while_a_mode_writer_holds_the_lock(
+    let (again, sent) = send_again_after_a_switch_to_eco(
         &sb,
         &new,
         &[
@@ -1307,14 +1844,20 @@ fn an_agent_create_from_the_shop_waits_on_the_definition_lock_and_is_refused_aft
             "--workspace-mode",
             "shared",
         ],
+        7,
+        || agent_count(&sb, &new),
     );
 
-    assert!(waiting, "the create must wait for the held lock: {text}");
+    let text = again.all();
     assert!(
-        !status.success(),
+        !again.ok(),
         "an inheriting agent after a concurrent switch to eco must be refused: {text}"
     );
-    assert!(text.contains("inherits project eco"), "{text}");
+    assert!(
+        text.contains("inherits project eco"),
+        "{}\n{text}",
+        sent.report(&sb, &again)
+    );
     assert_eq!(
         agent_count(&sb, &new),
         0,

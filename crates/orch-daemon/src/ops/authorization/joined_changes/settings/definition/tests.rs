@@ -531,14 +531,19 @@ async fn a_null_limit_is_kept_and_only_a_whole_definition_states_one() {
         }
 
         let null = json!({"scheduling": {"max_concurrent_agents": null}});
-        for request in [
-            patch(null.clone()),
-            wish("patch", null.clone(), "explicit", "default"),
-        ] {
-            let message = fixture.refused(&request, ErrorCode::InvalidArguments).await;
-            assert!(message.contains("config.set"), "{message}");
-            assert!(message.contains("agent_limit"), "{message}");
-        }
+        let source = if seeded.is_some() {
+            "stored"
+        } else {
+            "default"
+        };
+        let message = fixture
+            .refused(
+                &wish("patch", null.clone(), "explicit", source),
+                ErrorCode::InvalidArguments,
+            )
+            .await;
+        assert!(message.contains("config.set"), "{message}");
+        assert!(message.contains("agent_limit \"explicit\""), "{message}");
         let document = parsed(&fixture.get().await);
         for request in [
             update(&without(document.clone(), CAP)),
@@ -562,6 +567,10 @@ async fn a_null_limit_is_kept_and_only_a_whole_definition_states_one() {
             parsed(&reply)["scheduling"].get("max_concurrent_agents"),
             Some(&Value::Null)
         );
+        let reply = fixture.applied(&patch(null)).await;
+        assert_eq!(fixture.row(CAP_ROW).await, None);
+        assert_eq!(reply.agent_limit_source, AgentLimitSource::Default);
+        assert_eq!(parsed(&reply)["scheduling"]["max_concurrent_agents"], 6);
         fixture.close().await;
     }
 }
@@ -691,7 +700,10 @@ async fn only_known_settings_are_accepted_and_refusals_name_the_member() {
             "project.extra",
         ),
         (json!({"project": 4}), "project"),
-        (json!({"project": null}), "project"),
+        (
+            json!({"project": null}),
+            "project: a parent is not assigned itself",
+        ),
         (json!({"retention": {"events": []}}), "retention.events"),
         (json!({"defaults.agent": {}}), "defaults.agent"),
         (json!({"project.name": "fern"}), "project.name"),

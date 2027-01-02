@@ -13,10 +13,28 @@
 //!   `listening <socket>` line, an exit status, a file), never a fixed sleep.
 #![allow(dead_code, reason = "each daemon_lifecycle* test crate uses a subset")]
 
+#[path = "../common/switch_fixture.rs"]
+pub mod switch_fixture;
+
+#[path = "../common/native.rs"]
+pub mod native;
+
 pub mod frontends;
 #[cfg(target_os = "linux")]
 mod orphans;
 
+use orch_client::{
+    Project,
+    lane::paging::{Listed, list_all},
+    protocol3::call::{CallRequest, Session},
+};
+use orch_domain::{Run, RunStatus};
+use orch_proto::{
+    bounded::Id,
+    discovery::DaemonRecord,
+    handshake::{Caller, CallerKind, SessionMode},
+    ops::{Request, args::RunListArgs},
+};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::fs;
@@ -39,7 +57,7 @@ const EXIT_POLL: Duration = Duration::from_millis(50);
 
 /// An isolated project dir + short socket dir.
 pub struct Sandbox {
-    project: tempfile::TempDir,
+    project: native::Layout,
     short: tempfile::TempDir,
     #[cfg(target_os = "linux")]
     _watchdog: orphans::Watchdog,
@@ -48,8 +66,7 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new() -> Sandbox {
-        let project = tempfile::tempdir().unwrap();
-        fs::create_dir(project.path().join("home")).unwrap();
+        let project = native::Layout::in_scratch(native::scratch(".tmp"));
         let short = tempfile::Builder::new()
             .prefix("dl-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -84,9 +101,7 @@ impl Sandbox {
 
     /// Keep the default in-project socket short regardless of the ambient TMPDIR.
     pub fn with_short_project_root(mut self) -> Self {
-        let project = tempfile::tempdir_in(self.short_dir()).unwrap();
-        fs::create_dir(project.path().join("home")).unwrap();
-        self.project = project;
+        self.project = native::Layout::in_scratch(native::scratch_in(self.short_dir(), ".tmp"));
         self
     }
 
@@ -131,23 +146,24 @@ impl Sandbox {
 
     /// A start command; `extra` follows `daemon start`.
     pub fn start_cmd(&self, extra: &[&str]) -> Command {
+        switch_fixture::require_hosted_ci();
         let mut cmd = self.orch();
         cmd.args(["daemon", "start"]).args(extra);
         cmd
     }
 
-    /// `orch init` plus a fast dispatch tick.
+    /// `orch init`. A native project keeps its settings in the database, which
+    /// only a daemon writes, so the fast dispatch tick is set while seeding
+    /// ([`Sandbox::seed_agent_task`]).
     pub fn init_project(&self) {
-        let out = self.run(&["init", "--name", "proj", "--adapter", "shell"]);
+        let mut cmd = self.orch();
+        cmd.args(["init", "--name", "proj", "--adapter", "shell"])
+            .env("GIT_AUTHOR_NAME", "Bootstrap Test")
+            .env("GIT_AUTHOR_EMAIL", "bootstrap@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Bootstrap Test")
+            .env("GIT_COMMITTER_EMAIL", "bootstrap@example.invalid");
+        let out = output_with_deadline(cmd, CALL);
         assert!(out.status.success(), "{}", text(&out.stderr));
-        let config = self.state_dir().join("config.yml");
-        let body = fs::read_to_string(&config).unwrap();
-        assert!(body.contains("poll_interval_ms: 10000"), "{body}");
-        fs::write(
-            &config,
-            body.replace("poll_interval_ms: 10000", "poll_interval_ms: 300"),
-        )
-        .unwrap();
     }
 
     /// Seed one task assigned to a `sleep 120` stand-in through a throwaway
@@ -158,10 +174,13 @@ impl Sandbox {
     }
 
     /// Seed one shell agent running `command` plus one task assigned to it,
-    /// through a throwaway daemon (dispatch OFF) that is stopped afterwards.
-    /// Returns `(agent, task)` ids.
+    /// through a throwaway daemon (dispatch OFF) that is stopped afterwards,
+    /// and give the daemons started later a fast dispatch tick. Returns
+    /// `(agent, task)` ids.
     pub fn seed_agent_task(&self, name: &str, command: &str, title: &str) -> (String, String) {
-        let mut seeder = start_ready(self, &[], "seed");
+        let mut seeder = start_ready(self, &["--dispatch", "off"], "seed");
+        let out = self.run(&["config", "set", "scheduling.poll_interval_ms", "300"]);
+        assert!(out.status.success(), "{}", text(&out.stderr));
         let out = self.run(&[
             "agent",
             "add",
@@ -188,15 +207,9 @@ impl Sandbox {
         serde_json::from_str(&fs::read_to_string(self.state_dir().join("state.json")).ok()?).ok()
     }
 
-    /// The agent pid the daemon recorded for `task`, once it is running.
     pub fn running_pid(&self, task: &str) -> Option<u32> {
         let state = self.state_json()?;
         u32::try_from(state["running"][task]["pid"].as_u64()?).ok()
-    }
-
-    pub fn running_run_id(&self, task: &str) -> Option<String> {
-        let state = self.state_json()?;
-        Some(state["running"][task]["run_id"].as_str()?.to_owned())
     }
 
     pub fn run_status(&self, run_id: &str) -> Option<String> {
@@ -207,6 +220,100 @@ impl Sandbox {
 
     pub fn daemon_json(&self) -> Option<Value> {
         serde_json::from_str(&fs::read_to_string(self.state_dir().join("daemon.json")).ok()?).ok()
+    }
+
+    /// List persisted runs through the live daemon, optionally for one task.
+    pub fn runs(&self, task: Option<&str>) -> Vec<Run> {
+        let root = self.root();
+        let project = Project::discover(&root, Some(&root)).expect("fixture project identity");
+        let socket = self.socket();
+        let record = DaemonRecord::decode(
+            &fs::read(native::endpoint_record(&root)).expect("read fixture discovery record"),
+        )
+        .expect("decode fixture discovery record");
+        assert_eq!(record.project_root.as_path(), root);
+        assert_eq!(record.project_id, project.id);
+        assert_eq!(record.socket.as_path(), socket);
+        assert_eq!(record.protocol, orch_proto::v3::PROTOCOL);
+        assert_eq!(record.binary.as_str(), orch_proto::BINARY_VERSION);
+
+        // Project::discover gives us the state-directory identity, but it
+        // does not mark the project as pointed. Select protocol 3 explicitly
+        // as native::with_client does, and use the paged reader for run.list.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("fixture client runtime")
+            .block_on(async {
+                tokio::time::timeout(CALL, async {
+                    let stream = tokio::net::UnixStream::connect(socket)
+                        .await
+                        .expect("connect to fixture socket");
+                    let mut client = Session::from_stream(
+                        project,
+                        stream,
+                        Caller {
+                            kind: CallerKind::Cli,
+                            agent_id: None,
+                            pid: None,
+                        },
+                        SessionMode::Normal,
+                    )
+                    .await
+                    .expect("fixture protocol-3 handshake");
+                    assert_eq!(client.welcome().instance, record.instance);
+                    assert_eq!(client.welcome().pid, record.pid);
+                    let request = Request::RunList(RunListArgs {
+                        task_id: task.map(|id| Id::new(id).expect("fixture task ID")),
+                        agent_id: None,
+                        since_ms: None,
+                        limit: None,
+                    });
+                    let listed = list_all(request, async |req, page| {
+                        let mut call = CallRequest::new(req);
+                        call.page = Some(page);
+                        client.call(call).await
+                    })
+                    .await
+                    .expect("fixture run.list reply");
+                    let Listed::Runs(runs) = listed else {
+                        panic!("fixture run.list returned another list type");
+                    };
+                    runs
+                })
+                .await
+                .expect("fixture run.list deadline")
+            })
+    }
+
+    /// The agent pid the daemon recorded for `task`, once it is running.
+    pub fn native_running_pid(&self, task: &str) -> Option<u32> {
+        self.running_run(task)?.pid
+    }
+
+    pub fn running_run_id(&self, task: &str) -> Option<String> {
+        Some(self.running_run(task)?.id)
+    }
+
+    fn running_run(&self, task: &str) -> Option<Run> {
+        self.runs(Some(task))
+            .into_iter()
+            .find(|run| run.status == RunStatus::Running && run.pid.is_some())
+    }
+
+    pub fn native_run_status(&self, run_id: &str) -> Option<RunStatus> {
+        self.runs(None)
+            .into_iter()
+            .find(|run| run.id == run_id)
+            .map(|run| run.status)
+    }
+
+    pub fn endpoint_record(&self) -> PathBuf {
+        native::endpoint_record(&self.root())
+    }
+
+    pub fn endpoint_json(&self) -> Option<Value> {
+        serde_json::from_slice(&fs::read(self.endpoint_record()).ok()?).ok()
     }
 
     /// `orch --json daemon status` as a typed result; `Err` is the output.
@@ -236,7 +343,6 @@ pub fn orch_command_with(exe: &Path, root: &Path, socket: &Path, test_root: &Pat
     let mut cmd = Command::new(exe);
     cmd.env_clear()
         .current_dir(root)
-        .env("HOME", root.join("home"))
         .env("PATH", "/usr/bin:/bin")
         .env("NO_COLOR", "1")
         .env("TERM", "xterm-256color")
@@ -245,6 +351,7 @@ pub fn orch_command_with(exe: &Path, root: &Path, socket: &Path, test_root: &Pat
         .env("ORCH_SOCKET", socket)
         .env("ORCH_TEST_SOCKET_ROOT", test_root)
         .process_group(0);
+    native::apply(&mut cmd, root, &root.join("home"));
     cmd
 }
 
@@ -259,6 +366,7 @@ pub fn output_with_deadline(cmd: Command, within: Duration) -> Output {
 
 /// Like [`output_with_deadline`], also returning the (reaped) child's pid.
 pub fn output_and_pid(mut cmd: Command, within: Duration) -> (Output, u32) {
+    switch_fixture::check_launch(&cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -386,9 +494,12 @@ pub enum Outcome {
 }
 
 /// A foreground `orch daemon start` child: readiness by its `listening`
-/// line, process group killed on drop.
+/// line, process group killed on drop unless the daemon has been reaped.
 pub struct DaemonChild {
     child: Child,
+    /// The daemon has been reaped, or cannot be waited for. Its number may then
+    /// name another process, so no group is signalled by it again.
+    released: bool,
     lines: Receiver<Option<String>>,
     stderr_path: PathBuf,
     pub pid: u32,
@@ -396,10 +507,17 @@ pub struct DaemonChild {
 
 impl DaemonChild {
     pub fn spawn(mut cmd: Command, stderr_file: PathBuf) -> DaemonChild {
+        switch_fixture::require_hosted_ci();
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&stderr_file).unwrap());
-        let mut child = cmd.spawn().unwrap();
+        DaemonChild::adopt(cmd.spawn().unwrap(), stderr_file)
+    }
+
+    /// Take over a running child that leads its own group and has its stdout
+    /// piped. It starts nothing; [`spawn`](DaemonChild::spawn) is how a daemon
+    /// is started.
+    pub fn adopt(mut child: Child, stderr_path: PathBuf) -> DaemonChild {
         let pid = child.id();
         let stdout = child.stdout.take().unwrap();
         let (tx, lines) = mpsc::channel();
@@ -418,10 +536,19 @@ impl DaemonChild {
         });
         DaemonChild {
             child,
+            released: false,
             lines,
-            stderr_path: stderr_file,
+            stderr_path,
             pid,
         }
+    }
+
+    /// The one place the daemon is reaped.
+    fn try_reap(&mut self) -> Option<ExitStatus> {
+        let looked = self.child.try_wait();
+        // An error leaves the number in doubt, so it counts as given up.
+        self.released |= !matches!(looked, Ok(None));
+        looked.expect("wait for the daemon child")
     }
 
     /// Block until `listening ...` or exit, under a deadline.
@@ -442,7 +569,7 @@ impl DaemonChild {
                     return Outcome::Exited(self.wait_exit(left.max(CALL)));
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(status) = self.child.try_wait().unwrap() {
+                    if let Some(status) = self.try_reap() {
                         // Exited. A readiness line printed just before exit may
                         // still be queued: prefer it over the exit.
                         while let Ok(Some(line)) = self.lines.recv_timeout(EXIT_POLL) {
@@ -472,7 +599,7 @@ impl DaemonChild {
     pub fn wait_exit(&mut self, within: Duration) -> ExitStatus {
         let deadline = Instant::now() + within;
         loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.try_reap() {
                 return status;
             }
             assert!(
@@ -501,8 +628,13 @@ impl DaemonChild {
 
 impl Drop for DaemonChild {
     fn drop(&mut self) {
-        // Own process group (`process_group(0)` in `Sandbox::orch`).
-        if let Ok(pgid) = i32::try_from(self.pid) {
+        // Own process group (`process_group(0)` in `Sandbox::orch`). The number
+        // is ours only until the daemon is reaped. What a reaped daemon left
+        // behind is for the sandbox's watchdog, which selects each process by
+        // what it runs and where it works.
+        if !self.released
+            && let Ok(pgid) = i32::try_from(self.pid)
+        {
             let _ = nix::sys::signal::killpg(
                 nix::unistd::Pid::from_raw(pgid),
                 nix::sys::signal::Signal::SIGKILL,

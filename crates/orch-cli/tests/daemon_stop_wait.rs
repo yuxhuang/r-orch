@@ -45,29 +45,46 @@ fn plain_status_names_ownership_socket_instance_and_running_count() {
             "missing {line:?}: {plain}"
         );
     }
-    // Removing this owner's PID lock makes the live RPC report LOST.
-    std::fs::remove_file(sandbox.state_dir().join("orchestry.lock")).unwrap();
-    // A request already accepted when ownership is lost can be refused once with
-    // `request cancelled before execution`; the next reply must say lost.
-    let mut tolerated_cancellation = false;
-    daemon_support::wait_for(READY, "ownership loss", || {
-        ownership_loss_probe(&mut tolerated_cancellation, sandbox.status())
-    });
-    let output = sandbox.run(&["daemon", "status"]);
-    assert!(output.status.success(), "{}", text(&output.stderr));
+    // Ownership is the kernel lock on the data directory, held for the whole
+    // run and released only by the owner's exit. A second owner is refused.
+    // A daemon that loses the lock ends by itself with exit code 1 (P14, in
+    // daemon_ownership_notice); it does not report LOST.
     assert!(
-        text(&output.stdout)
-            .lines()
-            .any(|line| line == "  ownership: LOST — stop and restart the daemon")
+        daemon_support::native::lock_is_held(&sandbox.root()),
+        "the running owner does not hold its data lock"
     );
     assert!(sandbox.run(&["daemon", "stop"]).status.success());
     assert!(daemon.wait_exit(READY).success());
+    assert!(
+        !daemon_support::native::lock_is_held(&sandbox.root()),
+        "the stopped owner kept its data lock"
+    );
+}
+
+#[test]
+fn the_native_owner_holds_its_data_lock_until_clean_exit() {
+    let sandbox = Sandbox::new();
+    sandbox.init_project();
+    let mut daemon = start_ready(&sandbox, &[], "kernel-custody");
+    // Ownership is the kernel lock on the data directory, held for the whole
+    // run and released only by the owner's exit. A second owner is refused.
+    assert!(
+        daemon_support::native::lock_is_held(&sandbox.root()),
+        "the running owner does not hold its data lock"
+    );
+    assert!(sandbox.run(&["daemon", "stop"]).status.success());
+    assert!(daemon.wait_exit(READY).success());
+    assert!(
+        !daemon_support::native::lock_is_held(&sandbox.root()),
+        "the stopped owner kept its data lock"
+    );
 }
 
 #[test]
 fn committed_context_set_with_discarded_reply_is_reported_as_unknown() {
-    use orch_client::{Client, ClientConfig, Project};
-    use orch_proto::ops::{Request, args, results};
+    use orch_client::ClientConfig;
+    use orch_client::lane::Connection;
+    use orch_proto::ops::{args, results};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let sandbox = Sandbox::new();
@@ -113,8 +130,10 @@ fn committed_context_set_with_discarded_reply_is_reported_as_unknown() {
             mode: orch_proto::handshake::SessionMode::Normal,
             agent_context: false,
         };
-        let mut client = Client::from_stream(
-            Project::discover(&sandbox.root(), None).unwrap(),
+        // The lane is chosen from the pointed project, as every client does:
+        // a protocol-2 session to this daemon would be refused as skew.
+        let mut client = Connection::from_stream(
+            config.project().unwrap(),
             stream,
             config.caller.clone(),
             config.mode,
@@ -122,11 +141,11 @@ fn committed_context_set_with_discarded_reply_is_reported_as_unknown() {
         .await
         .unwrap();
         let error = client
-            .call::<Option<results::ContextEntry>>(Request::ContextSet(args::ContextSetArgs {
+            .request(args::ContextSetArgs {
                 key: "replylost".try_into().unwrap(),
                 value: "committed".try_into().unwrap(),
                 ttl_ms: None,
-            }))
+            })
             .await
             .unwrap_err();
         relay.await.unwrap();
@@ -137,11 +156,11 @@ fn committed_context_set_with_discarded_reply_is_reported_as_unknown() {
             "{text}"
         );
         assert!(!text.contains("Start it with"), "{text}");
-        let mut inspect = Client::connect(&config).await.unwrap();
+        let mut inspect = Connection::connect(&config).await.unwrap();
         let stored: Option<results::ContextEntry> = inspect
-            .call(Request::ContextGet(args::ContextGetArgs {
+            .request(args::ContextGetArgs {
                 key: "replylost".try_into().unwrap(),
-            }))
+            })
             .await
             .unwrap();
         assert_eq!(stored.unwrap().value, "committed");

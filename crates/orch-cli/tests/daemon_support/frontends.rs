@@ -1,7 +1,7 @@
 //! Drivers for every frontend kind (T2a): CLI, TUI (real `orch tui` in a
 //! private tmux), `orch web`, and `orch mcp` over stdio, all against a
 //! [`Scene`] that fixes what the daemon looks like (absent, stale socket, or a
-//! live daemon of a different protocol version).
+//! handshake peer of a different protocol version).
 //!
 //! Hermeticity is inherited from [`orch_command`]: cleared environment,
 //! private `HOME` and global config, a short socket path under a 0700 `/tmp`
@@ -10,10 +10,17 @@
 #![allow(dead_code, reason = "each daemon_* test crate uses a subset")]
 
 use super::*;
+use orch_proto::bounded::{BoundedString, Id};
+use orch_proto::discovery::{DISCOVERY_SCHEMA, DaemonRecord};
+use orch_proto::handshake::{
+    HANDSHAKE_TIMEOUT, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, Welcome,
+};
+use orch_proto::ndjson::{FrameReader, write_frame};
+use orch_proto::path::WirePath;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixListener;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -26,21 +33,99 @@ pub enum Cond {
     NoSocket,
     /// A socket inode a crashed owner left behind: connecting is refused.
     StaleSocket,
-    /// A live daemon whose protocol is one ahead of this binary's.
+    /// A handshake-only peer whose protocol is one ahead of this binary's.
     Skew,
 }
 
-struct HarnessKeep {
-    runtime: tokio::runtime::Runtime,
-    daemon: Option<orch_daemon::testing::DaemonHarness>,
-    own: Own,
-    #[cfg(target_os = "linux")]
-    _watchdog: super::orphans::Watchdog,
+pub const NATIVE_PROTOCOL: u32 = orch_proto::v3::PROTOCOL;
+pub const SKEW_PROTOCOL: u32 = NATIVE_PROTOCOL + 1;
+
+/// Bind a private listener for the pointed project without inheriting the
+/// test runner's data home or adapter environment.
+pub fn pointed_harness(root: &Path, home: &Path) -> orch_daemon::testing::HarnessBuilder {
+    switch_fixture::require_hosted_ci();
+    orch_daemon::testing::DaemonHarness::builder()
+        .environment([
+            ("HOME".into(), home.as_os_str().to_owned()),
+            (
+                "ORCH_DATA_HOME".into(),
+                switch_fixture::data_home(root).into_os_string(),
+            ),
+        ])
+        .global_config_path(home.join("global.yml"))
+        .on_socket()
 }
 
-enum Keep {
-    Sandbox(Sandbox),
-    Harness(Box<HarnessKeep>),
+/// A private socket that speaks only the frozen hello/welcome exchange.
+struct SkewPeer {
+    // Dropping this runtime cancels the accept loop before the sandbox drops.
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl SkewPeer {
+    fn bind(root: &Path, socket: &Path, executable: &Path) -> Self {
+        let project = orch_client::Project::discover(root, Some(root)).expect("fixture project");
+        let welcome = Welcome {
+            protocol: SKEW_PROTOCOL,
+            binary: BoundedString::new(orch_proto::BINARY_VERSION).expect("fixture version"),
+            project_root: WirePath::new(root).expect("fixture project path"),
+            project_id: project.id,
+            instance: Id::new("skew-fixture").expect("fixture instance"),
+            pid: std::process::id(),
+            compatible: false,
+            stop_state: None,
+        };
+        let record = DaemonRecord {
+            schema: DISCOVERY_SCHEMA,
+            project_root: welcome.project_root.clone(),
+            project_id: welcome.project_id,
+            socket: WirePath::new(socket).expect("fixture socket path"),
+            pid: welcome.pid,
+            binary: welcome.binary.clone(),
+            protocol: welcome.protocol,
+            executable: WirePath::new(executable).expect("fixture binary path"),
+            started_at: Id::new("2026-01-01T00:00:00Z").expect("fixture start time"),
+            instance: welcome.instance.clone(),
+        };
+        let record_path = native::endpoint_record(root);
+        native::private_dir(record_path.parent().expect("fixture record parent"));
+        let record_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(record_path)
+            .expect("create fixture endpoint record");
+        serde_json::to_writer(record_file, &record).expect("write fixture endpoint record");
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("handshake peer runtime");
+        let listener = {
+            let _entered = runtime.enter();
+            tokio::net::UnixListener::bind(socket).expect("bind the private skew socket")
+        };
+        let reply = HandshakeReply::welcome(welcome);
+        runtime.spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept fixture connection");
+                let mut reader = FrameReader::new(tokio::io::BufReader::new(&mut stream));
+                let hello = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    reader.read::<HelloFrame>(MAX_HANDSHAKE_BYTES),
+                )
+                .await;
+                // A connect-only probe can close without sending a hello.
+                if let Ok(Ok(Some(hello))) = hello {
+                    assert_eq!(hello.hello.project_id, project.id);
+                    let _ = write_frame(&mut stream, &reply, MAX_HANDSHAKE_BYTES).await;
+                }
+                // Closing after the welcome matches the daemon's skew path.
+            }
+        });
+        Self { _runtime: runtime }
+    }
 }
 
 /// One isolated project + endpoint in a given [`Cond`].
@@ -49,77 +134,43 @@ pub struct Scene {
     pub socket: PathBuf,
     pub test_root: PathBuf,
     pub cond: Cond,
-    keep: Keep,
+    _skew: Option<SkewPeer>,
+    sandbox: Sandbox,
 }
 
 impl Scene {
     pub fn new(cond: Cond) -> Scene {
-        match cond {
-            Cond::NoSocket | Cond::StaleSocket => {
-                let sandbox = Sandbox::new().with_own_binary();
-                sandbox.init_project();
-                if cond == Cond::StaleSocket {
-                    drop(UnixListener::bind(sandbox.socket()).unwrap());
-                    assert!(sandbox.socket().exists());
-                }
-                Scene {
-                    root: sandbox.root(),
-                    socket: sandbox.socket(),
-                    test_root: sandbox.short_dir().to_path_buf(),
-                    cond,
-                    keep: Keep::Sandbox(sandbox),
-                }
+        let sandbox = Sandbox::new().with_own_binary();
+        sandbox.init_project();
+        let root = sandbox.root();
+        let socket = sandbox.socket();
+        let skew = match cond {
+            Cond::NoSocket => None,
+            Cond::StaleSocket => {
+                drop(UnixListener::bind(&socket).expect("bind stale fixture socket"));
+                assert!(socket.exists());
+                None
             }
-            Cond::Skew => {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .unwrap();
-                let daemon = runtime
-                    .block_on(
-                        orch_daemon::testing::DaemonHarness::builder()
-                            .on_socket()
-                            .versions(orch_proto::LOCAL_PROTOCOL + 1, orch_proto::BINARY_VERSION)
-                            .start(),
-                    )
-                    .unwrap();
-                let root = daemon.project_root().to_path_buf();
-                let socket = daemon.socket().unwrap().to_path_buf();
-                let test_root = socket.parent().unwrap().to_path_buf();
-                #[cfg(target_os = "linux")]
-                let watchdog = super::orphans::Watchdog::new(&root, &test_root);
-                let own = Own::new(&root, &socket);
-                Scene {
-                    root,
-                    socket,
-                    test_root,
-                    cond,
-                    keep: Keep::Harness(Box::new(HarnessKeep {
-                        runtime,
-                        daemon: Some(daemon),
-                        own,
-                        #[cfg(target_os = "linux")]
-                        _watchdog: watchdog,
-                    })),
-                }
-            }
+            Cond::Skew => Some(SkewPeer::bind(&root, &socket, sandbox.own().exe())),
+        };
+        Scene {
+            root,
+            socket,
+            test_root: sandbox.short_dir().to_path_buf(),
+            cond,
+            _skew: skew,
+            sandbox,
         }
     }
 
     pub fn sandbox(&self) -> &Sandbox {
-        match &self.keep {
-            Keep::Sandbox(sandbox) => sandbox,
-            Keep::Harness(_) => panic!("a skew scene has no sandbox"),
-        }
+        assert_ne!(self.cond, Cond::Skew, "a skew scene cannot start a daemon");
+        &self.sandbox
     }
 
     /// The names and folders that make a process this scene's.
     pub fn own(&self) -> &Own {
-        match &self.keep {
-            Keep::Sandbox(sandbox) => sandbox.own(),
-            Keep::Harness(keep) => &keep.own,
-        }
+        self.sandbox.own()
     }
 
     /// An `orch` command aimed at this scene.
@@ -147,8 +198,8 @@ impl Scene {
                     "No orch daemon is running for {root} (daemon is orch {bin} protocol {theirs}, \
                      this client is orch {bin} protocol {ours})",
                     bin = orch_proto::BINARY_VERSION,
-                    theirs = orch_proto::LOCAL_PROTOCOL + 1,
-                    ours = orch_proto::LOCAL_PROTOCOL,
+                    theirs = SKEW_PROTOCOL,
+                    ours = NATIVE_PROTOCOL,
                 ),
                 "Start it with: orch daemon stop, then orch daemon start".to_owned(),
             ],
@@ -174,8 +225,15 @@ impl Scene {
 
     /// The project tree and endpoint, to prove a failed client changed nothing.
     pub fn snapshot(&self) -> Snapshot {
+        let data = native::data_dir(&self.root);
         Snapshot {
             project: tree(&self.root),
+            data_tree: tree(&data),
+            // Directory entries and file lengths alone cannot detect an
+            // in-place write. Capture the database, its WAL and the record.
+            db: file_bytes(&data.join("orch.db")),
+            wal: file_bytes(&data.join("orch.db-wal")),
+            record: file_bytes(&native::endpoint_record(&self.root)),
             sockets: harness_free(tree(self.socket.parent().unwrap())),
             endpoint: endpoint_identity(&self.socket),
         }
@@ -183,29 +241,63 @@ impl Scene {
 
     pub fn assert_untouched(&self, who: &str, before: &Snapshot) {
         let after = self.snapshot();
-        assert_eq!(
-            after.endpoint, before.endpoint,
+        assert!(
+            after.endpoint == before.endpoint,
             "{who} touched the endpoint"
         );
-        assert_eq!(
-            after.project, before.project,
-            "{who} changed the project tree (a direct-store write or a repair)"
+        assert_tree_unchanged("project", &before.project, &after.project);
+        assert_tree_unchanged("data", &before.data_tree, &after.data_tree);
+        assert_bytes_unchanged("orch.db", before.db.as_deref(), after.db.as_deref());
+        assert_bytes_unchanged("orch.db-wal", before.wal.as_deref(), after.wal.as_deref());
+        assert_bytes_unchanged(
+            "run/daemon.json",
+            before.record.as_deref(),
+            after.record.as_deref(),
         );
-        assert_eq!(
-            after.sockets, before.sockets,
-            "{who} changed the socket directory"
-        );
+        assert_tree_unchanged("sockets", &before.sockets, &after.sockets);
     }
 }
 
-impl Drop for Scene {
-    fn drop(&mut self) {
-        if let Keep::Harness(keep) = &mut self.keep
-            && let Some(daemon) = keep.daemon.take()
-        {
-            let _ = keep.runtime.block_on(daemon.shutdown());
+fn assert_bytes_unchanged(name: &str, before: Option<&[u8]>, after: Option<&[u8]>) {
+    let length = |bytes: Option<&[u8]>| {
+        bytes.map_or_else(|| "-".to_owned(), |bytes| bytes.len().to_string())
+    };
+    assert!(
+        before == after,
+        "fixture tree changed: data\nfixture entry: {name:?} {} {}",
+        length(before),
+        length(after),
+    );
+}
+
+pub fn assert_tree_unchanged(
+    label: &str,
+    before: &BTreeMap<String, (bool, u64)>,
+    after: &BTreeMap<String, (bool, u64)>,
+) {
+    if before == after {
+        return;
+    }
+    let names: BTreeSet<_> = before.keys().chain(after.keys()).collect();
+    let length = |entry: Option<&(bool, u64)>| {
+        entry.map_or_else(|| "-".to_owned(), |(_, bytes)| bytes.to_string())
+    };
+    let mut changes = String::new();
+    for name in names {
+        let old = before.get(name);
+        let new = after.get(name);
+        if old != new {
+            use std::fmt::Write as _;
+            write!(
+                changes,
+                "\nfixture entry: {name:?} {} {}",
+                length(old),
+                length(new)
+            )
+            .expect("format fixture lengths");
         }
     }
+    panic!("fixture tree changed: {label}{changes}");
 }
 
 /// The TUI pane fixture (`TuiPane`) writes its own wrapper, exit file and tmux
@@ -218,8 +310,20 @@ fn harness_free(mut tree: BTreeMap<String, (bool, u64)>) -> BTreeMap<String, (bo
     tree
 }
 
+fn file_bytes(path: &Path) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("read fixture file {}: {error}", path.display()),
+    }
+}
+
 pub struct Snapshot {
     project: BTreeMap<String, (bool, u64)>,
+    data_tree: BTreeMap<String, (bool, u64)>,
+    db: Option<Vec<u8>>,
+    wal: Option<Vec<u8>>,
+    record: Option<Vec<u8>>,
     sockets: BTreeMap<String, (bool, u64)>,
     endpoint: Option<(u64, u32, u64, i64)>,
 }
@@ -806,10 +910,11 @@ impl TuiPane {
                 "#!/bin/sh\ncd '{root}'\nenv -i HOME='{root}/home' PATH=/usr/bin:/bin NO_COLOR=1 \
                  LANG=en_US.UTF-8 TERM=tmux-256color \
                  ORCHESTRY_GLOBAL_CONFIG_PATH='{root}/global.yml' ORCH_PROJECT_ROOT='{root}' \
-                 ORCH_SOCKET='{sock}' ORCH_TEST_SOCKET_ROOT='{dir}'{extra} \
+                 ORCH_DATA_HOME='{data}' ORCH_SOCKET='{sock}' ORCH_TEST_SOCKET_ROOT='{dir}'{extra} \
                  '{exe}' {args}\nstatus=$?\necho $status > '{exit}.tmp' && mv '{exit}.tmp' '{exit}'\n\
                  exec sleep 600\n",
                 root = root.display(),
+                data = switch_fixture::data_home(root).display(),
                 sock = socket.display(),
                 dir = dir.display(),
                 exe = client.display(),

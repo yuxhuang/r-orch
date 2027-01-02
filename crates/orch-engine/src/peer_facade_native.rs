@@ -1593,7 +1593,12 @@ pub(crate) fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOut
         RunStatus::Succeeded => {
             let proof = task.proof.clone().unwrap_or_default();
             let summary = proof.agent_summary.unwrap_or_default();
-            if summary.starts_with("MERGE CONFLICT:") || summary.starts_with("MERGE ERROR:") {
+            if task.status == TaskStatus::Review
+                && run
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| matches_merge_diagnostic(error, &summary))
+            {
                 return Some(RemoteOutcome::IntegrationFailed {
                     info: summary.clone(),
                     summary,
@@ -1628,6 +1633,25 @@ pub(crate) fn derive_outcome(task: &Task, run: Option<&Run>) -> Option<RemoteOut
         }
         RunStatus::Preparing | RunStatus::Running => None,
     }
+}
+
+fn matches_merge_diagnostic(error: &str, summary: &str) -> bool {
+    if error.starts_with(orch_core::error::WORKSPACE_MERGE_IDENTITY_PREFIX) {
+        // Finish puts the complete refusal before any agent output.
+        return summary == error
+            || summary
+                .strip_prefix(error)
+                .is_some_and(|rest| rest.starts_with("\n\n"));
+    }
+
+    // A generic merge error can retain the warning recorded before Git ran.
+    if let Some((warning, diagnostic)) = error.split_once('\n')
+        && warning.starts_with(Run::MERGE_STARTED_PREFIX)
+    {
+        return diagnostic.starts_with("MERGE ERROR: ") && summary == diagnostic;
+    }
+    (error.starts_with("MERGE CONFLICT: ") || error.starts_with("MERGE ERROR: "))
+        && summary == error
 }
 
 /// The inverse of the collector's `AgentEventKind::to_run_event_type`. Tokens
@@ -1891,9 +1915,7 @@ mod tests {
         assert_eq!(reported.told.len(), reported.states.len());
     }
 
-    /// The outcome a controller is told, case for case as the reference worker
-    /// derives it (the file worker's private `derive_outcome`). The two stay
-    /// private copies in their own crates; this pins the native one.
+    /// The outcomes common to the file and native workers.
     #[test]
     fn an_outcome_settles_exactly_as_the_reference_worker_derives_it() {
         let task = |status: TaskStatus, feedback: Option<&str>| Task {
@@ -1980,7 +2002,7 @@ mod tests {
             derive_outcome(&awaiting, Some(&run(RunStatus::Succeeded, None))),
             None
         );
-        // Succeeded, review failed and integration failed.
+        // Succeeded and review failed.
         assert_eq!(
             derive_outcome(
                 &task(TaskStatus::Done, None),
@@ -2007,19 +2029,75 @@ mod tests {
                 review_results: reviewed.review_results.clone().unwrap(),
             })
         );
-        for merge in ["MERGE CONFLICT: x", "MERGE ERROR: y"] {
-            let mut merged = task(TaskStatus::Done, None);
-            merged.proof = Some(TaskProof {
-                agent_summary: Some(merge.into()),
+    }
+
+    #[test]
+    fn native_peer_requires_a_matching_settled_merge_diagnostic() {
+        let warning = format!("{}branch synthetic", Run::MERGE_STARTED_PREFIX);
+        let refusal = orch_core::Error::WorkspaceMergeIdentity {
+            branch: "orchestry/tsk_test1/synthetic".into(),
+        }
+        .to_string();
+        for (diagnostic, summary, recorded) in [
+            (
+                refusal.as_str(),
+                format!("{refusal}\n\nAgent output"),
+                refusal.clone(),
+            ),
+            (
+                "MERGE CONFLICT: x",
+                "MERGE CONFLICT: x".into(),
+                "MERGE CONFLICT: x".to_owned(),
+            ),
+            (
+                "MERGE ERROR: y",
+                "MERGE ERROR: y".into(),
+                "MERGE ERROR: y".to_owned(),
+            ),
+            (
+                "MERGE ERROR: y",
+                "MERGE ERROR: y".into(),
+                format!("{warning}\nMERGE ERROR: y"),
+            ),
+        ] {
+            let mut task = orch_core::test_support::make_task();
+            task.proof = Some(TaskProof {
+                agent_summary: Some(summary.clone()),
                 ..TaskProof::default()
             });
+            let mut run = Run {
+                task_id: task.id.clone(),
+                status: RunStatus::Succeeded,
+                error: None,
+                ..orch_core::test_support::make_run()
+            };
+            let succeeded = Some(RemoteOutcome::Succeeded {
+                summary: summary.clone(),
+                files_changed: vec![],
+                branch: None,
+                review_results: None,
+                tokens: None,
+            });
+            task.status = TaskStatus::Done;
+            assert_eq!(derive_outcome(&task, Some(&run)), succeeded);
+            task.status = TaskStatus::Review;
+            assert_eq!(derive_outcome(&task, Some(&run)), succeeded);
+
+            run.error = Some(format!("{diagnostic} (different detail)"));
+            assert_eq!(derive_outcome(&task, Some(&run)), succeeded);
+            run.error = Some(warning.clone());
+            assert_eq!(derive_outcome(&task, Some(&run)), succeeded);
+
+            run.error = Some(recorded);
             assert_eq!(
-                derive_outcome(&merged, Some(&run(RunStatus::Succeeded, None))),
+                derive_outcome(&task, Some(&run)),
                 Some(RemoteOutcome::IntegrationFailed {
-                    summary: merge.into(),
-                    info: merge.into(),
+                    summary: summary.clone(),
+                    info: summary,
                 })
             );
+            task.status = TaskStatus::Done;
+            assert_eq!(derive_outcome(&task, Some(&run)), succeeded);
         }
     }
 

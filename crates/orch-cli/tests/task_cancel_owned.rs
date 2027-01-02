@@ -28,8 +28,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use orch_client::protocol3::ordinary::OrdinarySession;
+use orch_domain::RunStatus;
+use orch_proto::{
+    bounded::Id,
+    ops::args::{RunGetArgs, StateGetArgs},
+};
 use serde_json::Value;
 
 #[path = "common/daemon.rs"]
@@ -48,8 +54,11 @@ fn orch_binary() -> PathBuf {
 fn orch_command(daemon: &TestDaemon, dir: &Path) -> Command {
     let mut command = Command::new(orch_binary());
     command
+        .env_clear()
         .current_dir(dir)
+        .env("PATH", "/usr/bin:/bin")
         .env("HOME", dir.join("home"))
+        .env("ORCHESTRY_GLOBAL_CONFIG_PATH", dir.join("home/global.yml"))
         .env("NO_COLOR", "1");
     daemon.apply(&mut command);
     command
@@ -72,27 +81,29 @@ fn stdout_of(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+fn wait_for<T>(
+    daemon: &TestDaemon,
+    within: Duration,
+    mut probe: impl AsyncFnMut(&mut OrdinarySession) -> Option<T>,
+) -> Option<T> {
+    daemon::native::with_client(daemon.root(), daemon.socket(), async |client| {
+        tokio::time::timeout(within, async {
+            loop {
+                if let Some(value) = probe(client).await {
+                    return value;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .ok()
+    })
 }
 
-fn wait_for<T>(within: Duration, mut probe: impl FnMut() -> Option<T>) -> Option<T> {
-    let start = Instant::now();
-    while start.elapsed() < within {
-        if let Some(value) = probe() {
-            return Some(value);
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    None
-}
-
-fn is_alive(pid: u64) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+fn is_alive(pid: u32) -> bool {
+    let pid = i32::try_from(pid).expect("native PID fits in pid_t");
+    assert!(pid > 0, "liveness probe requires one process");
+    nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
 }
 
 /// Reaps the background `orch run <id>` observer even when an assertion
@@ -110,23 +121,9 @@ impl Drop for Observer {
 
 #[test]
 fn cancel_through_the_daemon_kills_the_live_agent_process() {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = daemon::switch_fixture::ProjectDir::new();
     let dir = temp.path();
-    std::fs::create_dir_all(dir.join("home")).expect("home");
-
-    // `init` is one of the two commands that need no daemon.
-    let init = Command::new(orch_binary())
-        .args(["init", "--name", "proj", "--adapter", "shell"])
-        .current_dir(dir)
-        .env("HOME", dir.join("home"))
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("orch init runs");
-    assert!(
-        init.status.success(),
-        "{}",
-        String::from_utf8_lossy(&init.stderr)
-    );
+    daemon::native::init(dir, &dir.join("home"), "proj");
 
     let test_daemon = TestDaemon::start(dir, &dir.join("home"));
 
@@ -162,20 +159,28 @@ fn cancel_through_the_daemon_kills_the_live_agent_process() {
     // `run <id>` is a daemon RPC that launches and observes the run until it
     // settles. Left running in the background so the test can cancel while
     // the agent is still alive.
+    let observer_stderr = dir.join("observer.stderr");
+    let stderr = std::fs::File::create(&observer_stderr).expect("observer diagnostics file");
     let mut run_command = orch_command(&test_daemon, dir);
     run_command
         .args(["run", &task_id])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr);
     let _observer = Observer(run_command.spawn().expect("spawn orch run"));
 
-    let state_path = dir.join(".orchestry/state.json");
-    let (run_id, pid) = wait_for(Duration::from_secs(20), || {
-        let entry = read_json(&state_path)?["running"][&task_id].clone();
-        Some((entry["run_id"].as_str()?.to_owned(), entry["pid"].as_u64()?))
+    let (run_id, pid) = wait_for(&test_daemon, Duration::from_secs(20), async |client| {
+        let state = client
+            .state_get(StateGetArgs {})
+            .await
+            .expect("state.get reply");
+        let entry = state.running.get(&task_id)?;
+        (entry.pid > 0).then(|| (entry.run_id.clone(), entry.pid))
     })
-    .expect("the daemon never started the run");
+    .unwrap_or_else(|| {
+        let stderr = std::fs::read_to_string(&observer_stderr).expect("observer diagnostics");
+        panic!("the daemon never published a live local run: {stderr}");
+    });
     assert!(is_alive(pid), "the agent child is not running");
 
     let cancel = orch(&test_daemon, dir, &["task", "cancel", &task_id]);
@@ -197,18 +202,25 @@ fn cancel_through_the_daemon_kills_the_live_agent_process() {
 
     // `cancel_task_locked` kills the agent itself as part of handling the
     // RPC: no second process, no reconcile tick to wait on.
-    let run_path = dir.join(format!(".orchestry/runs/{run_id}.json"));
-    let settled = wait_for(Duration::from_secs(10), || {
-        let run = read_json(&run_path)?;
-        let state = read_json(&state_path)?;
-        (run["status"] == "cancelled" && state["running"].get(&task_id).is_none() && !is_alive(pid))
-            .then_some(())
+    let run_id = Id::new(run_id).expect("valid run id");
+    let settled = wait_for(&test_daemon, Duration::from_secs(10), async |client| {
+        let run = client
+            .run_get(RunGetArgs { id: run_id.clone() })
+            .await
+            .expect("run.get reply");
+        let state = client
+            .state_get(StateGetArgs {})
+            .await
+            .expect("state.get reply");
+        (run.is_some_and(|run| run.entity.status == RunStatus::Cancelled)
+            && !state.running.contains_key(&task_id)
+            && !is_alive(pid))
+        .then_some(())
     });
     assert!(
         settled.is_some(),
-        "the daemon did not stop the run: run={:?} state={:?} child alive={}",
-        read_json(&run_path),
-        read_json(&state_path),
+        "run {} did not settle to cancelled with no active claim and a dead child (alive={})",
+        run_id.as_str(),
         is_alive(pid)
     );
 }

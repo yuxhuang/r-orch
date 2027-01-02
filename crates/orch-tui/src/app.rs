@@ -1631,16 +1631,26 @@ impl<B: TuiBackend, C: Clock> App<B, C> {
                     .map(|()| self.state.activity_filter = crate::messages::preset_types(preset))
             }
             "max-concurrent" => {
-                let Some(parsed) = values
-                    .get("max_concurrent")
-                    .and_then(|v| v.parse::<u32>().ok())
-                    .filter(|v| *v > 0)
-                else {
+                let Some(raw) = values.get("max_concurrent") else {
+                    return self.submission_failed("Invalid maximum concurrency");
+                };
+                if raw == configs::NO_RUN_CAP {
+                    if self.state.max_concurrent.is_none() {
+                        self.emit(
+                            "Max concurrent agents: no cap",
+                            Token::Green,
+                            MsgType::System,
+                        );
+                        return SubmitOutcome::Committed;
+                    }
+                    return self.submission_failed("Invalid maximum concurrency");
+                }
+                let Some(parsed) = raw.parse::<u32>().ok().filter(|v| *v > 0) else {
                     return self.submission_failed("Invalid maximum concurrency");
                 };
                 self.backend
                     .save_max_concurrent(parsed)
-                    .map(|()| self.state.max_concurrent = parsed)
+                    .map(|()| self.state.max_concurrent = Some(parsed))
             }
             "prompt-mode" => {
                 let Some(mode) = values
@@ -2802,5 +2812,57 @@ mod retry_gesture_tests {
             app.clock.advance_ms(100);
             assert_run_selected(&mut app);
         }
+    }
+
+    #[test]
+    fn uncapped_project_displays_no_cap_and_saves_nothing_by_default() {
+        let context = crate::backend::LaunchContext {
+            initial_max_concurrent: None,
+            ..crate::backend::LaunchContext::default()
+        };
+        let backend = FakeBackend::new().with_context(context);
+        let mut app = App::new(backend, TestClock::new(10_000));
+        assert_eq!(app.state.max_concurrent, None);
+
+        app.open_config_wizard("max-concurrent");
+        let wizard = app.state.wizard.as_ref().expect("wizard open");
+        let options = wizard.options();
+        assert_eq!(options[0].value, configs::NO_RUN_CAP);
+        assert_eq!(options[0].label, "No cap");
+        assert_eq!(wizard.select_index(), 0);
+        assert_eq!(wizard.current_value(), configs::NO_RUN_CAP);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.state.wizard.is_none());
+        assert_eq!(app.state.max_concurrent, None);
+        assert!(
+            !app.backend
+                .called(|c| matches!(c, Call::SaveMaxConcurrent(_))),
+            "accepting No cap must not invent or write a run cap"
+        );
+    }
+
+    #[test]
+    fn uncapped_project_can_explicitly_set_a_run_cap() {
+        let context = crate::backend::LaunchContext {
+            initial_max_concurrent: None,
+            ..crate::backend::LaunchContext::default()
+        };
+        let backend = FakeBackend::new().with_context(context);
+        let mut app = App::new(backend, TestClock::new(10_000));
+
+        app.open_config_wizard("max-concurrent");
+        // Move from "No cap" (0) -> "1 agent" (1) -> "2 agents" (2).
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(app.state.wizard.is_none());
+        assert_eq!(app.state.max_concurrent, Some(2));
+        assert!(
+            app.backend
+                .called(|c| matches!(c, Call::SaveMaxConcurrent(2))),
+            "explicit numeric selection saves the chosen cap"
+        );
     }
 }

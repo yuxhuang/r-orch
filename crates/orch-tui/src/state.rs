@@ -1317,7 +1317,8 @@ pub struct AppState {
     pub watch_active: bool,
     pub observer_mode: bool,
     pub default_adapter: String,
-    pub max_concurrent: u32,
+    /// Optional per-project run cap (`None` means no cap).
+    pub max_concurrent: Option<u32>,
     /// The project prompt mode as last read from the backend. Changed only by
     /// a confirmed write or a refresh, never optimistically, so a failed
     /// switch leaves the header as it was.
@@ -1431,7 +1432,7 @@ impl Default for AppState {
             watch_active: false,
             observer_mode: false,
             default_adapter: "claude".into(),
-            max_concurrent: 2,
+            max_concurrent: Some(2),
             prompt_mode: orch_domain::PromptMode::Normal,
             prompt_mode_pending: false,
             palette: Palette::default(),

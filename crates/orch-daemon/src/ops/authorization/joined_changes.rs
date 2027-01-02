@@ -10,14 +10,16 @@ use std::sync::{Arc, atomic::AtomicBool};
 use orch_core::ids::IdGenerator;
 use orch_core::store::attention::DiskSubject;
 use orch_core::store::{self, Caller, StoreError, UnitOfWork, WriteWork};
+use orch_domain::Task;
 use orch_engine::NativeReadError;
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_infra::sqlite::WriteAttempt;
 use orch_infra::storage::Paths;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::handshake::CallerKind;
-use orch_proto::ops::OpClass;
+use orch_proto::ops::{OpClass, Request};
 use orch_proto::v3::request::RequestFrame3;
+use orch_proto::v3::revision::Versioned;
 
 use super::session::{Authenticated, Served, enter};
 use super::{OpContext, Subject, refusal, work_admission};
@@ -290,6 +292,7 @@ impl AdmittedChange {
     where
         F: Future<Output = Result<WriteAttempt, NativeReadError>>,
     {
+        let is_task_create = matches!(self.request.req, Request::TaskCreate(_));
         let write = execute_change_with(
             |caller, work| settled_write(write, caller, work),
             self.caller,
@@ -298,7 +301,23 @@ impl AdmittedChange {
             self.now_ms,
             change,
         );
+        let write = Box::pin(async move {
+            let executed = write.await?;
+            if is_task_create {
+                publish_created_task_reply(&executed);
+            }
+            Ok(executed)
+        });
         controls::settle_with_hint(self.request.req.name(), &self.cancelled, write).await
+    }
+}
+
+#[inline(never)]
+fn publish_created_task_reply(executed: &Executed) {
+    if let Executed::Applied(reply) = executed
+        && let Ok(versioned) = serde_json::from_str::<Versioned<Task>>(reply)
+    {
+        super::joined_router::publish_task_created(versioned.entity);
     }
 }
 

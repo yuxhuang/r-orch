@@ -11,7 +11,7 @@
 //! | MCP initialize      | JSON-RPC error / tool error with `exit_code` 7; bridge alive|
 //! | MCP tool call       | same, and the bridge exits 0 on stdin EOF                   |
 //!
-//! x { no socket, stale socket inode, a live daemon one protocol ahead }.
+//! x { no socket, stale socket inode, a handshake peer one protocol ahead }.
 //!
 //! For each cell the proof is the same four things:
 //! 1. the uniform text (agent variant when an agent identity is set),
@@ -19,9 +19,9 @@
 //! 3. no process was created: only the client itself may be new while it
 //!    runs, nothing new remains after it exits (process table, exe path and
 //!    project/socket markers),
-//! 4. nothing was repaired or written: the project tree, the socket inode
-//!    and the socket directory are identical afterwards (a direct-store
-//!    fallback or an auto-start would show here).
+//! 4. nothing was repaired or written: the project and data trees, database
+//!    and WAL bytes, endpoint record, socket inode and socket directory are
+//!    identical afterwards (a direct-store fallback or auto-start would show here).
 //!
 //! The lock serializes cells within this test process only. Process observations
 //! also use scene identity so independent test binaries can run concurrently.
@@ -283,6 +283,19 @@ fn cli_checklist_rejects_a_client_that_answers_without_a_daemon() {
     );
 }
 
+/// An in-process stand-in for the client adds one byte after the baseline.
+/// The matrix's tree assertion must catch the write without starting orch.
+#[test]
+#[should_panic(expected = "fixture tree changed: data\nfixture entry: \"one-byte-control\" 0 1")]
+fn snapshot_rejects_a_one_byte_client_write() {
+    let fixture = tempfile::tempdir().expect("private snapshot control directory");
+    let path = fixture.path().join("one-byte-control");
+    std::fs::write(&path, []).expect("seed an empty fixture file");
+    let before = tree(fixture.path());
+    std::fs::write(&path, [0]).expect("simulate the client's one-byte write");
+    assert_tree_unchanged("data", &before, &tree(fixture.path()));
+}
+
 /// `r` in the disconnected TUI is the retry: once the owner starts the daemon
 /// the next `r` reaches it and the dashboard replaces the message.
 #[test]
@@ -436,9 +449,16 @@ fn web_answers_503_when_the_daemon_dies_while_serving_and_starts_nothing() {
     cmd.args(["web", "--no-auth", "--bind", &addr]);
     let web = DaemonChild::spawn(cmd, scene.test_root.join("web.err"));
     let _kill_web = KillOnDrop(web.pid);
-    wait_for(READY, "orch web to listen", || {
-        http_get(&addr, "/").ok().filter(|(status, _)| *status != 0)
+    // An HTTP response alone is insufficient: a 503 before the crash
+    // cannot prove that the running web server noticed the outage.
+    let (healthy, _) = wait_for(READY, "orch web to serve a healthy page", || {
+        http_get(&addr, "/")
+            .ok()
+            .filter(|(status, _)| *status == 200)
     });
+    assert_eq!(healthy, 200);
+    let record = native::endpoint_record(&scene.root);
+    let before = std::fs::read(&record).expect("the incumbent's endpoint record");
     let watch = Watch::begin();
 
     daemon.crash();
@@ -464,7 +484,10 @@ fn web_answers_503_when_the_daemon_dies_while_serving_and_starts_nothing() {
         "{:?}",
         watch.new_orch_in_scene(&scene, &[])
     );
-    assert_eq!(scene.sandbox().daemon_json().unwrap()["pid"], daemon.pid);
+    let after = std::fs::read(record).expect("the stale endpoint record remains");
+    assert_eq!(after, before, "the web server rewrote the endpoint record");
+    let endpoint = orch_proto::discovery::DaemonRecord::decode(&after).expect("native endpoint");
+    assert_eq!(endpoint.pid, daemon.pid);
     assert!(!is_alive(daemon.pid));
 }
 

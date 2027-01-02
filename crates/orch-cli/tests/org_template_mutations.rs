@@ -62,21 +62,25 @@ struct Sandbox {
 /// An initialized project with its own test daemon already running: every
 /// `org template` mutation needs both.
 fn sandbox() -> Sandbox {
-    let mut sb = bare_sandbox();
-    sb.ok(&["init", "--name", "proj", "--adapter", "claude"]);
+    let mut sb = initialized_sandbox();
     let daemon = TestDaemon::start(&sb.project(), &sb.home());
     daemon::register_project(&sb.project(), &daemon);
     sb.daemon = Some(daemon);
     sb
 }
 
+/// An initialized project with **no** daemon.
+fn initialized_sandbox() -> Sandbox {
+    let sb = bare_sandbox();
+    daemon::native::prepare(&sb.project(), &sb.home());
+    sb.ok(&["init", "--name", "proj", "--adapter", "claude"]);
+    sb
+}
+
 /// A sandbox whose project directory is never initialized and owns no
 /// daemon: for the one case about what happens before `orch init`.
 fn bare_sandbox() -> Sandbox {
-    let dir = tempfile::Builder::new()
-        .prefix("orch-template-mutations-")
-        .tempdir()
-        .expect("tempdir");
+    let dir = daemon::native::scratch("orch-template-mutations-");
     assert!(
         !dir.path()
             .ancestors()
@@ -84,7 +88,7 @@ fn bare_sandbox() -> Sandbox {
         "the tmpdir has an .orchestry ancestor; point TMPDIR outside any ORCH project"
     );
     for sub in ["home", "project", "work"] {
-        fs::create_dir_all(dir.path().join(sub)).expect("sandbox dirs");
+        daemon::native::private_dir(&dir.path().join(sub));
     }
     Sandbox { daemon: None, dir }
 }
@@ -118,7 +122,6 @@ impl Sandbox {
         command
             .current_dir(self.project())
             .env_clear()
-            .env("HOME", self.home())
             .env(
                 "ORCHESTRY_GLOBAL_CONFIG_PATH",
                 self.home().join("global.yml"),
@@ -127,6 +130,7 @@ impl Sandbox {
             .env("TERM", "xterm-256color")
             // No agent CLI exists on this PATH.
             .env("PATH", "/usr/bin:/bin");
+        daemon::native::apply(&mut command, &self.project(), &self.home());
         daemon::apply_for(&self.project(), &mut command);
         command
     }

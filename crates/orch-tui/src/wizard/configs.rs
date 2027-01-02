@@ -211,6 +211,9 @@ pub fn role_presets() -> Vec<Choice> {
     ])
 }
 
+/// Select value representing no per-project run cap in `/config max-concurrent`.
+pub const NO_RUN_CAP: &str = "";
+
 /// `MAX_CONCURRENT_OPTIONS`.
 pub fn max_concurrent_options() -> Vec<Choice> {
     [1u32, 2, 3, 4, 6, 8, 10]
@@ -235,6 +238,20 @@ pub fn max_concurrent_options() -> Vec<Choice> {
             }
         })
         .collect()
+}
+
+/// Options for `/config max-concurrent`: prepends an explicit `"No cap"` choice
+/// when the project currently has no run cap (`None`), and preserves the exact
+/// numeric list when a cap is set.
+pub fn max_concurrent_options_for(current: Option<u32>) -> Vec<Choice> {
+    let mut options = max_concurrent_options();
+    if current.is_none() {
+        options.insert(
+            0,
+            Choice::new(NO_RUN_CAP, "No cap", "no per-project run cap"),
+        );
+    }
+    options
 }
 
 /// `ACTIVITY_FILTER_OPTIONS`.
@@ -1254,9 +1271,10 @@ pub fn config_wizard_steps(
     setting: &str,
     palette: &str,
     filter: &str,
-    max_concurrent: u32,
+    max_concurrent: impl Into<Option<u32>>,
     notifications: orch_domain::NotificationPreferences,
 ) -> Vec<WizardStep> {
+    let max_concurrent = max_concurrent.into();
     match setting {
         "palette" => vec![
             WizardStep::new("palette", "Color palette", StepKind::Select)
@@ -1272,11 +1290,14 @@ pub fn config_wizard_steps(
             .options(activity_filter_options())
             .default_value(filter),
         ],
-        "max-concurrent" => vec![
-            WizardStep::new("max_concurrent", "Max concurrent agents", StepKind::Select)
-                .options(max_concurrent_options())
-                .default_value(&max_concurrent.to_string()),
-        ],
+        "max-concurrent" => {
+            let default = max_concurrent.map_or_else(String::new, |n| n.to_string());
+            vec![
+                WizardStep::new("max_concurrent", "Max concurrent agents", StepKind::Select)
+                    .options(max_concurrent_options_for(max_concurrent))
+                    .default_value(&default),
+            ]
+        }
         "notifications-toast" => vec![
             WizardStep::new(
                 "notifications_toast",
@@ -1405,7 +1426,7 @@ pub fn config_wizard(
     setting: &str,
     palette: &str,
     filter: &str,
-    max_concurrent: u32,
+    max_concurrent: impl Into<Option<u32>>,
     notifications: orch_domain::NotificationPreferences,
 ) -> Wizard {
     Wizard::new(

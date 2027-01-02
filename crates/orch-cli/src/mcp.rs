@@ -100,7 +100,7 @@ pub(crate) fn run(args: &McpCmd, styles: &Styles) -> ExitCode {
 /// The project is found as every client finds it — the walk up from the
 /// working directory, or with `--project-root` exactly that directory,
 /// resolved against the working directory and required to hold its **own**
-/// `.orchestry` (never a parent's) — and pinned, so a later call cannot
+/// `.orch-project` (never a parent's) — and pinned, so a later call cannot
 /// drift to another project. The session is an MCP session in the launch
 /// mode, attributed to the resolved identity; it renders failures in the
 /// agent variant when an identity was resolved or the process runs inside an
@@ -172,6 +172,8 @@ mod tests {
             .mode(0o700)
             .create(outer.path().join(".orchestry"))
             .unwrap();
+        std::fs::write(outer.path().join(".orch-project"), b"fixture\n")
+            .expect("write the fixture pointer");
         let nested = outer.path().join("child");
         std::fs::create_dir_all(&nested).unwrap();
         let canonical_outer = std::fs::canonicalize(outer.path()).unwrap();
@@ -210,6 +212,8 @@ mod tests {
             .mode(0o700)
             .create(project.path().join(".orchestry"))
             .unwrap();
+        std::fs::write(project.path().join(".orch-project"), b"fixture\n")
+            .expect("write the fixture pointer");
         let (settings, config) = launch(
             project.path(),
             None,

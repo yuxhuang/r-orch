@@ -229,6 +229,7 @@ fn orch_in(dir: &Path, cwd: &Path, daemon: Option<&TestDaemon>) -> Command {
         .env_remove("ORCH_AGENT_NAME")
         .env_remove("ORCH_TASK_ID")
         .env_remove("ORCHESTRY_DEBUG");
+    daemon::switch_fixture::apply_paths(&mut command, cwd);
     if let Some(daemon) = daemon {
         daemon.apply(&mut command);
     }
@@ -248,6 +249,7 @@ fn scratch() -> tempfile::TempDir {
     );
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     std::fs::create_dir_all(dir.path().join("p")).expect("project dir");
+    daemon::switch_fixture::prepare_data_home(&dir.path().join("p"));
     dir
 }
 

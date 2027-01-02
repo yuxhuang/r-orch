@@ -4259,6 +4259,9 @@ async fn execute(
                         merge_diagnostic =
                             Some(format!("{}{info}", super::completion::MERGE_CONFLICT));
                     }
+                    super::completion::WorkspaceOutcome::MergeError(
+                        source @ orch_core::Error::WorkspaceMergeIdentity { .. },
+                    ) => return Err(source.into()),
                     super::completion::WorkspaceOutcome::MergeError(source) => {
                         merge_diagnostic = Some(format!(
                             "{}{}",
@@ -4276,6 +4279,21 @@ async fn execute(
             })
         }
         .await;
+        let (effects, merge_identity_refusal) = match effects {
+            Err(Error::Process(ref refusal @ orch_core::Error::WorkspaceMergeIdentity { .. })) => {
+                // Git did not start the merge. Settle the successful run and
+                // its Review diagnostic without closing worker admission.
+                (
+                    Ok(super::completion::Effects {
+                        branch: None,
+                        approved: false,
+                        remove: false,
+                    }),
+                    Some(refusal.to_string()),
+                )
+            }
+            effects => (effects, None),
+        };
         let effects = reaped_finish_handoff(&control, &finish, terminal.is_some(), effects)?;
         if effects.is_err() && output_stream_ended {
             // Capture can fail before the normal EOF mark. The handoff has
@@ -4287,6 +4305,8 @@ async fn execute(
         if interrupted_by_shutdown {
             error = Some("Agent interrupted by daemon shutdown".into());
             error_kind = None;
+        } else if merge_identity_refusal.is_some() {
+            error = merge_identity_refusal;
         }
         let mut task = task;
         task.attempts = running.attempt;

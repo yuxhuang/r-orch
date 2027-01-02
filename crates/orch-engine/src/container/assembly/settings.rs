@@ -2,8 +2,7 @@
 //! the rows of the served project. Every read takes its own snapshot, so a
 //! change is seen by the next one, and no file is consulted.
 //!
-//! Inactive: the runtime is still built from the 1.0 file and nothing here
-//! takes its place.
+//! Used by the inactive Slice 5 draft in place of 1.0 config.
 
 use std::sync::{Arc, Weak};
 
@@ -59,13 +58,16 @@ impl NativeRuntime {
     /// A source of the served project's settings as they are stored when it is
     /// read. It changes nothing, and it fails once the runtime has stopped.
     pub fn settings_source(&self) -> Arc<dyn ConfigStore> {
-        // The same allocation as the runtime holds, seen as the store it is.
-        let storage: Arc<dyn Storage> = self.inner.storage.clone();
-        Arc::new(StoredSettings {
-            storage: Arc::downgrade(&storage),
-            caller: self.inner.caller.clone(),
-        })
+        source(self.inner.storage.clone(), self.inner.caller.clone())
     }
+}
+
+/// Bind the served project's settings before recovery has begun.
+pub(super) fn source(storage: Arc<dyn Storage>, caller: Caller) -> Arc<dyn ConfigStore> {
+    Arc::new(StoredSettings {
+        storage: Arc::downgrade(&storage),
+        caller,
+    })
 }
 
 #[async_trait]

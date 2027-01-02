@@ -18,11 +18,15 @@
 //! * an in-process `orch-client` observer (the web-equivalent reader) that
 //!   re-reads the hot task and the daemon's `commit_seq` all the time.
 //!
-//! Then the clients stop, the daemon is stopped, and the files are judged
+//! Then the clients stop, the daemon is stopped, and the database is judged
 //! offline:
 //!
-//! 1. **entity files == index** for every indexed store (tasks, goals, agents,
-//!    messages, context), id for id and byte-for-meaning;
+//! 1. **rows == writes**: the stored tasks, goals, agents, messages and
+//!    context keys are exactly the ones written, in number and in value. 1.0
+//!    compared each entity file with its index row; SQLite keeps one copy, so
+//!    `assert_rows_agree` stands for that: the list, the read by id and the
+//!    raw table give the same entities, and `integrity_check` and
+//!    `foreign_key_check` find nothing;
 //! 2. **no lost field update, observed in order**: every counter the observer
 //!    ever read is >= what its writer had acknowledged before the read
 //!    started, never > what it had attempted, never decreasing, and the
@@ -36,7 +40,9 @@
 //!    get its `commit_seq`, so there the priority is judged by a one-write
 //!    window (see `priority_may_read` for what that can and cannot detect);
 //! 3. **nothing acknowledged is missing**: every id a client was told about
-//!    exists on disk, in the entity file and the index;
+//!    has its stored row, holding what that client sent. A title the TUI
+//!    wizard submitted without seeing it close may be stored or not, but no
+//!    title is stored that the wizard was not asked to submit;
 //! 4. **no context key lost on renewal**: while the sweeps run, the renewed
 //!    key is readable whenever its last renewal is provably within its TTL
 //!    (judged live by the observer, and once more after the stop), while
@@ -51,8 +57,9 @@
 //! so the in-process `orch-client` clients send the same request again, with
 //! backoff, until the run's deadline (`Shared::retry_until`). A refusal that
 //! outlasts it, and every other error, fails the run as before. An `orch`
-//! command or `orch mcp` call answered with exactly that refusal is sent
-//! again within `hang::HANG_LIMIT` (`common/admission.rs`) and counted. The
+//! command or `orch mcp` call answered with exactly one of the two fixed
+//! admission refusals is sent again within `hang::HANG_LIMIT`
+//! (`common/admission.rs`) and counted. The
 //! harness also restarts a TUI that exits with it, without replaying a wizard
 //! or discarding any previously recorded task title.
 
@@ -64,13 +71,16 @@ mod hang;
 
 use daemon_support::frontends::*;
 use daemon_support::*;
+use orch_client::protocol3::ordinary::{KeyedReply, OrdinarySession};
+use orch_core::store::{EntityKind, Filter, PageRequest, Principal, Storage};
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
+use orch_proto::v3::key::RequestKey;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -148,13 +158,26 @@ struct Shared {
 
 #[derive(Default)]
 struct Created {
-    tasks: BTreeSet<String>,
-    goals: BTreeSet<String>,
-    messages: BTreeSet<String>,
+    tasks: BTreeMap<String, WrittenTask>,
+    /// Goal id to title.
+    goals: BTreeMap<String, String>,
+    /// Message id to body.
+    messages: BTreeMap<String, String>,
     context: BTreeSet<String>,
     /// (key, unix-ms when set) of the never-renewed short keys.
     short_keys: Vec<(String, Instant)>,
+    /// Titles the TUI wizard was asked to submit, each recorded before the
+    /// key that submits it.
+    tui_attempted: BTreeSet<String>,
+    /// Those of them whose wizard was seen to close.
     tui_titles: Vec<String>,
+}
+
+/// What a creator sent for one task.
+struct WrittenTask {
+    title: String,
+    description: String,
+    assignee: Option<String>,
 }
 
 impl Shared {
@@ -475,9 +498,21 @@ fn spawn_cli_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>, worker: String)
                 return;
             }
             let mut created = shared.created.lock().unwrap();
-            created.tasks.insert(task);
-            created.goals.insert(goal);
-            created.messages.insert(message);
+            let runnable = n.is_multiple_of(3);
+            created.tasks.insert(
+                task,
+                WrittenTask {
+                    title: if runnable { assignee_title } else { title },
+                    description: if runnable {
+                        String::new()
+                    } else {
+                        "created by cli 4".to_owned()
+                    },
+                    assignee: runnable.then(|| worker.clone()),
+                },
+            );
+            created.goals.insert(goal, goal_title);
+            created.messages.insert(message, body);
             created.short_keys.push((key, Instant::now()));
         }
     })
@@ -603,7 +638,14 @@ fn spawn_mcp_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>) -> JoinHandle<(
                 // could collect it.
                 renew(&mut mcp)?;
                 let mut created = shared.created.lock().unwrap();
-                created.tasks.insert(id);
+                created.tasks.insert(
+                    id,
+                    WrittenTask {
+                        title: format!("m2-{n}"),
+                        description: String::new(),
+                        assignee: None,
+                    },
+                );
                 created.context.insert(key);
                 Ok(())
             })();
@@ -619,27 +661,45 @@ fn spawn_mcp_creator(sandbox: Arc<Sandbox>, shared: Arc<Shared>) -> JoinHandle<(
 
 // ── in-process orch-client writers (the daemon-only variant) ──────────────
 
-fn client_config(
-    sandbox: &Sandbox,
+/// A protocol-3 session on the sandbox's daemon. The project is discovered
+/// from its root, so no data home is looked up in this process's environment.
+async fn connect(
+    root: PathBuf,
+    socket: PathBuf,
     kind: orch_proto::handshake::CallerKind,
-) -> orch_client::ClientConfig {
-    let root = sandbox.root();
-    orch_client::ClientConfig {
-        cwd: root.clone(),
-        project_root: Some(root),
-        socket: Some(sandbox.socket()),
-        test_socket_root: Some(sandbox.short_dir().to_path_buf()),
-        caller: orch_proto::handshake::Caller {
+) -> Result<OrdinarySession, orch_client::ClientError> {
+    let project =
+        orch_client::Project::discover(&root, Some(&root)).expect("fixture project identity");
+    let stream = tokio::net::UnixStream::connect(&socket)
+        .await
+        .expect("connect to fixture socket");
+    OrdinarySession::from_stream(
+        project,
+        stream,
+        orch_proto::handshake::Caller {
             kind,
             agent_id: None,
             pid: None,
         },
-        mode: orch_proto::handshake::SessionMode::Normal,
-        agent_context: false,
+        orch_proto::handshake::SessionMode::Normal,
+    )
+    .await
+}
+
+/// One key per logical operation, kept over its refused attempts.
+fn request_key(what: &str, n: u64) -> RequestKey {
+    RequestKey::new(format!("stress-{what}-{n:012}")).expect("request key")
+}
+
+/// The result of a keyed change that was sent with a fresh key.
+fn applied<T>(reply: KeyedReply<T>) -> T {
+    match reply {
+        KeyedReply::Applied(value) => value,
+        _ => panic!("a fresh request key returned a replay"),
     }
 }
 
-/// Run `work` on its own thread with its own `orch-client` connection and a
+/// Run `work` on its own thread with its own `orch-client` session and a
 /// current-thread runtime: one more kind of client on the same socket.
 fn spawn_client_thread<F>(
     sandbox: &Sandbox,
@@ -649,14 +709,14 @@ fn spawn_client_thread<F>(
 ) -> JoinHandle<()>
 where
     F: for<'a> FnOnce(
-            &'a mut orch_client::Client,
+            &'a mut OrdinarySession,
             &'a Shared,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<(), orch_client::ClientError>> + 'a>,
         > + Send
         + 'static,
 {
-    let config = client_config(sandbox, orch_proto::handshake::CallerKind::Cli);
+    let (root, socket) = (sandbox.root(), sandbox.socket());
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -664,7 +724,8 @@ where
             .unwrap();
         runtime.block_on(async move {
             let result = async {
-                let mut client = orch_client::Client::connect(&config).await?;
+                let kind = orch_proto::handshake::CallerKind::Cli;
+                let mut client = connect(root, socket, kind).await?;
                 work(&mut client, &shared).await
             }
             .await;
@@ -730,10 +791,15 @@ fn spawn_client_field_writer(
                     _ => args.priority = Some(i64::try_from(priority_of(n)).unwrap()),
                 }
                 counter(shared).attempted.store(n, Ordering::SeqCst);
-                retry_request(shared.retry_until, async || {
-                    client.task_update_fields(args.clone()).await
-                })
-                .await?;
+                let key = request_key(field, n);
+                applied(
+                    retry_request(shared.retry_until, async || {
+                        client
+                            .task_update_fields(args.clone(), key.clone(), None)
+                            .await
+                    })
+                    .await?,
+                );
                 if field == "priority" {
                     // The sequence of THIS acknowledgement (same connection,
                     // no other call in between): the exact oracle's input.
@@ -764,15 +830,27 @@ fn spawn_client_creator(sandbox: &Sandbox, shared: Arc<Shared>, worker: String) 
                     &format!("c4-{n}"),
                     n.is_multiple_of(3).then_some(worker.as_str()),
                 );
-                let task =
-                    retry_request(until, async || client.task_create(args.clone()).await).await?;
+                let key = request_key("task", n);
+                let task = applied(
+                    retry_request(until, async || {
+                        client.task_create(args.clone(), key.clone()).await
+                    })
+                    .await?,
+                )
+                .entity;
                 let args = GoalCreateArgs {
                     title: short(&format!("g-{n}")),
                     description: None,
                     assignee: None,
                 };
-                let goal =
-                    retry_request(until, async || client.goal_create(args.clone()).await).await?;
+                let key = request_key("goal", n);
+                let goal = applied(
+                    retry_request(until, async || {
+                        client.goal_create(args.clone(), key.clone()).await
+                    })
+                    .await?,
+                )
+                .entity;
                 let args = MessageSendArgs {
                     from_agent_id: Id::new("cli").unwrap(),
                     to_agent_id: Id::new(worker.clone()).unwrap(),
@@ -781,22 +859,45 @@ fn spawn_client_creator(sandbox: &Sandbox, shared: Arc<Shared>, worker: String) 
                     ttl_ms: None,
                     reply_to: None,
                 };
-                let messages =
-                    retry_request(until, async || client.message_send(args.clone()).await).await?;
+                let request = request_key("message", n);
+                let messages = applied(
+                    retry_request(until, async || {
+                        client.message_send(args.clone(), request.clone()).await
+                    })
+                    .await?,
+                );
                 let key = format!("short-{n}");
                 let args = ContextSetArgs {
                     key: Id::new(key.clone()).unwrap(),
                     value: Text::new("v").unwrap(),
                     ttl_ms: Some(SHORT_TTL_MS),
                 };
-                retry_request(until, async || client.context_set(args.clone()).await).await?;
+                let request = request_key("short", n);
+                applied(
+                    retry_request(until, async || {
+                        client
+                            .context_set(args.clone(), request.clone(), None)
+                            .await
+                    })
+                    .await?,
+                );
                 {
                     let mut created = shared.created.lock().unwrap();
-                    created.tasks.insert(task.id);
-                    created.goals.insert(goal.id);
-                    created
-                        .messages
-                        .extend(messages.into_iter().map(|message| message.id));
+                    created.tasks.insert(
+                        task.id,
+                        WrittenTask {
+                            title: format!("c4-{n}"),
+                            description: String::new(),
+                            assignee: n.is_multiple_of(3).then(|| worker.clone()),
+                        },
+                    );
+                    created.goals.insert(goal.id, format!("g-{n}"));
+                    assert_eq!(messages.len(), 1, "one recipient, one message");
+                    created.messages.extend(
+                        messages
+                            .into_iter()
+                            .map(|message| (message.entity.id, format!("message {n}"))),
+                    );
                     created.short_keys.push((key, Instant::now()));
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -808,7 +909,7 @@ fn spawn_client_creator(sandbox: &Sandbox, shared: Arc<Shared>, worker: String) 
 
 /// Renewal `attempted + 1` of `live`; only the renewer calls it.
 async fn renew_live(
-    client: &mut orch_client::Client,
+    client: &mut OrdinarySession,
     shared: &Shared,
 ) -> Result<(), orch_client::ClientError> {
     use orch_proto::bounded::{Id, Text};
@@ -822,11 +923,14 @@ async fn renew_live(
     };
     // `sent` is the attempt the daemon admitted.
     let mut sent = Instant::now();
-    retry_request(shared.retry_until, async || {
-        sent = Instant::now();
-        client.context_set(args.clone()).await
-    })
-    .await?;
+    let key = request_key("live", renewal);
+    applied(
+        retry_request(shared.retry_until, async || {
+            sent = Instant::now();
+            client.context_set(args.clone(), key.clone(), None).await
+        })
+        .await?,
+    );
     shared.live_acked(renewal, sent);
     Ok(())
 }
@@ -844,24 +948,40 @@ fn spawn_client_renewer(sandbox: &Sandbox, shared: Arc<Shared>) -> JoinHandle<()
                 // renewer).
                 renew_live(client, shared).await?;
                 let args = new_task(&format!("m2-{n}"), None);
-                let task = retry_request(shared.retry_until, async || {
-                    client.task_create(args.clone()).await
-                })
-                .await?;
+                let request = request_key("m2-task", n);
+                let task = applied(
+                    retry_request(shared.retry_until, async || {
+                        client.task_create(args.clone(), request.clone()).await
+                    })
+                    .await?,
+                )
+                .entity;
                 let key = format!("keep-m2-{n}");
                 let args = ContextSetArgs {
                     key: Id::new(key.clone()).unwrap(),
                     value: Text::new("kept").unwrap(),
                     ttl_ms: None,
                 };
-                retry_request(shared.retry_until, async || {
-                    client.context_set(args.clone()).await
-                })
-                .await?;
+                let request = request_key("m2-keep", n);
+                applied(
+                    retry_request(shared.retry_until, async || {
+                        client
+                            .context_set(args.clone(), request.clone(), None)
+                            .await
+                    })
+                    .await?,
+                );
                 renew_live(client, shared).await?;
                 {
                     let mut created = shared.created.lock().unwrap();
-                    created.tasks.insert(task.id);
+                    created.tasks.insert(
+                        task.id,
+                        WrittenTask {
+                            title: format!("m2-{n}"),
+                            description: String::new(),
+                            assignee: None,
+                        },
+                    );
                     created.context.insert(key);
                 }
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -895,7 +1015,7 @@ fn spawn_observer(
     hot: String,
     fleet: Fleet,
 ) -> JoinHandle<ObserverReport> {
-    let config = client_config(sandbox, orch_proto::handshake::CallerKind::Web);
+    let (root, socket) = (sandbox.root(), sandbox.socket());
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -903,7 +1023,8 @@ fn spawn_observer(
             .unwrap();
         runtime.block_on(async move {
             let mut report = ObserverReport::default();
-            let mut client = match orch_client::Client::connect(&config).await {
+            let kind = orch_proto::handshake::CallerKind::Web;
+            let mut client = match connect(root, socket, kind).await {
                 Ok(client) => client,
                 Err(err) => {
                     report.violations.push(format!("observer connect: {err:?}"));
@@ -937,7 +1058,7 @@ fn spawn_observer(
                 })
                 .await
                 {
-                    Ok(task) => task,
+                    Ok(task) => task.entity,
                     Err(err) => {
                         report.violations.push(format!("observer read: {err:?}"));
                         return report;
@@ -1027,7 +1148,7 @@ fn spawn_observer(
 /// renewal is provably still alive the key must be readable, at that renewal
 /// or a newer one. Returns how many reads were judged and the violations.
 fn spawn_live_observer(sandbox: &Sandbox, shared: Arc<Shared>) -> JoinHandle<(u64, Vec<String>)> {
-    let config = client_config(sandbox, orch_proto::handshake::CallerKind::Web);
+    let (root, socket) = (sandbox.root(), sandbox.socket());
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1035,7 +1156,8 @@ fn spawn_live_observer(sandbox: &Sandbox, shared: Arc<Shared>) -> JoinHandle<(u6
             .unwrap();
         runtime.block_on(async move {
             let (mut checks, mut violations) = (0_u64, Vec::new());
-            let mut client = match orch_client::Client::connect(&config).await {
+            let kind = orch_proto::handshake::CallerKind::Web;
+            let mut client = match connect(root, socket, kind).await {
                 Ok(client) => client,
                 Err(err) => return (checks, vec![format!("live observer connect: {err:?}")]),
             };
@@ -1066,7 +1188,7 @@ fn spawn_live_observer(sandbox: &Sandbox, shared: Arc<Shared>) -> JoinHandle<(u6
                     let seq = client.last_commit_seq().unwrap_or(0);
                     match entry
                         .as_ref()
-                        .and_then(|e| parse_counter("live-", &e.value))
+                        .and_then(|e| parse_counter("live-", &e.entity.value))
                     {
                         None => violations.push(format!(
                             "LOST RENEWAL: `live` reads {entry:?} {age}ms after renewal #{n} \
@@ -1215,6 +1337,14 @@ fn drive_tui_session(
         wait(&|s| s.contains("Assignee"), "the assignee step")?;
         send("Enter", &["Enter"]);
         wait(&|s| s.contains("Description"), "the description step")?;
+        // Tab submits. The TUI may die before the wizard is seen to close, so
+        // the attempt is recorded first.
+        shared
+            .created
+            .lock()
+            .expect("the created record")
+            .tui_attempted
+            .insert(title.clone());
         send("Tab", &["Tab"]);
         wait(
             &|s| {
@@ -1367,60 +1497,338 @@ impl Marks {
 
 // ── offline judgement ──────────────────────────────────────────────────────
 
-/// `(id → record)` of an entity directory's files.
-fn entities(dir: &Path, ext: &str) -> BTreeMap<String, Value> {
-    let mut out = BTreeMap::new();
-    for entry in fs::read_dir(dir).unwrap().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || name == "_index.json" || !name.ends_with(ext) {
+/// The raw tables of the stopped daemon's database: the id of every row, the
+/// label rows, and what SQLite's own two checks report.
+fn raw_tables(root: &Path) -> Value {
+    const DUMP: &str = r#"
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=5)
+def column(cursor):
+    return [row[0] for row in cursor]
+print(json.dumps({
+    "integrity": column(db.execute("PRAGMA integrity_check")),
+    "foreign_keys": [list(row) for row in db.execute("PRAGMA foreign_key_check")],
+    "ids": [
+        column(db.execute("SELECT id FROM tasks ORDER BY id")),
+        column(db.execute("SELECT id FROM goals ORDER BY id")),
+        column(db.execute("SELECT id FROM agents ORDER BY id")),
+        column(db.execute("SELECT id FROM messages ORDER BY id")),
+        column(db.execute("SELECT key FROM context_entries ORDER BY key")),
+    ],
+    "labels": [list(row) for row in db.execute(
+        "SELECT task_id, label FROM task_labels ORDER BY task_id, label")],
+}))
+"#;
+    let mut dump = Command::new("/usr/bin/python3");
+    dump.env_clear()
+        .args(["-I", "-c", DUMP])
+        .arg(native::data_dir(root).join("orch.db"));
+    let out = output_with_deadline(dump, CALL);
+    assert!(out.status.success(), "raw table read: {out:?}");
+    serde_json::from_str(&text(&out.stdout)).expect("raw tables are JSON")
+}
+
+/// The list, the read by id and the raw tables of the stopped daemon's
+/// database give the same entities. This stands for 1.0's "entity files ==
+/// index": the list is what the index served, the read by id what the file
+/// served.
+fn assert_rows_agree(
+    root: &Path,
+    listed: &[BTreeMap<String, Value>; 5],
+    by_id: &[BTreeMap<String, Value>; 5],
+) {
+    let raw = raw_tables(root);
+    assert_eq!(raw["integrity"], json!(["ok"]), "integrity_check");
+    assert_eq!(raw["foreign_keys"], json!([]), "foreign_key_check");
+    for (n, store) in ["tasks", "goals", "agents", "messages", "context"]
+        .into_iter()
+        .enumerate()
+    {
+        let ids: Vec<_> = listed[n].keys().collect();
+        assert_eq!(raw["ids"][n], json!(ids), "{store}: table and list");
+        assert_eq!(listed[n], by_id[n], "{store}: list and read by id");
+    }
+    let mut labels: Vec<(&str, &str)> = listed[0]
+        .iter()
+        .flat_map(|(id, task)| {
+            task["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(move |label| (id.as_str(), label.as_str().expect("label")))
+        })
+        .collect();
+    labels.sort();
+    assert_eq!(raw["labels"], json!(labels), "task_labels and tasks");
+}
+
+/// The fields of one stored entity, without its kind tag.
+fn row_value(entity: &impl serde::Serialize) -> Value {
+    serde_json::to_value(entity).expect("row JSON")["value"].take()
+}
+
+/// Every stored task, goal, agent, message and context entry of the stopped
+/// daemon's project, each by its id (a context entry by its key): as the
+/// paged list gives them, and as a read by id gives each listed one.
+fn stored_rows(root: &Path) -> [[BTreeMap<String, Value>; 5]; 2] {
+    let holder = Holder {
+        kind: LockKind::Import,
+        pid: std::process::id(),
+        started_at: "synthetic".into(),
+        binary_version: "test".into(),
+        executable: "stress_single_writer judge".into(),
+    };
+    let data = DataDir::acquire(&native::data_dir(root), &holder).expect("no daemon holds it");
+    let owner = orch_core::store::Caller {
+        project: fs::read_to_string(root.join(".orch-project"))
+            .expect("project pointer")
+            .trim_end_matches('\n')
+            .to_owned(),
+        principal: Principal::Owner {
+            identity: "local_owner".into(),
+        },
+    };
+    let stores = [
+        (
+            Filter::Tasks {
+                status: None,
+                goal: None,
+            },
+            EntityKind::Task,
+            "id",
+        ),
+        (Filter::Goals { status: None }, EntityKind::Goal, "id"),
+        (Filter::Agents, EntityKind::Agent, "id"),
+        (
+            Filter::Messages {
+                recipient: None,
+                participant: None,
+            },
+            EntityKind::Message,
+            "id",
+        ),
+        (
+            Filter::Context { live_at: None },
+            EntityKind::Context,
+            "key",
+        ),
+    ];
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("typed read runtime")
+        .block_on(async {
+            let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                .expect("typed storage");
+            let view = storage.read(owner).await.expect("typed read");
+            let mut listed = Vec::new();
+            let mut by_id = Vec::new();
+            for (filter, kind, key) in stores {
+                let mut rows = BTreeMap::new();
+                let mut page = PageRequest::default();
+                loop {
+                    let next = view.list(&filter, &page).await.expect("stored rows");
+                    for record in next.items {
+                        let row = row_value(&record.entity);
+                        let id = row[key].as_str().expect("row id").to_owned();
+                        assert!(rows.insert(id, row).is_none(), "listed twice");
+                    }
+                    let Some(cursor) = next.next_cursor else {
+                        break;
+                    };
+                    page.cursor = Some(cursor);
+                }
+                let mut read = BTreeMap::new();
+                for id in rows.keys() {
+                    let record = view
+                        .get(kind, id)
+                        .await
+                        .expect("stored row")
+                        .unwrap_or_else(|| panic!("listed `{id}` has no row"));
+                    read.insert(id.clone(), row_value(&record.entity));
+                }
+                listed.push(rows);
+                by_id.push(read);
+            }
+            drop(view);
+            storage.close().await.expect("close storage");
+            let five = |maps: Vec<BTreeMap<String, Value>>| -> [BTreeMap<String, Value>; 5] {
+                maps.try_into().expect("one map for each store")
+            };
+            [five(listed), five(by_id)]
+        })
+}
+
+/// A stored task keeps the assignee its write named. A write that named none
+/// may gain the worker, and only with a dispatch claim, which also counts an
+/// attempt: with dispatch on, the daemon assigns what it starts.
+fn assert_assignee(id: &str, task: &Value, written: Option<&str>, worker: &str) {
+    let stored = task["assignee"].as_str();
+    let claimed = written.is_none()
+        && stored == Some(worker)
+        && task["attempts"]
+            .as_u64()
+            .is_some_and(|attempts| attempts > 0);
+    assert!(
+        claimed || stored == written,
+        "task {id}: assignee {stored:?}, written {written:?}, attempts {}",
+        task["attempts"]
+    );
+}
+
+/// A restart can hide an acknowledgement, but cannot account for a title
+/// that the wizard was never asked to submit.
+fn check_wizard_titles(
+    stored: &[&str],
+    attempted: &BTreeSet<String>,
+    acknowledged: &[String],
+    restarts: u64,
+) -> Result<(), &'static str> {
+    let unique: BTreeSet<_> = stored.iter().copied().collect();
+    if unique.len() != stored.len() {
+        return Err("duplicate wizard title");
+    }
+    if unique.iter().any(|title| !attempted.contains(*title)) {
+        return Err("unsubmitted wizard title");
+    }
+    if acknowledged
+        .iter()
+        .any(|title| !unique.contains(title.as_str()))
+    {
+        return Err("acknowledged wizard title missing");
+    }
+    let unacknowledged = unique
+        .len()
+        .checked_sub(acknowledged.len())
+        .expect("acknowledged wizard titles are distinct");
+    if u64::try_from(unacknowledged).expect("wizard title count") > restarts {
+        return Err("wizard titles exceed restart allowance");
+    }
+    Ok(())
+}
+
+#[test]
+fn wizard_title_checker_accepts_a_submitted_title_with_a_lost_acknowledgement() {
+    let attempted = BTreeSet::from(["tui-1".to_owned(), "tui-2".to_owned()]);
+    assert_eq!(
+        check_wizard_titles(&["tui-1", "tui-2"], &attempted, &["tui-1".to_owned()], 1),
+        Ok(())
+    );
+}
+
+#[test]
+fn wizard_title_checker_rejects_a_never_submitted_title_inside_restart_allowance() {
+    let attempted = BTreeSet::from(["tui-1".to_owned(), "tui-2".to_owned()]);
+    assert_eq!(
+        check_wizard_titles(&["tui-1", "tui-9"], &attempted, &["tui-1".to_owned()], 1),
+        Err("unsubmitted wizard title")
+    );
+}
+
+/// The stored tasks, goals, agents, messages and context keys are exactly the
+/// ones the fleet wrote, in number and in value.
+fn assert_rows_match_writes(
+    rows: &[BTreeMap<String, Value>; 5],
+    created: &Created,
+    fixtures: &Fixtures,
+    tui_restarts: u64,
+) {
+    let [tasks, goals, agents, messages, context] = rows;
+    let Fixtures {
+        worker,
+        parked,
+        hot,
+    } = fixtures;
+
+    assert_eq!(
+        agents.keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([worker, parked]),
+        "the agents are the two seeded ones"
+    );
+    for (id, name) in [(worker, "worker"), (parked, "parked")] {
+        assert_eq!(agents[id]["name"], name);
+        assert_eq!(agents[id]["adapter"], "shell");
+    }
+
+    for (id, written) in &created.tasks {
+        let task = tasks
+            .get(id)
+            .unwrap_or_else(|| panic!("acknowledged task {id} is missing"));
+        assert_eq!(task["title"], written.title, "task {id}");
+        assert_eq!(task["description"], written.description, "task {id}");
+        assert_assignee(id, task, written.assignee.as_deref(), worker);
+        assert_eq!(task["labels"], json!([]), "task {id}");
+    }
+    // The rest are the hot task and the wizard's. A TUI that exited on an
+    // admission refusal may have created its last task without recording it:
+    // only a title it was asked to submit, at most one for each restart, and
+    // none without a restart. The wizard is given a title and nothing else, so
+    // every other field holds the wizard's default.
+    let mut wizard = Vec::new();
+    for (id, task) in tasks {
+        if id == hot || created.tasks.contains_key(id) {
             continue;
         }
-        let body = fs::read_to_string(entry.path()).unwrap();
-        let value: Value = if ext == ".yml" {
-            serde_yaml_ng::from_str(&body).unwrap_or_else(|e| panic!("{name}: {e}"))
-        } else {
-            serde_json::from_str(&body).unwrap_or_else(|e| panic!("{name}: {e}"))
-        };
-        out.insert(name.trim_end_matches(ext).to_owned(), value);
+        let title = task["title"].as_str().expect("task title");
+        wizard.push(title);
+        assert_eq!(task["description"], "", "task {id}");
+        assert_eq!(task["priority"], 3, "task {id}");
+        assert_eq!(task["labels"], json!([]), "task {id}");
+        assert_assignee(id, task, None, worker);
     }
-    out
-}
-
-fn index(dir: &Path, key: &str) -> BTreeMap<String, Value> {
-    let body = fs::read_to_string(dir.join("_index.json")).unwrap();
-    let rows: Vec<Value> = serde_json::from_str(&body).unwrap();
-    rows.into_iter()
-        .map(|row| (row[key].as_str().unwrap().to_owned(), row))
-        .collect()
-}
-
-/// Entity files and index agree, id for id, and each indexed record is the
-/// record in the file.
-fn assert_store_consistent(
-    state: &Path,
-    store: &str,
-    ext: &str,
-    key: &str,
-) -> BTreeMap<String, Value> {
-    let dir = state.join(store);
-    let files = entities(&dir, ext);
-    let indexed = index(&dir, key);
-    let only_files: Vec<_> = files.keys().filter(|k| !indexed.contains_key(*k)).collect();
-    let only_index: Vec<_> = indexed.keys().filter(|k| !files.contains_key(*k)).collect();
-    assert!(
-        only_files.is_empty() && only_index.is_empty(),
-        "{store}: entity files and index disagree: {} files not indexed {only_files:?}; \
-         {} indexed without a file {only_index:?}",
-        only_files.len(),
-        only_index.len()
+    check_wizard_titles(
+        &wizard,
+        &created.tui_attempted,
+        &created.tui_titles,
+        tui_restarts,
+    )
+    .expect("wizard titles match submitted attempts");
+    assert_eq!(
+        tasks.len(),
+        1 + created.tasks.len() + wizard.len(),
+        "task count"
     );
-    for (id, record) in &files {
-        assert_eq!(
-            &indexed[id], record,
-            "{store}/{id}: index row != entity file"
-        );
+
+    assert_eq!(goals.len(), created.goals.len(), "goal count");
+    for (id, title) in &created.goals {
+        let goal = goals
+            .get(id)
+            .unwrap_or_else(|| panic!("acknowledged goal {id} is missing"));
+        assert_eq!(goal["title"], *title, "goal {id}");
     }
-    files
+
+    assert_eq!(messages.len(), created.messages.len(), "message count");
+    for (id, body) in &created.messages {
+        let message = messages
+            .get(id)
+            .unwrap_or_else(|| panic!("acknowledged message {id} is missing"));
+        assert_eq!(message["body"], *body, "message {id}");
+        assert_eq!(message["from_agent_id"], "cli", "message {id}");
+        assert_eq!(message["to_agent_id"], *worker, "message {id}");
+    }
+
+    let kept: BTreeMap<String, &str> = (0..4)
+        .map(|i| (format!("keep-{i}"), "seed"))
+        .chain(created.context.iter().map(|key| (key.clone(), "kept")))
+        .collect();
+    for (key, value) in &kept {
+        let entry = context
+            .get(key)
+            .unwrap_or_else(|| panic!("no-TTL key {key} lost"));
+        assert_eq!(entry["value"], *value, "{key}");
+    }
+    let short: BTreeSet<&str> = created
+        .short_keys
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect();
+    for (key, entry) in context {
+        if kept.contains_key(key) || key == "live" {
+            continue;
+        }
+        assert!(short.contains(key.as_str()), "nobody wrote context {key}");
+        assert_eq!(entry["value"], "v", "{key}");
+    }
 }
 
 /// Which clients mutate the project.
@@ -1525,7 +1933,7 @@ fn fixtures(sandbox: &Sandbox, resends: &AtomicU64) -> Fixtures {
 /// One more renewal of `live`, sent by the test thread itself.
 struct FinalRenewal {
     runtime: tokio::runtime::Runtime,
-    client: Result<orch_client::Client, orch_client::ClientError>,
+    client: Result<OrdinarySession, orch_client::ClientError>,
 }
 
 impl FinalRenewal {
@@ -1534,8 +1942,11 @@ impl FinalRenewal {
             .enable_all()
             .build()
             .unwrap();
-        let config = client_config(sandbox, orch_proto::handshake::CallerKind::Cli);
-        let client = runtime.block_on(orch_client::Client::connect(&config));
+        let client = runtime.block_on(connect(
+            sandbox.root(),
+            sandbox.socket(),
+            orch_proto::handshake::CallerKind::Cli,
+        ));
         Self { runtime, client }
     }
 
@@ -1556,14 +1967,17 @@ impl FinalRenewal {
             ttl_ms: Some(LIVE_TTL_MS),
         };
         let mut sent = Instant::now();
+        // Not the renewer's key for this number: a replay would renew nothing.
+        let key = request_key("final", n);
         let result = self
             .runtime
             .block_on(retry_request(shared.retry_until, async || {
                 sent = Instant::now();
-                client.context_set(args.clone()).await
+                client.context_set(args.clone(), key.clone(), None).await
             }));
         match result {
-            Ok(_) => shared.live_acked(n, sent),
+            Ok(KeyedReply::Applied(_)) => shared.live_acked(n, sent),
+            Ok(_) => shared.fail(format!("final renewal #{n}: a fresh key was replayed")),
             Err(err) => shared.fail(format!("final renewal #{n}: {err:?}")),
         }
     }
@@ -1611,6 +2025,74 @@ fn stress_shared() -> Arc<Shared> {
         failures: Mutex::default(),
         created: Mutex::default(),
     })
+}
+
+/// The first panic line of the failed-operations check, shaped for the hosted
+/// #1664 sanitizer (draft only): it keeps a line of plain source words, so a
+/// red there names each failed client, its operation and the daemon's
+/// answer. Letters only: no path, id, key or flag survives. The raw text
+/// stays on the second line of the panic message.
+fn failed_operations(failures: &[String]) -> String {
+    const LIMIT: usize = 180;
+    let letters = |text: &str| -> String {
+        text.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() || c == ' ' {
+                    c
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut line = format!("client operations failed ({})", failures.len());
+    for failure in failures {
+        let (head, rest) = failure.split_once(": ").unwrap_or((failure, ""));
+        // The CLI reports `orch ["task", "patch", id, flags]: stderr`: the
+        // first two literal words are the operation. An answer is the `✕`
+        // line of a CLI, the `message` or `text` of an MCP reply, or the
+        // `message` of a Debug body; a failure without one is named alone.
+        let mut operation = String::new();
+        let mut answer = String::new();
+        if let Some(list) = rest.strip_prefix("orch [") {
+            operation = list
+                .split_once(']')
+                .map_or("", |(words, _)| words)
+                .split("\", \"")
+                .map(|word| word.trim_matches('"'))
+                .take_while(|word| !word.starts_with('-'))
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
+        for marker in ["✕ ", "\"message\":\"", "\"text\":\"", "message: \""] {
+            if let Some(tail) = rest
+                .lines()
+                .find_map(|l| l.split_once(marker).map(|(_, t)| t))
+            {
+                answer = letters(tail.split('"').next().unwrap_or(tail));
+                break;
+            }
+        }
+        let mut entry = format!("; {}", letters(head));
+        if !operation.is_empty() {
+            entry.push(' ');
+            entry.push_str(&operation);
+        }
+        if !answer.is_empty() {
+            entry.push_str(": ");
+            entry.push_str(&answer);
+        }
+        if line.len() + entry.len() > LIMIT {
+            line.push_str("; and more");
+            break;
+        }
+        line.push_str(&entry);
+    }
+    line
 }
 
 fn run_stress(fleet: Fleet) {
@@ -1780,7 +2262,9 @@ fn run_stress(fleet: Fleet) {
     assert!(panicked.is_empty(), "client threads panicked: {panicked:?}");
     assert!(
         failures.is_empty(),
-        "client operations failed: {failures:#?}"
+        "{}\nclient operations failed: {}",
+        failed_operations(&failures),
+        failures.join(" | ").replace('\n', " ")
     );
     assert!(
         report.reads > MIN_READS,
@@ -1863,17 +2347,14 @@ fn judge(
     fleet: Fleet,
     marks: &Marks,
 ) -> bool {
-    let Fixtures {
-        worker,
-        parked,
-        hot,
-    } = fixtures;
-    let state = sandbox.state_dir();
-    let tasks = assert_store_consistent(&state, "tasks", ".yml", "id");
-    let goals = assert_store_consistent(&state, "goals", ".yml", "id");
-    let agents = assert_store_consistent(&state, "agents", ".yml", "id");
-    let messages = assert_store_consistent(&state, "messages", ".json", "id");
-    let context = assert_store_consistent(&state, "context", ".json", "key");
+    let Fixtures { parked, hot, .. } = fixtures;
+    let root = sandbox.root();
+    // Native durability for all five families: physical row IDs and index
+    // integrity, paged list membership, and full typed values by point read.
+    // The checks below still reconcile those values with the fleet's writes.
+    let [rows, by_id] = stored_rows(&root);
+    assert_rows_agree(&root, &rows, &by_id);
+    let [tasks, _, _, _, context] = &rows;
 
     // The hot task: the last acknowledged write of each field is its value.
     let acked = |writer: &Writer| writer.acked.load(Ordering::SeqCst);
@@ -1895,6 +2376,7 @@ fn judge(
         hot_task["status"], "todo",
         "the dispatcher touched the hot task"
     );
+    assert_eq!(hot_task["assignee"], *parked);
     for (name, writer) in [
         ("title", &shared.title),
         ("description", &shared.description),
@@ -1905,46 +2387,19 @@ fn judge(
         assert!(acked(writer) > 3, "{name} writer made no progress");
     }
 
-    // Everything any client was told about exists.
+    // Everything any client was told about is stored as sent, and nothing else.
     let created = shared.created.lock().unwrap();
-    for id in &created.tasks {
-        assert!(tasks.contains_key(id), "acknowledged task {id} is missing");
-    }
-    for id in &created.goals {
-        assert!(goals.contains_key(id), "acknowledged goal {id} is missing");
-    }
-    for id in &created.messages {
-        assert!(
-            messages.contains_key(id),
-            "acknowledged message {id} is missing"
-        );
-    }
-    assert!(
-        agents.contains_key(worker) && agents.contains_key(parked),
-        "seeded agents are missing"
+    assert_rows_match_writes(
+        &rows,
+        &created,
+        fixtures,
+        shared.tui_restarts.load(Ordering::SeqCst),
     );
     assert!(created.tasks.len() > 5, "creators made no progress");
     if fleet == Fleet::Processes {
-        let titles: BTreeSet<_> = tasks.values().filter_map(|t| t["title"].as_str()).collect();
         assert!(!created.tui_titles.is_empty(), "the TUI created nothing");
-        for title in &created.tui_titles {
-            assert!(
-                titles.contains(title.as_str()),
-                "TUI task {title} is missing"
-            );
-        }
     }
 
-    // Context: nothing lost on renewal, expiry really ran.
-    for i in 0..4 {
-        assert!(
-            context.contains_key(&format!("keep-{i}")),
-            "seed key keep-{i} lost"
-        );
-    }
-    for key in &created.context {
-        assert!(context.contains_key(key), "no-TTL key {key} lost");
-    }
     // `live` after the stop. The daemon's sweep stops when the stop is
     // handled (before the stop command returns), so a renewal sent at `sent`
     // is certain to be there only if the stop was acknowledged inside its TTL.
@@ -2009,7 +2464,7 @@ fn tui_cli_and_mcp_clients_mutating_one_project_leave_files_equal_to_the_index_a
 }
 
 #[test]
-fn daemon_client_writers_mutating_one_project_leave_files_equal_to_the_index_and_lose_nothing() {
+fn daemon_client_writers_mutating_one_project_store_exactly_what_they_wrote() {
     run_stress(Fleet::InProcess);
 }
 
@@ -2274,18 +2729,26 @@ const NOT_RESENT: [&str; 9] = [
 
 #[test]
 fn only_exit_7_with_the_admission_refusal_alone_counts_as_a_refused_command() {
-    let refusal = format!("  ✕ {}\n", admission::NOT_ADMITTED);
-    assert!(admission::cli_not_admitted(Some(7), refusal.as_bytes()));
-    for code in [Some(0), Some(1), None] {
-        assert!(!admission::cli_not_admitted(code, refusal.as_bytes()));
+    for message in [admission::NOT_ADMITTED, admission::JOINED_NOT_ADMITTED] {
+        let refusal = format!("  ✕ {message}\n");
+        assert!(admission::cli_not_admitted(Some(7), refusal.as_bytes()));
+        for code in [Some(0), Some(1), None] {
+            assert!(!admission::cli_not_admitted(code, refusal.as_bytes()));
+        }
     }
+    let refusal = format!("  ✕ {}\n", admission::NOT_ADMITTED);
     for other in [
         String::new(),
         "  ✕ daemon is stopping\n".into(),
         format!("{refusal}  ✕ another error\n"),
         format!("  ✕ store: {}\n", admission::NOT_ADMITTED),
         format!("  ✕ {} after a write\n", admission::NOT_ADMITTED),
-    ] {
+        format!("  ✕ store: {}\n", admission::JOINED_NOT_ADMITTED),
+        format!("  ✕ {} after a write\n", admission::JOINED_NOT_ADMITTED),
+    ]
+    .into_iter()
+    .chain(NOT_RESENT.map(|message| format!("  ✕ {message}\n")))
+    {
         assert!(
             !admission::cli_not_admitted(Some(7), other.as_bytes()),
             "{other:?}"
@@ -2540,66 +3003,132 @@ fn a_refusal_that_outlasts_the_resend_limit_is_returned() {
     assert_eq!(admitted_on_third_send(Instant::now()), (1, 0));
 }
 
-/// A real daemon holds its state permit in a `status` read of a FIFO
-/// `config.yml`, so it refuses one CLI and one MCP write when their admission
-/// wait ends. The stall is lifted after both refusals.
+/// Release the test writer by closing stdin. If an assertion fails first,
+/// reap it on unwind so it cannot hold the database lock past the test.
+struct HeldSqliteWriter(Child);
+
+impl Drop for HeldSqliteWriter {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Both clients attempt the same writes concurrently before and after the
+/// native writer lock is released.
 #[test]
 fn a_write_the_busy_daemon_did_not_admit_is_sent_again_and_runs_once() {
+    const CLI: &[&str] = &["task", "add", "from cli", "--quiet"];
+    const HOLD: &str = r#"
+import pathlib, sqlite3, sys
+db = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+pathlib.Path(sys.argv[2]).touch()
+sys.stdin.read()
+db.execute("ROLLBACK")
+"#;
     let sandbox = Sandbox::new();
     sandbox.init_project();
-    let _daemon = start_ready(&sandbox, &[], "owner");
-    let mut holder = mcp_client(&sandbox);
+    let mut daemon = start_ready(&sandbox, &[], "owner");
     let mut writer = mcp_client(&sandbox);
-
-    let config = sandbox.state_dir().join("config.yml");
-    let real = sandbox.state_dir().join("config.yml.real");
-    let body = fs::read(&config).unwrap();
-    fs::rename(&config, &real).unwrap();
-    let mut mkfifo = Command::new("mkfifo");
-    mkfifo.arg(&config);
-    assert!(output_with_deadline(mkfifo, CALL).status.success());
-
-    let (cli_resends, mcp_resends) = (AtomicU64::new(0), AtomicU64::new(0));
-    std::thread::scope(|scope| {
-        scope.spawn(|| holder.call_tool("status", json!({})));
-        // A write end opens only once the daemon is reading.
-        let mut feeder = wait_for(hang::HANG_LIMIT, "the status read of config.yml", || {
-            fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(&config)
-                .ok()
-        });
-        let from_cli = scope.spawn(|| {
-            cli(
-                &sandbox,
-                &cli_resends,
-                &["task", "add", "from cli", "--quiet"],
-            )
-        });
-        let from_mcp = scope.spawn(|| {
-            let arguments = json!({"title": "from mcp"});
-            mcp_call(&mut writer, &mcp_resends, "task_add", &arguments).1
-        });
-        wait_for(hang::HANG_LIMIT, "a refusal of each write", || {
-            (cli_resends.load(Ordering::SeqCst) > 0 && mcp_resends.load(Ordering::SeqCst) > 0)
-                .then_some(())
-        });
-        fs::rename(&real, &config).unwrap();
-        feeder.write_all(&body).unwrap();
-        drop(feeder);
-        from_cli.join().unwrap().unwrap();
-        mcp_ok(&from_mcp.join().unwrap()).unwrap();
+    let root = sandbox.root();
+    let before = raw_tables(&root);
+    let held = sandbox.short_dir().join("writer-held");
+    let mut lock = HeldSqliteWriter(
+        Command::new("/usr/bin/python3")
+            .env_clear()
+            .args(["-I", "-c", HOLD])
+            .arg(native::data_dir(&root).join("orch.db"))
+            .arg(&held)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn SQLite lock holder"),
+    );
+    wait_for(hang::HANG_LIMIT, "the native write lock", || {
+        assert!(
+            lock.0
+                .try_wait()
+                .expect("poll SQLite lock holder")
+                .is_none(),
+            "SQLite lock holder exited before release"
+        );
+        held.is_file().then_some(())
     });
 
-    let mut titles: Vec<_> = entities(&sandbox.state_dir().join("tasks"), ".yml")
+    let arguments = json!({"title": "from mcp"});
+    let mut send_pair = || {
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let cli = scope.spawn(|| {
+                start.wait();
+                sandbox.run(CLI)
+            });
+            start.wait();
+            let answer = writer.call_tool("task_add", arguments.clone());
+            (cli.join().expect("CLI writer"), answer)
+        })
+    };
+    let (cli_refusal, mcp_refusal) = send_pair();
+    assert_eq!(cli_refusal.status.code(), Some(7), "CLI refusal exit");
+    assert_eq!(
+        cli_refusal.stderr,
+        format!("  ✕ {}\n", admission::JOINED_NOT_ADMITTED).as_bytes()
+    );
+    assert!(admission::cli_not_admitted(
+        cli_refusal.status.code(),
+        &cli_refusal.stderr
+    ));
+    assert!(cli_refusal.stdout.is_empty(), "refused CLI write has no id");
+    assert_eq!(mcp_refusal["result"]["isError"], json!(true));
+    assert_eq!(
+        mcp_refusal["result"]["structuredContent"]["exit_code"],
+        json!(7)
+    );
+    assert_eq!(
+        mcp_refusal["result"]["content"][0]["text"],
+        admission::JOINED_NOT_ADMITTED
+    );
+    assert!(admission::mcp_not_admitted(&mcp_refusal));
+    assert_eq!(
+        raw_tables(&root),
+        before,
+        "refused writes changed the store"
+    );
+
+    drop(lock.0.stdin.take().expect("SQLite lock holder control"));
+    let released = wait_for(hang::HANG_LIMIT, "release of the native write lock", || {
+        lock.0.try_wait().expect("poll SQLite lock holder")
+    });
+    assert!(released.success(), "SQLite lock holder: {released}");
+    assert_eq!(
+        raw_tables(&root),
+        before,
+        "a refused write ran after release"
+    );
+
+    // Exactly one resend per caller, with the original arguments.
+    let (cli_ok, mcp_answer) = send_pair();
+    assert!(cli_ok.status.success(), "CLI resend: {cli_ok:?}");
+    let mcp_ok = mcp_ok(&mcp_answer).expect("successful MCP resend");
+    let cli_id = text(&cli_ok.stdout);
+    let mcp_id = mcp_ok["id"].as_str().expect("MCP task id");
+    assert_eq!(writer.finish(), Some(0));
+
+    let stop = sandbox.run(&["daemon", "stop"]);
+    assert!(stop.status.success(), "stop: {stop:?}");
+    assert!(daemon.wait_exit(CALL).success(), "clean daemon exit");
+    let (cli_id, mcp_id) = (cli_id.trim(), mcp_id);
+    let [rows, by_id] = stored_rows(&root);
+    assert_rows_agree(&root, &rows, &by_id);
+    let [tasks, ..] = &rows;
+    assert_eq!(tasks[cli_id]["title"], "from cli");
+    assert_eq!(tasks[mcp_id]["title"], "from mcp");
+    let mut titles: Vec<_> = tasks
         .values()
-        .map(|task| task["title"].as_str().unwrap().to_owned())
+        .map(|task| task["title"].as_str().expect("task title"))
         .collect();
     titles.sort();
     assert_eq!(titles, ["from cli", "from mcp"]);
-    assert_eq!(holder.finish(), Some(0));
-    assert_eq!(writer.finish(), Some(0));
 }
 
 // A subprocess gives the regression a watchdog: the old Drop hangs forever,

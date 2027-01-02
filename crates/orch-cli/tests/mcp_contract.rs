@@ -176,7 +176,7 @@ const DISPOSITION: &[(&str, Disposition)] = &[
     ("serve", Excluded("starts an orchestrator")),
     (
         "daemon start",
-        Excluded("developmental owner control plane; PR 1 leaves MCP unchanged"),
+        Excluded("owner-only lifecycle command; MCP cannot start a daemon"),
     ),
     (
         "daemon status",

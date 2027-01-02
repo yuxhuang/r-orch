@@ -43,6 +43,11 @@ pub(super) const SET: &[&str] = &[
     "XTASK_GATE_WITNESS_WRITER",
 ];
 
+// Temporary S-1 draft forwarding. Remove with the fixture launch restriction
+// before merge. Runner kind has no bearing on the ci.yml job identity.
+const SWITCH_WORKFLOW_IDENTITY: &[&str] =
+    &["GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_WORKFLOW_REF"];
+
 /// The one build define the SQLite heap policy cannot run without
 /// (`sqlite::heap` refuses to install when the linked library lacks it).
 /// `.cargo/config.toml` declares it too, but Cargo reads config from the
@@ -106,7 +111,10 @@ pub(super) fn preflight(
             if !removed.contains(s.as_ref()) {
                 refused.push(s.into_owned());
             }
-        } else if s.starts_with("XTASK_GATE_") {
+        } else if s.starts_with("XTASK_GATE_")
+            || ((s.starts_with("GITHUB_") || s.starts_with("RUNNER_"))
+                && !SWITCH_WORKFLOW_IDENTITY.contains(&s.as_ref()))
+        {
             removed.insert(s.into_owned());
         }
     }
@@ -361,6 +369,57 @@ impl Hermetic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folded_command_forwards_only_the_switch_workflow_identity() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        let scratch = tempfile::tempdir().expect("private scratch");
+        let inherited = [
+            ("HOME", "/synthetic/home"),
+            ("PATH", "/synthetic/bin"),
+            ("GITHUB_ACTIONS", "true"),
+            ("GITHUB_REPOSITORY", "yuxhuang/r-orch"),
+            (
+                "GITHUB_WORKFLOW_REF",
+                "yuxhuang/r-orch/.github/workflows/ci.yml@refs/pull/42/merge",
+            ),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("GITHUB_UNRELATED_SENTINEL", "synthetic"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()))
+        .into();
+        let gate = Hermetic::new(
+            repo,
+            &scratch.path().join("target"),
+            scratch.path(),
+            inherited,
+        )
+        .expect("synthetic folded environment");
+
+        let command = gate.program("cargo-nextest");
+        let forwarded: Vec<_> = command
+            .get_envs()
+            .filter_map(|(name, value)| {
+                let name = name.to_str()?;
+                (name.starts_with("GITHUB_") || name.starts_with("RUNNER_"))
+                    .then_some((name, value.and_then(|value| value.to_str())))
+            })
+            .collect();
+        assert_eq!(
+            forwarded,
+            [
+                ("GITHUB_ACTIONS", Some("true")),
+                ("GITHUB_REPOSITORY", Some("yuxhuang/r-orch")),
+                (
+                    "GITHUB_WORKFLOW_REF",
+                    Some("yuxhuang/r-orch/.github/workflows/ci.yml@refs/pull/42/merge"),
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn suite_environment_witness() {
         let Some(directory) = std::env::var_os("XTASK_GATE_WITNESS_DIR") else {

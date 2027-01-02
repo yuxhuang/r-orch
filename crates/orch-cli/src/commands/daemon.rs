@@ -88,6 +88,18 @@ fn refused_in_agent_context(agent_context: bool, args: &StartArgs) -> bool {
     agent_context && !args.from_agent
 }
 
+/// The root a start serves: the project the client selects, so both follow the
+/// one pointer. 1.0 state without a pointer is refused with the import hint.
+/// `ORCH_SOCKET` may name a parent that does not exist yet, as in 1.0: the
+/// daemon creates it private before it binds.
+fn start_root(
+    config: &ClientConfig,
+    cwd: &std::path::Path,
+) -> Result<Result<std::path::PathBuf, orch_daemon::DaemonError>, orch_client::ClientError> {
+    let project = config.project_for_start()?;
+    Ok(orch_daemon::select_project_root(Some(&project.root), cwd))
+}
+
 /// How long a stopped daemon start waits for blocking work its start-up
 /// abandoned before the process exits regardless.
 const START_RUNTIME_SHUTDOWN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -109,11 +121,14 @@ pub fn run(cli: &crate::tree::Cli, args: &DaemonCmd, cwd: &std::path::Path) -> E
             eprintln!("  ✕ {}", orch_proto::error::START_REFUSED_IN_AGENT_CONTEXT);
             return ExitCode::from(2);
         }
-        let project_root =
-            match orch_daemon::select_project_root(config.project_root.as_deref(), cwd) {
-                Ok(root) => root,
-                Err(error) => return lifecycle_result(Err(error)),
-            };
+        let project_root = match start_root(&config, cwd) {
+            Ok(Ok(root)) => root,
+            Ok(Err(error)) => return lifecycle_result(Err(error)),
+            Err(error) => {
+                eprintln!("{}", error.render(config.agent_context));
+                return code(error.exit_code());
+            }
+        };
         let result = orch_daemon::prepare_start(orch_daemon::StartOptions {
             project_root,
             socket: config.socket.clone(),
@@ -292,6 +307,87 @@ mod tests {
         match &command.command {
             DaemonSub::Start(args) => args,
             other => panic!("expected a start, got {other:?}"),
+        }
+    }
+
+    /// An invented project: a private `.orchestry/` with 1.0 state.
+    fn legacy_project() -> tempfile::TempDir {
+        use std::os::unix::fs::DirBuilderExt;
+        let project = tempfile::tempdir().expect("a temporary project");
+        let state = project.path().join(".orchestry");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .expect("the state directory");
+        std::fs::write(state.join("config.yml"), "{}\n").expect("the 1.0 config");
+        project
+    }
+
+    fn config_of(project: &std::path::Path) -> ClientConfig {
+        let mut config =
+            ClientConfig::from_env(project.to_path_buf()).expect("a client configuration");
+        config.project_root = Some(project.to_path_buf());
+        config.socket = None;
+        config
+    }
+
+    /// A start follows the pointer as every client does: 1.0 state without one
+    /// gets the import hint instead of the file daemon.
+    #[test]
+    fn a_start_serves_only_the_pointed_project() {
+        let project = legacy_project();
+        let root = project.path().canonicalize().expect("the project");
+        let refusal = start_root(&config_of(&root), &root).expect_err("no pointer");
+        assert_eq!(refusal.exit_code(), 3);
+
+        std::fs::write(root.join(".orch-project"), "prj_1\n").expect("the pointer");
+        let selected = start_root(&config_of(&root), &root)
+            .expect("the pointer is read")
+            .expect("the root is selected");
+        assert_eq!(selected, root);
+    }
+
+    /// 1.0's start contract: `ORCH_SOCKET` may name a parent that does not
+    /// exist yet, the daemon creates it private. A client still needs the
+    /// parent, and under a test socket root everything that exists on the
+    /// way to the socket must stay inside it.
+    #[test]
+    fn a_start_admits_a_socket_whose_parent_does_not_exist_yet() {
+        let project = legacy_project();
+        let root = project.path().canonicalize().expect("the project");
+        std::fs::write(root.join(".orch-project"), "prj_1\n").expect("the pointer");
+        let sockets = tempfile::Builder::new()
+            .prefix("sr-")
+            .tempdir_in("/tmp")
+            .expect("an invented test socket root");
+        let base = sockets.path().canonicalize().expect("the socket root");
+        let mut config = config_of(&root);
+        let fresh = base.join("fresh/s");
+        config.socket = Some(fresh.clone());
+        config.test_socket_root = Some(base.clone());
+
+        assert_eq!(
+            start_root(&config, &root)
+                .expect("the start selects")
+                .expect("the root"),
+            root
+        );
+        let dial = config.project().expect_err("a client needs the parent");
+        assert_eq!(dial.exit_code(), 2, "{dial}");
+        assert!(
+            !base.join("fresh").exists(),
+            "the selection creates nothing"
+        );
+
+        // The test root still confines the start.
+        for socket in [
+            std::path::PathBuf::from("/nonexistent/s"),
+            base.join("../outside/s"),
+            std::path::PathBuf::from("relative/s"),
+        ] {
+            config.socket = Some(socket.clone());
+            let refused = start_root(&config, &root).expect_err("outside the test root");
+            assert_eq!(refused.exit_code(), 2, "{}", socket.display());
         }
     }
 

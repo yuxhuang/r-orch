@@ -1,8 +1,13 @@
 //! The D5 connect state machine over real Unix sockets: every way of not
 //! reaching a compatible daemon maps to its frozen text and exit code, and the
 //! session carries the resolved caller identity (R8).
+#[path = "support/isolated_project.rs"]
+mod isolated_project;
+use isolated_project::isolated_project_case;
+
 use orch_client::{Client, ClientConfig, ClientError};
 use orch_proto::bounded::{BoundedString, Id};
+use orch_proto::discovery::DISCOVERY_FILE;
 use orch_proto::handshake::{
     Caller, CallerKind, HandshakeReply, HelloFrame, MAX_HANDSHAKE_BYTES, SessionMode, Welcome,
 };
@@ -16,11 +21,17 @@ use tokio::net::UnixListener;
 
 /// A short project root under the runner's temp directory (Unix socket paths are bounded).
 fn project_dir() -> tempfile::TempDir {
-    let dir = tempfile::Builder::new().prefix("cc-").tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("cc-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("create a private connect project");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir.path().join(".orchestry"))
         .unwrap();
+    fs::write(dir.path().join(".orch-project"), "proj_connect_fixture\n")
+        .expect("write the invented project pointer");
     dir
 }
 
@@ -60,8 +71,16 @@ async fn join_server<T>(
     }
 }
 
+isolated_project_case!(
+    failed_client_preflight_does_not_leave_the_server_waiting_for_accept,
+    isolated_failed_client_preflight_does_not_leave_the_server_waiting_for_accept,
+    false
+);
+
 #[tokio::test(start_paused = true)]
-async fn failed_client_preflight_does_not_leave_the_server_waiting_for_accept() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_failed_client_preflight_does_not_leave_the_server_waiting_for_accept() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     let server = answer(bind(&socket), welcome);
@@ -107,40 +126,80 @@ fn assert_no_daemon(error: &ClientError, root: &Path, detail: &str) {
     );
 }
 
+isolated_project_case!(
+    no_project_is_not_initialized_exit_3,
+    isolated_no_project_is_not_initialized_exit_3,
+    false
+);
+
 #[tokio::test]
-async fn no_project_is_not_initialized_exit_3() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_no_project_is_not_initialized_exit_3() {
+    isolated_project::create_discovery_run();
     let dir = tempfile::Builder::new().prefix("cc-").tempdir().unwrap();
     let error = connect_err(&config(dir.path(), None)).await;
     assert_eq!(error.exit_code(), 3);
     assert!(error.render(false).contains("Run: orch init"), "{error}");
 }
 
+isolated_project_case!(
+    absent_daemon_without_discovery_record,
+    isolated_absent_daemon_without_discovery_record,
+    false
+);
+
 #[tokio::test]
-async fn absent_daemon_without_discovery_record() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_absent_daemon_without_discovery_record() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let error = connect_err(&config(dir.path(), None)).await;
     assert_no_daemon(&error, dir.path(), "no daemon.json");
 }
 
+isolated_project_case!(
+    unsafe_discovery_record,
+    isolated_unsafe_discovery_record,
+    false
+);
+
 #[tokio::test]
-async fn unsafe_discovery_record() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_unsafe_discovery_record() {
+    let run = isolated_project::create_discovery_run();
     let dir = project_dir();
-    let record = dir.path().join(".orchestry/daemon.json");
+    let record = run.join(DISCOVERY_FILE);
     fs::write(&record, "{}").unwrap();
     fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
     let error = connect_err(&config(dir.path(), None)).await;
     assert_no_daemon(&error, dir.path(), "daemon.json failed its safety checks");
 }
 
+isolated_project_case!(
+    explicit_socket_that_does_not_exist,
+    isolated_explicit_socket_that_does_not_exist,
+    false
+);
+
 #[tokio::test]
-async fn explicit_socket_that_does_not_exist() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_explicit_socket_that_does_not_exist() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let error = connect_err(&config(dir.path(), Some(dir.path().join("s")))).await;
     assert_no_daemon(&error, dir.path(), "no socket");
 }
 
+isolated_project_case!(
+    stale_socket_left_by_a_dead_daemon_is_connection_refused,
+    isolated_stale_socket_left_by_a_dead_daemon_is_connection_refused,
+    false
+);
+
 #[tokio::test]
-async fn stale_socket_left_by_a_dead_daemon_is_connection_refused() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_stale_socket_left_by_a_dead_daemon_is_connection_refused() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     drop(bind(&socket));
@@ -149,8 +208,16 @@ async fn stale_socket_left_by_a_dead_daemon_is_connection_refused() {
     assert_no_daemon(&error, dir.path(), "connection refused");
 }
 
+isolated_project_case!(
+    unsafe_endpoints_are_permission_denied,
+    isolated_unsafe_endpoints_are_permission_denied,
+    false
+);
+
 #[tokio::test]
-async fn unsafe_endpoints_are_permission_denied() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_unsafe_endpoints_are_permission_denied() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     let _listener = bind(&socket);
@@ -165,8 +232,16 @@ async fn unsafe_endpoints_are_permission_denied() {
     assert_no_daemon(&error, dir.path(), "permission denied");
 }
 
+isolated_project_case!(
+    overlong_or_relative_socket_path_is_invalid_arguments,
+    isolated_overlong_or_relative_socket_path_is_invalid_arguments,
+    false
+);
+
 #[tokio::test]
-async fn overlong_or_relative_socket_path_is_invalid_arguments() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_overlong_or_relative_socket_path_is_invalid_arguments() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     for socket in [
         dir.path().join("x".repeat(120)),
@@ -178,8 +253,16 @@ async fn overlong_or_relative_socket_path_is_invalid_arguments() {
     }
 }
 
+isolated_project_case!(
+    silent_daemon_times_out_the_handshake,
+    isolated_silent_daemon_times_out_the_handshake,
+    false
+);
+
 #[tokio::test(start_paused = true)]
-async fn silent_daemon_times_out_the_handshake() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_silent_daemon_times_out_the_handshake() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     let listener = bind(&socket);
@@ -194,8 +277,16 @@ async fn silent_daemon_times_out_the_handshake() {
     server.abort();
 }
 
+isolated_project_case!(
+    garbage_handshake_is_handshake_failed,
+    isolated_garbage_handshake_is_handshake_failed,
+    false
+);
+
 #[tokio::test]
-async fn garbage_handshake_is_handshake_failed() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_garbage_handshake_is_handshake_failed() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     let listener = bind(&socket);
@@ -208,13 +299,21 @@ async fn garbage_handshake_is_handshake_failed() {
     join_server(server).await.unwrap();
 }
 
+isolated_project_case!(
+    connection_closed_after_accept_before_any_reply_is_busy_not_absence,
+    isolated_connection_closed_after_accept_before_any_reply_is_busy_not_absence,
+    false
+);
+
 /// `connect` succeeded, so a listener is alive: a connection dropped before
 /// any reply (the daemon's pre-handshake budget is full, SE-6) is capacity.
 /// Depending on timing the client sees a lost peer credential, a failed hello
 /// write or EOF; every one of them is busy, which `connect` redials, never
 /// absence (which it would report at once). `busy_wait.rs` covers the text.
 #[tokio::test]
-async fn connection_closed_after_accept_before_any_reply_is_busy_not_absence() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_connection_closed_after_accept_before_any_reply_is_busy_not_absence() {
+    isolated_project::create_discovery_run();
     for read_hello_first in [false, true] {
         let dir = project_dir();
         let socket = dir.path().join("s");
@@ -272,8 +371,16 @@ fn welcome(hello: &HelloFrame) -> Welcome {
     }
 }
 
+isolated_project_case!(
+    version_skew_in_either_direction_names_both_versions_and_the_restart,
+    isolated_version_skew_in_either_direction_names_both_versions_and_the_restart,
+    false
+);
+
 #[tokio::test]
-async fn version_skew_in_either_direction_names_both_versions_and_the_restart() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_version_skew_in_either_direction_names_both_versions_and_the_restart() {
+    isolated_project::create_discovery_run();
     for (protocol, binary) in [
         (orch_proto::LOCAL_PROTOCOL + 1, orch_proto::BINARY_VERSION),
         (orch_proto::LOCAL_PROTOCOL - 1, orch_proto::BINARY_VERSION),
@@ -309,8 +416,16 @@ async fn version_skew_in_either_direction_names_both_versions_and_the_restart() 
     }
 }
 
+isolated_project_case!(
+    incompatible_welcome_with_equal_versions_is_handshake_failed,
+    isolated_incompatible_welcome_with_equal_versions_is_handshake_failed,
+    false
+);
+
 #[tokio::test]
-async fn incompatible_welcome_with_equal_versions_is_handshake_failed() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_incompatible_welcome_with_equal_versions_is_handshake_failed() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     let server = answer(bind(&socket), |hello| Welcome {
@@ -322,8 +437,16 @@ async fn incompatible_welcome_with_equal_versions_is_handshake_failed() {
     assert_no_daemon(&error, dir.path(), "handshake failed");
 }
 
+isolated_project_case!(
+    the_hello_carries_the_resolved_identity_and_mode,
+    isolated_the_hello_carries_the_resolved_identity_and_mode,
+    false
+);
+
 #[tokio::test]
-async fn the_hello_carries_the_resolved_identity_and_mode() {
+#[ignore = "child entry, selected by the isolated fixture parent"]
+async fn isolated_the_hello_carries_the_resolved_identity_and_mode() {
+    isolated_project::create_discovery_run();
     let dir = project_dir();
     let socket = dir.path().join("s");
     let server = answer(bind(&socket), welcome);
@@ -350,6 +473,13 @@ async fn the_hello_carries_the_resolved_identity_and_mode() {
 #[test]
 fn identity_resolution_and_agent_context() {
     let dir = project_dir();
+    let mode = dir
+        .path()
+        .metadata()
+        .expect("read the project root mode")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
     let base = config(dir.path(), None);
 
     // No flag keeps the environment's identity; an over-long flag is refused.

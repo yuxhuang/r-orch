@@ -1,14 +1,4 @@
-//! `orch init`.
-//!
-//! Creates the `.orchestry/` scaffold. The set of files it writes is contract:
-//! `config.yml`, `agents/agt_creator.yml`,
-//! `templates/default.md`, `.gitignore`, `workspace-exclude` — and
-//! **nothing else**. `tasks/`, `runs/`, `logs/` and every `_index.json` are
-//! created lazily on first write, which is why a first `task list` on a fresh
-//! project rebuilds an index from an empty directory.
-//!
-//! The directories themselves *are* created (`tasks/`, `agents/`, `goals/`,
-//! `runs/`, `templates/`, `logs/`), they are just empty.
+//! Project creation before the owner starts the daemon.
 
 use std::path::Path;
 use std::time::Duration;
@@ -92,6 +82,78 @@ pub async fn run(styles: &Styles, project_root: &Path, args: &InitArgs) -> Resul
         already_initialized: false,
         adapter,
     })
+}
+
+#[cfg(target_os = "linux")]
+pub async fn run_offline(
+    styles: &Styles,
+    project_root: &Path,
+    args: &InitArgs,
+    agent_context: bool,
+) -> std::process::ExitCode {
+    use std::{path::PathBuf, process::ExitCode};
+
+    let data_home = std::env::var_os("ORCH_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".orchestry/daemons"))
+        });
+    let Some(data_home) = data_home else {
+        eprintln!("init needs HOME or ORCH_DATA_HOME");
+        return ExitCode::from(2);
+    };
+    let data_dir = std::env::var_os("ORCH_DATA_DIR").map(PathBuf::from);
+    if data_dir.as_ref().is_some_and(|path| !path.is_absolute()) {
+        eprintln!("ORCH_DATA_DIR is not an absolute path");
+        return ExitCode::from(2);
+    }
+    let adapter = match &args.adapter {
+        Some(adapter) => Some(adapter.clone()),
+        // Skip the adapter probe on a repeat. The offline facade alone
+        // validates the pointer and decides whether the project exists.
+        None if project_root
+            .join(".orch-project")
+            .symlink_metadata()
+            .is_ok() =>
+        {
+            None
+        }
+        None => Some(detect_adapter(styles, args.interactive).await),
+    };
+    match orch_daemon::initialize_offline(
+        orch_daemon::InitOptions {
+            project_root: project_root.to_path_buf(),
+            name: args.name.clone(),
+            adapter,
+            prompt_mode: args.prompt_mode,
+            interactive: args.interactive,
+        },
+        data_home,
+        data_dir,
+        agent_context,
+        orch_client::scan_legacy_state,
+    )
+    .await
+    {
+        Ok(outcome) if !outcome.created => print_warning(styles, "Already initialized"),
+        Ok(outcome) => {
+            print_success(styles, "initialized");
+            if outcome.preapproval {
+                println!(
+                    "Preapproval is implicit trust of the agents: an agent whose approval policy is auto may complete a task without your review."
+                );
+            } else {
+                println!("Preapproval is off. Only the owner can turn it on.");
+            }
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(1));
+        }
+    }
+
+    println!("  Next: {}", styles.dim(next_hint(args.adapter.as_deref())));
+    ExitCode::SUCCESS
 }
 
 /// Initialization never starts the daemon or suggests a stateful command

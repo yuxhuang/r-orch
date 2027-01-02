@@ -9,14 +9,172 @@ use orch_proto::handshake::{
 };
 use orch_proto::ndjson::{FrameReader, write_frame};
 use std::fs;
+use std::io::{Read, Seek};
+use std::os::fd::AsFd;
 use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::BufReader;
 use tokio::net::UnixListener;
+
+// A normal harness case always creates the root and launches one ignored
+// entry. The directory descriptor on stdin authorizes the child's cwd;
+// inherited variables alone cannot authorize discovery or writes.
+fn run_isolated_case(case: &str) {
+    let scratch = tempfile::Builder::new()
+        .prefix("bw-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("create the private child root");
+    let root = scratch
+        .path()
+        .canonicalize()
+        .expect("resolve the child root");
+    fs::write(root.join("case"), case).expect("select the fixture case");
+    let directory = fs::File::open(&root).expect("open the owned child root");
+    let mut report = tempfile::tempfile_in(&root).expect("capture child output");
+    let stderr = report
+        .try_clone()
+        .expect("share the child report descriptor");
+    let stdout = report
+        .try_clone()
+        .expect("share the child report descriptor");
+    let mut child = Command::new(std::env::current_exe().expect("locate this test binary"))
+        .args([
+            "isolated_client_case",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("HOME", &root)
+        .env("TMPDIR", &root)
+        .env("ORCH_DATA_DIR", root.join("data"))
+        .current_dir(&root)
+        .stdin(directory)
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .expect("start the isolated fixture");
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (status, forced_exit) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status, None),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                let reason = match result {
+                    Ok(None) => "fixture exceeded 60 s".into(),
+                    Err(error) => format!("polling fixture failed: {error}"),
+                    Ok(Some(_)) => unreachable!("exited child handled above"),
+                };
+                if let Err(error) = child.kill() {
+                    let status = child
+                        .try_wait()
+                        .expect("check fixture after failed kill")
+                        .unwrap_or_else(|| panic!("cannot stop fixture {case}: {error}"));
+                    break (status, Some(reason));
+                }
+                break (
+                    child.wait().expect("reap the isolated fixture"),
+                    Some(reason),
+                );
+            }
+        }
+    };
+
+    // An unselected child test can also exit zero.
+    report.rewind().expect("rewind the child report");
+    let mut output = Vec::new();
+    report
+        .read_to_end(&mut output)
+        .expect("read the child report");
+    let output = String::from_utf8_lossy(&output);
+    assert!(
+        forced_exit.is_none()
+            && status.success()
+            && output
+                .lines()
+                .any(|line| line.starts_with("test result: ok. 1 passed;")),
+        "{case} (child status {status}, forced exit: {forced_exit:?}):\n{output}",
+    );
+}
+
+fn isolated_root() -> PathBuf {
+    let stdin = std::io::stdin();
+    let directory = fs::File::from(
+        stdin
+            .as_fd()
+            .try_clone_to_owned()
+            .expect("clone the root descriptor"),
+    );
+    let authorized = directory.metadata().expect("stat the root descriptor");
+    assert!(
+        authorized.is_dir(),
+        "the child requires a directory on stdin"
+    );
+    let root = std::env::current_dir().expect("resolve the child's cwd");
+    let cwd = fs::metadata(&root).expect("stat the child's cwd");
+    assert_eq!((authorized.dev(), authorized.ino()), (cwd.dev(), cwd.ino()));
+    assert_eq!(cwd.uid(), nix::unistd::geteuid().as_raw());
+    assert_eq!(cwd.mode() & 0o777, 0o700);
+
+    // Discovery receives an absolute path. The descriptor, rather than its
+    // environment spelling, supplies the path's authority.
+    let data = root.join("data");
+    assert!(std::env::var_os("ORCH_DATA_DIR").as_deref() == Some(data.as_os_str()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(data)
+        .expect("create fresh private discovery space");
+    root
+}
+
+macro_rules! isolated_cases {
+    ($($case:ident => $run:ident),+ $(,)?) => {
+        $(
+            #[test]
+            fn $case() {
+                run_isolated_case(stringify!($case));
+            }
+        )+
+
+        #[tokio::test]
+        #[ignore = "child entry, selected by the isolated fixture parent"]
+        async fn isolated_client_case() {
+            let root = isolated_root();
+            let case = fs::read_to_string(root.join("case")).expect("read the fixture case");
+            match case.as_str() {
+                $(stringify!($case) => $run(&root).await,)+
+                _ => panic!("unknown isolated fixture case"),
+            }
+        }
+    };
+}
+
+isolated_cases!(
+    busy_k_times_then_welcome_connects_after_k_retries => run_busy_k_times_then_welcome_connects_after_k_retries,
+    busy_forever_is_daemon_busy_after_the_whole_budget => run_busy_forever_is_daemon_busy_after_the_whole_budget,
+    dropped_before_reply_forever_is_daemon_busy_after_the_whole_budget => run_dropped_before_reply_forever_is_daemon_busy_after_the_whole_budget,
+    a_stop_intent_never_retries => run_a_stop_intent_never_retries,
+    definite_answers_are_never_retried => run_definite_answers_are_never_retried,
+    a_hung_daemon_times_out_once_within_the_handshake_deadline => run_a_hung_daemon_times_out_once_within_the_handshake_deadline,
+    an_absent_daemon_still_fails_at_once => run_an_absent_daemon_still_fails_at_once,
+    an_unsafe_socket_mode_is_permission_denied_at_once => run_an_unsafe_socket_mode_is_permission_denied_at_once,
+);
+
+#[test]
+fn the_budget_is_the_admission_deadline() {
+    assert_eq!(BUSY_WAIT, orch_proto::frame::limits::ADMISSION_TIMEOUT);
+    assert_eq!(BUSY_WAIT, Duration::from_secs(10));
+}
 
 /// What the fake daemon does with one accepted connection.
 #[derive(Clone, Copy, Debug)]
@@ -46,20 +204,29 @@ struct FakeDaemon {
 
 impl FakeDaemon {
     /// Connection `n` gets `script(n)` (0-based).
-    fn start(script: impl Fn(usize) -> Answer + Send + 'static) -> Self {
-        let dir = tempfile::Builder::new().prefix("cb-").tempdir().unwrap();
+    fn start(root: &Path, script: impl Fn(usize) -> Answer + Send + 'static) -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("cb-")
+            .tempdir_in(root)
+            .expect("create a fresh project root");
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(dir.path().join(".orchestry"))
-            .unwrap();
+            .expect("the scripted fixture operation succeeds");
+        fs::write(dir.path().join(".orch-project"), "proj_busy_wait_fixture\n")
+            .expect("write the invented project pointer");
         let socket = dir.path().join("s");
-        let listener = UnixListener::bind(&socket).unwrap();
-        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = UnixListener::bind(&socket).expect("bind the fixture socket");
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))
+            .expect("the scripted fixture operation succeeds");
         let accepted = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&accepted);
         let server = tokio::spawn(async move {
             loop {
-                let (stream, _) = listener.accept().await.unwrap();
+                let (stream, _) = listener
+                    .accept()
+                    .await
+                    .expect("the scripted fixture operation succeeds");
                 let answer = script(count.fetch_add(1, Ordering::SeqCst));
                 tokio::spawn(async move {
                     if matches!(answer, Answer::Close) {
@@ -100,7 +267,9 @@ impl FakeDaemon {
     }
 
     fn root(&self) -> &Path {
-        self.socket.parent().unwrap()
+        self.socket
+            .parent()
+            .expect("the scripted fixture operation succeeds")
     }
 
     fn config(&self) -> ClientConfig {
@@ -137,7 +306,8 @@ fn config(root: &Path, socket: Option<PathBuf>) -> ClientConfig {
 fn reject(code: RejectCode) -> HandshakeReply {
     HandshakeReply::reject(Reject {
         code,
-        message: BoundedString::new("handshake capacity is full").unwrap(),
+        message: BoundedString::new("handshake capacity is full")
+            .expect("the scripted fixture operation succeeds"),
         sessions: Some(1),
         cap: Some(64),
         project_root: None,
@@ -147,10 +317,11 @@ fn reject(code: RejectCode) -> HandshakeReply {
 fn welcome(hello: &HelloFrame, protocol: u32) -> Welcome {
     Welcome {
         protocol,
-        binary: BoundedString::new(orch_proto::BINARY_VERSION).unwrap(),
+        binary: BoundedString::new(orch_proto::BINARY_VERSION)
+            .expect("the scripted fixture operation succeeds"),
         project_id: hello.hello.project_id,
         project_root: hello.hello.project_root.clone(),
-        instance: Id::new("instance").unwrap(),
+        instance: Id::new("instance").expect("valid fixture instance"),
         pid: 42,
         compatible: true,
         stop_state: None,
@@ -174,23 +345,16 @@ fn assert_busy(error: &ClientError) {
     }
 }
 
-#[test]
-fn the_budget_is_the_admission_deadline() {
-    assert_eq!(BUSY_WAIT, orch_proto::frame::limits::ADMISSION_TIMEOUT);
-    assert_eq!(BUSY_WAIT, Duration::from_secs(10));
-}
-
 /// Every form of busy is redialled: a busy reject, and a connection the live
 /// listener dropped before any reply, with or without reading the hello.
-#[tokio::test]
-async fn busy_k_times_then_welcome_connects_after_k_retries() {
+async fn run_busy_k_times_then_welcome_connects_after_k_retries(root: &Path) {
     for (k, busy) in [
         (1, Answer::Busy),
         (4, Answer::Busy),
         (3, Answer::Close),
         (3, Answer::CloseAfterHello),
     ] {
-        let daemon = FakeDaemon::start(move |n| if n < k { busy } else { Answer::Welcome });
+        let daemon = FakeDaemon::start(root, move |n| if n < k { busy } else { Answer::Welcome });
         let (result, elapsed) = timed_connect(&daemon.config()).await;
         let client = result.unwrap_or_else(|e| panic!("{busy:?} x{k}: {e}"));
         assert_eq!(client.welcome.pid, 42);
@@ -203,9 +367,8 @@ async fn busy_k_times_then_welcome_connects_after_k_retries() {
     }
 }
 
-#[tokio::test]
-async fn busy_forever_is_daemon_busy_after_the_whole_budget() {
-    let daemon = FakeDaemon::start(|_| Answer::Busy);
+async fn run_busy_forever_is_daemon_busy_after_the_whole_budget(root: &Path) {
+    let daemon = FakeDaemon::start(root, |_| Answer::Busy);
     let (result, elapsed) = timed_connect(&daemon.config()).await;
     let error = result.err().expect("busy forever must fail");
     assert_busy(&error);
@@ -219,9 +382,8 @@ async fn busy_forever_is_daemon_busy_after_the_whole_budget() {
     assert!(daemon.accepted() >= 12, "{} attempts", daemon.accepted());
 }
 
-#[tokio::test]
-async fn dropped_before_reply_forever_is_daemon_busy_after_the_whole_budget() {
-    let daemon = FakeDaemon::start(|_| Answer::Close);
+async fn run_dropped_before_reply_forever_is_daemon_busy_after_the_whole_budget(root: &Path) {
+    let daemon = FakeDaemon::start(root, |_| Answer::Close);
     let (result, elapsed) = timed_connect(&daemon.config()).await;
     let error = result.err().expect("closing forever must fail");
     assert_busy(&error);
@@ -230,12 +392,13 @@ async fn dropped_before_reply_forever_is_daemon_busy_after_the_whole_budget() {
 }
 
 /// A stop may already have been acted on, so even a busy answer is final.
-#[tokio::test]
-async fn a_stop_intent_never_retries() {
+async fn run_a_stop_intent_never_retries(root: &Path) {
     for busy in [Answer::Busy, Answer::Close, Answer::CloseAfterHello] {
-        let daemon = FakeDaemon::start(move |_| busy);
+        let daemon = FakeDaemon::start(root, move |_| busy);
         let started = Instant::now();
-        let error = orch_client::stop(&daemon.config()).await.unwrap_err();
+        let error = orch_client::stop(&daemon.config())
+            .await
+            .expect_err("busy or closed Stop must fail");
         assert_eq!(error.exit_code(), 7, "{busy:?}: {error}");
         assert!(started.elapsed() < Duration::from_secs(1), "{busy:?}");
         // Give a redial, if there were one, time to reach the listener.
@@ -244,13 +407,12 @@ async fn a_stop_intent_never_retries() {
     }
 }
 
-#[tokio::test]
-async fn definite_answers_are_never_retried() {
+async fn run_definite_answers_are_never_retried(root: &Path) {
     for (answer, detail) in [
         (Answer::Skew, "protocol"),
         (Answer::HandshakeFailed, "handshake failed"),
     ] {
-        let daemon = FakeDaemon::start(move |_| answer);
+        let daemon = FakeDaemon::start(root, move |_| answer);
         let (result, elapsed) = timed_connect(&daemon.config()).await;
         let error = result.err().expect("must fail");
         assert!(error.render(false).contains(detail), "{error}");
@@ -260,9 +422,8 @@ async fn definite_answers_are_never_retried() {
     }
 }
 
-#[tokio::test]
-async fn a_hung_daemon_times_out_once_within_the_handshake_deadline() {
-    let daemon = FakeDaemon::start(|_| Answer::Silent);
+async fn run_a_hung_daemon_times_out_once_within_the_handshake_deadline(root: &Path) {
+    let daemon = FakeDaemon::start(root, |_| Answer::Silent);
     let (result, elapsed) = timed_connect(&daemon.config()).await;
     let error = result.err().expect("a silent daemon must fail");
     assert!(error.render(false).contains("(timed out)"), "{error}");
@@ -271,13 +432,17 @@ async fn a_hung_daemon_times_out_once_within_the_handshake_deadline() {
     assert_eq!(daemon.accepted(), 1);
 }
 
-#[tokio::test]
-async fn an_absent_daemon_still_fails_at_once() {
-    let dir = tempfile::Builder::new().prefix("cb-").tempdir().unwrap();
+async fn run_an_absent_daemon_still_fails_at_once(root: &Path) {
+    let dir = tempfile::Builder::new()
+        .prefix("cb-")
+        .tempdir_in(root)
+        .expect("create a fresh project root");
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir.path().join(".orchestry"))
-        .unwrap();
+        .expect("the scripted fixture operation succeeds");
+    fs::write(dir.path().join(".orch-project"), "proj_busy_wait_fixture\n")
+        .expect("write the invented project pointer");
     let missing = dir.path().join("s");
     let (result, elapsed) = timed_connect(&config(dir.path(), Some(missing.clone()))).await;
     let error = result.err().expect("no socket must fail");
@@ -285,8 +450,9 @@ async fn an_absent_daemon_still_fails_at_once() {
     assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
 
     // A stale socket file left by a dead daemon: connection refused.
-    drop(UnixListener::bind(&missing).unwrap());
-    fs::set_permissions(&missing, fs::Permissions::from_mode(0o600)).unwrap();
+    drop(UnixListener::bind(&missing).expect("the scripted fixture operation succeeds"));
+    fs::set_permissions(&missing, fs::Permissions::from_mode(0o600))
+        .expect("the scripted fixture operation succeeds");
     let (result, elapsed) = timed_connect(&config(dir.path(), Some(missing))).await;
     let error = result.err().expect("refused must fail");
     assert!(
@@ -296,10 +462,10 @@ async fn an_absent_daemon_still_fails_at_once() {
     assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
 }
 
-#[tokio::test]
-async fn an_unsafe_socket_mode_is_permission_denied_at_once() {
-    let daemon = FakeDaemon::start(|_| Answer::Welcome);
-    fs::set_permissions(&daemon.socket, fs::Permissions::from_mode(0o666)).unwrap();
+async fn run_an_unsafe_socket_mode_is_permission_denied_at_once(root: &Path) {
+    let daemon = FakeDaemon::start(root, |_| Answer::Welcome);
+    fs::set_permissions(&daemon.socket, fs::Permissions::from_mode(0o666))
+        .expect("the scripted fixture operation succeeds");
     let (result, elapsed) = timed_connect(&daemon.config()).await;
     let error = result.err().expect("unsafe mode must fail");
     assert!(

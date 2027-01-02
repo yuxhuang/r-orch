@@ -388,7 +388,7 @@ impl WebState {
     pub async fn daemon_check(&self) -> std::result::Result<(), DaemonDown> {
         let check = async {
             let mut observation = self.observation.lock().await;
-            let client = match self.daemon.connect().await {
+            let client = match self.daemon.session().await {
                 Ok(client) => client,
                 Err(error) => {
                     if let Some(old) = observation.take() {
@@ -401,7 +401,7 @@ impl WebState {
                 held.status
                     .borrow()
                     .as_ref()
-                    .is_ok_and(|instance| *instance == client.welcome.instance)
+                    .is_ok_and(|instance| instance == client.instance())
             }) {
                 return Ok(());
             }

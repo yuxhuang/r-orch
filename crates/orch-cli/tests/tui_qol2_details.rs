@@ -24,7 +24,16 @@ use daemon::OwnedDir;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use orch_core::store::events::SequencedEvent;
+use orch_core::store::leases::{ClaimOutcome, NewLease};
+use orch_core::store::{Caller, Entity, Lane, Principal, StorageExt, StoreError, UnitOfWork};
+use orch_core::test_support::make_run;
+use orch_domain::{Run, RunEvent, RunEventType, RunStatus};
+use orch_infra::data_dir::{DataDir, Holder, LockKind};
+use orch_infra::sqlite::{SqliteStorage, StorageOptions};
 
 /// Long enough for a debug build's first frame on a loaded CI runner.
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -164,6 +173,7 @@ fn orch(dir: &Path, args: &[&str]) -> String {
         .env("PATH", "/usr/bin:/bin")
         .env("ORCHESTRY_GLOBAL_CONFIG_PATH", global_config(dir))
         .env("NO_COLOR", "1");
+    daemon::switch_fixture::apply_paths(&mut command, dir);
     daemon::apply_for(dir, &mut command);
     let output = command.output().expect("orch runs");
     assert!(
@@ -183,19 +193,59 @@ fn json_id(stdout: &str) -> String {
     value["id"].as_str().expect("an id").to_owned()
 }
 
+/// Write to the quiescent project's storage, with no daemon on it. These
+/// fixtures need exact timestamps, which client operations stamp with the wall
+/// clock, and SQLite storage never reads hand-written `.orchestry` files.
+fn seed(
+    project: &Path,
+    work: impl FnOnce(&mut dyn UnitOfWork) -> orch_core::store::Result<()> + Send + 'static,
+) {
+    let id = std::fs::read_to_string(project.join(".orch-project")).expect("fixture pointer");
+    let caller = Caller {
+        project: id.trim_end_matches('\n').to_owned(),
+        principal: Principal::Owner {
+            identity: "owner".into(),
+        },
+    };
+    let data = DataDir::acquire(
+        &daemon::native::data_dir(project),
+        &Holder {
+            kind: LockKind::Daemon,
+            pid: std::process::id(),
+            started_at: "synthetic".into(),
+            binary_version: "test".into(),
+            executable: "/synthetic/orch".into(),
+        },
+    )
+    .expect("the stopped project's data directory");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("fixture storage runtime")
+        .block_on(async {
+            let storage = SqliteStorage::open(Arc::new(data), StorageOptions::default())
+                .expect("fixture storage");
+            storage
+                .transaction(caller, Lane::Entities, work)
+                .await
+                .expect("seed the fixture");
+            storage.close().await.expect("close the fixture storage");
+        });
+}
+
 /// `bot`, a goal `Launch`, its cancelled task `Ship it`, and a failed run of
 /// the task (the dashboard
 /// loads succeeded and failed runs into the feed) whose events are three and
 /// a half hours old, so the time column reads a stable `3h`.
 fn project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let mut owned = OwnedDir::adopt(dir);
+    let mut owned = OwnedDir::adopt_switch(dir);
     let agent = json_id(&orch(
         owned.path(),
         &[
@@ -221,35 +271,53 @@ fn project() -> OwnedDir {
             + jiff::SignedDuration::from_secs(seconds))
         .to_string()
     };
-    // The run record is hand-written (exact timestamps), so it goes in while
-    // no daemon owns the state; the fresh daemon reads it at start.
+    // The run and its events need exact timestamps, so they are written to
+    // storage while no daemon owns it; the fresh daemon reads them.
     owned.with_daemon_stopped(|project| {
-        let runs = project.join(".orchestry").join("runs");
-        std::fs::create_dir_all(&runs).expect("runs dir");
-        let run = serde_json::json!({
-            "id": "run_e2e1",
-            "task_id": task,
-            "agent_id": agent,
-            "attempt": 1,
-            "status": "failed",
-            "started_at": at(0),
-            "finished_at": at(60),
-            "workspace_path": project.display().to_string(),
-            "prompt": "p",
-        });
-        std::fs::write(runs.join("run_e2e1.json"), run.to_string()).expect("run");
-        let events: Vec<String> = [
-            ("agent_output", "planning the change", 1),
-            ("file_changed", "src/lib.rs", 2),
-            ("error", "lint failed once", 3),
-            ("done", "", 60),
+        let run = Run {
+            id: "run_e2e1".into(),
+            task_id: task,
+            agent_id: agent,
+            attempt: 1,
+            status: RunStatus::Failed,
+            started_at: at(0),
+            finished_at: Some(at(60)),
+            workspace_path: project.display().to_string(),
+            prompt: "p".into(),
+            ..make_run()
+        };
+        let events: Vec<SequencedEvent> = [
+            (RunEventType::AgentOutput, "planning the change", 1),
+            (RunEventType::FileChanged, "src/lib.rs", 2),
+            (RunEventType::Error, "lint failed once", 3),
+            (RunEventType::Done, "", 60),
         ]
         .into_iter()
-        .map(|(kind, data, seconds)| {
-            serde_json::json!({"timestamp": at(seconds), "type": kind, "data": data}).to_string()
+        .zip(1..)
+        .map(|((event_type, data, seconds), seq)| SequencedEvent {
+            seq,
+            event: RunEvent {
+                timestamp: at(seconds),
+                event_type,
+                data: data.into(),
+            },
         })
         .collect();
-        std::fs::write(runs.join("run_e2e1.jsonl"), events.join("\n") + "\n").expect("events");
+        // Events are appended under a lease, taken and released here.
+        let claim = NewLease {
+            task: run.task_id.clone(),
+            agent: run.agent_id.clone(),
+            run: run.id.clone(),
+        };
+        seed(project, move |unit| {
+            unit.create(Entity::Run(Box::new(run)))?;
+            let ClaimOutcome::Granted(lease) = unit.claim_lease(&claim, 0)? else {
+                return Err(StoreError::StaleEpoch);
+            };
+            unit.append_events(&claim.run, &lease.lineage, lease.epoch, &events)?;
+            unit.release_lease(&claim.task, &lease.lineage, lease.epoch)?;
+            Ok(())
+        });
     });
     owned
 }
@@ -605,14 +673,14 @@ fn goal_and_agent_detail_activity_rows_are_newest_first_in_feed_format() {
 /// Three shell agents and nothing to dispatch: no task exists, and the wizard
 /// below is never submitted.
 fn picker_project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let owned = OwnedDir::adopt(dir);
+    let owned = OwnedDir::adopt_switch(dir);
     for (name, role) in [
         ("zeta-builder", "Builds the release"),
         ("alpha-ops", "Keeps the lights on"),
@@ -752,14 +820,14 @@ fn wizard_agent_picker_filter_and_order() {
 /// away. `bot` here has 14 skills, about two rows' worth at 120 columns.
 #[test]
 fn agent_overview_wraps_a_long_skills_list_onto_value_column_rows() {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let owned = OwnedDir::adopt(dir);
+    let owned = OwnedDir::adopt_switch(dir);
     let skills: Vec<String> = (0..14).map(|n| format!("skill-number-{n}")).collect();
     orch(
         owned.path(),
@@ -946,14 +1014,14 @@ fn wizard_final_submit_refuses_an_agent_disabled_by_another_process() {
 /// ungrouped task. No agent exists and the test daemon's dispatch is off, so
 /// nothing can be dispatched.
 fn goal_tasks_project() -> OwnedDir {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = daemon::switch_fixture::ProjectDir::new();
     std::fs::create_dir_all(dir.path().join("home")).expect("home");
     orch(
         dir.path(),
         &["init", "--name", "proj", "--adapter", "shell"],
     );
     // Every command is a daemon client: the daemon runs before the CLI seeds.
-    let owned = OwnedDir::adopt(dir);
+    let owned = OwnedDir::adopt_switch(dir);
     let launch = json_id(&orch(owned.path(), &["--json", "goal", "add", "Launch"]));
     let other = json_id(&orch(owned.path(), &["--json", "goal", "add", "Other"]));
     for (title, priority, description) in [

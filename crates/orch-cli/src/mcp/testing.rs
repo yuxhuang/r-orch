@@ -7,7 +7,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use orch_client::{Client, ClientError, NoDaemon, Project};
+use orch_client::lane::Connection;
+use orch_client::{ClientError, NoDaemon, Project};
 use orch_daemon::testing::DaemonHarness;
 use orch_proto::bounded::Id;
 use orch_proto::error::NoDaemonDetail;
@@ -69,7 +70,8 @@ impl Fixture {
                     .await
                     .map_err(|err| ClientError::InvalidArguments(err.to_string()))?;
                 let project = Project::discover(daemon.project_root(), None)?;
-                Client::from_stream(project, endpoint.into_stream(), caller, mode.session()).await
+                Connection::from_stream(project, endpoint.into_stream(), caller, mode.session())
+                    .await
             })
         })
     }

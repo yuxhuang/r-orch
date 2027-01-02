@@ -24,6 +24,8 @@
 )]
 
 mod bootstrap;
+#[cfg(target_os = "linux")]
+pub use bootstrap::initialize_offline;
 pub use bootstrap::is_initialized;
 
 #[cfg(target_os = "linux")]
@@ -49,6 +51,15 @@ pub use import::{ImportOutcome, ImportRequest, import_offline};
 pub mod legacy_change;
 pub mod lifecycle;
 mod listener;
+// Public only so the hosted native peer integration tests exercise the wrapper directly.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub mod native_peer {
+    pub use crate::peer::native::{
+        InstalledNativePeer, NativePeerBinding, NativePeerError, NativePeerShutdown,
+        NativePeerSpec, PeerInstall, PreparedNativePeer, RunningNativePeer,
+    };
+}
 pub mod ops;
 mod peer;
 mod restore;

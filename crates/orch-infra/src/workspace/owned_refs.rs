@@ -430,15 +430,18 @@ mod tests {
         git(&r.root, &["add", "unrelated.txt"]);
         git(&r.root, &["commit", "-qm", "unrelated"]);
         let unrelated = git(&r.root, &["rev-parse", "HEAD"]);
+        let replacement = unrelated.clone();
         git(&r.root, &["checkout", "-q", "main"]);
         let root = r.root.clone();
         let branch = r.branch;
         let once = AtomicBool::new(false);
         let pm = Arc::new(TestProcessManager::with(move |_, args| {
-            if args[0] == "merge" && args[1] == "--no-ff" && !once.swap(true, Ordering::SeqCst) {
+            if args.windows(2).any(|pair| pair == ["merge", "--no-ff"])
+                && !once.swap(true, Ordering::SeqCst)
+            {
                 git(
                     &root,
-                    &["update-ref", &format!("refs/heads/{branch}"), &unrelated],
+                    &["update-ref", &format!("refs/heads/{branch}"), &replacement],
                 );
             }
             Behavior::Real
@@ -453,6 +456,7 @@ mod tests {
         );
         assert!(r.root.join("owned.txt").exists());
         assert!(!r.root.join("unrelated.txt").exists());
+        assert_eq!(git(&r.root, &["rev-parse", r.branch]), unrelated);
         assert_eq!(r.canary(), canary);
     }
 
@@ -592,7 +596,12 @@ mod tests {
         let canary = r.canary();
         let m = r.manager(pm.clone());
         assert!(m.merge_back_for_task("tsk_case", r.branch).await.is_err());
-        assert!(pm.calls().iter().all(|call| call.args[0] != "merge"));
+        assert!(pm.calls().iter().all(|call| {
+            !call
+                .args
+                .windows(2)
+                .any(|pair| pair == ["merge", "--no-ff"])
+        }));
         assert!(!r.root.join("owned.txt").exists());
         assert_eq!(r.canary(), canary);
     }

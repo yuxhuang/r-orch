@@ -1,4 +1,4 @@
-//! Native review regressions, called by the existing registered lifecycle test.
+//! Native review regressions, called by the lifecycle tests in `finish/owner_tests.rs`.
 use super::*;
 use crate::container::restart_authority::{
     RenewError,
@@ -370,8 +370,13 @@ async fn expect_released(
     panic!("{case}: {reason}; shutdown={shutdown:?} close={close:?}");
 }
 
-pub(super) async fn run(kind: &str) {
+/// Every mailbox write fault on one storage adapter.
+pub(in crate::orchestrator::lifecycle_v2) async fn mailbox_cases(kind: &str) {
     mailbox_faults(kind, None).await;
+}
+
+/// Failure, cancel, criteria and merge regressions on one storage adapter.
+pub(in crate::orchestrator::lifecycle_v2) async fn completion_cases(kind: &str) {
     for case in [
         "failure_retry",
         "failure_final",
@@ -394,9 +399,10 @@ pub(super) async fn run(kind: &str) {
     ] {
         one(case, kind).await;
     }
-    if kind != "sqlite" {
-        return;
-    }
+}
+
+/// Restart regressions. They exist for SQLite only.
+pub(in crate::orchestrator::lifecycle_v2) async fn restart_cases() {
     for case in [
         "restart_wake",
         "restart_prior",
@@ -410,9 +416,10 @@ pub(super) async fn run(kind: &str) {
         "restart_overflow",
     ] {
         // One bound over the whole case, so it covers early exits and close.
-        criterion_within(case, Box::pin(one(case, kind))).await;
+        criterion_within(case, Box::pin(one(case, "sqlite"))).await;
     }
 }
+
 #[tokio::test]
 async fn released_child_settles_once_after_late_cancel() {
     one("post_cancel", "sqlite").await;

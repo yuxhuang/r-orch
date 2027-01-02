@@ -14,7 +14,9 @@ use orch_domain::{
     default_config,
 };
 use orch_engine::NativeReadError;
-use orch_engine::agent_service::{AgentService, check_shell_effort, normalize_summary};
+use orch_engine::agent_service::{
+    AgentService, check_shell_effort, normalize_summary, project_local_capability,
+};
 use orch_infra::ids::NanoIdGenerator;
 use orch_infra::sqlite::WriteAttempt;
 use orch_infra::storage::fs_utils::check_definition_write_size;
@@ -254,7 +256,8 @@ fn encode_versioned(agent: Box<Agent>, revision: store::Revision) -> ChangeResul
         .map_err(|_| StoreError::Unrepresentable.into())
 }
 
-fn versioned(agent: Box<Agent>, revision: store::Revision) -> Versioned<Box<Agent>> {
+fn versioned(mut agent: Box<Agent>, revision: store::Revision) -> Versioned<Box<Agent>> {
+    project_local_capability(&mut agent);
     Versioned {
         entity: agent,
         revision: Revision::new(revision.get()).expect("stored revisions are positive"),
@@ -449,7 +452,9 @@ fn apply_definition(
         .into());
     }
 
-    let full = serde_json::to_value(&current).map_err(|_| invalid("agent could not be encoded"))?;
+    let mut shown = current.clone();
+    project_local_capability(&mut shown);
+    let full = serde_json::to_value(&shown).map_err(|_| invalid("agent could not be encoded"))?;
     let definition = agent_candidate(&full, document, definition.kind)?;
     let mut candidate = current.clone();
     candidate.name = definition["name"]
