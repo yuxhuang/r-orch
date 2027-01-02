@@ -578,3 +578,190 @@ async fn the_options_choose_the_integrity_check_and_the_blob_walk() {
     assert_eq!(report.verification.pending(), []);
     storage.close().await.unwrap();
 }
+
+fn record<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+/// One record of every family that names itself, written through the port.
+async fn every_family(storage: &SqliteStorage) {
+    task(storage, "a").await;
+    let now = "2026-11-20T10:00:00.000Z";
+    let entities = [
+        Entity::Agent(Box::new(record(serde_json::json!({
+            "id": "agent", "name": "agent", "adapter": "codex", "config": {}, "status": "idle",
+            "stats": {"tasks_completed": 0, "tasks_failed": 0, "total_runs": 0,
+                      "total_runtime_ms": 0}
+        })))),
+        Entity::Team(Box::new(record(serde_json::json!({
+            "id": "team", "name": "team", "status": "active",
+            "members": [{"agent_id": "agent", "role": "lead", "joined_at": "opaque"}],
+            "task_pool": ["a"], "lead_agent_id": "agent", "created_at": "opaque",
+            "updated_at": now, "config": {"auto_claim": false}
+        })))),
+        Entity::Run(Box::new(record(serde_json::json!({
+            "id": "run", "task_id": "a", "agent_id": "agent", "attempt": 1,
+            "status": "succeeded", "started_at": now, "finished_at": now,
+            "workspace_path": "/synthetic", "prompt": "prompt"
+        })))),
+        Entity::Context(record(serde_json::json!({
+            "key": "context", "value": "v", "created_at": now, "updated_at": now
+        }))),
+        Entity::Config(record(serde_json::json!({"key": "config", "value": "1"}))),
+        Entity::Template(record(serde_json::json!({"name": "template", "body": "b"}))),
+        Entity::Goal(Box::new(record(serde_json::json!({
+            "id": "goal", "title": "t", "description": "d", "status": "active",
+            "created_at": now
+        })))),
+        Entity::Message(Box::new(record(serde_json::json!({
+            "id": "message", "channel": "direct", "from_agent_id": "agent",
+            "to_agent_id": "agent", "subject": "s", "body": "b",
+            "created_at": now, "status": "pending"
+        })))),
+    ];
+    for entity in entities {
+        storage
+            .transaction(owner(), Lane::Entities, move |unit| {
+                unit.create(entity)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+fn damage(data: &DataDir, sql: &str) {
+    let conn = rusqlite::Connection::open(data.database_path()).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+/// Whether a real write is admitted and leaves its row.
+async fn a_write_is_admitted(storage: &SqliteStorage, data: &DataDir) -> bool {
+    let mut next = orch_core::test_support::make_task();
+    next.id = "next".into();
+    let written = storage
+        .transaction(owner(), Lane::Entities, move |unit| {
+            unit.create(Entity::Task(Box::new(next)))?;
+            Ok(())
+        })
+        .await;
+    let stored: bool = rusqlite::Connection::open(data.database_path())
+        .unwrap()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE id='next')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(written.is_ok(), stored, "{written:?}");
+    stored
+}
+
+fn invalid_records(verified: &VerifiedStatus) -> Vec<&VerifyFinding> {
+    verified
+        .verification
+        .findings()
+        .iter()
+        .filter(|finding| {
+            matches!(
+                finding,
+                VerifyFinding::InvalidTaskRecord { .. } | VerifyFinding::InvalidEntityRecord { .. }
+            )
+        })
+        .collect()
+}
+
+/// R140: a live task or entity proved corrupt fails the writer as a Tool
+/// result, observed once, whether its record or its identity is what is wrong.
+#[tokio::test]
+async fn a_live_task_or_entity_proved_corrupt_refuses_the_next_write_after_one_observation() {
+    // An identity that is not UTF-8, on the record and on the rows that name it.
+    let unreadable = |table: &str, key: &str| {
+        format!(
+            "UPDATE {table} SET {key}=CAST(X'ff' AS TEXT);
+             UPDATE entity_details SET entity_key=CAST(X'ff' AS TEXT) WHERE entity_key='{table}'"
+        )
+    };
+    let renamed = |table: &str, key: &str, family: &str| {
+        unreadable(table, key).replace(
+            &format!("WHERE entity_key='{table}'"),
+            &format!("WHERE family='{family}'"),
+        )
+    };
+    let task_id = |id: &str| {
+        format!(
+            "UPDATE task_details SET task_id={id} WHERE task_id='a';
+             UPDATE tasks SET id={id} WHERE id='a'"
+        )
+    };
+    let cases = [
+        (
+            "task record",
+            "UPDATE task_details SET detail_sha256='not-a-digest'".to_owned(),
+        ),
+        (
+            "task id over the bound",
+            task_id("printf('%.*c',65537,'a')"),
+        ),
+        ("task id not UTF-8", task_id("CAST(X'ff' AS TEXT)")),
+        ("agent", renamed("agents", "id", "agent")),
+        ("team", renamed("teams", "id", "team")),
+        // A run's identity never reaches its record: the lease walk reads it
+        // first and ends there.
+        (
+            "run record",
+            "UPDATE entity_details SET detail_sha256=printf('%064d',0) WHERE family='run'"
+                .to_owned(),
+        ),
+        ("context", renamed("context_entries", "key", "context")),
+        ("config", renamed("project_config", "key", "config")),
+        ("template", renamed("templates", "name", "template")),
+        ("goal", renamed("goals", "id", "goal")),
+    ];
+    for (case, sql) in cases {
+        let (_temp, data, storage) = database();
+        every_family(&storage).await;
+        damage(&data, &sql);
+        let state = &storage.owner.shared.state;
+        let before = state.fatal_observations();
+
+        let verified = verified(&storage, "p").await;
+
+        assert_eq!(invalid_records(&verified).len(), 1, "{case}");
+        let failure = state
+            .failure()
+            .unwrap_or_else(|| panic!("{case}: no latch"));
+        assert_eq!(failure.source, FailureSource::Tool, "{case}");
+        assert_eq!(state.fatal_observations(), before + 1, "{case}");
+        assert!(!a_write_is_admitted(&storage, &data).await, "{case}");
+        storage.close().await.unwrap();
+    }
+}
+
+/// A corrupt message is named and stays an ordinary result: the writer goes on.
+#[tokio::test]
+async fn a_live_message_proved_corrupt_is_named_and_the_next_write_is_admitted() {
+    for (case, sql) in [
+        (
+            "record",
+            "UPDATE entity_details SET detail_sha256=printf('%064d',0) WHERE family='message'",
+        ),
+        (
+            "identity not UTF-8",
+            "UPDATE messages SET id=CAST(X'ff' AS TEXT);
+             UPDATE entity_details SET entity_key=CAST(X'ff' AS TEXT) WHERE family='message'",
+        ),
+    ] {
+        let (_temp, data, storage) = database();
+        every_family(&storage).await;
+        damage(&data, sql);
+
+        let verified = verified(&storage, "p").await;
+
+        assert_eq!(invalid_records(&verified).len(), 1, "{case}");
+        assert!(storage.owner.shared.state.failure().is_none(), "{case}");
+        assert!(a_write_is_admitted(&storage, &data).await, "{case}");
+        storage.close().await.unwrap();
+    }
+}

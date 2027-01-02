@@ -151,6 +151,25 @@ fn verify_reports_clean_faulty_and_incomplete_outcomes() {
     assert_structured(&["verify"], &report, 1);
 }
 
+/// The daemon's answer for a registration it cannot read: only the object check
+/// is unfinished, and the command still fails.
+#[test]
+fn verify_exits_nonzero_where_only_the_object_check_is_unfinished() {
+    let args = &["verify", "--blobs"];
+    let mut report = verification();
+    report["requested"] = json!({"quick": false, "blobs": true});
+    report["checks"]["blobs"] = json!(false);
+    report["findings"] = json!([{"kind": "missing_blob", "hash": "0".repeat(64)}]);
+    report["stop"] = json!("read_failed");
+    let output = reply(args, &report.to_string(), None).unwrap();
+    assert_eq!(output.exit_code, 1);
+    assert!(output.stdout.contains("Blob files: incomplete"));
+    assert!(output.stdout.contains("Verification stopped: read failed."));
+    assert!(output.stdout.contains(r#""kind":"missing_blob""#));
+    assert!(!output.stdout.contains("No faults"));
+    assert_structured(args, &report, 1);
+}
+
 fn assert_structured(args: &[&str], expected: &Value, exit_code: u8) {
     for format in [StructuredFormat::Json, StructuredFormat::Yaml] {
         let output = reply(args, &expected.to_string(), Some(format)).unwrap();
