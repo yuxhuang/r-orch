@@ -47,6 +47,7 @@ use std::{
 };
 
 pub(crate) mod abandon_restore;
+pub(crate) mod archive_session;
 mod close;
 pub(crate) mod confirm;
 pub(crate) mod continue_restore;

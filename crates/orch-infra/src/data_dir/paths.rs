@@ -86,7 +86,7 @@ pub fn read_project_record_for_import(data_home: &Path, id: &str) -> Result<Path
     read_project_record_with(data_home, id, true)
 }
 
-fn preserve_access_time(file: &std::fs::File) -> Result<(), DataDirError> {
+pub(crate) fn preserve_access_time(file: &std::fs::File) -> Result<(), DataDirError> {
     #[cfg(target_os = "linux")]
     {
         use nix::fcntl::{FcntlArg, OFlag, fcntl};
