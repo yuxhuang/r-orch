@@ -2095,6 +2095,8 @@ fn a_second_retained_rebuild_is_refused_until_the_continuation_slot_is_taken() {
 
 mod commit_fence;
 
+mod flood;
+
 mod retained_bounds;
 
 mod unknown_fence;
