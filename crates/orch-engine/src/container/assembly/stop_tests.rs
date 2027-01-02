@@ -2507,6 +2507,15 @@ async fn assert_closed_store_error_parity(runtime: &NativeRuntime) {
         runtime.wal_figures(&caller()),
         Err(NativeReadError::Stopping)
     ));
+    // The project is refused first: a sealed owner tells another one nothing.
+    let other = Caller {
+        project: "other-synthetic-project".into(),
+        ..caller()
+    };
+    assert!(matches!(
+        runtime.wal_figures(&other),
+        Err(NativeReadError::NotPermitted)
+    ));
 }
 
 impl Inactive {
