@@ -47,7 +47,7 @@ use orch_infra::{
         DeletionExclusion, EventPruneAdmission, EventPrunePass, ExportRefusal, ExportRefused,
         ExportReport, Failure, FailureSource, FatalCause, QueryError, QuerySink, Role,
         SqliteStorage, StopReport, StorageOptions, Synchronous, VerifiedStatus, VerifyOptions,
-        WriteAttempt,
+        WalFigures, WriteAttempt,
     },
     storage::{FileConfigStore, Paths},
     workspace::GitWorkspaceManager,

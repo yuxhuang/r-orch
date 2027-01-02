@@ -63,6 +63,7 @@ mod tests;
 pub(in crate::sqlite) mod view;
 pub use view::{AttachmentDamage, AttachmentRead};
 mod wal;
+pub use wal::WalFigures;
 #[cfg(test)]
 mod wal_tests;
 pub(in crate::sqlite) use retained::UnitWork;

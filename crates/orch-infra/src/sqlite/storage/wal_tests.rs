@@ -1,6 +1,6 @@
 //! R126, R127, R137 through the WAL port, over real SQLite files. Synthetic data only.
 use super::{
-    SqliteStorage,
+    SqliteStorage, WalFigures,
     tests::{r127_pressure_backlog, without_admission_expiry},
 };
 use crate::data_dir::{DataDir, Holder, LockKind};
@@ -638,4 +638,97 @@ async fn a_backend_without_the_log_refuses_both_calls() {
         Unsupported.checkpoint_wal(owner()).await,
         Err(orch_core::store::StoreError::Unrepresentable)
     ));
+}
+
+fn file_len(storage: &SqliteStorage) -> u64 {
+    let database = storage
+        .synthetic_data()
+        .expect("the fixture directory")
+        .database_path();
+    std::fs::metadata(database.with_file_name("orch.db-wal"))
+        .expect("read the WAL metadata")
+        .len()
+}
+
+#[tokio::test]
+async fn figures_report_a_log_that_exists_before_any_write() {
+    let (_temp, storage) = fresh();
+    let figures = storage.wal_figures(owner()).expect("read figures at open");
+    assert_eq!(figures.wal_file_bytes, Some(file_len(&storage)));
+    storage.close().await.expect("close storage");
+}
+
+#[tokio::test]
+async fn figures_refuse_when_teardown_has_taken_the_directory() {
+    let (_temp, storage) = fresh();
+    // Reproduce the lost directory between the initial backlog check and
+    // acquisition of the data directory, without racing real filesystem I/O.
+    let _data = storage
+        .owner
+        .data
+        .lock()
+        .expect("the data directory lock is not poisoned")
+        .take()
+        .expect("the open storage holds the directory");
+    storage
+        .wal_backlog(owner())
+        .expect("the backlog read passed");
+    let error = storage
+        .wal_figures(owner())
+        .expect_err("a missing owner directory is a storage error");
+    assert!(
+        error.to_string().contains("SQLite writer is closed"),
+        "{error}"
+    );
+    storage.close().await.expect("close storage");
+}
+
+#[tokio::test]
+async fn figures_report_the_commit_time_the_backlog_and_the_length_apart() {
+    let (_temp, storage) = fresh();
+    write_large(&storage, 4).await;
+    let before = storage
+        .wal_figures(owner())
+        .expect("figures before checkpoint");
+    assert!(before.writer_commit.is_some());
+    assert_eq!(before.wal_bytes, backlog(&storage));
+    assert!(before.wal_bytes.expect("observed backlog") > 0);
+    assert_eq!(before.wal_file_bytes, Some(file_len(&storage)));
+
+    checkpoint_until_complete(&storage).await;
+    let after = storage
+        .wal_figures(owner())
+        .expect("figures after checkpoint");
+    assert_eq!(after.wal_bytes, Some(0));
+    assert_eq!(after.wal_file_bytes, Some(file_len(&storage)));
+    assert!(after.wal_file_bytes.expect("the file remains") > 0);
+    assert_eq!(after.writer_commit, before.writer_commit);
+
+    // The length is looked at when asked, so a name that is gone is not zero.
+    let database = storage
+        .synthetic_data()
+        .expect("the fixture directory")
+        .database_path();
+    let log = database.with_file_name("orch.db-wal");
+    let aside = database.with_file_name("aside");
+    std::fs::rename(&log, &aside).expect("hide the WAL name");
+    let absent = storage
+        .wal_figures(owner())
+        .expect("figures with no WAL file");
+    assert_eq!(
+        absent,
+        WalFigures {
+            wal_file_bytes: None,
+            ..after
+        }
+    );
+    std::fs::rename(&aside, &log).expect("restore the WAL name");
+
+    let mut worker = owner();
+    worker.principal = Principal::Worker {
+        identity: "synthetic".into(),
+    };
+    assert!(storage.wal_figures(worker).is_err());
+    storage.close().await.expect("close storage");
+    assert!(storage.wal_figures(owner()).is_err());
 }

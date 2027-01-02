@@ -112,7 +112,7 @@ pub(crate) fn open(session: Session, peer: Peer) -> (OpContext, Channel) {
 }
 
 impl Channel {
-    /// Bind the inactive joined front's metrics route to this connection.
+    /// Bind the inactive metrics route with the joined front's tick and WAL suppliers.
     pub(crate) fn with_metrics(
         mut self,
         handler: impl Fn(MetricsGetFrame) -> Work + Send + Sync + 'static,

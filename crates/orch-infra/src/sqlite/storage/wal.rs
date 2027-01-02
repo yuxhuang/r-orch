@@ -1,6 +1,7 @@
 //! The write-ahead-log port over this storage (`orch_core::store::wal`). It schedules
 //! nothing: the calls are made by whoever holds the port.
 use super::*;
+use crate::sqlite::writer::figures::file_length;
 use orch_core::store::wal::{CheckpointCall, CheckpointFacts, WalBacklog, WalFrames, WalStore};
 
 fn busy(error: &SqliteError) -> bool {
@@ -12,6 +13,42 @@ fn busy(error: &SqliteError) -> bool {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
             )
     )
+}
+
+/// The writer's and the log's figures behind `metrics.get` (R126). They are not
+/// one instant.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalFigures {
+    /// COMMIT time of the latest transaction known to have committed. `None`:
+    /// none has since open.
+    pub writer_commit: Option<Duration>,
+    /// [`WalBacklog::bytes`].
+    pub wal_bytes: Option<u64>,
+    /// The log file's length now. `None`: there is no such file, or its length
+    /// cannot be read.
+    pub wal_file_bytes: Option<u64>,
+}
+
+impl SqliteStorage {
+    /// Read from memory and the log file's metadata: no snapshot is opened, and
+    /// it answers after storage has failed, as [`WalStore::wal_backlog`] does.
+    pub fn wal_figures(&self, caller: Caller) -> store::Result<WalFigures> {
+        let backlog = self.wal_backlog(caller)?;
+        let data = self
+            .owner
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let data = port(data.ok_or(SqliteError::WriterClosed))?;
+        let figures = WalFigures {
+            writer_commit: self.owner.writer.committed_time(),
+            wal_bytes: backlog.bytes,
+            wal_file_bytes: file_length(data.root()),
+        };
+        port(self.owner.shared.readable())?;
+        Ok(figures)
+    }
 }
 
 #[async_trait]

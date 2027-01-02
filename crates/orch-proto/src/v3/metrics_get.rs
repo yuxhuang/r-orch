@@ -1,4 +1,5 @@
-//! Inactive R57 response for the last scheduler decision tick (plan T14).
+//! Inactive `metrics.get` response: the last scheduler decision tick (R57, plan
+//! T14) and the writer's and its log's figures (R126).
 //! Only [`MetricsGetFrame::decode`] reads this standalone request.
 
 use super::{decode_standalone, deserialize_object, request::RequestError};
@@ -58,6 +59,9 @@ impl TickSeconds {
     }
 }
 
+/// A duration on the wire: a finite, non-negative number of seconds.
+pub type CommitSeconds = TickSeconds;
+
 /// A count for each nonterminal task status, including zero counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,9 +83,20 @@ pub struct TickSample {
 
 /// The sample is null until the first scheduler tick. An empty tick has a
 /// sample with four zero counts. A manual launch leaves the sample alone.
+///
+/// Every member is on the wire. The three figures are not one instant.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct MetricsGetResult {
     pub last_tick: Option<TickSample>,
+    /// The time inside `COMMIT` of the latest transaction known to have
+    /// committed. `None`: none has since storage was opened.
+    pub writer_commit_seconds: Option<CommitSeconds>,
+    /// The log's backlog, not its length. `None`: nothing has reported it since
+    /// open.
+    pub wal_bytes: Option<u64>,
+    /// The length of `orch.db-wal`. `None`: it could not be read. An absent log
+    /// is not 0.
+    pub wal_file_bytes: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for MetricsGetResult {
@@ -91,10 +106,17 @@ impl<'de> Deserialize<'de> for MetricsGetResult {
         struct Wire<'a> {
             #[serde(borrow)]
             last_tick: &'a serde_json::value::RawValue,
+            // Named deserializers make an absent member an error, not a null.
+            #[serde(deserialize_with = "Option::deserialize")]
+            writer_commit_seconds: Option<CommitSeconds>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            wal_bytes: Option<u64>,
+            #[serde(deserialize_with = "Option::deserialize")]
+            wal_file_bytes: Option<u64>,
         }
 
         let wire: Wire<'_> = deserialize_object(deserializer)
-            .map_err(|_| serde::de::Error::custom("invalid scheduler metrics report"))?;
+            .map_err(|_| serde::de::Error::custom("invalid metrics report"))?;
         let last_tick = if wire.last_tick.get() == "null" {
             None
         } else {
@@ -105,6 +127,11 @@ impl<'de> Deserialize<'de> for MetricsGetResult {
                 .map_err(|_| serde::de::Error::custom("invalid scheduler tick sample"))?,
             )
         };
-        Ok(Self { last_tick })
+        Ok(Self {
+            last_tick,
+            writer_commit_seconds: wire.writer_commit_seconds,
+            wal_bytes: wire.wal_bytes,
+            wal_file_bytes: wire.wal_file_bytes,
+        })
     }
 }

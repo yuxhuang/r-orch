@@ -168,7 +168,7 @@ fn classify(connection: &Connection, claim: &Claim<'_>) -> Result<Ownership> {
 
 /// The size of the regular file under `name`, or `None` when nothing has it.
 /// Never opened: closing a second descriptor would drop SQLite's locks.
-fn size(root: &ConfinedDir, name: &str) -> Result<Option<i64>> {
+pub(super) fn size(root: &ConfinedDir, name: &str) -> Result<Option<i64>> {
     match fstatat(root, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(found) if SFlag::from_bits_truncate(found.st_mode) == SFlag::S_IFREG => {
             Ok(Some(found.st_size))
