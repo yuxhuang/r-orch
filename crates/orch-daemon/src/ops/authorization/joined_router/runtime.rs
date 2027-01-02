@@ -195,7 +195,8 @@ pub(crate) fn joined_front(
     composed.host.requests = Some(handle.clone());
     Arc::new(Front {
         project: composed.project,
-        runtime: Arc::new(HandleRuntime::new(handle)),
+        runtime: Arc::new(HandleRuntime::new(handle.clone())),
+        last_tick: Some(Arc::new(move |caller| handle.last_tick(caller))),
         host: Arc::new(JoinedHost::new(composed.host, Arc::clone(&composed.clock))),
         hub: composed.hub,
         observations: Arc::default(),

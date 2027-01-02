@@ -306,6 +306,7 @@ pub(super) struct Front<R, H> {
     /// The project the runtime serves.
     pub(super) project: String,
     pub(super) runtime: Arc<R>,
+    pub(super) last_tick: Option<requests::LastTick>,
     pub(super) host: Arc<H>,
     pub(super) hub: Arc<Hub>,
     pub(super) observations: Arc<Mutex<Observations>>,
@@ -327,6 +328,7 @@ pub(super) fn owner_record<R, H>(front: &Front<R, H>, uid: u32) -> requests::Dae
             },
         },
         runtime: Arc::clone(&front.runtime),
+        last_tick: front.last_tick.clone(),
         host: Arc::clone(&front.host),
         hub: Arc::clone(&front.hub),
         observations: Arc::clone(&front.observations),

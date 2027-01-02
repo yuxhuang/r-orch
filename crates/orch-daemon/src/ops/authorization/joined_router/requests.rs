@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use orch_core::clock::Clock;
 use orch_core::store::Caller;
+use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
+use orch_engine::scheduler::metrics::TickSample;
 use orch_infra::sqlite::QUERY_MAX_RUN;
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{Part, RequestId};
@@ -19,6 +21,7 @@ use orch_proto::ndjson::FrameReader;
 use orch_proto::ops::{OpClass, Request};
 use orch_proto::v3::db_prune::DbPruneRequest;
 use orch_proto::v3::db_query::{self, DbQueryRequest, RowLimit};
+use orch_proto::v3::metrics_get::MetricsGetFrame;
 use orch_proto::v3::request::RequestFrame3;
 use orch_proto::v3::response::OkFrame3;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
@@ -30,10 +33,11 @@ use super::super::db_status::DbStatusBinding;
 use super::super::db_verify::DbVerifyBinding;
 use super::super::joined_changes::database::prune_events;
 use super::super::joined_changes::staging::StagingChanges;
+use super::super::joined_reads::metrics::last_tick_reply;
 use super::super::joined_reads::native_error;
 use super::super::session::{Authenticated, Served, enter};
 use super::super::{DaemonOperation, Subject};
-use super::{Call, Connection, Host, Reply, Route, Runtime, route};
+use super::{Call, Connection, Host, Reply, Route, Runtime, read_not_executed, route};
 use crate::hub::Hub;
 use crate::ops::read_reply::{QueryBytes, ReadReply};
 use crate::ops::{Observations, OpContext};
@@ -43,6 +47,9 @@ use crate::session::{Peer, request_context};
 /// How often a running doctor looks whether it was called off.
 const CALLED_OFF_POLL: Duration = Duration::from_millis(20);
 
+pub(super) type LastTick =
+    Arc<dyn Fn(&Caller) -> Result<Option<TickSample>, NativeReadError> + Send + Sync>;
+
 /// The daemon's own side of one connection.
 pub(in crate::ops::authorization) struct Daemon<R, H> {
     /// The project the runtime serves, never one a request names.
@@ -50,6 +57,7 @@ pub(in crate::ops::authorization) struct Daemon<R, H> {
     /// Who the daemon authenticated. No request can change it.
     pub(in crate::ops::authorization) caller: Caller,
     pub(in crate::ops::authorization) runtime: Arc<R>,
+    pub(super) last_tick: Option<LastTick>,
     pub(in crate::ops::authorization) host: Arc<H>,
     pub(in crate::ops::authorization) hub: Arc<Hub>,
     pub(in crate::ops::authorization) observations: Arc<Mutex<Observations>>,
@@ -74,6 +82,12 @@ where
 {
     let (base, channel) = joined::open(session, peer);
     let mut requests = bind_with_drain(&base, daemon, Some(drain.clone()))?;
+    let channel = match &daemon.last_tick {
+        Some(last_tick) => {
+            channel.with_metrics(requests.metrics_handler(last_tick.clone(), drain.clone()))
+        }
+        None => channel,
+    };
     channel.serve(reader, write, drain, &mut requests).await;
     Ok(())
 }
@@ -200,6 +214,60 @@ where
 }
 
 impl Requests<'_> {
+    fn metrics_handler(
+        &self,
+        last_tick: LastTick,
+        drain: watch::Receiver<bool>,
+    ) -> impl Fn(MetricsGetFrame) -> Work + Send + Sync + 'static {
+        let base = self.base.clone();
+        let authenticated = self.connection.authenticated.clone();
+        let project = self.project.to_owned();
+        let boundary = Arc::clone(self.boundary);
+        let clock = Arc::clone(self.clock);
+        let observations = Arc::clone(self.observations);
+        move |frame| {
+            let context = base.for_request(frame.id, OpClass::Read, None);
+            let observed = Observed::register(
+                Arc::clone(&observations),
+                (context.session_id, frame.id),
+                Arc::clone(&context.cancelled),
+            );
+            let authenticated = authenticated.clone();
+            let project = project.clone();
+            let now_ms = clock.now_ms();
+            let commit_seq = boundary.current_commit_seq();
+            let drain = drain.clone();
+            let last_tick = last_tick.clone();
+            Box::pin(async move {
+                let _observed = observed;
+                let served = Served {
+                    project: &project,
+                    lease: None,
+                    now_ms,
+                };
+                let result = if *drain.borrow() {
+                    Err(native_error(NativeReadError::Stopping))
+                } else if context.is_cancelled() {
+                    Err(ErrorBody::new(
+                        ErrorCode::Conflict,
+                        "request cancelled before admission",
+                        Execution::NotExecuted,
+                    ))
+                } else {
+                    last_tick_reply(
+                        &served,
+                        &context,
+                        Some(&authenticated),
+                        &frame,
+                        commit_seq,
+                        |caller| last_tick(caller),
+                    )
+                };
+                Answer::Read(read_not_executed(Route::Read, result))
+            })
+        }
+    }
+
     fn accept_request(&mut self, frame: RequestFrame3, parts: Option<mpsc::Sender<Part>>) -> Work {
         // A control takes effect here, in frame order, so that a cancel cannot
         // be passed by a later request.
@@ -552,6 +620,9 @@ impl Drop for Observed {
 
 #[cfg(test)]
 mod size_tests;
+
+#[cfg(test)]
+mod metrics_tests;
 
 #[cfg(test)]
 mod database_tests {
