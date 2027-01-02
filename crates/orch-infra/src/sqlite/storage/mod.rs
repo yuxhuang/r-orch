@@ -15,6 +15,7 @@ mod export;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
 mod export_tests;
+mod file_facts;
 mod finish;
 mod generation;
 mod import_batch;
