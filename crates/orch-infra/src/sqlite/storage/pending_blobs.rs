@@ -13,7 +13,10 @@ use crate::sqlite::blob_delete::{
     submit_covered_blob_delete,
 };
 use crate::sqlite::{BlobDeleteOutcome, SqliteError, intents::Intents};
-use orch_core::store::{self, Caller, StoreError, intents::IntentKind};
+use orch_core::store::{
+    self, Caller, StoreError,
+    intents::{Intent, IntentKind},
+};
 use rusqlite::params;
 use tokio::sync::oneshot;
 
@@ -63,6 +66,28 @@ pub struct PendingBlobPage {
     pub unconfirmed: usize,
     /// The cursor of the next page. `None`: nothing through the sample is left.
     pub next: Option<u64>,
+}
+
+// Preserve the reader's failure classification and enrich only its ordinary
+// reply. The locator contains no payload or backend diagnostics.
+fn pending_read_error(
+    error: StoreError,
+    unreadable: &mut oneshot::Receiver<Option<u64>>,
+) -> StoreError {
+    if matches!(
+        &error,
+        StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(
+            reason,
+        ))) if reason == "SQLite storage operation failed"
+    ) && let Ok(id) = unreadable.try_recv()
+    {
+        let reason = match id {
+            Some(id) => format!("unreadable_pending_intent {id}"),
+            None => "unreadable_pending_intent".into(),
+        };
+        return StoreError::InvalidIntent(reason);
+    }
+    error
 }
 
 impl SqliteStorage {
@@ -122,6 +147,39 @@ impl SqliteStorage {
             Ok(highest.map(i64::unsigned_abs))
         })
         .await
+    }
+
+    /// Read a settled owner-only page in the sampled ID range `(after, through]`.
+    /// The fence covers submission and the read settles before an intent can be acted on.
+    pub async fn read_pending_intents_through(
+        &self,
+        caller: Caller,
+        after: u64,
+        through: u64,
+        limit: usize,
+        fence: impl BlobReplayFence,
+    ) -> store::Result<Vec<Intent>> {
+        super::outbound::owner(&caller)?;
+        let (report_unreadable, mut unreadable) = oneshot::channel();
+        self.read_settled_with(
+            caller,
+            move |view| {
+                Intents::new(view.tx, view.caller).list_pending_intents_through(
+                    after,
+                    through,
+                    limit,
+                    |id| {
+                        let _ = report_unreadable.send(id);
+                    },
+                )
+            },
+            |request| {
+                hand_in(&fence, || self.queue_read(request))
+                    .ok_or_else(|| super::backend("pending intent read is stopping"))?
+            },
+        )
+        .await
+        .map_err(|error| pending_read_error(error, &mut unreadable))
     }
 
     /// Replays the hash-based blob deletions among at most 16 pending intents of
@@ -288,25 +346,7 @@ impl SqliteStorage {
                 )
             })
             .await
-            .map_err(|error| {
-                // The reader still sees and classifies the original error.
-                // Enrich only its ordinary failure reply, preserving a
-                // storage-unavailable or snapshot-expired reply.
-                if matches!(
-                    &error,
-                    StoreError::Backend(orch_core::Error::Domain(orch_domain::DomainError::Other(
-                        reason,
-                    ))) if reason == "SQLite storage operation failed"
-                ) && let Ok(id) = unreadable.try_recv()
-                {
-                    let reason = match id {
-                        Some(id) => format!("unreadable_pending_intent {id}"),
-                        None => "unreadable_pending_intent".into(),
-                    };
-                    return StoreError::InvalidIntent(reason);
-                }
-                error
-            })?;
+            .map_err(|error| pending_read_error(error, &mut unreadable))?;
         let mut page = PendingBlobPage::default();
         let mut last = after;
         for row in rows {
@@ -673,6 +713,17 @@ mod tests {
             Ok(())
         });
 
+        let bounded = f
+            .storage
+            .read_pending_intents_through(owner(), 1, 4, PAGE_SIZE, ())
+            .await
+            .expect("decode only the owner's pending rows in bounds");
+        assert_eq!(bounded.iter().map(|row| row.id).collect::<Vec<_>>(), [2, 4]);
+        assert!(matches!(
+            f.storage.read_pending_intents_through(owner(), 4, 5, PAGE_SIZE, ()).await,
+            Err(StoreError::InvalidIntent(locator)) if locator == "unreadable_pending_intent 5"
+        ));
+
         assert_eq!(
             f.page(1, 4).await,
             PendingBlobPage {
@@ -753,7 +804,15 @@ mod tests {
             Err(store::StoreError::Unrepresentable)
         ));
         assert!(matches!(
-            f.storage.replay_pending_blob_page(worker, 0, 1, NOW).await,
+            f.storage
+                .replay_pending_blob_page(worker.clone(), 0, 1, NOW)
+                .await,
+            Err(store::StoreError::Unrepresentable)
+        ));
+        assert!(matches!(
+            f.storage
+                .read_pending_intents_through(worker, 0, 1, PAGE_SIZE, ())
+                .await,
             Err(store::StoreError::Unrepresentable)
         ));
         f.close().await;
