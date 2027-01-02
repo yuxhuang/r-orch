@@ -147,7 +147,7 @@ mod tests {
     use orch_core::store::{Caller, Principal, fake::FakeStorage};
     use orch_core::test_support::clock::FixedClock;
     use tokio::sync::{Notify, mpsc};
-    use tokio::time::{advance, timeout};
+    use tokio::time::{advance, pause, resume, timeout};
     use tokio_util::sync::CancellationToken;
 
     use super::*;
@@ -155,12 +155,37 @@ mod tests {
     use crate::disk_floor::FilesystemSpace;
     use crate::maintenance::dispatch::SavedDispatch;
     use crate::maintenance::driver::Driver;
-    use crate::scheduler::metrics::SystemMonotonic;
+    use crate::scheduler::metrics::MonotonicClock;
 
+    const START: i64 = 1_800_000_000_000;
     const JOB: Job = Job::EvaluateAttention;
     const GRACE: Duration = Duration::from_secs(5);
     const DATA: &str = "synthetic-data";
     const WORKSPACES: &str = "synthetic-workspaces";
+
+    struct DriverClock<'a> {
+        utc: &'a FixedClock,
+        read: Notify,
+    }
+
+    impl Clock for DriverClock<'_> {
+        fn now_ms(&self) -> i64 {
+            self.read.notify_one();
+            self.utc.now_ms()
+        }
+
+        fn now_iso(&self) -> String {
+            self.utc.now_iso()
+        }
+    }
+
+    struct FixtureMonotonic(Arc<FixedClock>);
+
+    impl MonotonicClock for FixtureMonotonic {
+        fn now(&self) -> Duration {
+            Duration::from_millis(self.0.now_ms().abs_diff(START))
+        }
+    }
 
     struct CountedProbe {
         clock: Arc<FixedClock>,
@@ -229,7 +254,6 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn maintenance_samples_both_filesystems_at_each_thirty_second_boundary() {
-        const START: i64 = 1_800_000_000_000;
         let clock = Arc::new(FixedClock::at(START));
         let storage = Arc::new(FakeStorage::default());
         let caller = Caller {
@@ -255,7 +279,7 @@ mod tests {
                 caller,
                 None,
                 clock.clone(),
-                Arc::new(SystemMonotonic::new()),
+                Arc::new(FixtureMonotonic(clock.clone())),
             )),
         });
         let deadlines = Deadlines::default();
@@ -265,16 +289,21 @@ mod tests {
         };
         let stop = CancellationToken::new();
         let driver = Driver::new(BTreeMap::from([(JOB, START)]));
-        let mut running = std::pin::pin!(driver.run(&jobs, clock.as_ref(), stop.clone(), GRACE));
+        let driver_clock = DriverClock {
+            utc: &clock,
+            read: Notify::new(),
+        };
+        let mut running = std::pin::pin!(driver.run(&jobs, &driver_clock, stop.clone(), GRACE));
 
         let mut elapsed = 0;
         for (offset, due) in [
             (0, true),
             (29_999, false),
             (30_000, true),
-            (30_001, false),
+            (31_001, false),
             (59_999, false),
             (60_000, true),
+            (61_001, false),
         ] {
             let now = START + offset;
             clock.set_ms(now);
@@ -285,14 +314,25 @@ mod tests {
             elapsed = offset;
 
             if due {
-                // Wait for the save while the UTC clock stays at the boundary.
+                // Give the blocking evaluation a real timeout budget while UTC
+                // stays pinned for its samples and next deadline.
+                resume();
                 let saved = timeout(GRACE, deadlines.saved.notified());
                 tokio::select! {
                     _ = &mut running => panic!("driver stopped at {offset} ms"),
                     result = saved => result.unwrap_or_else(|_| panic!("no due save at {offset} ms")),
                 }
+                pause();
             } else {
-                assert!(futures::poll!(&mut running).is_pending());
+                // Clear the previous cut's read. A pending driver alone does
+                // not show it woke and checked the new UTC.
+                let _ = futures::poll!(std::pin::pin!(driver_clock.read.notified()));
+                let read = timeout(GRACE, driver_clock.read.notified());
+                tokio::select! {
+                    biased;
+                    _ = &mut running => panic!("driver stopped at {offset} ms"),
+                    result = read => assert!(result.is_ok(), "driver did not wake at {offset} ms"),
+                }
                 // A premature pass could still be waiting for its blocking task.
                 assert!(
                     evaluation.flight.try_lock().is_ok(),
