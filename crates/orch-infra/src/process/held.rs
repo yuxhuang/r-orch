@@ -2241,6 +2241,114 @@ async fn stop_recorded(
     Err(Error::other("stop requested but exit unconfirmed"))
 }
 
+/// Offline restore needs proof that the entire recorded group has exited.
+/// This path is separate from the running manager's leader settlement.
+pub(crate) struct RecordedGroup {
+    pid: nix::unistd::Pid,
+    group: nix::unistd::Pid,
+    stat: String,
+    ticks: u64,
+}
+
+impl RecordedGroup {
+    /// Prepare all fixed inputs and check that the recorded process really
+    /// leads the group, or that the group has already gone.
+    pub(crate) fn prepare(identity: &ProcessIdentity) -> Result<Self> {
+        let (pid, group) = recorded_targets(identity.pid)
+            .ok_or_else(|| Error::other("recorded pid names no process group"))?;
+        let ticks = recorded_ticks(&identity.start, &boot_id()?).ok_or_else(|| {
+            Error::other("the recorded start cannot identify a process of this boot")
+        })?;
+        let target = Self {
+            pid,
+            group,
+            stat: format!("/proc/{pid}/stat"),
+            ticks,
+        };
+        if !target.verified_leader()? && target.exists()? {
+            return Err(Error::other("the group exists without its verified leader"));
+        }
+        Ok(target)
+    }
+
+    /// Tests the group with signal zero. Any member, including one we could
+    /// not signal, withholds proof that the group has exited.
+    fn exists(&self) -> Result<bool> {
+        Self::group_exists(self.group)
+    }
+
+    fn group_exists(group: nix::unistd::Pid) -> Result<bool> {
+        match nix::sys::signal::kill(group, None) {
+            Ok(()) | Err(Errno::EPERM) => Ok(true),
+            Err(Errno::ESRCH) => Ok(false),
+            Err(error) => Err(io_error(error.into())),
+        }
+    }
+
+    /// Without a verified leader, a group may only be checked for existence.
+    /// Only evidence from this boot can denote this group.
+    pub(crate) fn remains_without_leader(pid: u32, start: &str) -> Result<bool> {
+        let Some((_, group)) = recorded_targets(pid) else {
+            return Ok(false);
+        };
+        let start = ProcessStart::from_recorded(start)?;
+        Ok(recorded_ticks(&start, &boot_id()?).is_some() && Self::group_exists(group)?)
+    }
+
+    fn verified_leader(&self) -> Result<bool> {
+        let pgid = nix::unistd::getpgid(Some(self.pid));
+        let ticks = kernel_ticks_from_stat(std::fs::read(&self.stat))?;
+        if ticks != Some(self.ticks) {
+            return Ok(false);
+        }
+        if pgid != Ok(self.pid) {
+            return Err(Error::other("the recorded process does not lead its group"));
+        }
+        Ok(true)
+    }
+
+    /// Stop a prepared group synchronously without a worker per target. A
+    /// surviving member can withhold success, but cannot authorize escalation.
+    pub(crate) fn stop(self) -> Result<IdentifiedStop> {
+        use nix::sys::signal::{Signal, kill};
+
+        let mut signalled = false;
+        for (signal, bound) in [
+            (Signal::SIGTERM, DEFAULT_KILL_GRACE),
+            (Signal::SIGKILL, REAP_RETURN),
+        ] {
+            if !self.exists()? {
+                break;
+            }
+            // Re-read the start identity immediately before each delivery.
+            // After leader exit there is no safe authority for another send.
+            if self.verified_leader()? {
+                match kill(self.group, signal) {
+                    Ok(()) => signalled = true,
+                    Err(Errno::ESRCH) => (),
+                    Err(error) => return Err(io_error(error.into())),
+                }
+            } else if signalled {
+                break;
+            } else {
+                return Err(Error::other("the group exists without its verified leader"));
+            }
+            let deadline = Instant::now() + bound;
+            while self.exists()? && Instant::now() < deadline {
+                std::thread::sleep(TICK);
+            }
+        }
+        if self.exists()? {
+            return Err(Error::other("group exit unconfirmed; members remain"));
+        }
+        Ok(if signalled {
+            IdentifiedStop::Stopped
+        } else {
+            IdentifiedStop::NotRunning
+        })
+    }
+}
+
 /// Send one signal to a recorded process: to the group that its pid leads, or,
 /// when that fails, to the pid alone. A failed group signal can mean that the
 /// group is gone and its number free, so each send is behind a read of its own,

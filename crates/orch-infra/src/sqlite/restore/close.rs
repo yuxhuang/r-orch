@@ -24,10 +24,11 @@ use crate::{
 };
 use orch_core::{
     clock::iso_from_epoch_ms,
+    process::ProcessIdentity,
     store::{Caller, Principal, StoreError, leases::Lease},
 };
 use orch_domain::{AgentStatus, RunStatus, TaskStatus};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -425,6 +426,33 @@ pub(super) fn effect_of(tx: &Transaction<'_>, project: &str, run: &str) -> Resul
     })
 }
 
+/// Restores end all leases and stamp a new lineage. Historical process fields
+/// alone therefore never establish authority to signal.
+pub(super) fn stop_authority(connection: &Connection, project: &str) -> Result<BTreeSet<String>> {
+    let mut statement = connection.prepare(
+        "SELECT run_id FROM leases
+         JOIN daemon_config ON daemon_config.key='lineage' AND daemon_config.value=leases.lineage
+         WHERE project_id=?1 AND state='active' AND worker_id='local_worker'",
+    )?;
+    Ok(statement
+        .query_map([project], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether the run's document records the same process as `identity`, which was
+/// read from its row. A process is signalled only when both do.
+pub(super) fn records_process(
+    connection: &Connection,
+    project: &str,
+    run: &str,
+    identity: &ProcessIdentity,
+) -> Result<bool> {
+    let Some(record) = Stored::run(connection, project, run)? else {
+        return Ok(false);
+    };
+    Ok(record.is("pid", &identity.pid)? && record.is("process_start", &identity.start.as_str())?)
+}
+
 /// The warning that a running run keeps through its closure.
 fn merge_warning(run: &Stored) -> Result<Option<String>> {
     let warning = run
@@ -603,7 +631,7 @@ impl Stored {
         Self::open("agent", id, (form, stored), found)
     }
 
-    fn run(tx: &Transaction<'_>, project: &str, id: &str) -> Result<Option<Self>> {
+    fn run(tx: &Connection, project: &str, id: &str) -> Result<Option<Self>> {
         let (form, stored) = key(id);
         let found = tx
             .query_row(

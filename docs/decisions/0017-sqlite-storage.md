@@ -732,6 +732,10 @@ across a crash, lists that do not load everything, and a retried request that ru
     the isolation design of the owner's option C. The spec's "Claiming, filling and removing a task's directory" is the
     contract and holds the vectors.
 
+    The 2.0 reassessment also covers concurrent changes to the data directory during restore by programs
+    with the restoring user's own filesystem access. Risks reachable through backup contents, another user
+    or an ordinary orch process still block restore qualification.
+
 ### Checked worktree merge conflicts
 
 A conflict with a confirmed abort is settled as Review without closing admission. Git must have

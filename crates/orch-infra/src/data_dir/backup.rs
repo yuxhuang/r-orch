@@ -161,6 +161,17 @@ pub(crate) fn validate_produced_inventory<'a>(
     root: &ConfinedDir,
     manifest_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), DataDirError> {
+    match_fixed(root, &["manifest.json", "orch.db", "blobs", "repos"])?;
+    root.check_file("manifest.json", FileAccess::Untrusted)?;
+    validate_payload_inventory(root, manifest_names)
+}
+
+/// Check the database, blob tree and empty repositories common to backups
+/// and staged full restores. Each caller checks its own top-level layout.
+fn validate_payload_inventory<'a>(
+    root: &ConfinedDir,
+    manifest_names: impl IntoIterator<Item = &'a str>,
+) -> Result<(), DataDirError> {
     let mut expected: BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> = BTreeMap::new();
     let mut database = false;
     for name in manifest_names {
@@ -186,8 +197,6 @@ pub(crate) fn validate_produced_inventory<'a>(
     if !database {
         return Err(invalid());
     }
-    match_fixed(root, &["manifest.json", "orch.db", "blobs", "repos"])?;
-    root.check_file("manifest.json", FileAccess::Untrusted)?;
     root.check_file("orch.db", FileAccess::Untrusted)?;
     match_fixed(&root.open_dir("repos")?, &[])?;
     let blobs = root.open_dir("blobs")?;

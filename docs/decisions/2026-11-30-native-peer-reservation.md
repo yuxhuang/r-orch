@@ -125,13 +125,17 @@ one instance id remain indistinguishable.
 
 ## Addendum: first terminal observation
 
-Automatic and manual starts attach one controller consumer before their original Submit. It attempts the
-live Reserve on Submitted and publishes Running after the bound worker reports running. Stop joins the consumer.
+Automatic and manual starts reserve one controller consumer with the original claim before Submit. The
+consumer attempts to bind on queued or running progress using live Reserve proof. It publishes Running
+after binding and only on matching worker running evidence. Stop joins the consumer.
 
-If Finished arrives before live binding, the controller can close Uncertain directly. The process must
-have recorded the complete PeerV2 identity from the first Submitted answering its own Submit. Finished
-only prompts a fresh terminal challenge for that exact identity. The writer consumes that proof once within
-5,000 ms, rechecks the original controller session, attempt, lease, absence of a binding and projected finish,
-and commits settlement and closure together. This route records no binding, Running state or lease renewal.
-The controller acknowledges only after a known commit. A lost Submitted or a restart before binding leaves
-the reservation held for the owner's cancel. An unknown commit retains custody and never permits another Submit.
+Finished can arrive before binding. It prompts a fresh terminal challenge for the exact PeerV2 identity
+the current controller session captured from the first Submitted on its original Submit link. The
+SQLite writer consumes the proof once before it reaches 5,000 ms on the suspend-aware clock. It rechecks
+the controller session, attempt, fenced lease, reservation without a binding and projected finish before
+settling the run and closing the reservation in one transaction. Direct closure adds no binding, Running
+state or lease renewal. The controller acknowledges only after it knows the close committed.
+
+If the original Submitted was lost or the controller restarted before binding, Uncertain stays held for
+owner cancellation. An unknown close commit retains custody pending authoritative resolution. Neither
+case authorizes a second Submit.

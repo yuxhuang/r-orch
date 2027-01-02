@@ -1,7 +1,7 @@
 //! Switched-off T23 restore swap: R138 step 3 and step 4, forward only. Nothing
 //! calls this.
 //!
-//! [`prepare`] is step 3's checks, which write nothing, and [`swap`] publishes
+//! [`prepare`] admits the staged state, and [`install`] publishes
 //! the marker that they allow and moves the members. An archive import takes the
 //! same checks and publishes a marker of its own through [`archive`], which
 //! moves no member.
@@ -11,20 +11,20 @@
 //! member comes to its live name, with both directories synced after each move.
 //! An error stops at once and leaves everything, the marker included, for
 //! [`super::continue_restore`] and [`super::abandon_restore`]. A completed swap
-//! is taken by [`super::finish`], R138's step 5. No database is opened.
+//! is taken by [`super::finish`], R138's step 5. This step opens no SQLite connection.
 //!
 //! A database-only restore has no blobs and no repositories to put in place of
 //! the live ones, so R138 keeps those two members (R76, R124): its marker calls
 //! both neither replaced nor staged, and they stay at their live names or stay
 //! absent.
 use super::{
-    Confirmation, PRE_RESTORE, Preconditions, Result, STAGING, Staged,
+    Confirmation, PRE_RESTORE, Preconditions, Result, STAGING, Staged, hash_database_file,
     marker::{self, Direction, MEMBERS, Marker, Member},
-    random_hex, recover,
+    random_hex, read_generation_file, recover, walk_staged_tree,
 };
 use crate::data_dir::{
     DataDir,
-    backup::restore::Kind,
+    backup::restore::{Entry, Kind, verify_staged_payload},
     confined::{ConfinedDir, ConfinedError, FileAccess},
 };
 use std::{
@@ -51,6 +51,9 @@ pub(super) enum Step<'a> {
 
 type Gate<'a> = &'a mut dyn FnMut(Step<'_>) -> io::Result<()>;
 
+#[cfg(test)]
+pub(super) type MountProbe = dyn Fn(&std::ffi::OsStr) -> io::Result<()> + Send + Sync;
+
 pub(super) mod archive;
 
 /// What the marker keeps of step 1 beside what [`Preconditions`] holds.
@@ -64,8 +67,41 @@ pub(crate) struct Record<'a> {
     pub confirmation: Confirmation,
 }
 
-/// The caller holds `data` under the restore lock from step 1 on, and passes
-/// what [`super::stage`] returned there for `pre`.
+/// Install and finish with the staging and archive handles acquired by staging.
+pub(super) fn install<E: From<crate::sqlite::SqliteError>>(
+    data: &DataDir,
+    prepared: Prepared,
+    files: &[Entry<'_>],
+    check_custody: impl FnOnce() -> std::result::Result<(), E>,
+    #[cfg(test)] mount_probe: &MountProbe,
+) -> std::result::Result<Staged, E> {
+    let root = data.root();
+    let revalidate = || {
+        prepared.check_staging(
+            root,
+            files,
+            #[cfg(test)]
+            mount_probe,
+        )?;
+        check_custody()?;
+        if replaced_members(root, prepared.marker.staged[3])? != prepared.marker.replaced {
+            return Err(
+                refused("the members of the replaced state changed after admission").into(),
+            );
+        }
+        Ok(())
+    };
+    if let Err(error) = revalidate() {
+        let _ = prepared.staged.discard(root);
+        return Err(error);
+    }
+    let Prepared { marker, staged } = prepared;
+    move_prepared(root, &staged, &marker, &mut |_| Ok(()))?;
+    super::finish::finish_held(root, &staged, &marker)?;
+    Ok(staged)
+}
+
+#[cfg(test)]
 pub(crate) fn swap(
     data: &DataDir,
     pre: &Preconditions<'_>,
@@ -75,6 +111,7 @@ pub(crate) fn swap(
     swap_at(data, pre, record, staged, &mut |_| Ok(()))
 }
 
+#[cfg(test)]
 pub(super) fn swap_at(
     data: &DataDir,
     pre: &Preconditions<'_>,
@@ -82,37 +119,98 @@ pub(super) fn swap_at(
     staged: &Staged,
     gate: Gate<'_>,
 ) -> Result<()> {
-    let Prepared {
-        marker,
-        staging,
-        replaced,
-    } = prepare(data, pre, record, staged)?;
-    let root = data.root();
-    publish(root, &marker, None, gate)?;
+    let marker = prepare_marker(data, pre, record, staged)?;
+    move_prepared(data.root(), staged, &marker, gate)
+}
+
+fn move_prepared(
+    root: &ConfinedDir,
+    staged: &Staged,
+    marker: &Marker,
+    gate: Gate<'_>,
+) -> Result<()> {
+    let dirs = &staged.directories;
+    publish_checked(root, marker, gate, || {
+        staged.check_directories(root)?;
+        if stands(root, marker::NAME)? {
+            return Err(refused("a marker of an unfinished restore stands"));
+        }
+        Ok(())
+    })?;
     for (member, _) in MEMBERS.iter().zip(marker.replaced).filter(|(_, r)| *r) {
-        move_member(Phase::Out, member, root, &replaced, gate)?;
+        move_member(Phase::Out, member, root, &dirs.replaced, gate)?;
     }
     for (member, _) in MEMBERS.iter().zip(marker.staged).filter(|(_, s)| *s) {
-        move_member(Phase::In, member, &staging, root, gate)?;
+        move_member(Phase::In, member, &dirs.staging, root, gate)?;
     }
     Ok(())
 }
 
-/// What step 3's checks allow: the marker, not yet published, and the two
-/// directories that its members move between.
-struct Prepared {
+/// A candidate with its checked, unpublished marker and original handles.
+pub(super) struct Prepared {
     marker: Marker,
-    staging: ConfinedDir,
-    replaced: ConfinedDir,
+    staged: Staged,
 }
 
-/// Every check of step 3. It writes nothing.
-fn prepare(
+impl Prepared {
+    pub(super) fn staged(&self) -> &Staged {
+        &self.staged
+    }
+
+    pub(super) fn check_staging(
+        &self,
+        root: &ConfinedDir,
+        files: &[Entry<'_>],
+        #[cfg(test)] mount_probe: &MountProbe,
+    ) -> Result<()> {
+        let staged = &self.staged;
+        check_scratch(root, staged, &self.marker)?;
+        let staging = &staged.directories.staging;
+        walk_staged_tree(
+            staging,
+            0,
+            &mut |_| Ok(()),
+            #[cfg(test)]
+            mount_probe,
+        )?;
+        let database = staging.open_file_no_mount("orch.db", FileAccess::Untrusted)?;
+        if hash_database_file(database)? != staged.database_sha256 {
+            return Err(refused("the staged database changed after admission"));
+        }
+        let generation = staging.open_file_no_mount("generation", FileAccess::Untrusted)?;
+        if read_generation_file(generation)? != staged.generation {
+            return Err(refused("the staged generation changed after admission"));
+        }
+        if !staging.open_dir_no_mount("spool")?.list()?.is_empty() {
+            return Err(refused("the staged spool is not empty"));
+        }
+        verify_staged_payload(staging, files).map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+pub(super) fn prepare(
+    data: &DataDir,
+    pre: &Preconditions<'_>,
+    record: &Record<'_>,
+    staged: Staged,
+) -> Result<Prepared> {
+    match prepare_marker(data, pre, record, &staged) {
+        Ok(marker) => Ok(Prepared { marker, staged }),
+        Err(error) => {
+            let _ = staged.discard(data.root());
+            Err(error)
+        }
+    }
+}
+
+/// Check step 3 and describe its marker without publishing anything.
+fn prepare_marker(
     data: &DataDir,
     pre: &Preconditions<'_>,
     record: &Record<'_>,
     staged: &Staged,
-) -> Result<Prepared> {
+) -> Result<Marker> {
     pre.established()?;
     let full = pre.kind == Kind::Full;
     let part = |name: &str, start: &str| name.strip_prefix(start).unwrap_or_default().to_owned();
@@ -135,11 +233,35 @@ fn prepare(
     marker.check()?;
 
     let root = data.root();
+    check_scratch(root, staged, &marker)?;
+    marker.replaced = replaced_members(root, full)?;
+    Ok(marker)
+}
+
+fn replaced_members(root: &ConfinedDir, full: bool) -> Result<[bool; 7]> {
+    let mut replaced = [false; 7];
+    for (index, member) in MEMBERS.iter().enumerate() {
+        let kept = !full && matches!(member.name, "blobs" | "repos");
+        // A kept member is held to its type all the same.
+        replaced[index] = present(root, member)? && !kept;
+        if replaced[index] {
+            if member.directory {
+                root.open_dir_no_mount(member.name)?;
+            } else {
+                root.open_file_no_mount(member.name, FileAccess::Modify)?;
+            }
+        }
+    }
+    Ok(replaced)
+}
+
+fn check_scratch(root: &ConfinedDir, staged: &Staged, marker: &Marker) -> Result<()> {
     // Whole or not, it is an unfinished restore, and publishing would replace it.
     if stands(root, marker::NAME)? {
         return Err(refused("a marker of an unfinished restore stands"));
     }
-    let staging = root.open_dir(marker.staging_directory())?;
+    staged.check_directories(root)?;
+    let staging = &staged.directories.staging;
     let mut members: Vec<_> = MEMBERS
         .iter()
         .zip(marker.staged)
@@ -152,24 +274,17 @@ fn prepare(
         return Err(refused("the staging directory does not hold its members"));
     }
     for (member, _) in MEMBERS.iter().zip(marker.staged).filter(|(_, s)| *s) {
-        present(&staging, member)?;
+        if !present(staging, member)? {
+            return Err(refused(format_args!(
+                "staged member {} disappeared",
+                member.name
+            )));
+        }
     }
-    let replaced = root
-        .open_dir("backups")?
-        .open_dir(marker.pre_restore_directory())?;
-    if !replaced.list()?.is_empty() {
+    if !staged.directories.replaced.list()?.is_empty() {
         return Err(refused("the directory for the replaced state is not empty"));
     }
-    for (index, member) in MEMBERS.iter().enumerate() {
-        let kept = !full && matches!(member.name, "blobs" | "repos");
-        // A kept member is held to its type all the same.
-        marker.replaced[index] = present(root, member)? && !kept;
-    }
-    Ok(Prepared {
-        marker,
-        staging,
-        replaced,
-    })
+    Ok(())
 }
 
 /// Whether anything at all has this name.
@@ -200,13 +315,22 @@ pub(super) fn publish(
     expected: Option<&[u8]>,
     gate: Gate<'_>,
 ) -> Result<Vec<u8>> {
+    publish_checked(root, marker, gate, || match expected {
+        Some(expected) => recover::verify_marker(root, expected),
+        None => Ok(()),
+    })
+}
+
+fn publish_checked(
+    root: &ConfinedDir,
+    marker: &Marker,
+    gate: Gate<'_>,
+    admit: impl FnOnce() -> Result<()>,
+) -> Result<Vec<u8>> {
     let bytes = marker.encode()?;
     // What is published is what a reader accepts, the size included.
     Marker::decode(&bytes)?;
-    publish_whole(root, &bytes, gate, || match expected {
-        Some(expected) => recover::verify_marker(root, expected),
-        None => Ok(()),
-    })?;
+    publish_whole(root, &bytes, gate, admit)?;
     Ok(bytes)
 }
 

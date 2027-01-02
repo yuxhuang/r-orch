@@ -158,6 +158,19 @@ pub(crate) fn copy_into(
     Ok(())
 }
 
+/// The staged database has been stamped, but the blob and repository payload
+/// must still match the manifest before the staged state can be installed.
+pub(crate) fn verify_staged_payload(
+    root: &ConfinedDir,
+    files: &[Entry<'_>],
+) -> Result<(), DataDirError> {
+    super::validate_payload_inventory(root, files.iter().map(|file| file.name))?;
+    for file in files.iter().filter(|file| file.name != DATABASE) {
+        read_and_compare(open_blob(root, file)?, file, &mut io::sink())?;
+    }
+    Ok(())
+}
+
 /// The inventory has matched the name to the layout. The file is still chosen
 /// by the parsed hash alone, and a blob's stated hash must be its name.
 fn open_blob(root: &ConfinedDir, file: &Entry<'_>) -> Result<File, DataDirError> {

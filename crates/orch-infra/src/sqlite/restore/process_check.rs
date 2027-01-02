@@ -1,8 +1,9 @@
 //! Switched-off T23 restore: R100's classification of the processes that the
-//! replaced state and the backup record as a run's. Nothing calls this.
+//! replaced state and the backup record as a run's.
 //!
 //! It opens no database, observes only through what the caller hands it and
-//! signals nothing. It trusts the rows it is given, so the reader that will
+//! signals nothing: it says which processes of the replaced state the caller
+//! has to stop. It trusts the rows it is given, so the reader that will
 //! feed it owes all of this:
 //!
 //! - the backup's rows come from the database bytes that were verified against
@@ -13,13 +14,30 @@
 //! - a field that a record does not hold is `None`; one that is there and
 //!   cannot be decoded is a failed read, never `None`;
 //! - [`Scan::read_whole`] only after the last record of a state was read and
-//!   decoded. A destination with no database holds none.
+//!   decoded. A destination with no database holds none;
+//! - the replaced state's records come before the backup's.
 //!
 //! A replaced database that cannot be read therefore keeps the restore refused.
 //! It is not an empty record set, and R78's unknown marks say nothing about its
 //! processes.
 
-use orch_core::process::ProcessStart;
+use orch_core::process::{IdentifiedStop, ProcessIdentity, ProcessStart};
+use std::collections::{BTreeSet, HashSet};
+
+pub(super) type PreparedStop<'a> = Box<dyn FnOnce() -> orch_core::Result<IdentifiedStop> + 'a>;
+
+/// The process table that a restore observes and, on `--stop-runs`, stops.
+pub(super) trait Processes: Send + Sync {
+    /// Look at `pid` without signalling it.
+    fn observe(&self, pid: u32) -> orch_core::Result<Option<ProcessStart>>;
+
+    /// Check for members of a locally leased group whose leader is gone.
+    fn group_remains(&self, pid: u32, start: &str) -> orch_core::Result<bool>;
+
+    /// Prepare a group stop without signalling. The returned action must
+    /// recheck the identity at signal time and prove group exit.
+    fn prepare_stop(&self, identity: &ProcessIdentity) -> orch_core::Result<PreparedStop<'_>>;
+}
 
 /// Which of the two states holds a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,22 +79,93 @@ pub(super) struct Scan {
     backup_read: bool,
     alive: bool,
     unproven: bool,
+    /// `--stop-runs`.
+    stop_runs: bool,
+    /// The runs that `--assume-stopped` names.
+    assumed: BTreeSet<String>,
+    /// Those of them that a record of either state holds.
+    recorded: BTreeSet<String>,
+    /// Live identities seen on the replaced side, for comparison with backup.
+    replaced: HashSet<ProcessIdentity>,
+    /// Live replaced identities whose records cannot authorize a stop.
+    blocked: HashSet<ProcessIdentity>,
+    /// All live replaced records under `--stop-runs`. Each is subject to the
+    /// provenance check before the caller deduplicates the actual stops.
+    stops: Vec<(String, ProcessIdentity)>,
 }
 
 impl Scan {
-    /// Classify one record; a returned process is named to the owner. An error
-    /// also stands in the verdict, whatever follows it.
+    pub(super) fn new(stop_runs: bool, assumed: &BTreeSet<String>) -> Self {
+        Self {
+            stop_runs,
+            assumed: assumed.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// What `--stop-runs` has to stop. Only the replaced state's records add to
+    /// it, so nothing is ever signalled because a backup records it.
+    pub(super) fn stops(&self) -> &[(String, ProcessIdentity)] {
+        &self.stops
+    }
+
+    /// Check each live replaced record before classifying the backup records.
+    pub(super) fn check_stops(
+        &mut self,
+        mut authorized: impl FnMut(&str, &ProcessIdentity) -> bool,
+    ) {
+        for (run, identity) in &self.stops {
+            if !authorized(run, identity) {
+                self.blocked.insert(identity.clone());
+                self.alive = true;
+            }
+        }
+    }
+
+    /// A named run that no record of either state holds.
+    pub(super) fn unrecorded_name(&self) -> Option<&str> {
+        self.assumed
+            .difference(&self.recorded)
+            .next()
+            .map(String::as_str)
+    }
+
+    /// Classify one record; a returned process refuses the restore and is named
+    /// to the owner. An error also stands in the verdict, whatever follows it.
     pub(super) fn record<'a>(
         &mut self,
         record: &RecordedRun<'a>,
         observe: &mut impl FnMut(u32) -> orch_core::Result<Option<ProcessStart>>,
     ) -> orch_core::Result<Option<Alive<'a>>> {
-        let found = live(record, observe);
-        match &found {
-            Ok(found) => self.alive |= found.is_some(),
-            Err(_) => self.unproven = true,
+        if self.assumed.contains(record.run) {
+            self.recorded.insert(record.run.to_owned());
         }
-        found
+        let found = live(record, observe).inspect_err(|_| self.unproven = true)?;
+        let Some((alive, start)) = found else {
+            return Ok(None);
+        };
+        let identity = ProcessIdentity {
+            pid: alive.pid,
+            start,
+        };
+        if record.source == RecordedBy::Replaced {
+            self.replaced.insert(identity.clone());
+            if self.stop_runs {
+                self.stops.push((record.run.to_owned(), identity));
+                return Ok(None);
+            }
+        } else {
+            let also_replaced = self.replaced.contains(&identity);
+            // Overlapping records wait for the replaced state's stop. A named
+            // run covers only a live identity that the backup alone records.
+            if (also_replaced && self.stop_runs && !self.blocked.contains(&identity))
+                || (!also_replaced && self.assumed.contains(record.run))
+            {
+                return Ok(None);
+            }
+        }
+        self.alive = true;
+        Ok(Some(alive))
     }
 
     /// Every record of `source` was read and decoded.
@@ -104,7 +193,7 @@ impl Scan {
 fn live<'a>(
     record: &RecordedRun<'a>,
     observe: &mut impl FnMut(u32) -> orch_core::Result<Option<ProcessStart>>,
-) -> orch_core::Result<Option<Alive<'a>>> {
+) -> orch_core::Result<Option<(Alive<'a>, ProcessStart)>> {
     let (pid, start) = match (record.pid, record.start) {
         (_, None) => return Ok(None),
         (Some(pid), Some(start)) if (1..=i32::MAX as u32).contains(&pid) => (pid, start),
@@ -115,11 +204,15 @@ fn live<'a>(
         }
     };
     let recorded = ProcessStart::from_recorded(start)?;
-    Ok((observe(pid)? == Some(recorded)).then_some(Alive {
+    if observe(pid)?.as_ref() != Some(&recorded) {
+        return Ok(None);
+    }
+    let alive = Alive {
         source: record.source,
         run: record.run,
         pid,
-    }))
+    };
+    Ok(Some((alive, recorded)))
 }
 
 #[cfg(test)]

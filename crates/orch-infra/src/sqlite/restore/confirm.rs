@@ -235,7 +235,7 @@ pub(crate) fn stage(
     confirmed: Confirmed,
     now_ms: i64,
 ) -> std::result::Result<Staged, Refusal> {
-    held_to(data, pre, backup, confirmed, [0; 32])?;
+    held_to(data, pre, backup, &confirmed, [0; 32])?;
     Ok(super::stage(data, pre, now_ms)?)
 }
 
@@ -244,7 +244,7 @@ pub(super) fn held_to(
     data: &DataDir,
     pre: &Preconditions<'_>,
     backup: &Path,
-    confirmed: Confirmed,
+    confirmed: &Confirmed,
     evidence: [u8; 32],
 ) -> std::result::Result<(), Refusal> {
     if read_plan(data, pre, backup, evidence, None)? != confirmed.plan {

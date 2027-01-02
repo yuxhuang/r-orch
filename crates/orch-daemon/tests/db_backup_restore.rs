@@ -317,6 +317,8 @@ impl Project {
         let request = RestoreRequest::Restore {
             backup: backup.to_owned(),
             yes: true,
+            stop_runs: false,
+            assume_stopped: Vec::new(),
         };
         restore_offline(place, request, &mut |_| Ok(true)).await
     }
