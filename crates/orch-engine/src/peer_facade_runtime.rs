@@ -18,7 +18,8 @@ use orch_core::{
         RemoteRunEvent, RemoteSubmit,
     },
     store::{
-        Caller, Lane, Record, Storage, StorageExt, StoreError, UnitOfWork,
+        Caller, CommitEvidence, EntityKind, Lane, ReadSnapshot, Record, Storage, StorageExt,
+        StoreError, UnitOfWork,
         events::SequencedEvent,
         leases::{Lease, restart::*},
     },
@@ -27,7 +28,10 @@ use orch_domain::{RemoteConfig, RunStatus, SchedulingConfig, TaskStatus};
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{sync::oneshot, task::JoinSet};
 use tokio_util::sync::CancellationToken;
@@ -88,6 +92,15 @@ async fn park_r39_claim(
 }
 
 type Result<T> = std::result::Result<T, Error>;
+
+struct ClaimFence;
+
+#[async_trait::async_trait]
+impl CommitEvidence for ClaimFence {
+    async fn committed(&self, _: &dyn ReadSnapshot) -> std::result::Result<bool, StoreError> {
+        Ok(true) // The fence writes no rows.
+    }
+}
 pub(crate) type PhaseCompletion = Arc<Result<Phase>>;
 pub(crate) type JoinedPhase = std::result::Result<PhaseCompletion, Arc<tokio::task::JoinError>>;
 #[derive(Debug, thiserror::Error)]
@@ -745,6 +758,37 @@ impl PeerRuns {
             self.aliases.leave_claim(&key.0);
         }
     }
+
+    /// A failed claim can free its key only after the writer has crossed a
+    /// fence and a fresh snapshot proves that its atomic reservation is absent.
+    async fn claim_absent_after_fence(&self, key: &(String, String)) -> bool {
+        if self
+            .storage
+            .write_daemon_owned(
+                self.caller.clone(),
+                Lane::Claims,
+                Box::new(|_| Ok(())),
+                Arc::new(ClaimFence),
+            )
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        let Ok(snapshot) = self.storage.read(self.caller.clone()).await else {
+            return false;
+        };
+        // A new outbound claim uses its run ID as the execution key. A run or
+        // lease without the reservation is contradictory and keeps custody.
+        matches!(
+            snapshot.read_peer_reservation(&key.0, &key.1).await,
+            Ok(None)
+        ) && matches!(snapshot.get(EntityKind::Run, &key.1).await, Ok(None))
+            && snapshot
+                .read_leases()
+                .await
+                .is_ok_and(|leases| leases.iter().all(|lease| lease.run != key.1))
+    }
     /// Only the original known-committed Created result permits one enqueue.
     /// A dropped caller retains this entire phase and its returned stream.
     /// `number` is the registration the caller selected under: see
@@ -977,20 +1021,43 @@ impl PeerRuns {
                     return Ok(Phase::Claimed(Claimed::LinkRefused(refused)));
                 }
                 let session = owner.authority.session.clone();
+                let abandoned = Arc::new(AtomicBool::new(false));
+                let refuse_abandoned = abandoned.clone();
                 let claimed = owner
                     .storage
                     .transaction(owner.caller.clone(), Lane::Claims, move |u| {
+                        if refuse_abandoned.load(Ordering::Acquire) {
+                            return Err(StoreError::StaleEpoch);
+                        }
                         body(u, &session)
                     })
                     .await;
-                // An error here leaves the key in `claiming` on purpose: an
-                // unknown commit may have created the reservation, so the key
-                // is never claimed again by this runtime.
                 let claimed = match claimed {
                     Ok(claimed) => claimed,
                     Err(error) => {
+                        // A fence that overtakes an admitted write must also
+                        // prevent that write from committing after the fence.
+                        abandoned.store(true, Ordering::Release);
+                        let absent = owner.claim_absent_after_fence(&key).await;
+                        if absent {
+                            if let Err(error) = transport.authority.release_selected_pin(
+                                &request.alias,
+                                &request.exec_key,
+                                &worker,
+                            ) {
+                                tracing::debug!(%error, "Peer selected pin release unavailable");
+                            }
+                            owner.end_claim(&key);
+                        }
+                        // A present row or unreadable verdict retains W0.
+                        // This failed job never attempts Submit.
                         if let Some((start, _)) = start {
-                            start.fail(&error);
+                            if absent {
+                                start.settle(Effect::NotCommitted);
+                                start.end(false);
+                            } else {
+                                start.fail(&error);
+                            }
                         }
                         return Err(error.into());
                     }

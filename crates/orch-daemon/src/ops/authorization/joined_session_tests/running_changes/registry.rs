@@ -1058,3 +1058,269 @@ async fn a_remote_with_a_run() {
 fn joined_remove_keeps_a_remote_while_a_run_is_unconfirmed() {
     within(|| Box::pin(a_remote_with_a_run()));
 }
+
+async fn backup_with_peer_history(root: &Path, data: &Path, caller: Caller) -> std::path::PathBuf {
+    use orch_core::store::finish::{RunFinish, RunOutcome, RunResult, TaskFinish};
+    use orch_core::store::leases::ClaimedRunOutcome;
+    use orch_core::store::leases::restart::{
+        PeerReservation, ReservationClose, ReservationOutcome,
+    };
+    use orch_domain::RunStatus;
+
+    let directory = Arc::new(DataDir::acquire(data, &holder()).expect("the invented directory"));
+    let storage = Arc::new(
+        SqliteStorage::open(directory.clone(), StorageOptions::default())
+            .expect("open the invented storage"),
+    );
+    {
+        let db = open_connection(&directory, ConnectionRole::Writer, Synchronous::Normal)
+            .expect("open the invented database");
+        db.execute(
+            "INSERT INTO projects VALUES (?1,?1,'synthetic','active',0,1)",
+            [&caller.project],
+        )
+        .expect("register the invented project");
+        db.execute(
+            "INSERT INTO daemon_config(key,value,revision) VALUES('project-directory',?1,1)",
+            [root.to_str().expect("a text project path")],
+        )
+        .expect("record the invented project directory");
+    }
+    storage
+        .transaction(caller.clone(), Lane::Claims, |unit| {
+            let session = unit.begin_restart_session()?;
+            for (task_id, run_id, closed) in [
+                ("tsk_done", "run_done", true),
+                ("tsk_open", "run_open", false),
+            ] {
+                let mut task = orch_core::test_support::make_task();
+                task.id = task_id.into();
+                task.attempts = 1;
+                task.status = TaskStatus::InProgress;
+                let task_record = unit.create(Entity::Task(Box::new(task.clone())))?;
+                let mut run = orch_core::test_support::make_run();
+                run.id = run_id.into();
+                run.task_id = task_id.into();
+                run.agent_id = "w-agent@peer".into();
+                let ClaimedRunOutcome::Granted { lease, .. } =
+                    unit.allocate_claimed_run(run, NOW)?
+                else {
+                    panic!("the invented attempt has no competitor");
+                };
+                let reservation = PeerReservation {
+                    lease: lease.clone(),
+                    session: session.sequence,
+                    controller_id: "fixture-controller".into(),
+                    alias: "peer".into(),
+                    execution_key: run_id.into(),
+                };
+                assert_eq!(
+                    unit.reserve_peer(&session, &reservation)?,
+                    ReservationOutcome::Created
+                );
+                if closed {
+                    task.status = TaskStatus::Done;
+                    let answer = unit.close_peer(
+                        &session,
+                        &reservation,
+                        &RunFinish {
+                            run: run_id.into(),
+                            lineage: lease.lineage,
+                            epoch: lease.epoch,
+                            outcome: RunOutcome {
+                                status: RunStatus::Succeeded,
+                                finished_at: orch_core::clock::iso_from_epoch_ms(NOW),
+                                error: None,
+                                error_kind: None,
+                                tokens: None,
+                            },
+                            usage: Default::default(),
+                            result: Some(RunResult {
+                                summary: "synthetic peer result".into(),
+                            }),
+                            task: Some(TaskFinish {
+                                next: task,
+                                expected: task_record.revision,
+                            }),
+                            agent: None,
+                            retry: None,
+                            totals: Default::default(),
+                            remove_workspace: false,
+                        },
+                        NOW,
+                    )?;
+                    assert!(matches!(answer, ReservationClose::Settled(_)));
+                }
+            }
+            Ok(())
+        })
+        .await
+        .expect("seed the two peer histories without dispatch");
+    let worker = storage.clone();
+    let backup = tokio::task::spawn_blocking(move || {
+        worker.backup(
+            caller,
+            &orch_infra::sqlite::DeletionExclusion::default(),
+            "synthetic-generation1",
+        )
+    })
+    .await
+    .expect("the backup thread joins")
+    .expect("make a full backup");
+    storage.close().await.expect("stop the backup's writer");
+    data.join("backups").join(backup)
+}
+
+async fn restored_peer_history_keeps_its_alias_until_the_owner_confirms() {
+    use orch_core::store::leases::restart::PeerReservationState;
+    use orch_domain::RunStatus;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("an invented project");
+    let root = temp.path().canonicalize().expect("its canonical directory");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .expect("make the project private");
+    let paths = Paths::new(&root);
+    std::fs::create_dir(paths.root()).expect("initialize the invented project");
+    let files = FileRemoteStore::new(paths.clone());
+    files
+        .add_bounded(
+            orch_domain::RemoteConfig {
+                alias: "peer".into(),
+                addr: "node:7690".into(),
+                added_at: orch_core::clock::iso_from_epoch_ms(NOW),
+            },
+            |_| {},
+        )
+        .await
+        .expect("register the peer before backup");
+    let registry = std::fs::read(paths.remotes_path()).expect("read the original registry");
+    let mut served = ServedProject::from_root(&root);
+    let caller = owner(&served.key);
+    let pointer = root.join(".orch-project");
+    std::fs::write(&pointer, format!("{}\n", served.key)).expect("write the project pointer");
+    std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o600))
+        .expect("make the pointer private");
+    let scratch = root.join("tmp");
+    std::fs::create_dir(&scratch).expect("private restore scratch");
+    let data = root.join("data");
+    let backup = backup_with_peer_history(&root, &data, caller.clone()).await;
+    let restored = crate::restore_offline(
+        crate::OfflinePlace {
+            project: root.clone(),
+            data_home: root.join("data-home"),
+            data_dir: Some(data.clone()),
+            tmp_dir: scratch,
+            socket: None,
+        },
+        crate::RestoreRequest::Restore { backup, yes: true },
+        &mut |_| Ok(true),
+    )
+    .await;
+    assert_eq!(restored.exit_code, 0, "{}", restored.detail);
+    assert_eq!(restored.ended_leases, Some(1));
+
+    let history = async || {
+        let storage = open_storage(&data);
+        let view = storage
+            .read(caller.clone())
+            .await
+            .expect("read restored history");
+        assert!(
+            view.read_leases()
+                .await
+                .expect("read the leases")
+                .is_empty()
+        );
+        let mut history = Vec::new();
+        for (id, status) in [
+            ("run_done", RunStatus::Succeeded),
+            ("run_open", RunStatus::Cancelled),
+        ] {
+            let run = view
+                .get(EntityKind::Run, id)
+                .await
+                .expect("read the run")
+                .expect(id);
+            assert!(
+                matches!(&run.entity, Entity::Run(run) if run.status == status),
+                "{run:?}"
+            );
+            let reservation = view
+                .read_peer_reservation("peer", id)
+                .await
+                .expect("read the reservation")
+                .expect(id);
+            assert_eq!(reservation.state, PeerReservationState::Closed);
+            let result = view.read_run_result(id).await.expect("read the result");
+            history.push((run, reservation, result));
+        }
+        drop(view);
+        storage.close().await.expect("release the history reader");
+        history
+    };
+    let before = history().await;
+    assert_eq!(
+        before[0]
+            .2
+            .as_ref()
+            .expect("the result survives restore")
+            .summary,
+        "synthetic peer result"
+    );
+    assert!(before[1].2.is_none());
+
+    let image = root.join("unused-held-image");
+    std::fs::write(&image, b"#!/bin/sh\nexit 127\n").expect("write the unused image");
+    std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o700))
+        .expect("make the unused image executable");
+    served.reopen_as = Some(caller.clone());
+    let runtime = start(&root, &data, &served).await;
+    let call = RegistryCall::new(&served.key, &runtime, &files);
+    let error = call
+        .remove(&remove("peer"))
+        .await
+        .expect_err("plain removal refuses");
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(error.execution, Execution::NotExecuted);
+    assert_eq!(
+        error.message.as_str(),
+        "Remote peer cannot be removed. The end of these runs is not confirmed: \
+         run_done, run_open. orch could not check whether they ended. Cancel any that are open. \
+         If they have ended, repeat with --assume-stopped."
+    );
+    assert_eq!(
+        std::fs::read(paths.remotes_path()).expect("read the unchanged registry"),
+        registry
+    );
+
+    let assumed = registry_frame(
+        "remote.remove",
+        json!({"alias":"peer","assume_stopped":true}),
+        false,
+    );
+    assert_eq!(
+        call.remove(&assumed)
+            .await
+            .expect("confirm the restored closed runs"),
+        Executed::Applied("null".into())
+    );
+    assert!(
+        files
+            .list_bounded()
+            .await
+            .expect("read the edited registry")
+            .is_empty()
+    );
+    stop_and_reopen(runtime, &data).await;
+    assert_eq!(
+        history().await,
+        before,
+        "removal preserves the restored history"
+    );
+}
+
+#[test]
+fn joined_remove_after_restore_requires_owner_assumption_and_preserves_history() {
+    within(|| Box::pin(restored_peer_history_keeps_its_alias_until_the_owner_confirms()));
+}
