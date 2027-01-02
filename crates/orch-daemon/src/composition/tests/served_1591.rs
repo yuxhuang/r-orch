@@ -133,9 +133,14 @@ async fn send(client: &mut Client, frame: &str) {
         .expect("the daemon is reading");
 }
 
-/// Verify the first cancel reached a terminal reply, then discard it so the
-/// retry has to recover the outcome from the restarted daemon.
-async fn lose_reply(mut client: Client) {
+enum FirstCancelOutcome {
+    Cancelled,
+    MergeRefused,
+}
+
+/// Verify the expected first outcome before discarding the reply, so the retry
+/// has to recover the outcome from the restarted daemon.
+async fn lose_reply(mut client: Client, expected: FirstCancelOutcome) {
     use orch_proto::error::{ErrorCode, Execution};
     use orch_proto::v3::response::{ErrFrame3, OkFrame3};
     use orch_proto::v3::revision::Versioned;
@@ -143,28 +148,33 @@ async fn lose_reply(mut client: Client) {
     assert!(client.buffer().is_empty(), "part of the reply was read");
     let line = answer(&mut client).await;
     assert!(line.ends_with('\n'), "the terminal frame must end with LF");
-    if let Ok(frame) = serde_json::from_str::<OkFrame3>(&line) {
-        assert_eq!(frame.id.0.get(), 7, "the reply belongs to the cancel");
-        assert!(!frame.replayed, "this is the first cancel");
-        let cancelled: Versioned<Task> =
-            serde_json::from_str(frame.ok.get()).expect("the cancel returns a versioned task");
-        assert_eq!(cancelled.entity.id, TASK);
-        assert_eq!(cancelled.entity.status, TaskStatus::Cancelled);
-    } else {
-        let frame: ErrFrame3 =
-            serde_json::from_str(&line).expect("the cancel returns a terminal ok or err frame");
-        assert_eq!(frame.id.0.get(), 7, "the reply belongs to the cancel");
-        assert_eq!(frame.err.code, ErrorCode::Conflict);
-        assert_eq!(frame.err.execution, Execution::NotExecuted);
-        assert!(
-            frame
-                .err
-                .message
-                .strip_prefix("Task is review; ")
-                .is_some_and(|warning| warning.starts_with(Run::MERGE_STARTED_PREFIX)),
-            "the cancel was refused behind the merge: {:?}",
-            frame.err
-        );
+    match expected {
+        FirstCancelOutcome::Cancelled => {
+            let frame: OkFrame3 =
+                serde_json::from_str(&line).expect("expected a terminal cancel success");
+            assert_eq!(frame.id.0.get(), 7, "the reply belongs to the cancel");
+            assert!(!frame.replayed, "this is the first cancel");
+            let cancelled: Versioned<Task> =
+                serde_json::from_str(frame.ok.get()).expect("the cancel returns a versioned task");
+            assert_eq!(cancelled.entity.id, TASK);
+            assert_eq!(cancelled.entity.status, TaskStatus::Cancelled);
+        }
+        FirstCancelOutcome::MergeRefused => {
+            let frame: ErrFrame3 =
+                serde_json::from_str(&line).expect("expected a terminal merge refusal");
+            assert_eq!(frame.id.0.get(), 7, "the reply belongs to the cancel");
+            assert_eq!(frame.err.code, ErrorCode::Conflict);
+            assert_eq!(frame.err.execution, Execution::NotExecuted);
+            assert!(
+                frame
+                    .err
+                    .message
+                    .strip_prefix("Task is review; ")
+                    .is_some_and(|warning| warning.starts_with(Run::MERGE_STARTED_PREFIX)),
+                "the cancel was refused behind the merge: {:?}",
+                frame.err
+            );
+        }
     }
     drop(client);
 }
@@ -454,7 +464,7 @@ async fn a_lost_cancel_reply_replays_over_the_socket_after_a_restart_with_dispat
     let first = serve(&fixture, Some(false)).await;
     let mut lost = owner_session(&fixture).await;
     send(&mut lost, CANCEL).await;
-    lose_reply(lost).await;
+    lose_reply(lost, FirstCancelOutcome::Cancelled).await;
     stop(&fixture, first).await;
     let committed = rows(&fixture).await;
     assert_eq!(committed.task().status, TaskStatus::Cancelled);
@@ -508,7 +518,7 @@ async fn a_lost_merge_refusal_replays_after_a_joined_restart() {
         "the cancel waits behind the parked merge"
     );
     std::fs::write(project.join("merge.release"), b"release").expect("let the merge fail");
-    lose_reply(lost).await;
+    lose_reply(lost, FirstCancelOutcome::MergeRefused).await;
     let stopped = stop(&fixture, first).await;
 
     let committed = rows(&fixture).await;
