@@ -34,6 +34,7 @@ use super::super::db_query::reply::{Encoding, query_error};
 use super::super::joined_reads::{RetiredRead, native_error};
 use super::Runtime;
 use super::host::{DispatchRequests, Front, HostFacts, JoinedHost};
+use super::requests::MetricsSources;
 use crate::hub::Hub;
 use crate::session::JoinedSessions;
 
@@ -193,10 +194,14 @@ pub(crate) fn joined_front(
     composed.connect_publication();
     let handle = Arc::new(handle);
     composed.host.requests = Some(handle.clone());
+    let tick_handle = handle.clone();
     Arc::new(Front {
         project: composed.project,
         runtime: Arc::new(HandleRuntime::new(handle.clone())),
-        last_tick: Some(Arc::new(move |caller| handle.last_tick(caller))),
+        metrics: Some(MetricsSources {
+            last_tick: Arc::new(move |caller| tick_handle.last_tick(caller)),
+            wal_figures: Arc::new(move |caller| handle.wal_figures(caller)),
+        }),
         host: Arc::new(JoinedHost::new(composed.host, Arc::clone(&composed.clock))),
         hub: composed.hub,
         observations: Arc::default(),

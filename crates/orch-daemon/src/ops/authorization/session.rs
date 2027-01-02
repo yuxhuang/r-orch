@@ -21,6 +21,7 @@ use orch_core::store::{Caller, Storage, StoreError};
 use orch_engine::disk_floor::FilesystemSpace;
 use orch_engine::scheduler::metrics::TickSample;
 use orch_infra::sqlite::SqliteStorage;
+use orch_infra::sqlite::WalFigures;
 use orch_infra::storage::v2::FileStorage;
 use orch_proto::error::ErrorBody;
 use orch_proto::ops::Request;
@@ -390,9 +391,9 @@ impl ReadBinding {
     }
 
     /// The reply to `request`, which supplies its id and nothing else.
-    /// `observed_commit_seq` reads the daemon's own commit ordinal and `last`
-    /// the tick recorder; each runs once, in that order, and only for an
-    /// admitted call. No stored snapshot is opened.
+    /// `observed_commit_seq` reads the daemon's own commit ordinal, `last` the
+    /// tick recorder and `figures` storage's WAL figures; each runs once, in that
+    /// order, and only for an admitted call. No stored snapshot is opened.
     pub(super) fn reply_last_tick<'a>(
         &self,
         served: &Served<'_>,
@@ -400,6 +401,7 @@ impl ReadBinding {
         request: &MetricsGetFrame,
         observed_commit_seq: impl FnOnce() -> u64,
         last: impl FnOnce() -> Option<&'a TickSample>,
+        figures: impl FnOnce() -> Result<WalFigures, ErrorBody>,
     ) -> Result<ReadReply, ErrorBody> {
         enter(
             served,
@@ -408,7 +410,7 @@ impl ReadBinding {
             Subject::Daemon(DaemonOperation::ReadMetrics),
             |authority| {
                 let observed = observed_commit_seq();
-                metrics::reply_last_tick(&authority, request, observed, last)
+                metrics::reply_last_tick(&authority, request, observed, last, figures)
             },
         )?
     }

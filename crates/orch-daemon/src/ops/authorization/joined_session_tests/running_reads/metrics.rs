@@ -6,12 +6,13 @@
 
 use orch_infra::sqlite::{ConnectionRole, Synchronous, open_connection};
 use orch_proto::v3::metrics_get::MetricsGetFrame;
+use serde_json::Value;
 
 use super::{
     COMMIT, Caller, CallerKind, Cell, DataDir, EntityKind, ErrorCode, Lane, NOW, NativeReadError,
     OpContext, Path, SEEDED_TASK, SessionMode, StorageExt, assert_refused, cli, fixture, holder,
-    json, open_storage, owner, record, result, served_facts, session, start, stop_and_reopen,
-    within, work_state, worker,
+    open_storage, owner, record, result, served_facts, session, start, stop_and_reopen, within,
+    work_state, worker,
 };
 use crate::ops::authorization::joined_reads::metrics::last_tick_reply;
 
@@ -66,6 +67,7 @@ async fn exercise_no_tick() {
                 asked.set(asked.get() + 1);
                 runtime.last_tick(caller)
             },
+            |caller| runtime.wal_figures(caller),
         )
     };
 
@@ -74,10 +76,14 @@ async fn exercise_no_tick() {
         cli(),
         session(CallerKind::Cli, SessionMode::ReadOnly),
     ] {
-        assert_eq!(
-            result(answer(&connection, owner(project))),
-            json!({"last_tick": null})
-        );
+        let reply = result(answer(&connection, owner(project)));
+        assert_eq!(reply["last_tick"], Value::Null);
+        // The running owner's log is on disk. What its start committed is not
+        // this test's claim.
+        assert!(reply["wal_file_bytes"].is_u64(), "{reply}");
+        for member in ["writer_commit_seconds", "wal_bytes"] {
+            assert!(reply.get(member).is_some(), "{member}: {reply}");
+        }
     }
     assert_eq!(asked.get(), 3);
 
@@ -96,6 +102,10 @@ async fn exercise_no_tick() {
     assert_eq!(asked.get(), 3, "a refused call asks the owner for nothing");
     assert!(matches!(
         runtime.last_tick(&owner(OTHER)),
+        Err(NativeReadError::NotPermitted)
+    ));
+    assert!(matches!(
+        runtime.wal_figures(&owner(OTHER)),
         Err(NativeReadError::NotPermitted)
     ));
 

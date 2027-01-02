@@ -59,6 +59,7 @@
 pub(super) mod contain;
 pub(super) mod expiry;
 pub(super) mod failure;
+pub(super) mod figures;
 pub(super) mod policy;
 pub(super) mod wal;
 use super::{ConnectionHandle, ConnectionRole, Result, SqliteError, Synchronous};
@@ -178,6 +179,7 @@ struct Gate {
     rolled_back: AtomicBool,
     /// The stop's drain deadline (R139), published once by the stopping owner.
     drain: Arc<OnceLock<Instant>>,
+    figures: Arc<figures::Collector>,
     #[cfg(test)]
     commit_probe: Mutex<Option<CommitProbe>>,
     #[cfg(test)]
@@ -297,7 +299,13 @@ impl Gate {
     /// One COMMIT attempt. When the request armed a fence, the attempt holds
     /// its publication lock from the latch read through the return of COMMIT
     /// (and of the test seams below), so a publisher cannot slip between them.
-    fn commit(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    ///
+    /// `spent` gains the time of the COMMIT this attempt ran. The wait for the
+    /// fence is not part of it, and a refused attempt runs none.
+    fn commit(&self, tx: &Transaction<'_>, spent: &mut Option<Duration>) -> rusqlite::Result<()> {
+        #[cfg(test)]
+        use accounting_clock::Instant;
+
         let fence = COMMIT_FENCE.with(|slot| {
             slot.borrow().as_ref().map(|fence| {
                 (
@@ -321,7 +329,10 @@ impl Gate {
             }
             None => None,
         };
-        self.commit_attempt(tx)
+        let started = Instant::now();
+        let committed = self.commit_attempt(tx);
+        *spent = Some(spent.unwrap_or_default() + started.elapsed());
+        committed
     }
 
     fn commit_attempt(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
@@ -374,6 +385,7 @@ impl Gate {
             transactions: Arc::default(),
             rolled_back: AtomicBool::new(false),
             drain: Arc::default(),
+            figures: Arc::default(),
             #[cfg(test)]
             commit_probe: Mutex::new(None),
             #[cfg(test)]
@@ -550,9 +562,14 @@ fn execute_episode<T>(
         rows: u64,
         started: Instant,
         waiting: Duration,
+        figures: &'a figures::Collector,
+        commit: Option<Duration>,
     }
     impl Drop for Accounting<'_> {
         fn drop(&mut self) {
+            if let Some(commit) = self.commit {
+                self.figures.sampled(commit);
+            }
             self.episode.accounting(
                 self.connection.total_changes().saturating_sub(self.rows),
                 self.started.elapsed().saturating_sub(self.waiting),
@@ -565,6 +582,8 @@ fn execute_episode<T>(
         rows: connection.total_changes(),
         started: Instant::now(),
         waiting: Duration::ZERO,
+        figures: &gate.figures,
+        commit: None,
     };
     // Ignore was set only to avoid a second rollback after a failed explicit
     // cleanup. Restore rollback while arbitrary adapter/callback code runs.
@@ -626,10 +645,13 @@ fn execute_episode<T>(
         gate.committing.store(true, Ordering::SeqCst);
         // Do not consume Transaction: a documented BUSY keeps exactly this
         // transaction active (sqlite.org/lang_transaction.html section 2.3).
-        let committed = gate.commit(&transaction);
+        let committed = gate.commit(&transaction, &mut accounting.commit);
         gate.committing.store(false, Ordering::SeqCst);
         match committed {
             Ok(()) => {
+                if let Some(spent) = accounting.commit {
+                    gate.figures.committed(spent);
+                }
                 episode.outcome(WriteOutcome::Committed, None);
                 state.writer_committed();
                 episode.finish();
@@ -941,6 +963,8 @@ struct Shared {
     ended: watch::Sender<bool>,
     /// The gate's drain deadline, set from a handle.
     drain: Arc<OnceLock<Instant>>,
+    /// The gate's figures, read from a handle.
+    figures: Arc<figures::Collector>,
 }
 
 /// Owns the sole writing connection of this executor. Run it on a dedicated,
@@ -1119,6 +1143,7 @@ impl<'a> Writer<'a> {
             available: Condvar::new(),
             ended: watch::Sender::new(false),
             drain: Arc::clone(&gate.drain),
+            figures: Arc::clone(&gate.figures),
         });
         let end = EndSignal(Arc::clone(&shared));
         let handle = WriterHandle {
@@ -1396,6 +1421,17 @@ impl WriterHandle {
     /// The state this writer shares. A callback captures a clone to report what it catches.
     pub fn failure_state(&self) -> FailureState {
         self.state.clone()
+    }
+
+    /// The COMMIT time of the latest transaction known to have committed
+    /// (R126), or `None` before the first since this writer opened.
+    pub(in crate::sqlite) fn committed_time(&self) -> Option<Duration> {
+        self.admission.shared.figures.figures().committed
+    }
+
+    #[cfg(test)]
+    pub(in crate::sqlite) fn figures(&self) -> figures::Figures {
+        self.admission.shared.figures.figures()
     }
 
     /// Queue one trusted, atomic transaction. The adapter must validate caller
@@ -1842,5 +1878,7 @@ impl WriterHandle {
     }
 }
 
+#[cfg(test)]
+mod figures_tests;
 #[cfg(test)]
 mod tests;

@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use super::{
     DatabaseOwner, DatabaseRecords, NativeReadError, QueryError, QuerySink, VerifiedStatus,
-    VerifyOptions,
+    VerifyOptions, WalFigures,
 };
 use orch_core::store::{
     Caller, StoreError,
@@ -42,6 +42,24 @@ impl DatabaseOwner {
             Ok(result)
         });
         async move { read.await? }
+    }
+
+    /// The writer's and its log's figures for `metrics.get` (R126). Read from
+    /// memory and the log file's metadata: no snapshot is opened. The caller is
+    /// already authorized; as for `last_tick`, this checks its project and that
+    /// the runtime is not sealed.
+    pub fn wal_figures(&self, caller: &Caller) -> Result<WalFigures, NativeReadError> {
+        if caller.project != self.inner.caller.project {
+            return Err(NativeReadError::NotPermitted);
+        }
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        let figures = self.inner.storage.wal_figures(caller.clone());
+        if self.inner.work.is_sealed() {
+            return Err(NativeReadError::Stopping);
+        }
+        figures.map_err(Into::into)
     }
 
     /// Read the WAL facts before pinning the served project's records. This

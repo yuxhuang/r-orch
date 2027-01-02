@@ -1,17 +1,19 @@
-//! The owner's read of the last scheduler tick (R57), **inactive**: `metrics.get`
+//! The owner's read of the last scheduler tick (R57) and of the writer's and its
+//! log's figures (R126), **inactive**: `metrics.get`
 //! is not registered, no connection reaches this and nothing in the daemon runs a
 //! recorded tick yet. The inactive session entry and the inactive joined read
 //! each compose the protocol 3 reply.
 //!
 //! It adds no rule of its own. [`authorize`] decides under
 //! [`DaemonOperation::ReadMetrics`] (R52 to R54), and only an admitted call reads
-//! the recorder.
+//! the recorder or storage.
 
 use orch_domain::TaskStatus;
 use orch_engine::scheduler::metrics::TickSample;
+use orch_infra::sqlite::WalFigures;
 use orch_proto::error::ErrorBody;
 use orch_proto::v3::metrics_get::{
-    self, MetricsGetFrame, MetricsGetResult, OpenTasks, TickSeconds,
+    self, CommitSeconds, MetricsGetFrame, MetricsGetResult, OpenTasks, TickSeconds,
 };
 use orch_proto::v3::response::OkFrame3;
 
@@ -32,9 +34,10 @@ pub(super) fn read_last_tick<'a>(
     Ok(last())
 }
 
-/// The protocol 3 reply to `metrics.get`: the sample [`read_last_tick`] admits,
-/// in the wire's units and members, or `null` before the first tick. One number
-/// and four counts, so it is always one frame.
+/// The protocol 3 reply to `metrics.get`: the sample [`read_last_tick`] admits
+/// and the figures `figures` then reads, in the wire's units and members, with
+/// `null` for each value there is none of. A few numbers, so it is always one
+/// frame. A refused caller causes neither read.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "inactive until metrics.get is registered")
@@ -44,17 +47,19 @@ pub(super) fn reply_last_tick<'a>(
     request: &MetricsGetFrame,
     observed_commit_seq: u64,
     last: impl FnOnce() -> Option<&'a TickSample>,
+    figures: impl FnOnce() -> Result<WalFigures, ErrorBody>,
 ) -> Result<ReadReply, ErrorBody> {
     let sample = read_last_tick(authority, last)?;
-    tick_reply(request, observed_commit_seq, sample)
+    metrics_reply(request, observed_commit_seq, sample, figures()?)
 }
 
-/// The reply that carries `sample`. It decides nothing: the caller has admitted
-/// the read.
-pub(super) fn tick_reply(
+/// The reply that carries `sample` and `figures`. It decides nothing: the caller
+/// has admitted the read.
+pub(super) fn metrics_reply(
     request: &MetricsGetFrame,
     observed_commit_seq: u64,
     sample: Option<&TickSample>,
+    figures: WalFigures,
 ) -> Result<ReadReply, ErrorBody> {
     let last_tick = sample.map(|sample| {
         let count = |status| sample.open_tasks.get(status);
@@ -69,8 +74,16 @@ pub(super) fn tick_reply(
             },
         }
     });
-    let body = serde_json::value::to_raw_value(&MetricsGetResult { last_tick })
-        .expect("a metrics result is JSON");
+    let writer_commit_seconds = figures.writer_commit.map(|time| {
+        CommitSeconds::try_from(time.as_secs_f64()).expect("a duration is finite and not negative")
+    });
+    let body = serde_json::value::to_raw_value(&MetricsGetResult {
+        last_tick,
+        writer_commit_seconds,
+        wal_bytes: figures.wal_bytes,
+        wal_file_bytes: figures.wal_file_bytes,
+    })
+    .expect("a metrics result is JSON");
     ReadReply::new(
         OkFrame3::applied(request.id, body, observed_commit_seq),
         || "metrics".to_owned(),
@@ -193,6 +206,13 @@ mod tests {
         String::from_utf8(lines.remove(0)).unwrap()
     }
 
+    fn no_figures() -> Result<WalFigures, ErrorBody> {
+        Ok(WalFigures::default())
+    }
+
+    const NO_FIGURES: &str =
+        r#""writer_commit_seconds":null,"wal_bytes":null,"wal_file_bytes":null"#;
+
     async fn owner_reads_absence_then_the_sample(storage: &dyn TickStore) {
         use TaskStatus::{Done, InProgress, Retrying, Review, Todo};
 
@@ -219,10 +239,11 @@ mod tests {
         let mut measured = MeasuredTick::new(LegacyScheduler, Stepping::default());
 
         assert_eq!(read_last_tick(&ask, || measured.last()).unwrap(), None);
-        let absent = reply_last_tick(&ask, &request(7), 42, || measured.last()).unwrap();
+        let absent = reply_last_tick(&ask, &request(7), 42, || measured.last(), no_figures)
+            .expect("reply before the first tick");
         assert_eq!(
             only_line(absent),
-            concat!(r#"{"id":7,"ok":{"last_tick":null},"commit_seq":42}"#, "\n")
+            format!(r#"{{"id":7,"ok":{{"last_tick":null,{NO_FIGURES}}},"commit_seq":42}}"#) + "\n"
         );
 
         let snapshot = storage.tick_snapshot(me.clone()).await.unwrap();
@@ -239,12 +260,20 @@ mod tests {
             sample.open_tasks.iter().collect::<Vec<_>>(),
             [(Todo, 3), (InProgress, 1), (Retrying, 0), (Review, 2)]
         );
-        let populated = reply_last_tick(&ask, &request(7), 43, || measured.last()).unwrap();
+        let figures = WalFigures {
+            writer_commit: Some(Duration::from_millis(7)),
+            wal_bytes: Some(0),
+            wal_file_bytes: Some(u64::MAX),
+        };
+        let populated = reply_last_tick(&ask, &request(7), 43, || measured.last(), || Ok(figures))
+            .expect("reply with a tick and WAL figures");
         assert_eq!(
             only_line(populated),
             concat!(
                 r#"{"id":7,"ok":{"last_tick":{"scheduler_tick_seconds":0.025,"#,
-                r#""scheduler_open_tasks":{"todo":3,"in_progress":1,"retrying":0,"review":2}}},"#,
+                r#""scheduler_open_tasks":{"todo":3,"in_progress":1,"retrying":0,"review":2}},"#,
+                r#""writer_commit_seconds":0.007,"wal_bytes":0,"#,
+                r#""wal_file_bytes":18446744073709551615},"#,
                 r#""commit_seq":43}"#,
                 "\n"
             )
@@ -282,23 +311,26 @@ mod tests {
                 &request(u64::MAX),
                 u64::MAX,
                 || Some(&sample),
+                no_figures,
             )
             .unwrap();
             let expected = format!(
                 concat!(
                     r#"{{"id":{max},"ok":{{"last_tick":{{"scheduler_tick_seconds":{seconds},"#,
-                    r#""scheduler_open_tasks":{{"todo":1,"in_progress":1,"retrying":1,"review":1}}}}}},"#,
+                    r#""scheduler_open_tasks":{{"todo":1,"in_progress":1,"retrying":1,"review":1}}}},"#,
+                    r#"{figures}}},"#,
                     r#""commit_seq":{max}}}"#,
                     "\n"
                 ),
                 max = u64::MAX,
                 seconds = seconds,
+                figures = NO_FIGURES,
             );
             assert_eq!(only_line(reply), expected);
         }
     }
 
-    /// The largest line this reply can be is 282 bytes with its LF: counts the
+    /// The largest line this reply can be is 401 bytes with its LF: counts the
     /// engine cannot be made to hold here, and the longest number the codec
     /// admits.
     #[test]
@@ -313,12 +345,17 @@ mod tests {
                     review: u64::MAX,
                 },
             }),
+            writer_commit_seconds: Some(
+                CommitSeconds::try_from(f64::MIN_POSITIVE).expect("a finite positive duration"),
+            ),
+            wal_bytes: Some(u64::MAX),
+            wal_file_bytes: Some(u64::MAX),
         };
         let body = serde_json::value::to_raw_value(&widest).unwrap();
-        assert_eq!(body.get().len(), 214);
+        assert_eq!(body.get().len(), 333);
         let frame = OkFrame3::applied(RequestId(NonZeroU64::MAX), body, u64::MAX);
         let reply = ReadReply::new(frame, || "metrics".to_owned()).unwrap();
-        assert_eq!(only_line(reply).len(), 282);
+        assert_eq!(only_line(reply).len(), 401);
     }
 
     #[tokio::test]
@@ -419,10 +456,19 @@ mod tests {
             );
             assert_eq!(reads.get(), 0, "{what}");
 
-            let error = reply_last_tick(&authority(caller, session, lease), &request(7), 0, || {
-                reads.set(reads.get() + 1);
-                recorder.last()
-            })
+            let error = reply_last_tick(
+                &authority(caller, session, lease),
+                &request(7),
+                0,
+                || {
+                    reads.set(reads.get() + 1);
+                    recorder.last()
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    no_figures()
+                },
+            )
             .expect_err(what);
             assert_eq!(
                 (error.code, error.execution),
@@ -442,11 +488,20 @@ mod tests {
         .unwrap();
         assert!(sample.is_some());
         assert_eq!(reads.get(), 1);
-        reply_last_tick(&authority(&mine, &read_only, None), &request(7), 0, || {
-            reads.set(reads.get() + 1);
-            recorder.last()
-        })
+        reply_last_tick(
+            &authority(&mine, &read_only, None),
+            &request(7),
+            0,
+            || {
+                reads.set(reads.get() + 1);
+                recorder.last()
+            },
+            || {
+                reads.set(reads.get() + 1);
+                no_figures()
+            },
+        )
         .unwrap();
-        assert_eq!(reads.get(), 2);
+        assert_eq!(reads.get(), 3);
     }
 }

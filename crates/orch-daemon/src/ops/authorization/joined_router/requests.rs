@@ -13,7 +13,7 @@ use orch_core::store::Caller;
 use orch_engine::NativeReadError;
 use orch_engine::container::OperationBoundary;
 use orch_engine::scheduler::metrics::TickSample;
-use orch_infra::sqlite::QUERY_MAX_RUN;
+use orch_infra::sqlite::{QUERY_MAX_RUN, WalFigures};
 use orch_proto::error::{ErrorBody, ErrorCode, Execution};
 use orch_proto::frame::{Part, RequestId};
 use orch_proto::handshake::Session;
@@ -47,8 +47,14 @@ use crate::session::{Peer, request_context};
 /// How often a running doctor looks whether it was called off.
 const CALLED_OFF_POLL: Duration = Duration::from_millis(20);
 
-pub(super) type LastTick =
-    Arc<dyn Fn(&Caller) -> Result<Option<TickSample>, NativeReadError> + Send + Sync>;
+type LastTick = Arc<dyn Fn(&Caller) -> Result<Option<TickSample>, NativeReadError> + Send + Sync>;
+type ReadWalFigures = Arc<dyn Fn(&Caller) -> Result<WalFigures, NativeReadError> + Send + Sync>;
+
+#[derive(Clone)]
+pub(super) struct MetricsSources {
+    pub(super) last_tick: LastTick,
+    pub(super) wal_figures: ReadWalFigures,
+}
 
 /// The daemon's own side of one connection.
 pub(in crate::ops::authorization) struct Daemon<R, H> {
@@ -57,7 +63,7 @@ pub(in crate::ops::authorization) struct Daemon<R, H> {
     /// Who the daemon authenticated. No request can change it.
     pub(in crate::ops::authorization) caller: Caller,
     pub(in crate::ops::authorization) runtime: Arc<R>,
-    pub(super) last_tick: Option<LastTick>,
+    pub(super) metrics: Option<MetricsSources>,
     pub(in crate::ops::authorization) host: Arc<H>,
     pub(in crate::ops::authorization) hub: Arc<Hub>,
     pub(in crate::ops::authorization) observations: Arc<Mutex<Observations>>,
@@ -82,9 +88,9 @@ where
 {
     let (base, channel) = joined::open(session, peer);
     let mut requests = bind_with_drain(&base, daemon, Some(drain.clone()))?;
-    let channel = match &daemon.last_tick {
-        Some(last_tick) => {
-            channel.with_metrics(requests.metrics_handler(last_tick.clone(), drain.clone()))
+    let channel = match &daemon.metrics {
+        Some(metrics) => {
+            channel.with_metrics(requests.metrics_handler(metrics.clone(), drain.clone()))
         }
         None => channel,
     };
@@ -216,7 +222,7 @@ where
 impl Requests<'_> {
     fn metrics_handler(
         &self,
-        last_tick: LastTick,
+        metrics: MetricsSources,
         drain: watch::Receiver<bool>,
     ) -> impl Fn(MetricsGetFrame) -> Work + Send + Sync + 'static {
         let base = self.base.clone();
@@ -237,7 +243,7 @@ impl Requests<'_> {
             let now_ms = clock.now_ms();
             let commit_seq = boundary.current_commit_seq();
             let drain = drain.clone();
-            let last_tick = last_tick.clone();
+            let metrics = metrics.clone();
             Box::pin(async move {
                 let _observed = observed;
                 let served = Served {
@@ -260,7 +266,8 @@ impl Requests<'_> {
                         Some(&authenticated),
                         &frame,
                         commit_seq,
-                        |caller| last_tick(caller),
+                        |caller| (metrics.last_tick)(caller),
+                        |caller| (metrics.wal_figures)(caller),
                     )
                 };
                 Answer::Read(read_not_executed(Route::Read, result))

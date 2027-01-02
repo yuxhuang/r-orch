@@ -1,5 +1,6 @@
 //! The `metrics.get` reply through the session entry. Nothing here opens a
-//! store: the sample is the recorder's and the commit ordinal is the test's.
+//! store: the sample is the recorder's, the commit ordinal and the figures are the
+//! test's.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +11,7 @@ use orch_core::store::Caller;
 use orch_core::store::leases::Lease;
 use orch_engine::scheduler::LegacyScheduler;
 use orch_engine::scheduler::metrics::{MonotonicClock, TickRecorder};
+use orch_infra::sqlite::WalFigures;
 use orch_proto::error::ErrorBody;
 use orch_proto::frame::RequestId;
 use orch_proto::handshake::{CallerKind, SessionMode};
@@ -25,7 +27,13 @@ use crate::ops::read_reply::ReadReply;
 const NOW: i64 = 1_000;
 
 /// What one reply took from the daemon, in order.
-const ADMITTED: [&str; 2] = ["commit_seq", "recorder"];
+const ADMITTED: [&str; 3] = ["commit_seq", "recorder", "figures"];
+
+const FIGURES: WalFigures = WalFigures {
+    writer_commit: Some(Duration::from_millis(7)),
+    wal_bytes: Some(8192),
+    wal_file_bytes: Some(12360),
+};
 
 /// Each reading is 25 ms after the one before it, so a tick, which reads twice,
 /// lasts exactly 25 ms.
@@ -128,6 +136,10 @@ fn reply(
             taken.borrow_mut().push(ADMITTED[1]);
             recorder.last()
         },
+        || {
+            taken.borrow_mut().push(ADMITTED[2]);
+            Ok(FIGURES)
+        },
     )
 }
 
@@ -152,7 +164,11 @@ fn an_owner_gets_null_before_a_tick_then_the_sample_in_one_frame() {
     let absent = reply(&binding, &served(None), &request, 7, 41, &recorder, &taken).unwrap();
     assert_eq!(
         only_line(absent),
-        concat!(r#"{"id":7,"ok":{"last_tick":null},"commit_seq":41}"#, "\n")
+        concat!(
+            r#"{"id":7,"ok":{"last_tick":null,"writer_commit_seconds":0.007,"#,
+            r#""wal_bytes":8192,"wal_file_bytes":12360},"commit_seq":41}"#,
+            "\n"
+        )
     );
     assert_eq!(taken.take(), ADMITTED);
 
@@ -162,7 +178,8 @@ fn an_owner_gets_null_before_a_tick_then_the_sample_in_one_frame() {
         only_line(sample),
         concat!(
             r#"{"id":8,"ok":{"last_tick":{"scheduler_tick_seconds":0.025,"#,
-            r#""scheduler_open_tasks":{"todo":4,"in_progress":1,"retrying":2,"review":3}}},"#,
+            r#""scheduler_open_tasks":{"todo":4,"in_progress":1,"retrying":2,"review":3}},"#,
+            r#""writer_commit_seconds":0.007,"wal_bytes":8192,"wal_file_bytes":12360},"#,
             r#""commit_seq":42}"#,
             "\n"
         )

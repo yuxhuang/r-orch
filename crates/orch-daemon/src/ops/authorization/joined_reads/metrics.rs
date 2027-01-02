@@ -8,17 +8,18 @@
 use orch_core::store::Caller;
 use orch_engine::NativeReadError;
 use orch_engine::scheduler::metrics::TickSample;
-use orch_proto::error::ErrorBody;
+use orch_infra::sqlite::WalFigures;
+use orch_proto::error::{ErrorBody, Execution};
 use orch_proto::v3::metrics_get::MetricsGetFrame;
 
 use super::{Authenticated, OpContext, Served, Subject, enter, native_error};
 use crate::ops::authorization::DaemonOperation;
-use crate::ops::metrics::tick_reply;
+use crate::ops::metrics::metrics_reply;
 use crate::ops::read_reply::ReadReply;
 
-/// The reply to an admitted `metrics.get`. `last` is asked once, for the
-/// admitted caller, and never for a refused one. Its failure is an error, never
-/// `null`: `null` says only that there has been no tick.
+/// The reply to an admitted `metrics.get`. `last` and then `figures` are each
+/// asked once, for the admitted caller, and never for a refused one. A failure of
+/// either is an error, never `null`: `null` says only that there is no value.
 pub(in crate::ops::authorization) fn last_tick_reply(
     served: &Served<'_>,
     connection: &OpContext,
@@ -26,16 +27,24 @@ pub(in crate::ops::authorization) fn last_tick_reply(
     request: &MetricsGetFrame,
     commit_seq: u64,
     last: impl FnOnce(&Caller) -> Result<Option<TickSample>, NativeReadError>,
+    figures: impl FnOnce(&Caller) -> Result<WalFigures, NativeReadError>,
 ) -> Result<ReadReply, ErrorBody> {
-    let sample = enter(
+    let (sample, figures) = enter(
         served,
         connection,
         authenticated,
         Subject::Daemon(DaemonOperation::ReadMetrics),
-        |authority| last(authority.caller),
+        |authority| {
+            let sample = last(authority.caller)?;
+            Ok((sample, figures(authority.caller)?))
+        },
     )?
-    .map_err(native_error)?;
-    tick_reply(request, commit_seq, sample.as_ref())
+    .map_err(|failure| {
+        let mut error = native_error(failure);
+        error.execution = Execution::NotExecuted;
+        error
+    })?;
+    metrics_reply(request, commit_seq, sample.as_ref(), figures)
 }
 
 #[cfg(test)]
@@ -44,9 +53,10 @@ mod tests {
     use std::time::Duration;
 
     use orch_core::scheduler::SchedTask;
+    use orch_core::store::StoreError;
     use orch_core::store::leases::Lease;
     use orch_engine::scheduler::metrics::OpenTasks;
-    use orch_proto::error::{ErrorCode, Execution};
+    use orch_proto::error::ErrorCode;
     use orch_proto::handshake::{CallerKind, SessionMode};
     use serde_json::json;
 
@@ -55,6 +65,7 @@ mod tests {
 
     const NOW: i64 = 1_000;
     const COMMIT: u64 = 41;
+    const NONE: &str = r#""writer_commit_seconds":null,"wal_bytes":null,"wal_file_bytes":null"#;
 
     fn request(id: u64) -> MetricsGetFrame {
         let line = format!(r#"{{"id":{id},"req":{{"op":"metrics.get","args":{{}}}}}}"#);
@@ -131,6 +142,10 @@ mod tests {
                 asked.set(asked.get() + 1);
                 last
             },
+            |caller| {
+                assert_eq!(*caller, owner(PROJECT));
+                Ok(WalFigures::default())
+            },
         );
         (reply, asked.get())
     }
@@ -148,7 +163,7 @@ mod tests {
             let (reply, asked) = ask(mode, 7, COMMIT, Ok(None));
             assert_eq!(
                 only_line(reply),
-                concat!(r#"{"id":7,"ok":{"last_tick":null},"commit_seq":41}"#, "\n")
+                format!(r#"{{"id":7,"ok":{{"last_tick":null,{NONE}}},"commit_seq":41}}"#) + "\n"
             );
             assert_eq!(asked, 1);
         }
@@ -168,7 +183,8 @@ mod tests {
             only_line(reply),
             concat!(
                 r#"{"id":8,"ok":{"last_tick":{"scheduler_tick_seconds":0.025,"#,
-                r#""scheduler_open_tasks":{"todo":4,"in_progress":1,"retrying":2,"review":3}}},"#,
+                r#""scheduler_open_tasks":{"todo":4,"in_progress":1,"retrying":2,"review":3}},"#,
+                r#""writer_commit_seconds":null,"wal_bytes":null,"wal_file_bytes":null},"#,
                 r#""commit_seq":42}"#,
                 "\n"
             )
@@ -187,7 +203,8 @@ mod tests {
             only_line(reply),
             concat!(
                 r#"{"id":7,"ok":{"last_tick":{"scheduler_tick_seconds":0.0,"#,
-                r#""scheduler_open_tasks":{"todo":0,"in_progress":0,"retrying":0,"review":0}}},"#,
+                r#""scheduler_open_tasks":{"todo":0,"in_progress":0,"retrying":0,"review":0}},"#,
+                r#""writer_commit_seconds":null,"wal_bytes":null,"wal_file_bytes":null},"#,
                 r#""commit_seq":41}"#,
                 "\n"
             )
@@ -207,6 +224,37 @@ mod tests {
                 (code, Execution::NotExecuted)
             );
             assert_eq!(asked, 1);
+        }
+    }
+
+    #[test]
+    fn figures_that_cannot_be_read_are_an_error_and_never_null() {
+        for (failure, code) in [
+            (NativeReadError::Stopping, ErrorCode::ShuttingDown),
+            (NativeReadError::NotPermitted, ErrorCode::NotPermitted),
+            (
+                NativeReadError::Store(StoreError::Backend(orch_core::Error::other(
+                    "SQLite writer is closed",
+                ))),
+                ErrorCode::General,
+            ),
+        ] {
+            let connection = cli();
+            let authenticated = record(&connection, owner(PROJECT), None);
+            let error = last_tick_reply(
+                &served(None),
+                &connection,
+                Some(&authenticated),
+                &request(7),
+                COMMIT,
+                |_| Ok(None),
+                |_| Err(failure),
+            )
+            .expect_err("a failed read has no reply");
+            assert_eq!(
+                (error.code, error.execution),
+                (code, Execution::NotExecuted)
+            );
         }
     }
 
@@ -253,6 +301,10 @@ mod tests {
                     asked.set(asked.get() + 1);
                     Ok(None)
                 },
+                |_| {
+                    asked.set(asked.get() + 1);
+                    Ok(WalFigures::default())
+                },
             ));
         };
 
@@ -281,11 +333,22 @@ mod tests {
 
         // The same lease and counter see an admitted call.
         let mine = record(&cli, owner(PROJECT), Some(current.clone()));
-        last_tick_reply(&here, &cli, Some(&mine), &request(7), COMMIT, |_| {
-            asked.set(asked.get() + 1);
-            Ok(None)
-        })
+        last_tick_reply(
+            &here,
+            &cli,
+            Some(&mine),
+            &request(7),
+            COMMIT,
+            |_| {
+                asked.set(asked.get() + 1);
+                Ok(None)
+            },
+            |_| {
+                asked.set(asked.get() + 1);
+                Ok(WalFigures::default())
+            },
+        )
         .expect("the owner holding the lease is admitted");
-        assert_eq!(asked.get(), 1);
+        assert_eq!(asked.get(), 2);
     }
 }
